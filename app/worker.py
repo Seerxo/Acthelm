@@ -20,6 +20,7 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
@@ -730,11 +731,49 @@ def _requeue_unstarted_claim(db: Session, task_id: int) -> bool:
     return True
 
 
+PROC = Path("/proc")
+
+
+def _start_ticks(pid: int) -> int:
+    """The process's start time in clock ticks since host boot (/proc/<pid>/stat field 22): with the pid and the host
+    boot id it names one process; a reused pid has another start time."""
+    stat = (PROC / str(pid) / "stat").read_text()
+    return int(stat[stat.rindex(")") + 2:].split()[19])   # after "(comm)", which may contain spaces
+
+
+def process_owner() -> dict | None:
+    """This process's identity, recorded on each Stage C run it starts. None where /proc is unreadable."""
+    try:
+        return {"boot": (PROC / "sys/kernel/random/boot_id").read_text().strip(), "pid": os.getpid(),
+                "start": _start_ticks(os.getpid())}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def owner_gone(owner) -> bool:
+    """Proof that the process that started a run no longer exists: the host rebooted since, or its pid is gone or now
+    names a process started at another time. Anything unreadable or unrecorded (a run from before owners were recorded)
+    is no proof: that run is left to the age-based recovery."""
+    current = process_owner()
+    if not isinstance(owner, dict) or current is None or not isinstance(owner.get("boot"), str):
+        return False
+    if owner["boot"] != current["boot"]:
+        return True
+    if type(owner.get("pid")) is not int or type(owner.get("start")) is not int:
+        return False
+    try:
+        return _start_ticks(owner["pid"]) != owner["start"]
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, IndexError):
+        return False
+
+
 def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False) -> list[str]:
-    """Runs this worker lost. boot=True only when the long-running worker process starts (main(), never --once, which
-    runs beside a live worker): there is exactly one worker, so every STARTED Stage C run is then a dead process's run,
-    recovered now whatever its age. Its lease is released and the arm timer disarms, instead of the restarted
-    container staying armed for up to an hour on a run nothing executes."""
+    """Runs this worker lost. boot=True when the long-running worker process starts (main()): a STARTED Stage C run
+    whose recorded owner process is provably gone (owner_gone) is recovered now, whatever its age, so its lease is
+    released and the arm timer disarms instead of the restarted container staying armed for up to an hour on a run
+    nothing executes. A run whose owner is alive (e.g. a `--once` beside the daemon) or unknown keeps the age rule."""
     cutoff = _now() - STALE_AFTER
     recovered = []
     runs = db.execute(select(models.AgentRun).where(
@@ -743,7 +782,8 @@ def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False)
     for run in runs:
         stage_c_run = bool((run.tool_calls or {}).get("stage_c"))
         run_cutoff = _now() - timedelta(hours=1) if stage_c_run else cutoff
-        if not (boot and stage_c_run) and _aware(run.started_at) > run_cutoff:
+        dead = boot and stage_c_run and owner_gone((run.tool_calls or {}).get("owner"))
+        if not dead and _aware(run.started_at) > run_cutoff:
             continue
         if not (run.tool_calls or {}).get("stage_c") and "result_checkpoint" in (run.tool_calls or {}):
             if _resume_result(db, run.id, registry.load() if specs is None else specs) is not None:
@@ -1393,7 +1433,7 @@ def main() -> int:
         return 0
     beat = [time.monotonic()]
     liveness.start(lambda: beat[0], limit_s=HANG_EXIT_S)
-    booted = args.once   # --once is a `docker exec` beside the live worker: it must never recover that worker's run
+    booted = args.once   # --once is a `docker exec` beside the live worker: the daemon's boot pass is the daemon's
     while True:
         with SessionLocal() as db:
             if args.selftest:

@@ -263,7 +263,7 @@ def execute(db, task, spec, usable):
                           provider=(recorded_coder(imp) if stage == "INDEPENDENT_REVIEW" else next(
                               (n for n in CAN_CODE if any(p.name == n for p in usable)), usable[0].name)),
                           status=enums.AgentRunStatus.STARTED,
-                          tool_calls={"stage_c": True})
+                          tool_calls={"stage_c": True, "owner": worker.process_owner()})  # boot recovery
     if not worker.owns_claim(db, task):  # cancelled or claimed elsewhere since our claim: no run, no authorization spent
         db.rollback()
         return {"task": task.key, "provider": None, "verdict": "SUPERSEDED", "task_status": task.status.value,

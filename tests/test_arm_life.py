@@ -5,6 +5,7 @@ Break caught: the lease was released after the checks, so a review starting more
 disarmed the worker mid-run; a crashed run kept a restarted worker armed for up to an hour."""
 from datetime import datetime, timedelta, timezone
 import json
+import os
 
 import pytest
 from sqlalchemy import create_engine
@@ -39,6 +40,18 @@ class Probe(Reviewer):
         return super()._run(prompt, schema, **kw)
 
 
+def fake_proc(monkeypatch, root, procs, boot="boot-1"):
+    """A /proc with this host boot id and these {pid: start ticks}; comm holds spaces and ')' like a real one can."""
+    (root / "sys/kernel/random").mkdir(parents=True, exist_ok=True)
+    (root / "sys/kernel/random/boot_id").write_text(boot + "\n")
+    for pid in [p.name for p in root.iterdir() if p.name.isdigit()]:
+        (root / pid / "stat").unlink()
+    for pid, start in procs.items():
+        (root / str(pid)).mkdir(exist_ok=True)
+        (root / str(pid) / "stat").write_text(f"{pid} (py ) x) S " + " ".join(["0"] * 18) + f" {start} 0 0\n")
+    monkeypatch.setattr(worker, "PROC", root, raising=False)
+
+
 class Killed(BaseException):
     """Not an Exception: nothing in the attempt catches it, as nothing runs after a SIGKILL."""
 
@@ -48,6 +61,7 @@ def life(monkeypatch, tmp_path):
     """The real pipeline and real one-task grant on a file database; the timer reads it on its own connection, so it
     sees only what the worker committed."""
     hooks, seen = {}, []
+    fake_proc(monkeypatch, tmp_path / "proc", {os.getpid(): 100})   # the worker process that runs the attempt
     pipeline(monkeypatch, tmp_path, hooks, mock_authorization=False)
     monkeypatch.setenv("COMPANY_OS_GIT_SHA", SHA_A)
     engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}")
@@ -90,14 +104,17 @@ def test_life(life):
     assert "holder" not in db.get(models.ControlState, LEASE).value
 
 
-def test_crash(life):
+def test_crash(life, monkeypatch, tmp_path):
     db, engine, task, look, decide, seen = life
     with pytest.raises(Killed):
         worker.run_once(db, {"claude": Reviewer("claude"), "codex": Probe("codex", look, kill=True)}, SPECS)
     db.rollback()
     db.close()                                             # the process is gone; its run is still STARTED
     assert seen[-1] == ("review", ARM) and decide(_late()) == ARM
+    fake_proc(monkeypatch, tmp_path / "proc", {os.getpid(): 200})   # restarted: the same pid, another process
     with Session(engine) as fresh:                         # the restarted worker
+        assert fresh.query(models.AgentRun).one().tool_calls["owner"] == {
+            "boot": "boot-1", "pid": os.getpid(), "start": 100}
         assert worker.recover_stale(fresh) == []           # the hourly pass alone would leave it armed
         assert worker.recover_stale(fresh, boot=True) == ["TASK-0100"]
         run = fresh.query(models.AgentRun).one()
@@ -179,16 +196,25 @@ def test_boot(monkeypatch, once):
     assert calls == (["tick"] if once else [("boot", {"boot": True}), "tick"])
 
 
-def test_dead(monkeypatch, tmp_path):
-    """A worker killed mid-coding: its 5-minute-old run and live lease keep the timer armed until the restarted worker's
-    boot pass, which ends both at once; the hourly pass leaves a run that young alone."""
+OWNERS = {"dead": ({}, True), "reboot": ({7: 5}, True), "live": ({7: 5}, False), "none": ({}, False)}
+
+
+@pytest.mark.parametrize("case", list(OWNERS))
+def test_owner(monkeypatch, tmp_path, case):
+    """A 5-minute-old STARTED run with its live lease keeps the timer armed. The daemon's boot pass recovers it at once
+    only on proof its owner process is gone (pid absent, or the host rebooted); a live owner (a `--once` beside the
+    daemon) or an unrecorded one (before this upgrade) keeps the run, its lease and the timer; the hourly pass
+    leaves a run that young alone either way."""
+    procs, recovered = OWNERS[case]
+    fake_proc(monkeypatch, tmp_path / "proc", {**procs, os.getpid(): 9}, boot="boot-2" if case == "reboot" else "boot-1")
+    owner = None if case == "none" else {"boot": "boot-1", "pid": 7, "start": 5}
     from tests.test_stage_c_worker import fully_accepted
     db = fully_accepted(monkeypatch, tmp_path, SHA_A)
     runtime_report(db, SHA_A)
     task = write_task(db, status=enums.TaskStatus.IN_PROGRESS)
     control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
     run = models.AgentRun(task_id=task.id, agent_id=task.assigned_agent_id, provider="claude",
-                          status=enums.AgentRunStatus.STARTED, tool_calls={"stage_c": True},
+                          status=enums.AgentRunStatus.STARTED, tool_calls={"stage_c": True, "owner": owner},
                           started_at=worker._now() - timedelta(minutes=5))
     db.add(run)
     db.flush()
@@ -197,6 +223,10 @@ def test_dead(monkeypatch, tmp_path):
     db.commit()
     assert stage_c_arm.decide(db, SHA_A, _late()) == ARM
     assert worker.recover_stale(db) == [] and stage_c_arm.decide(db, SHA_A, _late()) == ARM
-    worker.recover_stale(db, boot=True)
-    assert run.status == enums.AgentRunStatus.FAILED and "holder" not in db.get(models.ControlState, LEASE).value
-    assert stage_c_arm.decide(db, SHA_A) == SPENT
+    assert worker.recover_stale(db, boot=True) == ([task.key] if recovered else [])
+    if recovered:
+        assert run.status == enums.AgentRunStatus.FAILED and "holder" not in db.get(models.ControlState, LEASE).value
+        assert stage_c_arm.decide(db, SHA_A) == SPENT
+    else:
+        assert run.status == enums.AgentRunStatus.STARTED and db.get(models.ControlState, LEASE).value["run_id"] == run.id
+        assert stage_c_arm.decide(db, SHA_A, _late()) == ARM
