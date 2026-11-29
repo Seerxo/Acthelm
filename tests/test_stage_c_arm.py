@@ -227,15 +227,21 @@ WORKER = {
                  "bind": {"create_host_path": True}}]}
 
 
+NETWORKS = {"default": {"name": "company-os", "ipam": {}}, "reasoner-net": {"name": "company-reasoner-net", "ipam": {},
+            "internal": True}, "youtube-auto": {"name": "youtube-auto_default", "ipam": {}, "external": True}}
+
+
 def _cfg(tmp_path, patch=None):
-    """Writes the fake's off and arm renders; patch(mode, service) alters one of them."""
+    """Writes the fake's off and arm renders (top-level networks as Compose renders them); patch(mode, service,
+    document) alters one of them."""
     for mode in ("off", "arm"):
         svc = json.loads(json.dumps(WORKER))
         if mode == "arm":
             svc["environment"]["STAGE_C_ARMED_TASK"] = "@TK@"
+        doc = {"name": "company-os", "services": {"company-worker": svc}, "networks": json.loads(json.dumps(NETWORKS))}
         if patch:
-            patch(mode, svc)
-        (tmp_path / f"cfg.{mode}").write_text(json.dumps({"name": "company-os", "services": {"company-worker": svc}}))
+            patch(mode, svc, doc)
+        (tmp_path / f"cfg.{mode}").write_text(json.dumps(doc))
 
 
 def _script(tmp_path, marker=True):
@@ -285,8 +291,10 @@ def _run(tmp_path, decision, armed, *args, error="", compose_fail=False, stop=""
     (bin_ / "python3").write_text("#!/bin/sh\nexit 1\n")       # the checks image: no python3 on this PATH
     for f in ("docker", "logger", "python3"):
         (bin_ / f).chmod(0o755)
-    (host / ".pilot-source-sha").write_text(SHA_A + "\n")
-    (host / "pilot-images.env").write_text("".join(f"{k}={v}\n" for k, v in IMAGES.items()) + pins_extra)
+    for name, text in ((".pilot-source-sha", SHA_A + "\n"),
+                       ("pilot-images.env", "".join(f"{k}={v}\n" for k, v in IMAGES.items()) + pins_extra)):
+        if not (host / name).is_fifo():                           # a test's FIFO stays one (opening it would block)
+            (host / name).write_text(text)
     for f in ("docker-compose.yml", ".env"):
         if not (host / f).exists():
             (host / f).write_text("")
@@ -328,7 +336,7 @@ def test_sh_arm(tmp_path):
     assert log2.count("compose") == log.count("compose")
 
 
-def test_sh_already_armed_rechecks_the_pause_fence(tmp_path):
+def test_sh_fence_kept(tmp_path):
     """R4a pre-review finding 3: a worker already armed for the requested task is not left armed once the API runs
     with the pause fence off; every tick reads the fence as part of the decision (DISARM pause_fence_off) and disarms."""
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false")
@@ -339,7 +347,7 @@ def test_sh_already_armed_rechecks_the_pause_fence(tmp_path):
     assert (tmp_path / "state").read_text().strip() == "false"
 
 
-def test_sh_hung_docker_is_bounded_and_disarms(tmp_path):
+def test_sh_hung(tmp_path):
     """R4a-1 review finding 1: every Docker call is time-bounded. A hung read of the worker state is killed by the
     timeout, reads as UNKNOWN and the armed worker is disarmed: the timer never sits on an armed worker."""
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false")
@@ -402,7 +410,7 @@ def test_stderr_bounded():
     assert lines and all("timeout --kill-after=5 5 printf" in ln for ln in lines)
 
 
-def test_sh_hung_compose_is_killed_and_the_worker_stopped(tmp_path):
+def test_sh_hung_up(tmp_path):
     """R4a-1v3 pre-review finding 1: Compose runs through `env`, which bypassed the docker() limit. A Compose that
     hangs and ignores SIGTERM is killed after its limit plus the kill grace, both on arm and on the disarm recreate;
     the worker is then stopped and read back, and no ARM is ever logged."""
@@ -431,7 +439,7 @@ def test_sh_answer_fail(tmp_path, probe):
     assert (tmp_path / "state").read_text().strip() == "false"                  # really recreated unarmed
 
 
-def test_sh_arm_never_starts_a_stopped_worker(tmp_path):
+def test_sh_arm_stopped(tmp_path):
     """R4a-1v3 pre-review finding 4: an operator's deliberate stop is kept on ARM too: no Compose, no start."""
     (tmp_path / "root").mkdir()
     (tmp_path / "root/stage-c-pilot.compose.yml").write_text(OVERRIDE_JSON)
@@ -457,7 +465,7 @@ def test_sh_rearms_for_a_new_task(tmp_path):
 @pytest.mark.parametrize("arm", [False, True], ids=["d", "a"])
 @pytest.mark.parametrize("fail", [False, True], ids=["ok", "stop"])
 @pytest.mark.parametrize("armed", ["true", "false"], ids=["on", "off"])
-def test_sh_unknown(tmp_path, error, arm, fail, armed):
+def test_sh_unk(tmp_path, error, arm, fail, armed):
     (tmp_path / "root").mkdir()
     (tmp_path / "root/stage-c-pilot.compose.yml").write_text(OVERRIDE_JSON)
     decision = "ARM TASK-0100" if arm else "DISARM stage_c_authorization_missing"
@@ -534,7 +542,7 @@ def test_sh_symlink(tmp_path, case):
         assert (tmp_path / "state").read_text().strip() == "false"           # recreated unarmed
 
 
-def test_sh_symlink_override_keeps_a_stopped_worker_stopped(tmp_path):
+def test_sh_symlink_stopped(tmp_path):
     (tmp_path / "root").mkdir()
     target = tmp_path / "target.yml"
     target.write_text("keep me\n")
@@ -544,7 +552,7 @@ def test_sh_symlink_override_keeps_a_stopped_worker_stopped(tmp_path):
     assert not ovr.is_symlink() and target.read_text() == "keep me\n"
 
 
-def test_sh_recreate_starts_a_stopped_armed_worker_unarmed(tmp_path):
+def test_sh_recreate(tmp_path):
     """R4a-1v4 review finding 2: `docker start` would resume a stopped worker with the environment it was armed with.
     The supported restart, `stage-c-arm --recreate`, recreates it from the pinned images without the override, and
     only a later ARM decision arms it again; a revoked authorization leaves it unarmed."""
@@ -564,7 +572,7 @@ def test_sh_recreate_starts_a_stopped_armed_worker_unarmed(tmp_path):
     assert out.returncode == 0 and "compose" not in log3[len(log2):] and not ovr.exists()
 
 
-def test_sh_recreate_that_cannot_recreate_fails_and_stops(tmp_path):
+def test_sh_recreate_fail(tmp_path):
     (tmp_path / "root").mkdir()
     (tmp_path / "root/stage-c-pilot.compose.yml").write_text(OVERRIDE_JSON)
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "true", "--recreate", compose_fail=True)
@@ -579,7 +587,7 @@ def _armed_first(tmp_path):
     return log
 
 
-def test_sh_override_dir_is_refused_and_disarms(tmp_path):
+def test_sh_ovr_dir(tmp_path):
     """An override path that is not a regular file (here a directory) is treated like a symlink: disarm, never arm."""
     log = _armed_first(tmp_path)
     (tmp_path / "state.task").write_text("TASK-0200\n")                       # armed for another task
@@ -596,7 +604,7 @@ def test_sh_override_dir_is_refused_and_disarms(tmp_path):
     assert out.returncode == 1 and "action=OVERRIDE_LEFT" in log3[len(log2):]
 
 
-def test_sh_override_write_failure_disarms_a_worker_armed_elsewhere(tmp_path):
+def test_sh_ovr_write(tmp_path):
     """set -e must not end the run with a worker still armed for another task: an override that cannot be written
     (unwritable directory, full disk) disarms it. The rendered configuration cannot be written there either, so the
     worker is stopped and read back."""
@@ -615,7 +623,7 @@ def test_sh_override_write_failure_disarms_a_worker_armed_elsewhere(tmp_path):
     assert not [p for p in root.iterdir() if p.name.startswith(".stage-c-pilot.")]   # no temp file left
 
 
-def test_sh_missing_dir_stops_an_armed_worker(tmp_path):
+def test_sh_no_dir(tmp_path):
     """A missing /opt/company-os used to end the run (set -e) before anything was done. Now the inputs are unreadable:
     the armed worker is stopped and read back."""
     log = _armed_first(tmp_path)
@@ -647,7 +655,7 @@ def test_sh_arm_rb(tmp_path, drift):
     assert "action=DISARM reason=compose_failed" in log and (tmp_path / "state").read_text().strip() == "false"
 
 
-def test_sh_duplicate_or_malformed_pin_is_bad_input(tmp_path):
+def test_sh_bad_pin(tmp_path):
     """A later malformed or duplicate definition of a pin never lets an earlier valid one through."""
     log = _armed_first(tmp_path)
     out, log2, ovr = _run(tmp_path, "ARM TASK-0100", "true",
@@ -657,14 +665,14 @@ def test_sh_duplicate_or_malformed_pin_is_bad_input(tmp_path):
     assert "action=DISARM_STOP reason=bad_inputs" in tail and not ovr.exists()
 
 
-def test_sh_recreate_forces_a_new_container(tmp_path):
+def test_sh_recreate_new(tmp_path):
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "true", "--recreate")
     assert out.returncode == 0 and "up -d --force-recreate --no-deps --no-build --pull never company-worker" in log
     out, log2, ovr = _run(tmp_path, "ARM TASK-0100", "false")                  # the timer never forces it
     assert "--force-recreate" not in log2[len(log):]
 
 
-def test_sh_zero_timeout_cannot_disable_the_bound(tmp_path):
+def test_sh_zero_limit(tmp_path):
     """A limit of 0 would disable `timeout`; it falls back to the default bound (10 s) instead. One hung call: the
     fake hangs only the first matching read, so 25 s leaves 15 s for the rest of the run even on one slow CPU (the
     production gateway's checks container); it hung the identical disarm read-back too and ran out of margin there."""
@@ -674,7 +682,7 @@ def test_sh_zero_timeout_cannot_disable_the_bound(tmp_path):
     assert time.monotonic() - started < 25 and out.returncode == 1 and "reason=worker_state_unknown" in log
 
 
-def test_sh_failed_task_read_disarms_not_rearms(tmp_path):
+def test_sh_task_read(tmp_path):
     """A Docker error or timeout reading the armed task is a failed read, not an unarmed worker: verified disarm."""
     log = _armed_first(tmp_path)
     out, log2, ovr = _run(tmp_path, "ARM TASK-0100", "true", error="task")
@@ -683,7 +691,7 @@ def test_sh_failed_task_read_disarms_not_rearms(tmp_path):
     assert "action=DISARM reason=worker_state_unknown" in tail and (tmp_path / "state").read_text().strip() == "false"
 
 
-def test_sh_stop_pilot_during_compose_disarms_at_once(tmp_path):
+def test_sh_stop_mid(tmp_path):
     """The decision is asked again after the arming Compose run: a Stop Pilot in between disarms in the same tick."""
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false", extra={"FAKE_DECISION_AFTER": "DISARM stage_c_authorization_missing"})
     assert out.returncode == 1 and "action=ARM " not in log and not ovr.exists()
@@ -719,7 +727,7 @@ def test_sh_refuse(tmp_path, case):
                                                                "marker": "not_stage_c_host"}[case] in log
 
 
-def test_sh_marker_must_be_a_plain_root_file(tmp_path):
+def test_sh_marker(tmp_path):
     m = tmp_path / "stage-c-host"
     m.write_text("")
     m.chmod(0o666)                                                                # world-writable: refused
@@ -727,7 +735,7 @@ def test_sh_marker_must_be_a_plain_root_file(tmp_path):
     assert out.returncode == 4 and "docker" not in log
 
 
-def test_sh_api_image_must_be_the_pinned_one(tmp_path):
+def test_sh_api_img(tmp_path):
     """The decision runs inside company-api: from any image but the pinned API image it is not trusted (DISARM)."""
     log = _armed_first(tmp_path)
     out, log2, ovr = _run(tmp_path, "ARM TASK-0100", "true", extra={"FAKE_API_IMAGE": "sha256:" + "9" * 64})
@@ -736,7 +744,7 @@ def test_sh_api_image_must_be_the_pinned_one(tmp_path):
     assert "action=DISARM reason=api_image_mismatch" in tail and (tmp_path / "state").read_text().strip() == "false"
 
 
-def test_sh_rechecked_right_before_compose(tmp_path):
+def test_sh_recheck(tmp_path):
     """A Stop Pilot between the first decision and Compose never reaches the worker: no arming Compose at all."""
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false",
                          extra={"FAKE_DECISION_2": "DISARM stage_c_authorization_missing"})
@@ -822,7 +830,7 @@ def test_sh_py(tmp_path, py):
 
 
 def _set(mode_, key, value, env=False):
-    def patch(mode, svc):
+    def patch(mode, svc, doc):
         if mode_ in (mode, "both"):
             (svc["environment"] if env else svc)[key] = value
     return patch
@@ -864,8 +872,10 @@ def test_cfg_pins_compose():
     import yaml
     worker = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]["company-worker"]
     script = (ROOT / "scripts/stage-c-arm").read_text()
-    keys, env = (ast.literal_eval(re.search(rf"^{n} = (\{{.*\}})$", script, re.M).group(1)) for n in ("KEYS", "ENV"))
+    keys, env, nets = (ast.literal_eval(re.search(rf"^{n} = (\{{.*\}})$", script, re.M).group(1))
+                       for n in ("KEYS", "ENV", "NETS"))
     assert keys == set(worker) and env == set(worker["environment"])
+    assert nets == {n: yaml.safe_load((ROOT / "docker-compose.yml").read_text())["networks"][n] for n in worker["networks"]}
     assert worker["environment"]["REASONER_URL"] in script and worker["container_name"] == "company-worker"
     assert worker["volumes"] == ["/srv/company-coder/jobs:/srv/company-coder/jobs"] and worker["read_only"] is True
     assert set(worker["networks"]) == {"default", "reasoner-net"} and worker["cap_drop"] == ["ALL"]
@@ -911,3 +921,49 @@ def test_sh_sweep(tmp_path):
         f.write_text("secret\n")
     out, log, ovr = _run(tmp_path, "DISARM stage_c_authorization_missing", "false")
     assert out.returncode == 0 and not any(f.exists() for f in left)
+
+
+def _net(mode_, name, value, attach=False):
+    def patch(mode, svc, doc):
+        if mode_ in (mode, "both"):
+            (svc["networks"] if attach else doc["networks"])[name] = value
+    return patch
+
+
+NET = {"ext": _net("both", "reasoner-net", {"name": "company-review-net", "external": True}),
+       "drv": _net("both", "default", {"name": "company-os", "driver": "macvlan"}),
+       "alias": _net("both", "reasoner-net", {"aliases": ["company-reasoner"]}, attach=True),
+       "ip": _net("both", "default", {"ipv4_address": "172.30.0.9"}, attach=True)}
+
+
+@pytest.mark.parametrize("case", list(NET))
+def test_sh_net(tmp_path, case):
+    """v13 review finding 3: an allowed network key bound to another network definition (external, another name or
+    driver) or attached with options (aliases, a fixed address) is refused; the worker is stopped, not recreated."""
+    log = _armed_first(tmp_path)
+    out, log2, ovr = _run(tmp_path, "DISARM stage_c_authorization_missing", "true", cfg=NET[case])
+    tail = log2[len(log):]
+    assert " up -d " not in tail and "action=DISARM " not in tail and "action=DISARM_STOP" in tail
+
+
+def test_sh_net_arm(tmp_path):
+    """The arm render's network definitions must be the base ones too, not only the worker's network keys."""
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false", cfg=_net("arm", "default", {"name": "host-lan",
+                                                                                         "external": True}))
+    assert out.returncode == 1 and "w=true" not in log and "action=DISARM reason=compose_failed" in log
+
+
+@pytest.mark.parametrize("f", [".pilot-source-sha", "pilot-images.env"], ids=["sha", "pins"])
+def test_sh_fifo(tmp_path, f):
+    """v13 review finding 1: an untrusted input is never opened. A FIFO in place of an input would block the read
+    until systemd kills the run with the worker still armed; it fails the trust check, nothing reads it, and the
+    armed worker is stopped at once."""
+    log = _armed_first(tmp_path)
+    (tmp_path / "opt" / f).unlink()
+    os.mkfifo(tmp_path / "opt" / f)
+    started = time.monotonic()
+    try:
+        out, log2, ovr = _run(tmp_path, "ARM TASK-0100", "true")
+    finally:
+        (tmp_path / "opt" / f).unlink()
+    assert time.monotonic() - started < 20 and "action=DISARM_STOP reason=bad_inputs" in log2[len(log):]

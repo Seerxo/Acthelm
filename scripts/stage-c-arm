@@ -147,13 +147,17 @@ log() {  # one line per action: timestamp, action, reason code, task key. Never 
 }
 
 # ---------------------------------------------------------------- inputs (validated, never sourced)
-SHA=$(tr -d ' \n' < .pilot-source-sha 2>/dev/null) || SHA=           # a failed read never counts, even after output
-IMAGES=()
-for name in API WORKER REASONER EGRESS; do
-  # Exactly one definition, and a valid one: a duplicate or malformed pin makes the inputs unreadable.
-  lines=$(grep -E "^COMPANY_OS_IMAGE_${name}=" pilot-images.env 2>/dev/null) || lines=
-  if [[ "$lines" =~ ^COMPANY_OS_IMAGE_${name}=sha256:[0-9a-f]{64}$ ]]; then IMAGES+=("$lines"); fi
-done
+# Opened only after the trust checks passed: those use lstat (find) and never open a file, and they admit only
+# regular files, so no read here can block on a FIFO or a device. Untrusted inputs are not read at all (bad_inputs).
+SHA=; IMAGES=()
+if [ "$TRUST_OK" = 1 ] && [ "$CD_OK" = 1 ]; then
+  SHA=$(tr -d ' \n' < .pilot-source-sha 2>/dev/null) || SHA=         # a failed read never counts, even after output
+  for name in API WORKER REASONER EGRESS; do
+    # Exactly one definition, and a valid one: a duplicate or malformed pin makes the inputs unreadable.
+    lines=$(grep -E "^COMPANY_OS_IMAGE_${name}=" pilot-images.env 2>/dev/null) || lines=
+    if [[ "$lines" =~ ^COMPANY_OS_IMAGE_${name}=sha256:[0-9a-f]{64}$ ]]; then IMAGES+=("$lines"); fi
+  done
+fi
 INPUTS_OK=0
 if [ "$TRUST_OK" = 1 ] && [ "$CD_OK" = 1 ] && [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] && [ "${#IMAGES[@]}" -eq 4 ]; then
   INPUTS_OK=1
@@ -248,17 +252,25 @@ UP_FLAGS=()
 #     user, privileged, cap_add, devices, volumes_from, network_mode, ...: the image's own CMD runs), container_name
 #     company-worker, the pinned image, exactly the environment keys of that service with the write flag "false",
 #     WORKER_IMAGE the pinned image, COMPANY_OS_GIT_SHA the source SHA and the fixed REASONER_URL, exactly the one
-#     jobs bind mount, exactly its two networks, read_only, cap_drop [ALL] and no-new-privileges; and no "$" other
-#     than Compose's "$$" escape, so `up` re-reading the render cannot interpolate anything into it;
+#     jobs bind mount, exactly its two networks attached without any attachment option (aliases, ipv4_address, ...),
+#     read_only, cap_drop [ALL] and no-new-privileges; and no "$" other than Compose's "$$" escape, so `up` re-reading
+#     the render cannot interpolate anything into it;
+#   in both renders the top-level definitions of those two networks are exactly docker-compose.yml's (NETS: name,
+#     internal, no driver, external or other option; Compose's empty ipam ignored), so an allowed network key can
+#     never point the worker at another network;
 #   arm: started equals off except ENABLE_AUTONOMOUS_CODE_WRITE "true" and STAGE_C_ARMED_TASK exactly this task;
 #   disarm, --recreate: started equals off.
 # Not pinned (secrets and tuning from .env and the file: credentials, DATABASE_URL, limits, logging, restart, tmpfs);
-# the trusted docker-compose.yml and .env decide those. KEYS and ENV are pinned to docker-compose.yml by the tests.
+# the trusted docker-compose.yml and .env decide those. KEYS, ENV and NETS are pinned to docker-compose.yml by tests.
 EFFECTIVE_PY='import json, sys
 mode, image, task, sha = sys.argv[1:5]
 KEYS = {"build", "cap_drop", "container_name", "cpus", "depends_on", "environment", "image", "logging", "mem_limit", "networks", "pids_limit", "read_only", "restart", "security_opt", "tmpfs", "volumes"}
 ENV = {"ALERT_DEDUPE_HOURS", "AUTO_CLOSE_GOAL_NO_WORK", "COMPANY_OS_GIT_SHA", "DATABASE_URL", "ENABLE_AUTOMATIC_EXTERNAL_RELEASE", "ENABLE_AUTONOMOUS_CODE_WRITE", "GH_PR_TOKEN", "GH_TOKEN", "PROPOSAL_AUTO_READY", "REASONER_URL", "TELEGRAM_ADMIN_CHAT_IDS", "TELEGRAM_BOT_TOKEN", "TZ", "WORKER_IMAGE"}
 JOBS = {("bind", "/srv/company-coder/jobs", "/srv/company-coder/jobs", False)}
+NETS = {"default": {"name": "company-os"}, "reasoner-net": {"name": "company-reasoner-net", "internal": True}}
+def nets_ok(doc):  # the top-level definitions of the worker networks, empty values (ipam {}) dropped
+    n = doc["networks"]
+    return all({k: v for k, v in n[name].items() if v not in ({}, None)} == NETS[name] for name in NETS)
 def norm(svc):  # unset (null) keys dropped, the environment as a mapping
     svc = {k: v for k, v in svc.items() if v is not None}
     env = svc.get("environment") or {}
@@ -272,12 +284,13 @@ def base_ok(s):
             and set(e) == ENV and e["ENABLE_AUTONOMOUS_CODE_WRITE"] == "false" and e["WORKER_IMAGE"] == image
             and e["COMPANY_OS_GIT_SHA"] == sha and e["REASONER_URL"] == "http://company-reasoner:8100"
             and {(v["type"], v["source"], v["target"], bool(v.get("read_only"))) for v in s.get("volumes") or []} == JOBS
-            and len(s.get("volumes") or []) == 1 and set(s.get("networks") or ()) == {"default", "reasoner-net"}
+            and len(s.get("volumes") or []) == 1 and s.get("networks") == dict.fromkeys(NETS)
             and s.get("read_only") is True and s.get("cap_drop") == ["ALL"]
             and s.get("security_opt") == ["no-new-privileges:true"] and "$" not in json.dumps(s).replace("$$", ""))
 try:
-    off, started = (norm(doc["services"]["company-worker"]) for doc in json.load(sys.stdin))
-    ok = base_ok(off)
+    docs = json.load(sys.stdin)
+    off, started = (norm(doc["services"]["company-worker"]) for doc in docs)
+    ok = all(nets_ok(doc) for doc in docs) and base_ok(off)
     if mode == "arm":
         e = started["environment"]
         ok = ok and e.pop("ENABLE_AUTONOMOUS_CODE_WRITE", None) == "true" and e.pop("STAGE_C_ARMED_TASK", None) == task
