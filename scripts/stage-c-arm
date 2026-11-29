@@ -22,8 +22,12 @@ case "${1:-}" in
   "") ;;
   --dry-run) DRY=1 ;;
   --recreate) RECREATE=1 ;;
-  *) echo "usage: stage-c-arm [--dry-run|--recreate]" >&2; exit 2 ;;
+  *) USAGE=1 ;;
 esac
+# Every write to stderr is bounded like every other call: a stderr that stops draining (a journal pipe) must not hold
+# the run. Each line is at most 5 s plus the 5 s kill grace.
+err() { timeout --kill-after=5 5 printf 'stage-c-arm: %s\n' "$1" >&2 || true; }
+if [ "${USAGE:-0}" = 1 ]; then err "usage: stage-c-arm [--dry-run|--recreate]"; exit 2; fi
 # Stage C host only, before any read or Docker call: never on the production host (a release ledger exists there) and
 # only where the root-owned Stage C host marker exists. The fixed ledger path is always checked; the variable can only
 # add a path (tests), never replace it. Release control on this host is the pinned image IDs and the source SHA
@@ -31,31 +35,100 @@ esac
 # release ledger that only production has, so it is never used here (docs/CODER_RUNTIME.md).
 for ledger in /var/lib/release-host/ledger/ledger.json ${STAGE_C_ARM_EXTRA_LEDGER:+"$STAGE_C_ARM_EXTRA_LEDGER"}; do
   if [ -e "$ledger" ] || [ -L "$ledger" ]; then
-    timeout 5 logger -t stage-c-arm -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) action=REFUSED reason=production_ledger task=-" \
-      2>/dev/null || true
-    echo "stage-c-arm: refusing: production release ledger present ($ledger); this runs on the Stage C host only" >&2
+    timeout --kill-after=5 5 logger -t stage-c-arm -- \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ) action=REFUSED reason=production_ledger task=-" 2>/dev/null || true
+    err "refusing: production release ledger present ($ledger); this runs on the Stage C host only"
     exit 3
   fi
 done
 MARKER=/etc/acthelm/stage-c-host
 if [ -L "$MARKER" ] || [ -z "$(find "$MARKER" -maxdepth 0 -type f -user 0 ! -perm -020 ! -perm -002 2>/dev/null)" ]; then
-  timeout 5 logger -t stage-c-arm -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) action=REFUSED reason=not_stage_c_host task=-" \
-    2>/dev/null || true
-  echo "stage-c-arm: refusing: no root-owned Stage C host marker at $MARKER; this runs on the Stage C host only" >&2
+  timeout --kill-after=5 5 logger -t stage-c-arm -- \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ) action=REFUSED reason=not_stage_c_host task=-" 2>/dev/null || true
+  err "refusing: no root-owned Stage C host marker at $MARKER; this runs on the Stage C host only"
   exit 4
 fi
 
-# A missing directory is not a reason to leave an armed worker as it is: the inputs then count as unreadable (below),
-# which disarms by the fallback stop. set -e never ends a run before the worker state is acted on.
+
+# ---------------------------------------------------------------- file trust (scripts/compose-bound.sh's lstat rules)
+# Root acts on what these files say, so another account able to write any of them, or to replace one through its
+# directory, would choose what the armed worker runs. Every file root trusts is a regular file (lstat: never a
+# symlink) with one link, owned by root or the caller (root under systemd), and not writable by group or other; its
+# directory and every parent are real directories with the same owner and mode rules. Checked: DIR and its parents,
+# docker-compose.yml, .env, pilot-images.env, .pilot-source-sha, the override's directory (it also holds the rendered
+# configuration), and the Python interpreter of the configuration check. Any failure makes the inputs unreadable
+# (bad_inputs): the worker is disarmed by the fallback stop. Paths must be absolute without "." or ".." components.
+TRUST_TOP=/          # the walks end at the filesystem root (tests point this one line at their own tree)
+OWNER=( \( -user 0 -o -user "$EUID" \) )
+plain_path() { [[ "$1" =~ ^(/[^/]+)+$ && "$1/" != */./* && "$1/" != */../* ]]; }
+trusted_dir() {  # $1 and every parent: a real directory, owned by root or the caller, not group/world-writable
+  local d=$1
+  plain_path "$d" || [ "$d" = / ] || return 1
+  while :; do
+    [ -n "$(find "$d" -maxdepth 0 -type d "${OWNER[@]}" ! -perm -020 ! -perm -002 2>/dev/null)" ] || return 1
+    if [ "$d" = "$TRUST_TOP" ] || [ "$d" = / ]; then return 0; fi
+    d=$(dirname "$d")
+  done
+}
+trusted_file() {  # a regular file with one link, owned by root or the caller, not group/world-writable, trusted directory
+  plain_path "$1" && trusted_dir "$(dirname "$1")" \
+    && [ -n "$(find "$1" -maxdepth 0 -type f -links 1 "${OWNER[@]}" ! -perm -020 ! -perm -002 2>/dev/null)" ]
+}
+# The interpreter: a fixed absolute path, followed one symlink at a time (at most 8; /usr/bin/python3 -> python3.12 on
+# Ubuntu). Each link must be owned by root or the caller in a trusted directory (a link's own mode bits mean nothing:
+# every Linux symlink is 0777, and only its directory controls replacing it); the final target is a regular file with
+# the owner and mode rules of a trusted file in a trusted directory (no link-count rule: distributions hard-link
+# interpreters). A directory symlink anywhere in a path is refused; /usr/bin is a real directory on Ubuntu.
+trusted_exec() {
+  local p=$1 d t hops=0
+  while [ -L "$p" ]; do
+    hops=$((hops + 1))
+    [ "$hops" -le 8 ] && plain_path "$p" && trusted_dir "$(dirname "$p")" \
+      && [ -n "$(find "$p" -maxdepth 0 -type l "${OWNER[@]}" 2>/dev/null)" ] && t=$(readlink "$p") || return 1
+    d=$(dirname "$p")
+    case $t in
+      /*) p=$t ;;
+      *) while [[ "$t" == ../* ]]; do d=$(dirname "$d"); t=${t#../}; done   # d is a verified real directory chain
+         p=${d%/}/$t ;;
+    esac
+  done
+  plain_path "$p" && trusted_dir "$(dirname "$p")" \
+    && [ -n "$(find "$p" -maxdepth 0 -type f "${OWNER[@]}" ! -perm -020 ! -perm -002 2>/dev/null)" ]
+}
+# The configuration check runs this fixed interpreter, never one found on PATH. The variable exists for tests; whatever
+# it names passes the same trust check.
+PY=${STAGE_C_ARM_PYTHON:-/usr/bin/python3}
+TRUST_OK=0
+if trusted_dir "$DIR" && trusted_file "$DIR/docker-compose.yml" && trusted_file "$DIR/.env" \
+   && trusted_file "$DIR/pilot-images.env" && trusted_file "$DIR/.pilot-source-sha" \
+   && trusted_dir "$(dirname "$OVERRIDE")" && trusted_exec "$PY"; then
+  TRUST_OK=1
+fi
+
+# A missing or untrusted directory is not a reason to leave an armed worker as it is: the inputs then count as
+# unreadable (below), which disarms by the fallback stop. R4a-1 has no interrupt trap: a run that is killed (systemd
+# limit, a signal) acts on nothing more; what bounds it is the next tick and the worker's own grant checks (R5 adds
+# the trap).
 CD_OK=1
 cd "$DIR" 2>/dev/null || CD_OK=0
 
-# Every Docker call is time-bounded (a Compose recreate gets longer): a hung daemon or Compose run must never keep an
+# Every external call is time-bounded (a Compose recreate gets longer): a hung daemon or Compose run must never keep an
 # armed worker past the disarm window. A timed-out call fails like any other error, so the worker state reads UNKNOWN
-# and the script disarms (fail closed). Worst case of one run: at most 21 Docker calls (13 call sites; the image resolution inside each of the 2 Compose runs; the decision, with its 3 calls, is asked three times) and 2 Compose runs, each with
-# its limit plus the 5 s kill grace, so 21*(10+5) + 2*(60+5) = 445 s, plus the two 5 s configuration checks and at most three 5 s log lines = 470 s;
-# stage-c-arm.service allows more than that
-# (tests/test_stage_c_arm.py pins it), so systemd never kills the run before the fallback stop and its read-back.
+# and the script disarms (fail closed). Worst case of one run (an ARM tick whose arm and disarm recreates both fail
+# their read-back; tests/test_stage_c_arm.py recounts every row from this code):
+#   Docker calls, DOCKER_LIMIT 10 s + 5 s kill grace each:
+#     4  worker state (one inspect for ID, running state and image; flag, task and SHA exec'd by that ID)
+#    12  the decision (API inspect, fence, query), asked four times on ARM (first, before the override, right
+#        before the arming `up`, after it)
+#     3  configuration renders (off and arm for the arm start, off for the disarm start)
+#     4  read-backs of the two recreated workers (inspect, then exec by that ID)
+#     2  the fallback stop and its read-back
+#   2 Compose `up` runs, COMPOSE_LIMIT 60 s + 5 s each
+#   2 configuration checks (python), 5 s + 5 s each
+#   2 log lines (the action and OVERRIDE_LEFT), logger 5 s + 5 s and its stderr fallback 5 s + 5 s each
+#   = 25*15 + 2*65 + 2*10 + 2*20 = 565 s. The trust checks above are local filesystem reads (find), not bounded.
+# stage-c-arm.service allows more than that (TimeoutStartSec=660, pinned by the test), so systemd never kills the run
+# before the fallback stop and its read-back.
 # A limit override is honoured only as 1..default seconds: 0 would disable `timeout`, more would break the budget.
 limit_of() { if [[ "$1" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$1" -le "$2" ]; then echo "$1"; else echo "$2"; fi; }
 DOCKER_LIMIT=$(limit_of "${STAGE_C_ARM_DOCKER_TIMEOUT:-10}" 10)
@@ -70,20 +143,26 @@ log() {  # one line per action: timestamp, action, reason code, task key. Never 
   local ts line
   ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || ts=time_unknown
   line="$ts action=$1 reason=$2 task=${3:--}"
-  # Bounded: a syslog that stops draining must not hold the tick (5 s per line, a few lines per run).
-  timeout 5 logger -t stage-c-arm -- "$line" 2>/dev/null || echo "stage-c-arm: $line" >&2 || true
+  # Bounded: a syslog that stops draining must not hold the tick; neither may the stderr fallback (err).
+  timeout --kill-after=5 5 logger -t stage-c-arm -- "$line" 2>/dev/null || err "$line"
 }
 
 # ---------------------------------------------------------------- inputs (validated, never sourced)
-SHA=$(tr -d ' \n' < .pilot-source-sha 2>/dev/null) || SHA=           # a failed read never counts, even after output
-IMAGES=()
-for name in API WORKER REASONER EGRESS; do
-  # Exactly one definition, and a valid one: a duplicate or malformed pin makes the inputs unreadable.
-  lines=$(grep -E "^COMPANY_OS_IMAGE_${name}=" pilot-images.env 2>/dev/null) || lines=
-  if [[ "$lines" =~ ^COMPANY_OS_IMAGE_${name}=sha256:[0-9a-f]{64}$ ]]; then IMAGES+=("$lines"); fi
-done
+# Opened only after the trust checks passed: those use lstat (find) and never open a file, and they admit only
+# regular files, so no read here can block on a FIFO or a device. Untrusted inputs are not read at all (bad_inputs).
+SHA=; IMAGES=()
+if [ "$TRUST_OK" = 1 ] && [ "$CD_OK" = 1 ]; then
+  SHA=$(tr -d ' \n' < .pilot-source-sha 2>/dev/null) || SHA=         # a failed read never counts, even after output
+  for name in API WORKER REASONER EGRESS; do
+    # Exactly one definition, and a valid one: a duplicate or malformed pin makes the inputs unreadable.
+    lines=$(grep -E "^COMPANY_OS_IMAGE_${name}=" pilot-images.env 2>/dev/null) || lines=
+    if [[ "$lines" =~ ^COMPANY_OS_IMAGE_${name}=sha256:[0-9a-f]{64}$ ]]; then IMAGES+=("$lines"); fi
+  done
+fi
 INPUTS_OK=0
-if [ "$CD_OK" = 1 ] && [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] && [ "${#IMAGES[@]}" -eq 4 ]; then INPUTS_OK=1; fi
+if [ "$TRUST_OK" = 1 ] && [ "$CD_OK" = 1 ] && [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] && [ "${#IMAGES[@]}" -eq 4 ]; then
+  INPUTS_OK=1
+fi
 
 # ---------------------------------------------------------------- decision (fail closed)
 EXP_AIMG=-; EXP_WIMG=-
@@ -128,22 +207,29 @@ if [ "$ACTION" = ARM ]; then TASK=$DETAIL; REASON=authorized; fi
 # (control.ARMED_TASK_ENV), so one task's Start Pilot never lets another task write. TASK matched ^[A-Z]+-[0-9]+$.
 OVERRIDE_JSON='{"services": {"company-worker": {"environment": {"ENABLE_AUTONOMOUS_CODE_WRITE": "true", "STAGE_C_ARMED_TASK": "'"$TASK"'"}}}}'
 
-# ---------------------------------------------------------------- current worker state
-ARMED=$(docker exec company-worker printenv ENABLE_AUTONOMOUS_CODE_WRITE 2>/dev/null) || ARMED=UNKNOWN
-# Unset (an unarmed worker) reads as "-" with a clean exit; any failure (Docker error, timeout) is a failed read.
-READ_FAILED=0
-ARMED_TASK=$(docker exec company-worker sh -c 'printf "%s\n" "${STAGE_C_ARMED_TASK--}"' 2>/dev/null) || {
-  ARMED_TASK=-; READ_FAILED=1; }
-RUNNING=$(docker inspect -f '{{.State.Running}}' company-worker 2>/dev/null) || RUNNING=UNKNOWN
-WIMG=$(docker inspect -f '{{.Image}}' company-worker 2>/dev/null) || WIMG=-
-WSHA=$(docker exec company-worker printenv COMPANY_OS_GIT_SHA 2>/dev/null) || WSHA=-
+# ---------------------------------------------------------------- current worker state, one container by its ID
+# The worker is resolved once, by name, to its immutable ID, running state and image in one inspect; every other read
+# of this tick goes to that ID (as decide() does for company-api). A worker replaced between these reads is no longer
+# that ID: the read fails and the state is UNKNOWN (disarm), never a mix of two containers.
+WINFO=$(docker inspect -f '{{.Id}} {{.State.Running}} {{.Image}}' company-worker 2>/dev/null) || WINFO=-
+read -r WID RUNNING WIMG _ <<<"$WINFO" || true
+[[ "$WID" =~ ^[0-9a-f]{64}$ ]] || { WID=; RUNNING=UNKNOWN; WIMG=-; }
+[[ "$RUNNING" =~ ^(true|false)$ ]] || RUNNING=UNKNOWN
+[[ "$WIMG" =~ ^sha256:[0-9a-f]{64}$ ]] || WIMG=-
+ARMED=UNKNOWN; ARMED_TASK=-; READ_FAILED=1; WSHA=-
+if [ -n "$WID" ]; then
+  ARMED=$(docker exec "$WID" printenv ENABLE_AUTONOMOUS_CODE_WRITE 2>/dev/null) || ARMED=UNKNOWN
+  # Unset (an unarmed worker) reads as "-" with a clean exit; any failure (Docker error, timeout) is a failed read.
+  ARMED_TASK=$(docker exec "$WID" sh -c 'printf "%s\n" "${STAGE_C_ARMED_TASK--}"' 2>/dev/null) && READ_FAILED=0 \
+    || ARMED_TASK=-
+  WSHA=$(docker exec "$WID" printenv COMPANY_OS_GIT_SHA 2>/dev/null) || WSHA=-
+fi
 
 if [ "$DRY" = 1 ]; then  # read-only; exit 1 when the worker may write contrary to the decision or cannot be read
   shown_task=$ARMED_TASK; [[ "$shown_task" =~ ^[A-Z]+-[0-9]{1,6}$ ]] || shown_task=-
   shown_armed=$ARMED; [[ "$shown_armed" =~ ^(true|false)$ ]] || shown_armed=UNKNOWN
-  shown_running=$RUNNING; [[ "$shown_running" =~ ^(true|false)$ ]] || shown_running=UNKNOWN
   echo "decision: $DECISION"
-  echo "worker:   ENABLE_AUTONOMOUS_CODE_WRITE=$shown_armed STAGE_C_ARMED_TASK=$shown_task running=$shown_running"
+  echo "worker:   ENABLE_AUTONOMOUS_CODE_WRITE=$shown_armed STAGE_C_ARMED_TASK=$shown_task running=$RUNNING"
   if [ "$RUNNING" = false ] || { [ "$ARMED" = false ] && [ "$RUNNING" = true ]; } \
      || { [ "$RUNNING" = true ] && [ "$ARMED" = true ] && [ "$ACTION" = ARM ] && [ "$ARMED_TASK" = "$TASK" ] \
           && [ "$READ_FAILED" = 0 ] && [ "$WIMG" = "$EXP_WIMG" ] && [ "$WSHA" = "$SHA" ]; }; then
@@ -152,47 +238,113 @@ if [ "$DRY" = 1 ]; then  # read-only; exit 1 when the worker may write contrary 
   exit 1
 fi
 
+# A run killed between writing a temp file and removing or renaming it (R4a-1 has no interrupt trap) leaves it in the
+# override's directory; the rendered one holds secrets. Every acting tick (under the flock) removes such leftovers
+# first.
+if [ "$TRUST_OK" = 1 ]; then
+  rm -f -- "$(dirname "$OVERRIDE")"/.stage-c-render.* "$(dirname "$OVERRIDE")"/.stage-c-pilot.* 2>/dev/null || true
+fi
+
 UP_FLAGS=()
-# The effective worker configuration Compose would start, checked against the intended state; exit 0 only on a match.
-# Arm: the pinned worker image, ENABLE_AUTONOMOUS_CODE_WRITE "true" and STAGE_C_ARMED_TASK exactly this task. Off
-# (disarm, --recreate): the pinned worker image, the flag "false" and no armed task. Anything else, missing or
-# unparsable, fails.
+# The effective configuration check. stdin is a JSON array [off, started]: off is the render of docker-compose.yml with
+# .env, the pins and the SHA; started is the render that will be started (the same document for disarm and
+# --recreate, the render with the override for arm). Exit 0 only when:
+#   off is the company-worker of docker-compose.yml: only the keys that service defines (so no entrypoint, command,
+#     user, privileged, cap_add, devices, volumes_from, network_mode, ...: the image's own CMD runs), container_name
+#     company-worker, the pinned image, exactly the environment keys of that service with the write flag "false",
+#     WORKER_IMAGE the pinned image, COMPANY_OS_GIT_SHA the source SHA, the fixed REASONER_URL and
+#     ENABLE_AUTOMATIC_EXTERNAL_RELEASE "false", exactly the one
+#     jobs bind mount, exactly its two networks attached without any attachment option (aliases, ipv4_address, ...),
+#     read_only, cap_drop [ALL] and no-new-privileges; and no "$" other than Compose's "$$" escape, so `up` re-reading
+#     the render cannot interpolate anything into it;
+#   in both renders the top-level definitions of those two networks are exactly docker-compose.yml's (NETS: name,
+#     internal, no driver, external or other option; Compose's empty ipam ignored), so an allowed network key can
+#     never point the worker at another network;
+#   arm: started equals off except ENABLE_AUTONOMOUS_CODE_WRITE "true" and STAGE_C_ARMED_TASK exactly this task;
+#   disarm, --recreate: started equals off.
+# Not pinned (secrets and tuning from .env and the file: credentials, DATABASE_URL, limits, logging, restart, tmpfs);
+# the trusted docker-compose.yml and .env decide those. KEYS, ENV and NETS are pinned to docker-compose.yml by tests.
 EFFECTIVE_PY='import json, sys
-mode, image, task = sys.argv[1:4]
-try:
-    svc = json.load(sys.stdin)["services"]["company-worker"]
+mode, image, task, sha = sys.argv[1:5]
+KEYS = {"build", "cap_drop", "container_name", "cpus", "depends_on", "environment", "image", "logging", "mem_limit", "networks", "pids_limit", "read_only", "restart", "security_opt", "tmpfs", "volumes"}
+ENV = {"ALERT_DEDUPE_HOURS", "AUTO_CLOSE_GOAL_NO_WORK", "COMPANY_OS_GIT_SHA", "DATABASE_URL", "ENABLE_AUTOMATIC_EXTERNAL_RELEASE", "ENABLE_AUTONOMOUS_CODE_WRITE", "GH_PR_TOKEN", "GH_TOKEN", "PROPOSAL_AUTO_READY", "REASONER_URL", "TELEGRAM_ADMIN_CHAT_IDS", "TELEGRAM_BOT_TOKEN", "TZ", "WORKER_IMAGE"}
+JOBS = {("bind", "/srv/company-coder/jobs", "/srv/company-coder/jobs", False)}
+NETS = {"default": {"name": "company-os"}, "reasoner-net": {"name": "company-reasoner-net", "internal": True}}
+def nets_ok(doc):  # the top-level definitions of the worker networks, empty values (ipam {}) dropped
+    n = doc["networks"]
+    return all({k: v for k, v in n[name].items() if v not in ({}, None)} == NETS[name] for name in NETS)
+def norm(svc):  # unset (null) keys dropped, the environment as a mapping
+    svc = {k: v for k, v in svc.items() if v is not None}
     env = svc.get("environment") or {}
     if isinstance(env, list):
         env = dict(e.split("=", 1) if "=" in e else (e, None) for e in env)
+    svc["environment"] = dict(env)
+    return svc
+def base_ok(s):
+    e = s["environment"]
+    return (set(s) <= KEYS and s.get("container_name") == "company-worker" and s.get("image") == image
+            and set(e) == ENV and e["ENABLE_AUTONOMOUS_CODE_WRITE"] == "false" and e["WORKER_IMAGE"] == image
+            and e["COMPANY_OS_GIT_SHA"] == sha and e["REASONER_URL"] == "http://company-reasoner:8100"
+            and e["ENABLE_AUTOMATIC_EXTERNAL_RELEASE"] == "false"
+            and {(v["type"], v["source"], v["target"], bool(v.get("read_only"))) for v in s.get("volumes") or []} == JOBS
+            and len(s.get("volumes") or []) == 1 and s.get("networks") == dict.fromkeys(NETS)
+            and s.get("read_only") is True and s.get("cap_drop") == ["ALL"]
+            and s.get("security_opt") == ["no-new-privileges:true"] and "$" not in json.dumps(s).replace("$$", ""))
+try:
+    docs = json.load(sys.stdin)
+    off, started = (norm(doc["services"]["company-worker"]) for doc in docs)
+    ok = all(nets_ok(doc) for doc in docs) and base_ok(off)
+    if mode == "arm":
+        e = started["environment"]
+        ok = ok and e.pop("ENABLE_AUTONOMOUS_CODE_WRITE", None) == "true" and e.pop("STAGE_C_ARMED_TASK", None) == task
+        del off["environment"]["ENABLE_AUTONOMOUS_CODE_WRITE"]
+    ok = ok and started == off
 except Exception:
-    sys.exit(1)
-ok = svc.get("image") == image
-if mode == "arm":
-    ok = ok and env.get("ENABLE_AUTONOMOUS_CODE_WRITE") == "true" and env.get("STAGE_C_ARMED_TASK") == task
-else:
-    ok = ok and env.get("ENABLE_AUTONOMOUS_CODE_WRITE") == "false" and "STAGE_C_ARMED_TASK" not in env
+    ok = False
 sys.exit(0 if ok else 1)'
 
-UP_FLAGS=()
-# The ONE way this script starts the worker (arm, disarm, --recreate): compose arm|off [extra -f files]. Before `up`
-# it renders the complete effective company-worker configuration from exactly the files, pins and environment `up`
-# will use, and starts nothing unless that configuration is the intended state (EFFECTIVE_PY above). An unreadable or
-# unparsable configuration fails the same way. A failure returns non-zero: arm then disarms, and disarm falls back to
-# stopping the worker and reading it back. `env` runs the docker binary itself (it would bypass the docker()
-# function), so the limits are applied here.
+# The project configuration Compose resolves from exactly the files, pins and environment given (stdout, JSON).
+# `env` runs the docker binary itself (it would bypass the docker() function), so the limits are applied here.
+render() {
+  timeout --kill-after=5 "$DOCKER_LIMIT" \
+    env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES "${IMAGES[@]}" COMPANY_OS_GIT_SHA="$SHA" \
+    docker compose -p company-os --env-file .env -f docker-compose.yml "$@" config --format json
+}
+# The ONE way this script starts the worker (arm, disarm, --recreate): compose arm|off. It renders the configuration,
+# checks it (EFFECTIVE_PY above) and starts exactly that render: the checked JSON goes to a private temp file (umask
+# 077, mode 600, in the override's root-only trusted directory) and `up` reads only that file, so nothing re-read
+# between the check and the start can differ (the check refuses any "$" Compose could interpolate on that re-read).
+# The temp file holds secrets and is removed whatever happens. Any failure returns non-zero: arm then disarms, and
+# disarm falls back to stopping the worker and reading it back.
 compose() {
-  local mode=$1 cfg
-  shift
-  cfg=$(timeout --kill-after=5 "$DOCKER_LIMIT" \
-    env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES "${IMAGES[@]}" COMPANY_OS_GIT_SHA="$SHA" \
-    docker compose -p company-os --env-file .env -f docker-compose.yml "$@" config --format json company-worker) \
+  local mode=$1 off started rendered now rc=0
+  off=$(render) || return 1
+  started=$off
+  if [ "$mode" = arm ]; then started=$(render -f "$OVERRIDE") || return 1; fi
+  printf '[%s,%s]' "$off" "$started" \
+    | timeout --kill-after=5 5 "$PY" -I -c "$EFFECTIVE_PY" "$mode" "$EXP_WIMG" "$TASK" "$SHA" >/dev/null 2>&1 \
     || return 1
-  printf '%s' "$cfg" | timeout 5 python3 -I -c "$EFFECTIVE_PY" "$mode" "$EXP_WIMG" "$TASK" >/dev/null 2>&1 \
-    || return 1
-  timeout --kill-after=5 "$COMPOSE_LIMIT" \
-    env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES "${IMAGES[@]}" COMPANY_OS_GIT_SHA="$SHA" \
-    docker compose -p company-os --env-file .env -f docker-compose.yml "$@" \
-    up -d ${UP_FLAGS[@]+"${UP_FLAGS[@]}"} --no-deps --no-build --pull never company-worker
+  rendered=$(umask 077 && mktemp "$(dirname "$OVERRIDE")/.stage-c-render.XXXXXX" 2>/dev/null) || return 1
+  # Arm: the decision (pinned API image, pause fence, authorization, one API container ID) once more immediately
+  # before `up`, after the override, the renders and the check: a Stop Pilot or a fence change during those steps
+  # starts nothing armed. A changed decision refuses the start like any other failure (the caller disarms).
+  if ! { printf '%s\n' "$started" > "$rendered" \
+         && { [ "$mode" != arm ] || { now=$(decide) && [ "$now" = "$DECISION" ]; }; } \
+         && timeout --kill-after=5 "$COMPOSE_LIMIT" env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
+            docker compose -p company-os -f "$rendered" \
+            up -d ${UP_FLAGS[@]+"${UP_FLAGS[@]}"} --no-deps --no-build --pull never company-worker; }; then
+    rc=1
+  fi
+  rm -f -- "$rendered" 2>/dev/null || true
+  return "$rc"
+}
+
+# The recreated worker's ID, printed only when it runs the pinned worker image; every read-back then goes to that ID.
+new_worker() {
+  local info
+  info=$(docker inspect -f '{{.Id}} {{.Image}}' company-worker 2>/dev/null) || return 1
+  [[ "${info%% *}" =~ ^[0-9a-f]{64}$ ]] && [ "${info#* }" = "$EXP_WIMG" ] || return 1
+  echo "${info%% *}"
 }
 
 # The override is removed first, before anything is logged. One that cannot be removed (a directory, a read-only
@@ -215,20 +367,21 @@ write_override() {
   return 1
 }
 
-# A disarm counts only when verified: the recreated worker reads back unarmed, or the worker reads back as not
-# running. Anything else is DISARM_FAILED and exit 1.
+# A disarm counts only when verified: the recreated worker runs the pinned worker image and reads back unarmed (one
+# container, by its ID), or the worker reads back as not running. Anything else is DISARM_FAILED and exit 1.
 disarm() {
-  local post
-  if [ "$INPUTS_OK" = 1 ] && compose off >/dev/null 2>&1 \
-     && post=$(docker exec company-worker printenv ENABLE_AUTONOMOUS_CODE_WRITE 2>/dev/null) && [ "$post" = false ]; then
+  local post id
+  if [ "$INPUTS_OK" = 1 ] && compose off >/dev/null 2>&1 && id=$(new_worker) \
+     && post=$(docker exec "$id" printenv ENABLE_AUTONOMOUS_CODE_WRITE 2>/dev/null) && [ "$post" = false ]; then
     remove_override
     RECREATED=1
     log DISARM "$REASON" "$TASK"
     report_left
   else
-    # Cannot recreate it safely (unreadable image pins, a Compose failure, or a recreated worker that does not read
-    # back unarmed): stop it. A stopped worker writes nothing and stays stopped until the operator's --recreate.
-    # -t 5 keeps Docker's own stop grace inside this call's 10 s limit.
+    # Cannot recreate it safely (unreadable or untrusted inputs, a refused configuration, a Compose failure, or a
+    # recreated worker that does not read back unarmed on the pinned image): stop it. A stopped worker writes nothing
+    # and stays stopped until the operator's --recreate. -t 5 keeps Docker's own stop grace inside this call's 10 s
+    # limit. The stop and its read-back go by name: whatever container holds the name now is the one to stop.
     docker stop -t 5 company-worker >/dev/null 2>&1 || true
     # The override goes either way: a running container never re-reads it, and no later Compose run may re-arm
     # from it. Only a worker read back as not running counts as stopped; a failed, ignored or unreadable stop
@@ -306,13 +459,13 @@ if [ "$ACTION" = ARM ]; then
     disarm
     exit 1
   fi
-  # An arm counts only when the recreated worker reads back armed for exactly this task on the pinned image and source
-  # SHA, the pause fence is still on afterwards (the API may have been recreated while Compose ran), and the decision,
-  # asked again, is still ARM for this task (a Stop Pilot during Compose disarms now, not on the next tick).
-  if compose arm -f "$OVERRIDE" >/dev/null 2>&1 \
-     && post=$(docker exec company-worker printenv ENABLE_AUTONOMOUS_CODE_WRITE STAGE_C_ARMED_TASK COMPANY_OS_GIT_SHA \
+  # An arm counts only when the recreated worker (one container, by its ID) runs the pinned image and reads back armed
+  # for exactly this task on the source SHA, the pause fence is still on afterwards (the API may have been recreated
+  # while Compose ran), and the decision, asked again, is still ARM for this task (a Stop Pilot during Compose
+  # disarms now, not on the next tick).
+  if compose arm >/dev/null 2>&1 && id=$(new_worker) \
+     && post=$(docker exec "$id" printenv ENABLE_AUTONOMOUS_CODE_WRITE STAGE_C_ARMED_TASK COMPANY_OS_GIT_SHA \
                2>/dev/null) && [ "$post" = "true"$'\n'"$TASK"$'\n'"$SHA" ] \
-     && post=$(docker inspect -f '{{.Image}}' company-worker 2>/dev/null) && [ "$post" = "$EXP_WIMG" ] \
      && post=$(decide) && [ "$post" = "$DECISION" ]; then
     log ARM "$REASON" "$TASK"
   else
