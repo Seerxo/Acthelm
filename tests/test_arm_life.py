@@ -139,6 +139,8 @@ def test_resume(life):
     assert out["verdict"] == "WAITING_FOR_INDEPENDENT_PROVIDER" and decide() == SPENT
     assert "holder" not in db.get(models.ControlState, LEASE).value
     task.status = enums.TaskStatus.READY
+    for run in db.query(models.AgentRun).filter_by(task_id=task.id):   # later: past the E5 no-progress backoff
+        run.ended_at = run.ended_at and run.ended_at - timedelta(hours=1)
     db.commit()
     control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
     del seen[:]
