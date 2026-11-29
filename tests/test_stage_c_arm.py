@@ -39,7 +39,7 @@ def _consume(db, task, *, started=True, lease=None, old=False):
 
 def _setup(db, task, case):
     now = datetime.now(timezone.utc)
-    if case in ("ok", "pause", "acc", "stale", "run", "lease", "idle", "rev_run", "old_run",
+    if case in ("ok", "pause", "acc", "stale", "run", "lease", "idle", "rev_run", "old_run", "gap_in", "gap_out",
                 "l_fail", "l_other", "l_bare", "l_exp", "l_task"):
         control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
     if case == "rev":
@@ -58,6 +58,12 @@ def _setup(db, task, case):
         runtime_report(db, SHA_A, age=timedelta(minutes=20))
     if case in ("run", "idle", "old_run"):
         _consume(db, task, started=case != "idle")
+    if case in ("gap_in", "gap_out"):   # STARTED, no lease: armed only within CONSUME_GAP (120 s) of its start
+        _consume(db, task)
+        run = db.query(models.AgentRun).filter_by(task_id=task.id).one()
+        run.started_at = now - stage_c_arm.CONSUME_GAP + (timedelta(seconds=1) if case == "gap_in" else
+                                                          timedelta(seconds=1) * -1)
+        db.commit()
     if case == "old_run":   # an interrupted run never recovered: STARTED, no lease, older than the consume gap
         run = db.query(models.AgentRun).filter_by(task_id=task.id).one()
         run.started_at = now - stage_c_arm.CONSUME_GAP - timedelta(minutes=1)
@@ -90,6 +96,8 @@ CASES = [
     ("l_task", ("DISARM", "stage_c_authorization_consumed")),
     ("idle", ("DISARM", "stage_c_authorization_consumed")),
     ("old_run", ("DISARM", "stage_c_authorization_consumed")),
+    ("gap_in", ("ARM", "TASK-0100")),
+    ("gap_out", ("DISARM", "stage_c_authorization_consumed")),
     ("rev_run", ("DISARM", "stage_c_authorization_missing")),
 ]
 
@@ -127,7 +135,7 @@ FAKE_DOCKER = """#!/bin/sh
 echo "docker $*" >> "$FAKE_LOG"
 # FAKE_HANG hangs the first matching call of a run only: a test bounds ONE hung call, not every identical read-back.
 [ -z "${FAKE_HANG:-}" ] || [ "$*" != "$FAKE_HANG" ] || [ -e "$FAKE_STATE.hung" ] || { : > "$FAKE_STATE.hung"; exec sleep 60; }
-case "$*" in *" config --images "*) ;; "${FAKE_HANG_PREFIX:-none}"*) trap '' TERM; sleep 60; exit 0 ;; esac   # ignores TERM: needs the KILL
+case "$*" in *" config --format json "*) ;; "${FAKE_HANG_PREFIX:-none}"*) trap '' TERM; sleep 60; exit 0 ;; esac   # ignores TERM: needs the KILL
 case "$*" in
   "inspect -f {{.Id}} {{.Image}} company-api")
     echo "$(printf a%.0s $(seq 64)) ${FAKE_API_IMAGE:-sha256:$(printf 1%.0s $(seq 64))}" ;;
@@ -161,8 +169,15 @@ case "$*" in
       unreadable) echo unreadable > "$FAKE_STATE.stopped" ;;
       *) echo false > "$FAKE_STATE.stopped" ;;
     esac ;;
-  *" config --images company-worker") [ "${FAKE_CONFIG_FAIL:-}" != 1 ] || exit 1
-    echo "${FAKE_RESOLVED_IMAGE:-$COMPANY_OS_IMAGE_WORKER}"; exit 0 ;;
+  *" config --format json company-worker") [ "${FAKE_CONFIG_FAIL:-}" != 1 ] || exit 1
+    img="${FAKE_RESOLVED_IMAGE:-$COMPANY_OS_IMAGE_WORKER}"
+    case "$*" in
+      *stage-c-pilot*) f="$(printf '%s\\n' "$@" | grep stage-c-pilot)"
+        w=$(sed -n 's/.*"ENABLE_AUTONOMOUS_CODE_WRITE": "\\([^"]*\\)".*/\\1/p' "$f")
+        tk=${FAKE_CONFIG_TASK:-$(sed -n 's/.*"STAGE_C_ARMED_TASK": "\\([^"]*\\)".*/\\1/p' "$f")}
+        printf '{"services": {"company-worker": {"image": "%s", "environment": {"ENABLE_AUTONOMOUS_CODE_WRITE": "%s", "STAGE_C_ARMED_TASK": "%s"}}}}\\n' "$img" "$w" "$tk" ;;
+      *) printf '{"services": {"company-worker": {"image": "%s", "environment": {"ENABLE_AUTONOMOUS_CODE_WRITE": "%s"}}}}\\n' "$img" "${FAKE_BASE_WRITE:-false}" ;;
+    esac; exit 0 ;;
   compose*) [ "$FAKE_COMPOSE_FAIL" != 1 ] || exit 1
     [ "${FAKE_COMPOSE_NOOP:-}" != 1 ] || exit 0          # reports success, changes nothing
     : > "$FAKE_STATE.recreated"                           # this run's errors were about the old container
@@ -292,7 +307,7 @@ def test_timeout_budget_covers_the_worst_case():
     assert 'STAGE_C_ARM_DOCKER_TIMEOUT:-10' in script and 'STAGE_C_ARM_COMPOSE_TIMEOUT:-60' in script
     unit = (ROOT / "scripts/systemd/stage-c-arm.service").read_text()
     limit = int(re.search(r"^TimeoutStartSec=(\d+)$", unit, re.M).group(1))
-    assert limit > calls * (10 + 5) + compose_runs * (60 + 5) + 3 * 5     # + three bounded log lines
+    assert limit > calls * (10 + 5) + compose_runs * (60 + 5) + 2 * 5 + 3 * 5   # + config checks, log lines
 
 
 def test_sh_hung_compose_is_killed_and_the_worker_stopped(tmp_path):
@@ -638,18 +653,26 @@ def test_sh_rechecked_right_before_compose(tmp_path):
     assert "reason=changed_before_arm" in log
 
 
-@pytest.mark.parametrize("bad", ["image", "unread"])
+@pytest.mark.parametrize("bad", ["image", "unread", "env"])
 @pytest.mark.parametrize("path", ["arm", "disarm", "recreate"])
 def test_sh_every_start_resolves_the_pinned_image(tmp_path, path, bad):
-    """R4a-1v8 review: no Compose start (arm, disarm, --recreate) runs unless the worker image resolved from exactly the
-    configuration it starts is the pinned one; otherwise nothing starts and the worker is stopped and read back."""
-    extra = {"image": {"FAKE_RESOLVED_IMAGE": "sha256:" + "9" * 64}, "unread": {"FAKE_CONFIG_FAIL": "1"}}[bad]
+    """R4a-1v8/v11 reviews: no Compose start (arm, disarm, --recreate) runs unless the complete effective configuration
+    it would start is the intended state (pinned image; write flag and armed task as intended); otherwise nothing
+    starts and the worker is stopped and read back. "env": the base sets the write flag on, or the arm names another
+    task."""
+    extra = {"image": {"FAKE_RESOLVED_IMAGE": "sha256:" + "9" * 64}, "unread": {"FAKE_CONFIG_FAIL": "1"},
+             "env": {"FAKE_CONFIG_TASK": "TASK-9999"} if path == "arm" else {"FAKE_BASE_WRITE": "true"}}[bad]
     decision, armed, args = {"arm": ("ARM TASK-0100", "false", ()),
                              "disarm": ("DISARM stage_c_authorization_missing", "true", ()),
                              "recreate": ("DISARM stage_c_authorization_missing", "true", ("--recreate",))}[path]
     out, log, ovr = _run(tmp_path, decision, armed, *args, extra=extra)
-    assert " up -d " not in log and "action=ARM " not in log and "action=DISARM " not in log
-    assert "docker stop -t 5 company-worker" in log and "action=DISARM_STOP" in log and not ovr.exists()
+    assert "stage-c-pilot.compose.yml up" not in log and "action=ARM " not in log and not ovr.exists()
+    if path == "arm" and bad == "env":   # the arming configuration is refused; the off configuration is valid
+        assert out.returncode == 1 and "action=DISARM reason=compose_failed" in log
+        assert (tmp_path / "state").read_text().strip() == "false"
+        return
+    assert " up -d " not in log and "action=DISARM " not in log
+    assert "docker stop -t 5 company-worker" in log and "action=DISARM_STOP" in log
     assert out.returncode == (0 if path == "disarm" else 1)
 
 
