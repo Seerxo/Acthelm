@@ -233,6 +233,13 @@ if [ "$DRY" = 1 ]; then  # read-only; exit 1 when the worker may write contrary 
   exit 1
 fi
 
+# A run killed between writing a temp file and removing or renaming it (R4a-1 has no interrupt trap) leaves it in the
+# override's directory; the rendered one holds secrets. Every acting tick (under the flock) removes such leftovers
+# first.
+if [ "$TRUST_OK" = 1 ]; then
+  rm -f -- "$(dirname "$OVERRIDE")"/.stage-c-render.* "$(dirname "$OVERRIDE")"/.stage-c-pilot.* 2>/dev/null || true
+fi
+
 UP_FLAGS=()
 # The effective configuration check. stdin is a JSON array [off, started]: off is the render of docker-compose.yml with
 # .env, the pins and the SHA; started is the render that will be started (the same document for disarm and

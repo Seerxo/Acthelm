@@ -360,7 +360,8 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   escape. An arm render must equal it except the write flag `true` and `STAGE_C_ARMED_TASK` exactly the armed task.
   Not pinned: credentials, `DATABASE_URL`, resource limits, logging, restart and tmpfs, which the trusted
   `docker-compose.yml` and `.env` decide. The checked render is written to a private temp file (mode 600, in the
-  override's directory) and `up` reads only that file, so what starts is what was checked; the file is removed after.
+  override's directory) and `up` reads only that file, so what starts is what was checked; the file is removed after,
+  and a leftover from a killed run is removed by the next tick that acts (not by `--dry-run`).
   A refused or unreadable configuration fails the start, and the worker is then stopped and read back
   (`DISARM_STOP`, or `DISARM_FAILED`). `--dry-run`
   applies the same image, SHA and fence checks as a tick. Between Compose and the read-back the worker's own

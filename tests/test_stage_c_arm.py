@@ -901,3 +901,13 @@ def test_sh_disarm_img(tmp_path):
                           extra={"FAKE_UP_IMAGE": "sha256:" + "9" * 64})
     tail = log2[len(log):]
     assert "action=DISARM " not in tail and "action=DISARM_STOP" in tail and "docker stop -t 5 company-worker" in tail
+
+
+def test_sh_sweep(tmp_path):
+    """A killed run (no interrupt trap in R4a-1) can leave a temp file holding secrets; the next acting tick removes it."""
+    (tmp_path / "root").mkdir()
+    left = [tmp_path / "root/.stage-c-render.abc123", tmp_path / "root/.stage-c-pilot.abc123"]
+    for f in left:
+        f.write_text("secret\n")
+    out, log, ovr = _run(tmp_path, "DISARM stage_c_authorization_missing", "false")
+    assert out.returncode == 0 and not any(f.exists() for f in left)
