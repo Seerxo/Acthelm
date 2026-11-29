@@ -224,7 +224,9 @@ def test_owner(monkeypatch, tmp_path, case):
     another container or on another host) or an unrecorded one keeps the run, its lease and the timer; the hourly pass
     leaves a run that young alone either way."""
     (boot, ns, container, procs), recovered = OWNERS[case]
-    fake_proc(monkeypatch, tmp_path / "proc", {**procs, os.getpid(): 9}, boot, ns, container)
+    worker_pid = 8  # The recovering worker and recorded owner are separate processes.
+    monkeypatch.setattr(os, "getpid", lambda: worker_pid)
+    fake_proc(monkeypatch, tmp_path / "proc", {**procs, worker_pid: 9}, boot, ns, container)
     owner = None if case == "none" else {"boot": "boot-1", "ns": "pid:[1]", "container": C1, "pid": 7, "start": 5}
     from tests.test_stage_c_worker import fully_accepted
     db = fully_accepted(monkeypatch, tmp_path, SHA_A)
