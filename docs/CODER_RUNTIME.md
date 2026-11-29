@@ -303,6 +303,16 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   the authorization: the exact run that consumed it (`consumed_by_run_id`) still STARTED with its task IN_PROGRESS,
   and either that run's own unexpired repository lease (`stage-c-runner:<task>`, the lease records the run id it
   was taken for; an earlier run's lease never counts) or at most two minutes (CONSUME_GAP) since that run started).
+  The run that consumed the grant keeps one repository lease, recorded with its run id, from coding (or from a review
+  resumed at INDEPENDENT_REVIEW) through independent review and PR creation: the worker renews that same fencing
+  token before review and publication (`stage_c.renew` only extends the current, unexpired token and never re-takes a
+  lost one) and releases it in the same commit that records how the run ended. So the timer stays ARM for the run's
+  whole life and turns DISARM once it finishes; CONSUME_GAP only covers the moment between the consume and the first
+  lease acquire. If the worker dies (crash, OOM, restart), the restarted long-running worker recovers every STARTED
+  Stage C run before its first tick, whatever its age (marked interrupted, no retry spent, lease released), so the
+  timer disarms at the next tick. `python -m app.worker --once` (companyctl once/selftest) never does this recovery,
+  because it runs beside the live worker. A hung run is bounded by the one-hour lease TTL and the hourly stale-run
+  recovery.
 - Arm writes `/root/stage-c-pilot.compose.yml` (mode 600: the JSON above plus `"STAGE_C_ARMED_TASK": "<task key>"`,
   the one task the Start Pilot named) and recreates only
   `company-worker` with the four image IDs from `pilot-images.env` (each defined exactly once and well-formed, else
