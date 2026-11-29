@@ -98,6 +98,19 @@ def holds(db: Session, repository: str, token: int, now: datetime | None = None)
     return value.get("token") == token and not _expired(value, now)
 
 
+def renew(db: Session, repository: str, token: int, ttl: timedelta, now: datetime | None = None) -> bool:
+    """Extend the current, unexpired lease of `token` to at least now + ttl; holder, token and run id stay. False
+    (nothing changed) once the token is no longer current or expired: a lost lease is never silently re-taken."""
+    now = now or datetime.now(timezone.utc)
+    row = _locked(db, lease_key(repository))
+    value = dict(row.value)
+    if value.get("token") != token or _expired(value, now):
+        return False
+    value["expires_at"] = max(datetime.fromisoformat(value["expires_at"]), now + ttl).isoformat()
+    row.value = value
+    return True
+
+
 def release(db: Session, repository: str, token: int) -> None:
     row = _locked(db, lease_key(repository))
     if row.value.get("token") != token:
