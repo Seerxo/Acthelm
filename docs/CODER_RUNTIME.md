@@ -363,13 +363,15 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
 - The decision is trusted only from the pinned API image: the API image, the pause fence and the authorization are
   read from one `company-api` container by its immutable ID, which must run exactly `COMPANY_OS_IMAGE_API`
   (`DISARM api_image_mismatch` / `pause_fence_off` otherwise). The decision is asked again immediately before the
-  arming Compose (`changed_before_arm`) and once more after it. Every Compose start (arm, disarm, `--recreate`)
+  arming Compose (`changed_before_arm`), again immediately before the arming `up` (after the override, the
+  renders and the check; a change refuses the start) and once more after it. Every Compose start (arm, disarm, `--recreate`)
   first renders the project configuration (`docker compose config`) from the files, pins and environment above and
   checks `company-worker` in it. The render without the override must be the `company-worker` of
   `docker-compose.yml`: only the keys that service defines (no `entrypoint`, `command`, `user`, `privileged`,
   `cap_add`, `devices`, `volumes_from`, `network_mode`, ...; the image's own CMD runs), `container_name`
   `company-worker`, the pinned image, exactly its environment keys with the write flag `false`, `WORKER_IMAGE` the
-  pinned image, `COMPANY_OS_GIT_SHA` the source SHA and the fixed `REASONER_URL`, exactly the one jobs bind mount,
+  pinned image, `COMPANY_OS_GIT_SHA` the source SHA, the fixed `REASONER_URL` and `ENABLE_AUTOMATIC_EXTERNAL_RELEASE`
+  `false` (so the Stage C host .env must not enable it), exactly the one jobs bind mount,
   exactly its two networks attached without options (no aliases or fixed addresses), whose top-level definitions in
   both renders are exactly `docker-compose.yml`'s (name, internal; no driver or external), `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, and no `$` other than Compose's `$$`
   escape. An arm render must equal it except the write flag `true` and `STAGE_C_ARMED_TASK` exactly the armed task.
@@ -389,7 +391,7 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   as an infrastructure interruption (`stage_c_worker.recover_interrupted`). Every Docker call is time-bounded
   (10 s, 60 s per Compose `up`, 5 s kill grace; an override of these limits is honoured only between 1 s and the
   default), and so are the configuration checks, the log lines and their stderr fallback (5 s + 5 s each); one run's
-  worst case is 520 s (22 Docker calls, 2 Compose `up` runs, 2 configuration checks and 2 log lines), under the
+  worst case is 565 s (25 Docker calls, 2 Compose `up` runs, 2 configuration checks and 2 log lines), under the
   unit's 600 s limit. If
   Docker itself does not respond, no disarm can be confirmed and no stop time is promised: each tick that reaches
   the script (the unit requires `docker.service`) logs `DISARM_FAILED`, exits 1 and removes the override, so nothing

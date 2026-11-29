@@ -118,14 +118,15 @@ cd "$DIR" 2>/dev/null || CD_OK=0
 # their read-back; tests/test_stage_c_arm.py recounts every row from this code):
 #   Docker calls, DOCKER_LIMIT 10 s + 5 s kill grace each:
 #     4  worker state (one inspect for ID, running state and image; flag, task and SHA exec'd by that ID)
-#     9  the decision (API inspect, fence, query), asked three times on ARM
+#    12  the decision (API inspect, fence, query), asked four times on ARM (first, before the override, right
+#        before the arming `up`, after it)
 #     3  configuration renders (off and arm for the arm start, off for the disarm start)
 #     4  read-backs of the two recreated workers (inspect, then exec by that ID)
 #     2  the fallback stop and its read-back
 #   2 Compose `up` runs, COMPOSE_LIMIT 60 s + 5 s each
 #   2 configuration checks (python), 5 s + 5 s each
 #   2 log lines (the action and OVERRIDE_LEFT), logger 5 s + 5 s and its stderr fallback 5 s + 5 s each
-#   = 22*15 + 2*65 + 2*10 + 2*20 = 520 s. The trust checks above are local filesystem reads (find), not bounded.
+#   = 25*15 + 2*65 + 2*10 + 2*20 = 565 s. The trust checks above are local filesystem reads (find), not bounded.
 # stage-c-arm.service allows more than that (TimeoutStartSec=600, pinned by the test), so systemd never kills the run
 # before the fallback stop and its read-back.
 # A limit override is honoured only as 1..default seconds: 0 would disable `timeout`, more would break the budget.
@@ -251,7 +252,8 @@ UP_FLAGS=()
 #   off is the company-worker of docker-compose.yml: only the keys that service defines (so no entrypoint, command,
 #     user, privileged, cap_add, devices, volumes_from, network_mode, ...: the image's own CMD runs), container_name
 #     company-worker, the pinned image, exactly the environment keys of that service with the write flag "false",
-#     WORKER_IMAGE the pinned image, COMPANY_OS_GIT_SHA the source SHA and the fixed REASONER_URL, exactly the one
+#     WORKER_IMAGE the pinned image, COMPANY_OS_GIT_SHA the source SHA, the fixed REASONER_URL and
+#     ENABLE_AUTOMATIC_EXTERNAL_RELEASE "false", exactly the one
 #     jobs bind mount, exactly its two networks attached without any attachment option (aliases, ipv4_address, ...),
 #     read_only, cap_drop [ALL] and no-new-privileges; and no "$" other than Compose's "$$" escape, so `up` re-reading
 #     the render cannot interpolate anything into it;
@@ -283,6 +285,7 @@ def base_ok(s):
     return (set(s) <= KEYS and s.get("container_name") == "company-worker" and s.get("image") == image
             and set(e) == ENV and e["ENABLE_AUTONOMOUS_CODE_WRITE"] == "false" and e["WORKER_IMAGE"] == image
             and e["COMPANY_OS_GIT_SHA"] == sha and e["REASONER_URL"] == "http://company-reasoner:8100"
+            and e["ENABLE_AUTOMATIC_EXTERNAL_RELEASE"] == "false"
             and {(v["type"], v["source"], v["target"], bool(v.get("read_only"))) for v in s.get("volumes") or []} == JOBS
             and len(s.get("volumes") or []) == 1 and s.get("networks") == dict.fromkeys(NETS)
             and s.get("read_only") is True and s.get("cap_drop") == ["ALL"]
@@ -314,7 +317,7 @@ render() {
 # The temp file holds secrets and is removed whatever happens. Any failure returns non-zero: arm then disarms, and
 # disarm falls back to stopping the worker and reading it back.
 compose() {
-  local mode=$1 off started rendered rc=0
+  local mode=$1 off started rendered now rc=0
   off=$(render) || return 1
   started=$off
   if [ "$mode" = arm ]; then started=$(render -f "$OVERRIDE") || return 1; fi
@@ -322,7 +325,11 @@ compose() {
     | timeout --kill-after=5 5 "$PY" -I -c "$EFFECTIVE_PY" "$mode" "$EXP_WIMG" "$TASK" "$SHA" >/dev/null 2>&1 \
     || return 1
   rendered=$(umask 077 && mktemp "$(dirname "$OVERRIDE")/.stage-c-render.XXXXXX" 2>/dev/null) || return 1
+  # Arm: the decision (pinned API image, pause fence, authorization, one API container ID) once more immediately
+  # before `up`, after the override, the renders and the check: a Stop Pilot or a fence change during those steps
+  # starts nothing armed. A changed decision refuses the start like any other failure (the caller disarms).
   if ! { printf '%s\n' "$started" > "$rendered" \
+         && { [ "$mode" != arm ] || { now=$(decide) && [ "$now" = "$DECISION" ]; }; } \
          && timeout --kill-after=5 "$COMPOSE_LIMIT" env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
             docker compose -p company-os -f "$rendered" \
             up -d ${UP_FLAGS[@]+"${UP_FLAGS[@]}"} --no-deps --no-build --pull never company-worker; }; then

@@ -149,6 +149,7 @@ case "$*" in
     echo "$(printf a%.0s $(seq 64)) ${FAKE_API_IMAGE:-sha256:$(printf 1%.0s $(seq 64))}" ;;
   "exec -i -e PGOPTIONS"*) cat > "$FAKE_SNIPPET"
     n=$(cat "$FAKE_STATE.dn" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FAKE_STATE.dn"
+    if [ "$n" -ge 3 ] && [ -n "${FAKE_DECISION_3:-}" ]; then echo "$FAKE_DECISION_3"; exit 0; fi
     if [ "$n" -ge 2 ] && [ -n "${FAKE_DECISION_2:-}" ]; then echo "$FAKE_DECISION_2"; exit 0; fi
     if [ -e "$FAKE_STATE.recreated" ] && [ -n "${FAKE_DECISION_AFTER:-}" ]; then echo "$FAKE_DECISION_AFTER"; else echo "$FAKE_DECISION"; fi
     exit "${FAKE_DECISION_RC:-0}" ;;
@@ -393,9 +394,9 @@ def test_timeout_budget_covers_the_worst_case():
     pythons = starts * body("compose").count('"$PY" -I')
     assert all("timeout --kill-after=5" in ln for ln in script.splitlines() if "logger -t" in ln or '"$PY" -I' in ln)
     logs = 2                                                     # an action line and OVERRIDE_LEFT, then exit
-    assert (docker, starts, pythons) == (22, 2, 2), "update the documented worst case and this test together"
+    assert (docker, starts, pythons) == (25, 2, 2), "update the documented worst case and this test together"
     budget = docker * (10 + 5) + starts * (60 + 5) + pythons * (5 + 5) + logs * 2 * (5 + 5)
-    assert budget == 520 and "= 22*15 + 2*65 + 2*10 + 2*20 = 520 s" in script
+    assert budget == 565 and "= 25*15 + 2*65 + 2*10 + 2*20 = 565 s" in script
     assert 'STAGE_C_ARM_DOCKER_TIMEOUT:-10' in script and 'STAGE_C_ARM_COMPOSE_TIMEOUT:-60' in script
     unit = (ROOT / "scripts/systemd/stage-c-arm.service").read_text()
     limit = int(re.search(r"^TimeoutStartSec=(\d+)$", unit, re.M).group(1))
@@ -479,7 +480,7 @@ def test_sh_unk(tmp_path, error, arm, fail, armed):
 
 @pytest.mark.parametrize("stop", ["fail", "ignored", "unreadable"])
 @pytest.mark.parametrize("arm", [False, True], ids=["d", "a"])
-def test_sh_stop_unverified(tmp_path, stop, arm):
+def test_sh_stop_unv(tmp_path, stop, arm):
     """R3 review finding 3: when the worker cannot be recreated and `docker stop` fails, is ignored, or its result
     cannot be read back, the worker may still be running armed. The timer must not claim a disarm: DISARM_FAILED,
     exit 1, and the override is still removed so nothing can re-arm from it. The next tick tries again."""
@@ -519,7 +520,7 @@ def test_sh_stopped(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["same", "other", "unarmed", "unverified"])
-def test_sh_symlink(tmp_path, case):
+def test_sh_sym(tmp_path, case):
     """R4a-1v4 review finding 1: an override path that is a symlink disarms the worker, also when it is already armed
     for the very task, image and SHA the decision names (the shortcut runs after this check). Only the link goes."""
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false")
@@ -754,7 +755,7 @@ def test_sh_recheck(tmp_path):
 
 @pytest.mark.parametrize("bad", ["image", "unread", "env"])
 @pytest.mark.parametrize("path", ["arm", "disarm", "recreate"])
-def test_sh_start_pin(tmp_path, path, bad):
+def test_sh_pin(tmp_path, path, bad):
     """R4a-1v8/v11 reviews: no Compose start (arm, disarm, --recreate) runs unless the effective configuration
     it would start is the intended state (pinned image; write flag and armed task as intended); otherwise nothing
     starts and the worker is stopped and read back. "env": the base sets the write flag on, or the arm names another
@@ -877,6 +878,8 @@ def test_cfg_pins_compose():
     assert keys == set(worker) and env == set(worker["environment"])
     assert nets == {n: yaml.safe_load((ROOT / "docker-compose.yml").read_text())["networks"][n] for n in worker["networks"]}
     assert worker["environment"]["REASONER_URL"] in script and worker["container_name"] == "company-worker"
+    assert worker["environment"]["ENABLE_AUTOMATIC_EXTERNAL_RELEASE"] == "${ENABLE_AUTOMATIC_EXTERNAL_RELEASE:-false}"
+    assert 'e["ENABLE_AUTOMATIC_EXTERNAL_RELEASE"] == "false"' in script
     assert worker["volumes"] == ["/srv/company-coder/jobs:/srv/company-coder/jobs"] and worker["read_only"] is True
     assert set(worker["networks"]) == {"default", "reasoner-net"} and worker["cap_drop"] == ["ALL"]
     assert worker["security_opt"] == ["no-new-privileges:true"] and "command" not in worker
@@ -967,3 +970,19 @@ def test_sh_fifo(tmp_path, f):
     finally:
         (tmp_path / "opt" / f).unlink()
     assert time.monotonic() - started < 20 and "action=DISARM_STOP reason=bad_inputs" in log2[len(log):]
+
+
+def test_sh_pre_up(tmp_path):
+    """Final review 1: a Stop Pilot while the override is written and the renders are checked starts nothing armed:
+    the decision is asked again immediately before the arming `up`."""
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false", extra={"FAKE_DECISION_3": "DISARM stage_c_authorization_revoked"})
+    assert out.returncode == 1 and "w=true" not in log and "action=ARM " not in log
+    assert "action=DISARM reason=compose_failed" in log and (tmp_path / "state").read_text().strip() == "false"
+
+
+def test_sh_ext_rel(tmp_path):
+    """Final review 2: automatic external release stays off on every start (off render, hence the arm render): .env
+    enabling it in both renders arms nothing."""
+    patch = _set("both", "ENABLE_AUTOMATIC_EXTERNAL_RELEASE", "true", env=True)
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false", cfg=patch)
+    assert "w=true" not in log and "action=ARM " not in log and out.returncode == 1
