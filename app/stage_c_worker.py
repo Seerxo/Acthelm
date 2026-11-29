@@ -197,6 +197,19 @@ def ready(db):
     return None
 
 
+LEASE_TTL = timedelta(hours=1)   # bounds one silent hang; recover_stale's Stage C window is the same hour
+
+
+def release_run_lease(db, run) -> None:
+    """Release the repository lease if `run` holds it (its recorded run id), whatever its token is now. Lock order as
+    everywhere: the caller holds the task row, then the lease row."""
+    row = db.scalar(select(models.ControlState).where(models.ControlState.key == stage_c.lease_key(REPOSITORY))
+                    .with_for_update().execution_options(populate_existing=True))
+    value = row.value if row is not None and isinstance(row.value, dict) else {}
+    if type(value.get("run_id")) is int and value["run_id"] == run.id:
+        stage_c.release(db, REPOSITORY, value["token"])
+
+
 def recover_interrupted(db, task, run):
     """A Stage C run whose worker died (restart, crash, disarm) is an infrastructure interruption,
     not a coding failure: no retry is spent, nothing is published, no model is called and no job
@@ -208,6 +221,7 @@ def recover_interrupted(db, task, run):
     run.error = ("worker lost the Stage C run (restart, crash or disarm) before it finished; "
                  "infrastructure interruption, not a coding or test failure")
     run.tool_calls = {**(run.tool_calls or {}), "interrupted": True}
+    release_run_lease(db, run)   # a dead run's lease never keeps the repository, or the arm timer, busy
     if not task or task.status != enums.TaskStatus.IN_PROGRESS:
         return
     imp = (task.context or {}).get("improvement") or {}
@@ -270,7 +284,7 @@ def execute(db, task, spec, usable):
                           provider=(recorded_coder(imp) if stage == "INDEPENDENT_REVIEW" else next(
                               (n for n in CAN_CODE if any(p.name == n for p in usable)), usable[0].name)),
                           status=enums.AgentRunStatus.STARTED,
-                          tool_calls={"stage_c": True})
+                          tool_calls={"stage_c": True, "owner": worker.process_owner()})  # boot recovery
     if not worker.owns_claim(db, task):  # cancelled or claimed elsewhere since our claim: no run, no authorization spent
         db.rollback()
         return {"task": task.key, "provider": None, "verdict": "SUPERSEDED", "task_status": task.status.value,
@@ -323,6 +337,17 @@ def execute(db, task, spec, usable):
         calls += int(started)
         db.commit()  # the founder's takeover waits until the coder process has started
     calls, out = 0, {"outcome": "FAILED"}
+    # This run's repository lease (run_id=run.id) from coding or the review resume through publication, released in
+    # the attempt's final commit: app/stage_c_arm.py keeps the worker armed exactly while this run holds it.
+    lease = None
+    def hold_lease():
+        """Keep the lease run() handed over (same token, renewed), or take this run's own on the review resume. An
+        outcome when that fails: LEASE_LOST for a lease this run lost, LEASE_BUSY for another holder's."""
+        nonlocal lease
+        if lease is not None:
+            return None if stage_c.renew(db, REPOSITORY, lease, LEASE_TTL) else "LEASE_LOST"
+        lease = stage_c.acquire(db, REPOSITORY, f"{stage_c_runner.HOLDER}:{task.key}", LEASE_TTL, run_id=run.id)
+        return None if lease is not None else "LEASE_BUSY"
     try:
         repository = f"https://github.com/{REPOSITORY}.git"
         # Task branches go to the configured publish fork (B5: the agent only reads REPOSITORY), else REPOSITORY.
@@ -375,7 +400,9 @@ def execute(db, task, spec, usable):
                     sleep=wait, before_enqueue=before_coder_enqueue, after_start=after_coder_start)
                 out = stage_c_runner.run(db, task, job, coder_call,
                                         stage_c_runner.launcher_checks("sez-company", sleep=wait), jobs_root(),
-                                        ttl=timedelta(hours=1), before_write=before_task_write, run_id=run.id)
+                                        ttl=LEASE_TTL, before_write=before_task_write, run_id=run.id,
+                                        keep_lease=True)
+                lease = out.get("lease_token")
                 if out["outcome"] == "OWNER_CHANGED":
                     raise PublishedPRRefused(out["detail"])
             if (out["outcome"] == "READY_FOR_REVIEW" and reviewer is None
@@ -385,6 +412,9 @@ def execute(db, task, spec, usable):
                 if not owns():
                     db.commit()
                     out = {"outcome": "PUBLISHED_PR_REFUSED", "reason": "task_changed"}
+                elif lost := hold_lease():   # review and publication run under this run's own lease
+                    db.commit()
+                    out = {"outcome": lost, "detail": f"{REPOSITORY} lease not held by this run"}
                 else:
                     db.commit()
                     diff, worktree = out["diff"], Path(out["worktree"])
@@ -436,7 +466,7 @@ def execute(db, task, spec, usable):
                                 before_publish=before_publish,
                                 find_pr=stage_c_runner.gh_pr_lookup(REPOSITORY, "main", head_repository),
                                 pr_absent=stage_c_runner.gh_pr_absent(REPOSITORY, "main", head_repository),
-                                run_id=run.id)
+                                run_id=run.id, lease_token=lease)
     except PublishedPRRefused as refused:
         out = {"outcome": "PUBLISHED_PR_REFUSED", "reason": refused.reason}
     except Exception as error:
@@ -477,6 +507,7 @@ def execute(db, task, spec, usable):
     failure_event = None
     # From here to the final commit nothing commits: the check and every write share the task row lock.
     owns_attempt = owns()
+    release_run_lease(db, run)   # with the run's end, in the same commit: never a live run without its lease
     if capacity_failure:
         control.refund_standing_run(db, task, run.id)  # an unavailable provider is not a spent attempt
         if owns_attempt:

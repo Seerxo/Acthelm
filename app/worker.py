@@ -15,11 +15,13 @@ import hashlib
 import json
 import logging
 import os
+import re
 import socket
 import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
@@ -782,15 +784,70 @@ def _run_alive(db: Session, run: models.AgentRun) -> bool:
     return beat is not None and beat >= _aware(run.started_at) and beat > _now() - HEARTBEAT_STALE
 
 
-def recover_stale(db: Session, specs: dict | None = None) -> list[str]:
+PROC = Path("/proc")
+
+
+def _start_ticks(pid: int) -> int:
+    """The process's start time in clock ticks since host boot (/proc/<pid>/stat field 22): with the pid and the host
+    boot id it names one process; a reused pid has another start time."""
+    stat = (PROC / str(pid) / "stat").read_text()
+    return int(stat[stat.rindex(")") + 2:].split()[19])   # after "(comm)", which may contain spaces
+
+
+CONTAINER_ID = re.compile(r"/containers/([0-9a-f]{64})/hostname ")   # docker's bind of /etc/hostname, in mountinfo
+
+
+def process_owner() -> dict | None:
+    """This process's identity, recorded on each Stage C run it starts: host boot id, PID namespace, container id
+    (None outside docker), pid and the pid's start time. None where /proc is unreadable."""
+    try:
+        container = CONTAINER_ID.search((PROC / "self/mountinfo").read_text())
+        return {"boot": (PROC / "sys/kernel/random/boot_id").read_text().strip(),
+                "ns": os.readlink(PROC / "self/ns/pid"), "container": container and container.group(1),
+                "pid": os.getpid(), "start": _start_ticks(os.getpid())}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def owner_gone(owner) -> bool:
+    """Proof that the process that started a run no longer exists. Only three facts prove it:
+    - same host boot and same PID namespace: its pid is absent, or names a process started at another time;
+    - same container, another PID namespace: the container restarted since, which ended every process of the old one;
+    - same container, another host boot id: the host rebooted.
+    Anything else (another container or host sharing the database, an unreadable /proc, no recorded owner as on runs
+    from before owners were recorded) is no proof: that run is left to the age-based recovery."""
+    current = process_owner()
+    if (not isinstance(owner, dict) or current is None
+            or not all(isinstance(owner.get(k), str) for k in ("boot", "ns"))):
+        return False
+    same_container = isinstance(owner.get("container"), str) and owner["container"] == current["container"]
+    if owner["boot"] != current["boot"] or owner["ns"] != current["ns"]:
+        return same_container
+    if type(owner.get("pid")) is not int or type(owner.get("start")) is not int:
+        return False
+    try:
+        return _start_ticks(owner["pid"]) != owner["start"]
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False) -> list[str]:
+    """Runs this worker lost. boot=True when the long-running worker process starts (main()): a STARTED Stage C run
+    whose recorded owner process is provably gone (owner_gone) is recovered now, whatever its age, so its lease is
+    released and the arm timer disarms instead of the restarted container staying armed for up to an hour on a run
+    nothing executes. A run whose owner is alive (e.g. a `--once` beside the daemon) or unknown keeps the age rule."""
     cutoff = _now() - STALE_AFTER
     recovered = []
     runs = db.execute(select(models.AgentRun).where(
         models.AgentRun.status == enums.AgentRunStatus.STARTED,
         models.AgentRun.provider.in_(WORKER_PROVIDERS))).scalars().all()
     for run in runs:
-        run_cutoff = _now() - timedelta(hours=1) if (run.tool_calls or {}).get("stage_c") else cutoff
-        if _aware(run.started_at) > run_cutoff or _run_alive(db, run):
+        stage_c_run = bool((run.tool_calls or {}).get("stage_c"))
+        run_cutoff = _now() - timedelta(hours=1) if stage_c_run else cutoff
+        dead = boot and stage_c_run and owner_gone((run.tool_calls or {}).get("owner"))
+        if not dead and (_aware(run.started_at) > run_cutoff or _run_alive(db, run)):
             continue
         if not (run.tool_calls or {}).get("stage_c") and "result_checkpoint" in (run.tool_calls or {}):
             if _resume_result(db, run.id, registry.load() if specs is None else specs) is not None:
@@ -1524,12 +1581,16 @@ def main() -> int:
         return 0
     beat = [time.monotonic()]
     liveness.start(lambda: beat[0], limit_s=HANG_EXIT_S)
+    booted = args.once   # --once is a `docker exec` beside the live worker: the daemon's boot pass is the daemon's
     while True:
         with SessionLocal() as db:
             if args.selftest:
                 print(json.dumps({"selftest": create_selftest(db)}))
                 args.selftest = False
             try:
+                if not booted:   # before any work; retried next tick until it succeeds
+                    print(json.dumps({"boot_recovered": recover_stale(db, boot=True)}), flush=True)
+                    booted = True
                 print(json.dumps(run_once(db), default=str), flush=True)
             except Exception:  # a crashed tick must not kill the loop; recovery handles it
                 log.exception("worker tick failed")
