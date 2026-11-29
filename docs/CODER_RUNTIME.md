@@ -300,7 +300,7 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   unexpired, unrevoked authorization for that SHA or the authorized task's own run still in flight after it consumed
   the authorization: the exact run that consumed it (`consumed_by_run_id`) still STARTED with its task IN_PROGRESS,
   and either that run's own unexpired repository lease (`stage-c-runner:<task>`, the lease records the run id it
-  was taken for; an earlier run's lease never counts) or at most ten minutes since that run started).
+  was taken for; an earlier run's lease never counts) or at most two minutes (CONSUME_GAP) since that run started).
 - Arm writes `/root/stage-c-pilot.compose.yml` (mode 600: the JSON above plus `"STAGE_C_ARMED_TASK": "<task key>"`,
   the one task the Start Pilot named) and recreates only
   `company-worker` with the four image IDs from `pilot-images.env` (each defined exactly once and well-formed, else
@@ -332,13 +332,15 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   read from one `company-api` container by its immutable ID, which must run exactly `COMPANY_OS_IMAGE_API`
   (`DISARM api_image_mismatch` / `pause_fence_off` otherwise). The decision is asked again immediately before the
   arming Compose (`changed_before_arm`) and once more after it. Every Compose start (arm, disarm, `--recreate`)
-  first resolves the worker image from exactly the configuration it will start and starts nothing unless that is the
-  pinned worker image; a mismatch or an unreadable configuration fails the start, and the worker is then stopped and
-  read back (`DISARM_STOP`, or `DISARM_FAILED`). `--dry-run` applies the same image, SHA, fence and publication checks
-  as a tick. Between Compose and the read-back the worker's own claim check (`control.write_authorization_denial`)
-  still refuses any write its one-task grant does not allow.
+  first renders the complete effective worker configuration from exactly the files, pins and environment it will
+  start, and starts nothing unless it is the intended state: the pinned worker image, and for an arm the write flag
+  `true`, exactly the armed task and publication (`STAGE_C_PUBLISH_ENABLED`) `true`, otherwise the flag `false`, no
+  armed task and publication `false`. A mismatch or an unreadable configuration fails the start, and the worker is
+  then stopped and read back (`DISARM_STOP`, or `DISARM_FAILED`). `--dry-run` applies the same image, SHA, fence and
+  publication checks as a tick. Between Compose and the read-back the worker's own claim check
+  (`control.write_authorization_denial`) still refuses any write its one-task grant does not allow.
 - Stopping the unit (or any unexpected exit) between writing the override and logging `ARM` runs one verified disarm
-  (`reason=interrupted`) and ends the run non-zero; `TimeoutStopSec=240` covers that disarm (205 s worst case). The
+  (`reason=interrupted`) and ends the run non-zero; `TimeoutStopSec=240` covers that disarm (210 s worst case). The
   unit is then left failed, which persists in `systemctl --failed` until reset, so an interrupted arm is visible even
   with the timer stopped; an unverifiable disarm still logs `DISARM_FAILED`. SIGKILL cannot be trapped: after a
   `kill -9` run `stage-c-arm` (or `--recreate`) by hand before leaving the timer stopped.
@@ -349,7 +351,8 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   plus the time the Docker calls of that tick take), even mid-run: the worker is recreated and the run is recovered
   as an infrastructure interruption (`stage_c_worker.recover_interrupted`). Every Docker call is time-bounded
   (10 s, 60 s per Compose run, 5 s kill grace; an override of these limits is honoured only between 1 s and the
-  default); one run's worst case is 475 s (Docker calls, Compose runs and log lines), under the unit's 540 s limit. If
+  default); one run's worst case is 485 s (Docker calls, Compose runs, configuration checks and log lines), under the
+  unit's 540 s limit. If
   Docker itself does not respond, no disarm can be confirmed and no stop time is promised: each tick that reaches
   the script (the unit requires `docker.service`) logs `DISARM_FAILED`, exits 1 and removes the override, so nothing
   re-arms from it. A worker armed by this timer (`STAGE_C_ARMED_TASK` set) still refuses any write without its task's

@@ -53,7 +53,7 @@ cd "$DIR" 2>/dev/null || CD_OK=0
 # Every Docker call is time-bounded (a Compose recreate gets longer): a hung daemon or Compose run must never keep an
 # armed worker past the disarm window. A timed-out call fails like any other error, so the worker state reads UNKNOWN
 # and the script disarms (fail closed). Worst case of one run: at most 22 Docker calls (14 call sites incl. the publication read; the image resolution inside each of the 2 Compose runs; the decision, with its 3 calls, is asked three times) and 2 Compose runs, each with
-# its limit plus the 5 s kill grace, so 22*(10+5) + 2*(60+5) = 460 s, plus at most three 5 s log lines = 475 s;
+# its limit plus the 5 s kill grace, so 22*(10+5) + 2*(60+5) = 460 s, plus the two 5 s configuration checks and at most three 5 s log lines = 485 s;
 # stage-c-arm.service allows more than that
 # (tests/test_stage_c_arm.py pins it), so systemd never kills the run before the fallback stop and its read-back.
 # A limit override is honoured only as 1..default seconds: 0 would disable `timeout`, more would break the budget.
@@ -162,17 +162,44 @@ if [ "$DRY" = 1 ]; then  # read-only; exit 1 when the worker may write contrary 
 fi
 
 UP_FLAGS=()
-# The ONE way this script starts the worker (arm, disarm, --recreate). Before `up` it resolves the worker image from
-# exactly the configuration `up` will use (base file, the same extra -f files, the same pins and environment) and
-# starts nothing unless that is the pinned worker image ID; an unreadable configuration fails the same way. A failure
-# returns non-zero: arm then disarms, and disarm falls back to stopping the worker and reading it back.
-# `env` runs the docker binary itself (it would bypass the docker() function), so the limits are applied here.
-compose() {  # the manual pilot command; extra -f files come first
-  local resolved
-  resolved=$(timeout --kill-after=5 "$DOCKER_LIMIT" \
+# The effective worker configuration Compose would start, checked against the intended state; exit 0 only on a match.
+# Arm: the pinned worker image, ENABLE_AUTONOMOUS_CODE_WRITE "true", STAGE_C_ARMED_TASK exactly this task and
+# STAGE_C_PUBLISH_ENABLED "true". Off (disarm, --recreate): the pinned worker image, the flag "false", no armed task
+# and publication "false" (docker-compose.yml pins it). Anything else, missing or unparsable, fails.
+EFFECTIVE_PY='import json, sys
+mode, image, task = sys.argv[1:4]
+try:
+    svc = json.load(sys.stdin)["services"]["company-worker"]
+    env = svc.get("environment") or {}
+    if isinstance(env, list):
+        env = dict(e.split("=", 1) if "=" in e else (e, None) for e in env)
+except Exception:
+    sys.exit(1)
+ok = svc.get("image") == image
+if mode == "arm":
+    ok = (ok and env.get("ENABLE_AUTONOMOUS_CODE_WRITE") == "true" and env.get("STAGE_C_ARMED_TASK") == task
+          and env.get("STAGE_C_PUBLISH_ENABLED") == "true")
+else:
+    ok = (ok and env.get("ENABLE_AUTONOMOUS_CODE_WRITE") == "false" and "STAGE_C_ARMED_TASK" not in env
+          and env.get("STAGE_C_PUBLISH_ENABLED") == "false")
+sys.exit(0 if ok else 1)'
+
+UP_FLAGS=()
+# The ONE way this script starts the worker (arm, disarm, --recreate): compose arm|off [extra -f files]. Before `up`
+# it renders the complete effective company-worker configuration from exactly the files, pins and environment `up`
+# will use, and starts nothing unless that configuration is the intended state (EFFECTIVE_PY above). An unreadable or
+# unparsable configuration fails the same way. A failure returns non-zero: arm then disarms, and disarm falls back to
+# stopping the worker and reading it back. `env` runs the docker binary itself (it would bypass the docker()
+# function), so the limits are applied here.
+compose() {
+  local mode=$1 cfg
+  shift
+  cfg=$(timeout --kill-after=5 "$DOCKER_LIMIT" \
     env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES "${IMAGES[@]}" COMPANY_OS_GIT_SHA="$SHA" \
-    docker compose -p company-os --env-file .env -f docker-compose.yml "$@" config --images company-worker) || return 1
-  [ "$resolved" = "$EXP_WIMG" ] || return 1
+    docker compose -p company-os --env-file .env -f docker-compose.yml "$@" config --format json company-worker) \
+    || return 1
+  printf '%s' "$cfg" | timeout 5 python3 -I -c "$EFFECTIVE_PY" "$mode" "$EXP_WIMG" "$TASK" >/dev/null 2>&1 \
+    || return 1
   timeout --kill-after=5 "$COMPOSE_LIMIT" \
     env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES "${IMAGES[@]}" COMPANY_OS_GIT_SHA="$SHA" \
     docker compose -p company-os --env-file .env -f docker-compose.yml "$@" \
@@ -204,7 +231,7 @@ write_override() {
 disarm() {
   local post
   trap - EXIT TERM INT HUP             # a disarm is already the cleanup; never re-entered from a trap
-  if [ "$INPUTS_OK" = 1 ] && compose >/dev/null 2>&1 \
+  if [ "$INPUTS_OK" = 1 ] && compose off >/dev/null 2>&1 \
      && post=$(docker exec company-worker printenv ENABLE_AUTONOMOUS_CODE_WRITE STAGE_C_PUBLISH_ENABLED 2>/dev/null) \
      && [ "$post" = "false"$'\n'"false" ]; then
     remove_override
@@ -235,8 +262,8 @@ disarm() {
 # armed with no tick to follow (`systemctl disable --now` stops the timer too). A stop signal or an unexpected exit
 # there runs one verified disarm and ends the run non-zero; a disarm that cannot be verified is DISARM_FAILED, as
 # always. Bash runs the trap once the current bounded call returns: systemd's stop SIGTERMs the whole unit, so that is
-# at most one Compose limit (65 s) before the disarm itself (140 s, incl. its image resolution); see TimeoutStopSec in
-# stage-c-arm.service.
+# at most one Compose limit (65 s) before the disarm itself (145 s, incl. its configuration check); see TimeoutStopSec
+# in stage-c-arm.service.
 on_interrupt() {
   local rc=${1:-$?}
   trap - EXIT TERM INT HUP
@@ -315,7 +342,7 @@ if [ "$ACTION" = ARM ]; then
   # An arm counts only when the recreated worker reads back armed for exactly this task on the pinned image and source
   # SHA, the pause fence is still on afterwards (the API may have been recreated while Compose ran), and the decision,
   # asked again, is still ARM for this task (a Stop Pilot during Compose disarms now, not on the next tick).
-  if compose -f "$OVERRIDE" >/dev/null 2>&1 \
+  if compose arm -f "$OVERRIDE" >/dev/null 2>&1 \
      && post=$(docker exec company-worker printenv ENABLE_AUTONOMOUS_CODE_WRITE STAGE_C_ARMED_TASK \
                STAGE_C_PUBLISH_ENABLED COMPANY_OS_GIT_SHA 2>/dev/null) \
      && [ "$post" = "true"$'\n'"$TASK"$'\n'"true"$'\n'"$SHA" ] \
