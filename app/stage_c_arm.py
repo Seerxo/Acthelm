@@ -16,7 +16,7 @@ from sqlalchemy import select, text
 from app import control, enums, models, stage_c, stage_c_runner, stage_c_worker
 
 # execute() commits the consume with its STARTED run, then run() takes the repository lease within seconds.
-CONSUME_GAP = timedelta(minutes=10)
+CONSUME_GAP = timedelta(seconds=120)
 
 
 def _in_flight(db, value: dict, now: datetime) -> bool:
