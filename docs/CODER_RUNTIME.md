@@ -308,14 +308,14 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   token before review and publication (`stage_c.renew` only extends the current, unexpired token and never re-takes a
   lost one) and releases it in the same commit that records how the run ended. So the timer stays ARM for the run's
   whole life and turns DISARM once it finishes; CONSUME_GAP only covers the moment between the consume and the first
-  lease acquire. Each Stage C run records the process that owns it (host boot id, pid and the pid's start
-  time). When the long-running worker starts, it recovers a STARTED Stage C run immediately, whatever its age, only if
-  that owner is provably gone: the host has rebooted since, or the pid no longer exists or now belongs to a process
-  started at a different time. Such a run is marked interrupted (no retry spent) and its lease is released, so the
-  timer disarms at its next tick. A run whose owner is still alive, such as a `python -m app.worker --once` started
-  with `docker exec` next to the daemon, keeps its lease and the worker stays armed until that run ends. A run with no
-  recorded owner (started before this release) or with unreadable process information is left to the one-hour
-  stale-run recovery; a hung run is bounded by the one-hour lease TTL. `--once` itself never runs the boot recovery.
+  lease acquire. Each Stage C run records the process that owns it (host boot id, PID namespace, container id,
+  pid and the pid's start time). When the long-running worker starts, it recovers a STARTED Stage C run immediately only on proof that the run's
+  recorded owner process is gone: in the same PID namespace its pid is absent or belongs to a process started at a
+  different time, or in the same container the PID namespace or host boot id has changed (the container restarted or
+  the host rebooted). Such a run is marked interrupted (no retry spent) and its lease is released, so the timer
+  disarms at its next tick. A run whose owner is still alive (such as a `python -m app.worker --once` started with
+  `docker exec` next to the daemon), owned by a process in another container or on another host, or with an
+  unreadable or unrecorded owner, is left to the one-hour stale-run recovery; a hung run is bounded by the one-hour lease TTL. `--once` itself never runs the boot recovery.
 - Arm writes `/root/stage-c-pilot.compose.yml` (mode 600: the JSON above plus `"STAGE_C_ARMED_TASK": "<task key>"`,
   the one task the Start Pilot named) and recreates only
   `company-worker` with the four image IDs from `pilot-images.env` (each defined exactly once and well-formed, else
@@ -392,7 +392,7 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   (10 s, 60 s per Compose `up`, 5 s kill grace; an override of these limits is honoured only between 1 s and the
   default), and so are the configuration checks, the log lines and their stderr fallback (5 s + 5 s each); one run's
   worst case is 565 s (25 Docker calls, 2 Compose `up` runs, 2 configuration checks and 2 log lines), under the
-  unit's 600 s limit. If
+  unit's 660 s limit. If
   Docker itself does not respond, no disarm can be confirmed and no stop time is promised: each tick that reaches
   the script (the unit requires `docker.service`) logs `DISARM_FAILED`, exits 1 and removes the override, so nothing
   re-arms from it. A worker armed by this timer (`STAGE_C_ARMED_TASK` set) still refuses any write without its task's

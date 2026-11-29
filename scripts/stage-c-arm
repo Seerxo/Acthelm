@@ -127,7 +127,7 @@ cd "$DIR" 2>/dev/null || CD_OK=0
 #   2 configuration checks (python), 5 s + 5 s each
 #   2 log lines (the action and OVERRIDE_LEFT), logger 5 s + 5 s and its stderr fallback 5 s + 5 s each
 #   = 25*15 + 2*65 + 2*10 + 2*20 = 565 s. The trust checks above are local filesystem reads (find), not bounded.
-# stage-c-arm.service allows more than that (TimeoutStartSec=600, pinned by the test), so systemd never kills the run
+# stage-c-arm.service allows more than that (TimeoutStartSec=660, pinned by the test), so systemd never kills the run
 # before the fallback stop and its read-back.
 # A limit override is honoured only as 1..default seconds: 0 would disable `timeout`, more would break the budget.
 limit_of() { if [[ "$1" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$1" -le "$2" ]; then echo "$1"; else echo "$2"; fi; }
