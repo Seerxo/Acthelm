@@ -308,11 +308,14 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   token before review and publication (`stage_c.renew` only extends the current, unexpired token and never re-takes a
   lost one) and releases it in the same commit that records how the run ended. So the timer stays ARM for the run's
   whole life and turns DISARM once it finishes; CONSUME_GAP only covers the moment between the consume and the first
-  lease acquire. If the worker dies (crash, OOM, restart), the restarted long-running worker recovers every STARTED
-  Stage C run before its first tick, whatever its age (marked interrupted, no retry spent, lease released), so the
-  timer disarms at the next tick. `python -m app.worker --once` (companyctl once/selftest) never does this recovery,
-  because it runs beside the live worker. A hung run is bounded by the one-hour lease TTL and the hourly stale-run
-  recovery.
+  lease acquire. Each Stage C run records the process that owns it (host boot id, pid and the pid's start
+  time). When the long-running worker starts, it recovers a STARTED Stage C run immediately, whatever its age, only if
+  that owner is provably gone: the host has rebooted since, or the pid no longer exists or now belongs to a process
+  started at a different time. Such a run is marked interrupted (no retry spent) and its lease is released, so the
+  timer disarms at its next tick. A run whose owner is still alive, such as a `python -m app.worker --once` started
+  with `docker exec` next to the daemon, keeps its lease and the worker stays armed until that run ends. A run with no
+  recorded owner (started before this release) or with unreadable process information is left to the one-hour
+  stale-run recovery; a hung run is bounded by the one-hour lease TTL. `--once` itself never runs the boot recovery.
 - Arm writes `/root/stage-c-pilot.compose.yml` (mode 600: the JSON above plus `"STAGE_C_ARMED_TASK": "<task key>"`,
   the one task the Start Pilot named) and recreates only
   `company-worker` with the four image IDs from `pilot-images.env` (each defined exactly once and well-formed, else
