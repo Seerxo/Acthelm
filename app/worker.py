@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import socket
 import tempfile
 import time
@@ -741,24 +742,35 @@ def _start_ticks(pid: int) -> int:
     return int(stat[stat.rindex(")") + 2:].split()[19])   # after "(comm)", which may contain spaces
 
 
+CONTAINER_ID = re.compile(r"/containers/([0-9a-f]{64})/hostname ")   # docker's bind of /etc/hostname, in mountinfo
+
+
 def process_owner() -> dict | None:
-    """This process's identity, recorded on each Stage C run it starts. None where /proc is unreadable."""
+    """This process's identity, recorded on each Stage C run it starts: host boot id, PID namespace, container id
+    (None outside docker), pid and the pid's start time. None where /proc is unreadable."""
     try:
-        return {"boot": (PROC / "sys/kernel/random/boot_id").read_text().strip(), "pid": os.getpid(),
-                "start": _start_ticks(os.getpid())}
+        container = CONTAINER_ID.search((PROC / "self/mountinfo").read_text())
+        return {"boot": (PROC / "sys/kernel/random/boot_id").read_text().strip(),
+                "ns": os.readlink(PROC / "self/ns/pid"), "container": container and container.group(1),
+                "pid": os.getpid(), "start": _start_ticks(os.getpid())}
     except (OSError, ValueError, IndexError):
         return None
 
 
 def owner_gone(owner) -> bool:
-    """Proof that the process that started a run no longer exists: the host rebooted since, or its pid is gone or now
-    names a process started at another time. Anything unreadable or unrecorded (a run from before owners were recorded)
-    is no proof: that run is left to the age-based recovery."""
+    """Proof that the process that started a run no longer exists. Only three facts prove it:
+    - same host boot and same PID namespace: its pid is absent, or names a process started at another time;
+    - same container, another PID namespace: the container restarted since, which ended every process of the old one;
+    - same container, another host boot id: the host rebooted.
+    Anything else (another container or host sharing the database, an unreadable /proc, no recorded owner as on runs
+    from before owners were recorded) is no proof: that run is left to the age-based recovery."""
     current = process_owner()
-    if not isinstance(owner, dict) or current is None or not isinstance(owner.get("boot"), str):
+    if (not isinstance(owner, dict) or current is None
+            or not all(isinstance(owner.get(k), str) for k in ("boot", "ns"))):
         return False
-    if owner["boot"] != current["boot"]:
-        return True
+    same_container = isinstance(owner.get("container"), str) and owner["container"] == current["container"]
+    if owner["boot"] != current["boot"] or owner["ns"] != current["ns"]:
+        return same_container
     if type(owner.get("pid")) is not int or type(owner.get("start")) is not int:
         return False
     try:

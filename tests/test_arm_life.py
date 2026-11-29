@@ -40,10 +40,19 @@ class Probe(Reviewer):
         return super()._run(prompt, schema, **kw)
 
 
-def fake_proc(monkeypatch, root, procs, boot="boot-1"):
-    """A /proc with this host boot id and these {pid: start ticks}; comm holds spaces and ')' like a real one can."""
+C1, C2 = "1" * 64, "2" * 64   # docker container ids
+
+
+def fake_proc(monkeypatch, root, procs, boot="boot-1", ns="pid:[1]", container=C1):
+    """A /proc with this host boot id, PID namespace, container and these {pid: start ticks}; comm holds spaces and ')'
+    like a real one can."""
     (root / "sys/kernel/random").mkdir(parents=True, exist_ok=True)
     (root / "sys/kernel/random/boot_id").write_text(boot + "\n")
+    (root / "self/ns").mkdir(parents=True, exist_ok=True)
+    (root / "self/ns/pid").unlink(missing_ok=True)
+    os.symlink(ns, root / "self/ns/pid")
+    (root / "self/mountinfo").write_text(f"1 2 0:1 /var/lib/docker/containers/{container}/hostname /etc/hostname rw - "
+                                         "ext4 /dev/x rw\n" if container else "1 2 0:1 / / rw - ext4 /dev/x rw\n")
     for pid in [p.name for p in root.iterdir() if p.name.isdigit()]:
         (root / pid / "stat").unlink()
     for pid, start in procs.items():
@@ -114,7 +123,7 @@ def test_crash(life, monkeypatch, tmp_path):
     fake_proc(monkeypatch, tmp_path / "proc", {os.getpid(): 200})   # restarted: the same pid, another process
     with Session(engine) as fresh:                         # the restarted worker
         assert fresh.query(models.AgentRun).one().tool_calls["owner"] == {
-            "boot": "boot-1", "pid": os.getpid(), "start": 100}
+            "boot": "boot-1", "ns": "pid:[1]", "container": C1, "pid": os.getpid(), "start": 100}
         assert worker.recover_stale(fresh) == []           # the hourly pass alone would leave it armed
         assert worker.recover_stale(fresh, boot=True) == ["TASK-0100"]
         run = fresh.query(models.AgentRun).one()
@@ -196,18 +205,25 @@ def test_boot(monkeypatch, once):
     assert calls == (["tick"] if once else [("boot", {"boot": True}), "tick"])
 
 
-OWNERS = {"dead": ({}, True), "reboot": ({7: 5}, True), "live": ({7: 5}, False), "none": ({}, False)}
+# case: (the restarted worker's /proc: boot id, PID namespace, container, live {pid: start}), recovered at boot?
+OWNERS = {"dead": (("boot-1", "pid:[1]", C1, {}), True),            # same namespace, owner pid gone
+          "live": (("boot-1", "pid:[1]", C1, {7: 5}), False),       # a live `--once` beside the daemon
+          "restart": (("boot-1", "pid:[2]", C1, {7: 5}), True),     # same container, new namespace: restarted
+          "reboot": (("boot-2", "pid:[1]", C1, {}), True),          # same container, host rebooted
+          "other": (("boot-1", "pid:[2]", C2, {}), False),          # a live owner in another container
+          "host": (("boot-2", "pid:[1]", C2, {}), False),           # a live owner on another host
+          "none": (("boot-1", "pid:[1]", C1, {}), False)}           # no recorded owner (before this upgrade)
 
 
 @pytest.mark.parametrize("case", list(OWNERS))
 def test_owner(monkeypatch, tmp_path, case):
     """A 5-minute-old STARTED run with its live lease keeps the timer armed. The daemon's boot pass recovers it at once
-    only on proof its owner process is gone (pid absent, or the host rebooted); a live owner (a `--once` beside the
-    daemon) or an unrecorded one (before this upgrade) keeps the run, its lease and the timer; the hourly pass
+    only on proof its owner process is gone (worker.owner_gone); a live owner (a `--once` beside the daemon, a worker in
+    another container or on another host) or an unrecorded one keeps the run, its lease and the timer; the hourly pass
     leaves a run that young alone either way."""
-    procs, recovered = OWNERS[case]
-    fake_proc(monkeypatch, tmp_path / "proc", {**procs, os.getpid(): 9}, boot="boot-2" if case == "reboot" else "boot-1")
-    owner = None if case == "none" else {"boot": "boot-1", "pid": 7, "start": 5}
+    (boot, ns, container, procs), recovered = OWNERS[case]
+    fake_proc(monkeypatch, tmp_path / "proc", {**procs, os.getpid(): 9}, boot, ns, container)
+    owner = None if case == "none" else {"boot": "boot-1", "ns": "pid:[1]", "container": C1, "pid": 7, "start": 5}
     from tests.test_stage_c_worker import fully_accepted
     db = fully_accepted(monkeypatch, tmp_path, SHA_A)
     runtime_report(db, SHA_A)
