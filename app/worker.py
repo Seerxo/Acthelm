@@ -730,15 +730,20 @@ def _requeue_unstarted_claim(db: Session, task_id: int) -> bool:
     return True
 
 
-def recover_stale(db: Session, specs: dict | None = None) -> list[str]:
+def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False) -> list[str]:
+    """Runs this worker lost. boot=True only when the long-running worker process starts (main(), never --once, which
+    runs beside a live worker): there is exactly one worker, so every STARTED Stage C run is then a dead process's run,
+    recovered now whatever its age. Its lease is released and the arm timer disarms, instead of the restarted
+    container staying armed for up to an hour on a run nothing executes."""
     cutoff = _now() - STALE_AFTER
     recovered = []
     runs = db.execute(select(models.AgentRun).where(
         models.AgentRun.status == enums.AgentRunStatus.STARTED,
         models.AgentRun.provider.in_(WORKER_PROVIDERS))).scalars().all()
     for run in runs:
-        run_cutoff = _now() - timedelta(hours=1) if (run.tool_calls or {}).get("stage_c") else cutoff
-        if _aware(run.started_at) > run_cutoff:
+        stage_c_run = bool((run.tool_calls or {}).get("stage_c"))
+        run_cutoff = _now() - timedelta(hours=1) if stage_c_run else cutoff
+        if not (boot and stage_c_run) and _aware(run.started_at) > run_cutoff:
             continue
         if not (run.tool_calls or {}).get("stage_c") and "result_checkpoint" in (run.tool_calls or {}):
             if _resume_result(db, run.id, registry.load() if specs is None else specs) is not None:
@@ -1388,12 +1393,16 @@ def main() -> int:
         return 0
     beat = [time.monotonic()]
     liveness.start(lambda: beat[0], limit_s=HANG_EXIT_S)
+    booted = args.once   # --once is a `docker exec` beside the live worker: it must never recover that worker's run
     while True:
         with SessionLocal() as db:
             if args.selftest:
                 print(json.dumps({"selftest": create_selftest(db)}))
                 args.selftest = False
             try:
+                if not booted:   # before any work; retried next tick until it succeeds
+                    print(json.dumps({"boot_recovered": recover_stale(db, boot=True)}), flush=True)
+                    booted = True
                 print(json.dumps(run_once(db), default=str), flush=True)
             except Exception:  # a crashed tick must not kill the loop; recovery handles it
                 log.exception("worker tick failed")
