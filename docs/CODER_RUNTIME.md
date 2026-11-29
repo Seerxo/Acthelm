@@ -351,7 +351,8 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   fixed interpreter `/usr/bin/python3` (never `python3` from PATH); its symlink chain is followed one link at a time
   (`/usr/bin/python3 -> python3.12` on Ubuntu): each link owned by root in a trusted directory, the final file owned
   by root and not group/world-writable in a trusted directory; a directory symlink in the path is refused. Any failure
-  makes the inputs unreadable (`bad_inputs`): the worker is stopped and read back.
+  makes the inputs unreadable (`bad_inputs`) and no input is opened (the checks use lstat only, so a FIFO cannot
+  block the run): the worker is stopped and read back.
 - The worker is resolved once per tick to its container ID (one inspect for ID, running state and image); its flag,
   task and SHA are read from that ID. A worker replaced in between no longer has that ID, so the read fails and the
   tick disarms (`worker_state_unknown`) rather than mixing two containers. A recreated worker is read back the same
@@ -366,7 +367,8 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   `cap_add`, `devices`, `volumes_from`, `network_mode`, ...; the image's own CMD runs), `container_name`
   `company-worker`, the pinned image, exactly its environment keys with the write flag `false`, `WORKER_IMAGE` the
   pinned image, `COMPANY_OS_GIT_SHA` the source SHA and the fixed `REASONER_URL`, exactly the one jobs bind mount,
-  exactly its two networks, `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, and no `$` other than Compose's `$$`
+  exactly its two networks attached without options (no aliases or fixed addresses), whose top-level definitions in
+  both renders are exactly `docker-compose.yml`'s (name, internal; no driver or external), `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, and no `$` other than Compose's `$$`
   escape. An arm render must equal it except the write flag `true` and `STAGE_C_ARMED_TASK` exactly the armed task.
   Not pinned: credentials, `DATABASE_URL`, resource limits, logging, restart and tmpfs, which the trusted
   `docker-compose.yml` and `.env` decide. The checked render is written to a private temp file (mode 600, in the
