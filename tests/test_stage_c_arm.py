@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 import pytest
@@ -131,11 +132,18 @@ def override_json(task="TASK-0100"):
 
 OVERRIDE_JSON = override_json()
 IMAGES = {f"COMPANY_OS_IMAGE_{n}": "sha256:" + c * 64 for n, c in zip(("API", "WORKER", "REASONER", "EGRESS"), "1234")}
-FAKE_DOCKER = """#!/bin/sh
+FAKE_DOCKER = r"""#!/bin/sh
 echo "docker $*" >> "$FAKE_LOG"
 # FAKE_HANG hangs the first matching call of a run only: a test bounds ONE hung call, not every identical read-back.
 [ -z "${FAKE_HANG:-}" ] || [ "$*" != "$FAKE_HANG" ] || [ -e "$FAKE_STATE.hung" ] || { : > "$FAKE_STATE.hung"; exec sleep 60; }
-case "$*" in *" config --format json "*) ;; "${FAKE_HANG_PREFIX:-none}"*) trap '' TERM; sleep 60; exit 0 ;; esac   # ignores TERM: needs the KILL
+case "$*" in *" config --format json") ;; "${FAKE_HANG_PREFIX:-none}"*) trap '' TERM; sleep 60; exit 0 ;; esac   # ignores TERM: needs the KILL
+field() { sed -n "s/.*\"$1\": \"\([^\"]*\)\".*/\1/p" "$2"; }
+cur=$(printf %064x "$(cat "$FAKE_STATE.n" 2>/dev/null || echo 0)")     # the worker's container ID; a recreate changes it
+running() {
+  if [ -s "$FAKE_STATE.stopped" ]; then [ "$(cat "$FAKE_STATE.stopped")" = false ] || return 1; echo false; return 0; fi
+  [ "$FAKE_ERROR" != inspect ] || return 1; [ "$FAKE_ERROR" = stopped ] && echo false || echo true
+}
+image() { [ -s "$FAKE_STATE.image" ] && cat "$FAKE_STATE.image" || echo "sha256:$(printf 0%.0s $(seq 64))"; }
 case "$*" in
   "inspect -f {{.Id}} {{.Image}} company-api")
     echo "$(printf a%.0s $(seq 64)) ${FAKE_API_IMAGE:-sha256:$(printf 1%.0s $(seq 64))}" ;;
@@ -144,24 +152,27 @@ case "$*" in
     if [ "$n" -ge 2 ] && [ -n "${FAKE_DECISION_2:-}" ]; then echo "$FAKE_DECISION_2"; exit 0; fi
     if [ -e "$FAKE_STATE.recreated" ] && [ -n "${FAKE_DECISION_AFTER:-}" ]; then echo "$FAKE_DECISION_AFTER"; else echo "$FAKE_DECISION"; fi
     exit "${FAKE_DECISION_RC:-0}" ;;
-  "exec company-worker printenv ENABLE_AUTONOMOUS_CODE_WRITE")
+  # FAKE_SWAP: the worker is replaced right after it is resolved; the resolved ID no longer exists, the name does.
+  "inspect -f {{.Id}} {{.State.Running}} {{.Image}} company-worker") r=$(running) || exit 1
+    if [ -n "${FAKE_SWAP:-}" ]; then echo "$(printf %064x 999999) $r $(image)"; else echo "$cur $r $(image)"; fi ;;
+  "inspect -f {{.Id}} {{.Image}} company-worker") echo "$cur $(image)" ;;
+  "inspect -f {{.Image}} company-worker") image ;;
+  "exec $cur printenv ENABLE_AUTONOMOUS_CODE_WRITE"|"exec company-worker printenv ENABLE_AUTONOMOUS_CODE_WRITE")
     if [ ! -e "$FAKE_STATE.recreated" ]; then [ "$FAKE_ERROR" != flag ] && [ "$FAKE_ERROR" != stopped ] || exit 1; fi
     cat "$FAKE_STATE" ;;
-  "exec company-worker sh -c "*STAGE_C_ARMED_TASK*)
+  "exec $cur sh -c "*STAGE_C_ARMED_TASK*|"exec company-worker sh -c "*STAGE_C_ARMED_TASK*)
     [ "$FAKE_ERROR" != task ] || exit 1                      # a Docker setup error can also exit 1
     [ "$FAKE_ERROR" != flag ] && [ "$FAKE_ERROR" != stopped ] || exit 1
     [ -s "$FAKE_STATE.task" ] && cat "$FAKE_STATE.task" || echo - ;;
   "exec $(printf a%.0s $(seq 64)) printenv CODER_PAUSE_FENCE_ENABLED")
     if [ -e "$FAKE_STATE.recreated" ] && [ -n "${FAKE_FENCE_AFTER:-}" ]; then echo "$FAKE_FENCE_AFTER"; else echo "${FAKE_FENCE:-true}"; fi
     exit "${FAKE_FENCE_RC:-0}" ;;
-  "exec company-worker printenv ENABLE_AUTONOMOUS_CODE_WRITE STAGE_C_ARMED_TASK COMPANY_OS_GIT_SHA")
+  "exec $cur printenv ENABLE_AUTONOMOUS_CODE_WRITE STAGE_C_ARMED_TASK COMPANY_OS_GIT_SHA"|"exec company-worker printenv ENABLE_AUTONOMOUS_CODE_WRITE STAGE_C_ARMED_TASK COMPANY_OS_GIT_SHA")
     cat "$FAKE_STATE"; [ -s "$FAKE_STATE.task" ] && [ -s "$FAKE_STATE.sha" ] || exit 1
     cat "$FAKE_STATE.task" "$FAKE_STATE.sha" ;;
-  "inspect -f {{.Image}} company-worker") [ -s "$FAKE_STATE.image" ] && cat "$FAKE_STATE.image" || echo "sha256:$(printf 0%.0s $(seq 64))" ;;
-  "exec company-worker printenv COMPANY_OS_GIT_SHA") [ -e "$FAKE_STATE.sha" ] && cat "$FAKE_STATE.sha" || echo ;;
-  inspect*)
-    if [ -s "$FAKE_STATE.stopped" ]; then [ "$(cat "$FAKE_STATE.stopped")" = false ] || exit 1; echo false; exit 0; fi
-    [ "$FAKE_ERROR" != inspect ] || exit 1; [ "$FAKE_ERROR" = stopped ] && echo false || echo true ;;
+  "exec $cur printenv COMPANY_OS_GIT_SHA"|"exec company-worker printenv COMPANY_OS_GIT_SHA") [ -e "$FAKE_STATE.sha" ] && cat "$FAKE_STATE.sha" || echo ;;
+  exec*) exit 1 ;;                                             # no such container
+  inspect*) running || exit 1 ;;
   stop*)
     case "$FAKE_STOP" in
       fail) exit 1 ;;
@@ -169,66 +180,128 @@ case "$*" in
       unreadable) echo unreadable > "$FAKE_STATE.stopped" ;;
       *) echo false > "$FAKE_STATE.stopped" ;;
     esac ;;
-  *" config --format json company-worker") [ "${FAKE_CONFIG_FAIL:-}" != 1 ] || exit 1
+  *" config --format json"*) [ "${FAKE_CONFIG_FAIL:-}" != 1 ] || exit 1
+    env | grep '^COMPANY_OS_' | sort >> "$FAKE_LOG"
     img="${FAKE_RESOLVED_IMAGE:-$COMPANY_OS_IMAGE_WORKER}"
     case "$*" in
-      *stage-c-pilot*) f="$(printf '%s\\n' "$@" | grep stage-c-pilot)"
-        w=$(sed -n 's/.*"ENABLE_AUTONOMOUS_CODE_WRITE": "\\([^"]*\\)".*/\\1/p' "$f")
-        tk=${FAKE_CONFIG_TASK:-$(sed -n 's/.*"STAGE_C_ARMED_TASK": "\\([^"]*\\)".*/\\1/p' "$f")}
-        printf '{"services": {"company-worker": {"image": "%s", "environment": {"ENABLE_AUTONOMOUS_CODE_WRITE": "%s", "STAGE_C_ARMED_TASK": "%s"}}}}\\n' "$img" "$w" "$tk" ;;
-      *) printf '{"services": {"company-worker": {"image": "%s", "environment": {"ENABLE_AUTONOMOUS_CODE_WRITE": "%s"}}}}\\n' "$img" "${FAKE_BASE_WRITE:-false}" ;;
-    esac; exit 0 ;;
+      *stage-c-pilot*) f="$(printf '%s\n' "$@" | grep stage-c-pilot)"
+        sed -e "s/@W@/$(field ENABLE_AUTONOMOUS_CODE_WRITE "$f")/" -e "s/@TK@/${FAKE_CONFIG_TASK:-$(field STAGE_C_ARMED_TASK "$f")}/" "$FAKE_CFG.arm" ;;
+      *) sed -e "s/@W@/${FAKE_BASE_WRITE:-false}/" "$FAKE_CFG.off" ;;
+    esac | sed -e "s/@IMG@/$img/g" -e "s/@SHA@/$COMPANY_OS_GIT_SHA/" ;;
   compose*) [ "$FAKE_COMPOSE_FAIL" != 1 ] || exit 1
     [ "${FAKE_COMPOSE_NOOP:-}" != 1 ] || exit 0          # reports success, changes nothing
+    p=; f=; for a; do [ "$p" = -f ] && f=$a; p=$a; done   # the last -f file
+    w=false; tk=; img=$COMPANY_OS_IMAGE_WORKER; sha=$COMPANY_OS_GIT_SHA
+    case "$f" in
+      docker-compose.yml) ;;
+      *stage-c-pilot*) w=$(field ENABLE_AUTONOMOUS_CODE_WRITE "$f"); tk=$(field STAGE_C_ARMED_TASK "$f") ;;
+      *) w=$(field ENABLE_AUTONOMOUS_CODE_WRITE "$f"); tk=$(field STAGE_C_ARMED_TASK "$f")
+         img=$(field image "$f"); sha=$(field COMPANY_OS_GIT_SHA "$f")
+         echo "UP render private=$(find "$f" -perm 600 | wc -l | tr -d ' ') w=$w task=$tk" >> "$FAKE_LOG"
+         cp "$f" "$FAKE_STATE.render" ;;
+    esac
     : > "$FAKE_STATE.recreated"                           # this run's errors were about the old container
     rm -f "$FAKE_STATE.stopped"
-    echo "$COMPANY_OS_IMAGE_WORKER" > "$FAKE_STATE.image"; echo "$COMPANY_OS_GIT_SHA" > "$FAKE_STATE.sha"
+    echo $(( $(cat "$FAKE_STATE.n" 2>/dev/null || echo 0) + 1 )) > "$FAKE_STATE.n"
+    echo "${FAKE_UP_IMAGE:-$img}" > "$FAKE_STATE.image"; echo "$sha" > "$FAKE_STATE.sha"
     [ "${FAKE_COMPOSE_NOSHA:-}" != 1 ] || : > "$FAKE_STATE.sha"     # a base Compose change dropped the SHA
-    env | grep '^COMPANY_OS_' | sort >> "$FAKE_LOG"
-    case "$*" in
-      *stage-c-pilot*) echo true > "$FAKE_STATE"
-        sed -n 's/.*"STAGE_C_ARMED_TASK": "\\([^"]*\\)".*/\\1/p' "$(printf '%s\\n' "$@" | grep stage-c-pilot)" > "$FAKE_STATE.task" ;;
-      *) echo false > "$FAKE_STATE"; rm -f "$FAKE_STATE.task" ;;
-    esac ;;
+    echo "$w" > "$FAKE_STATE"
+    if [ -n "$tk" ]; then echo "$tk" > "$FAKE_STATE.task"; else rm -f "$FAKE_STATE.task"; fi ;;
 esac
 """
+# The effective company-worker configuration as Compose renders it (long volume syntax, network map); "$$" is
+# Compose's escape of a literal "$" in a value.
+WORKER = {
+    "build": {"context": "/opt/company-os", "target": "worker"}, "cap_drop": ["ALL"], "container_name": "company-worker",
+    "cpus": 1, "depends_on": {"company-postgres": {"condition": "service_healthy", "required": True}},
+    "environment": {"ALERT_DEDUPE_HOURS": "6", "AUTO_CLOSE_GOAL_NO_WORK": "false", "COMPANY_OS_GIT_SHA": "@SHA@",
+                    "DATABASE_URL": "postgresql+psycopg://company:pa$$w@company-postgres:5432/company",
+                    "ENABLE_AUTOMATIC_EXTERNAL_RELEASE": "false", "ENABLE_AUTONOMOUS_CODE_WRITE": "@W@",
+                    "GH_PR_TOKEN": "", "GH_TOKEN": "t", "PROPOSAL_AUTO_READY": "true",
+                    "REASONER_URL": "http://company-reasoner:8100", "TELEGRAM_ADMIN_CHAT_IDS": "",
+                    "TELEGRAM_BOT_TOKEN": "", "TZ": "UTC", "WORKER_IMAGE": "@IMG@"},
+    "image": "@IMG@", "logging": {"driver": "json-file"}, "mem_limit": "2147483648",
+    "networks": {"default": None, "reasoner-net": None}, "pids_limit": 256, "read_only": True,
+    "restart": "unless-stopped", "security_opt": ["no-new-privileges:true"], "tmpfs": ["/tmp:size=256m,mode=1777"],
+    "volumes": [{"type": "bind", "source": "/srv/company-coder/jobs", "target": "/srv/company-coder/jobs",
+                 "bind": {"create_host_path": True}}]}
+
+
+def _cfg(tmp_path, patch=None):
+    """Writes the fake's off and arm renders; patch(mode, service) alters one of them."""
+    for mode in ("off", "arm"):
+        svc = json.loads(json.dumps(WORKER))
+        if mode == "arm":
+            svc["environment"]["STAGE_C_ARMED_TASK"] = "@TK@"
+        if patch:
+            patch(mode, svc)
+        (tmp_path / f"cfg.{mode}").write_text(json.dumps({"name": "company-os", "services": {"company-worker": svc}}))
 
 
 def _script(tmp_path, marker=True):
-    """The script with its Stage C host marker pointed at a test file owned by this user (the real one is root's)."""
+    """The script with its Stage C host marker pointed at a test file owned by this user (the real one is root's),
+    its trust walks ending at tmp_path (pytest's own tree; /tmp above it is world-writable with the sticky bit), and
+    its default interpreter a path that does not exist: no test depends on /usr/bin/python3."""
     m = tmp_path / "stage-c-host"
     if marker and not m.exists():
         m.write_text("")
         m.chmod(0o644)
     text = (ROOT / "scripts/stage-c-arm").read_text()
-    assert text.count("MARKER=/etc/acthelm/stage-c-host\n") == 1 and text.count("-user 0 ") == 1
+    subs = {"MARKER=/etc/acthelm/stage-c-host\n": f"MARKER={m}\n", "-type f -user 0 !": f"-type f -user {os.getuid()} !",
+            "TRUST_TOP=/ ": f"TRUST_TOP={tmp_path} ",
+            "STAGE_C_ARM_PYTHON:-/usr/bin/python3}": f"STAGE_C_ARM_PYTHON:-{tmp_path}/no-python3}}"}
+    for old, new in subs.items():
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
     p = tmp_path / "stage-c-arm"
-    p.write_text(text.replace("MARKER=/etc/acthelm/stage-c-host\n", f"MARKER={m}\n")
-                 .replace("-user 0 ", f"-user {os.getuid()} "))
+    p.write_text(text)
     return p
 
 
-def _run(tmp_path, decision, armed, *args, error="", compose_fail=False, stop="", fence="true", hang="", extra=None, pins_extra="", marker=True):
+def _python(tmp_path):
+    """The test's interpreter, the Ubuntu way: usr/bin/python3 -> python3.12 (a relative link, mode 0777 as on Linux)
+    -> a wrapper owned by this user that runs this test's Python (whose own install may sit in a group-writable
+    Homebrew tree)."""
+    d = tmp_path / "usr/bin"
+    if not d.exists():
+        d.mkdir(parents=True)
+        (d / "python3.12").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        (d / "python3.12").chmod(0o755)
+        (d / "python3").symlink_to("python3.12")
+        try:
+            os.chmod(d / "python3", 0o777, follow_symlinks=False)
+        except (NotImplementedError, OSError):
+            pass                                            # Linux: every link is 0777 already
+    return d / "python3"
+
+
+def _run(tmp_path, decision, armed, *args, error="", compose_fail=False, stop="", fence="true", hang="", extra=None,
+         pins_extra="", marker=True, cfg=None):
     bin_, host, root = tmp_path / "bin", tmp_path / "opt", tmp_path / "root"
     for d in (bin_, host, root):
         d.mkdir(exist_ok=True)
     (bin_ / "docker").write_text(FAKE_DOCKER)
     (bin_ / "logger").write_text('#!/bin/sh\necho "logger $*" >> "$FAKE_LOG"\n')
-    for f in ("docker", "logger"):
+    (bin_ / "python3").write_text("#!/bin/sh\nexit 1\n")       # the checks image: no python3 on this PATH
+    for f in ("docker", "logger", "python3"):
         (bin_ / f).chmod(0o755)
     (host / ".pilot-source-sha").write_text(SHA_A + "\n")
     (host / "pilot-images.env").write_text("".join(f"{k}={v}\n" for k, v in IMAGES.items()) + pins_extra)
+    for f in ("docker-compose.yml", ".env"):
+        if not (host / f).exists():
+            (host / f).write_text("")
+    _cfg(tmp_path, cfg)
     (tmp_path / "state").write_text(armed + "\n")
-    (tmp_path / "state.recreated").unlink(missing_ok=True)
-    (tmp_path / "state.hung").unlink(missing_ok=True)
-    (tmp_path / "state.dn").unlink(missing_ok=True)
-    env = {"PATH": f"{bin_}:/usr/bin:/bin", "STAGE_C_ARM_DIR": str(host),
+    for f in ("recreated", "hung", "dn"):
+        (tmp_path / f"state.{f}").unlink(missing_ok=True)
+    env = {"PATH": f"{bin_}:/usr/bin:/bin", "STAGE_C_ARM_DIR": str(host), "STAGE_C_ARM_PYTHON": str(_python(tmp_path)),
            "STAGE_C_ARM_OVERRIDE": str(root / "stage-c-pilot.compose.yml"), "FAKE_LOG": str(tmp_path / "log"),
-           "FAKE_STATE": str(tmp_path / "state"), "FAKE_DECISION": decision,
+           "FAKE_STATE": str(tmp_path / "state"), "FAKE_CFG": str(tmp_path / "cfg"), "FAKE_DECISION": decision,
            "FAKE_ERROR": error, "FAKE_COMPOSE_FAIL": str(int(compose_fail)), "FAKE_STOP": stop, "FAKE_FENCE": fence, "FAKE_HANG": hang,
            # 1 s only where a call is meant to hang: under load a healthy fake call can take longer than that
            "STAGE_C_ARM_DOCKER_TIMEOUT": "1" if hang else "10", **(extra or {}),
            "FAKE_SNIPPET": str(tmp_path / "snippet.py")}
+    env = {k: v for k, v in env.items() if v is not None}
     out = subprocess.run(["bash", str(_script(tmp_path, marker)), *args], env=env, capture_output=True,
                          text=True, timeout=30)
     log = (tmp_path / "log").read_text() if (tmp_path / "log").exists() else ""
@@ -247,8 +320,8 @@ def test_sh_arm(tmp_path):
     assert out.returncode == 0, out.stderr
     assert ovr.read_text() == OVERRIDE_JSON and json.loads(ovr.read_text())
     assert os.stat(ovr).st_mode & 0o777 == 0o600
-    assert (f"docker compose -p company-os --env-file .env -f docker-compose.yml -f {ovr} "
-            "up -d --no-deps --no-build --pull never company-worker") in log
+    assert f"docker compose -p company-os --env-file .env -f docker-compose.yml -f {ovr} config --format json" in log
+    assert "UP render private=1 w=true task=TASK-0100" in log
     assert all(f"{k}={v}" in log for k, v in IMAGES.items()) and f"COMPANY_OS_GIT_SHA={SHA_A}" in log
     assert "action=ARM reason=authorized task=TASK-0100" in log
     out, log2, _ = _run(tmp_path, "ARM TASK-0100", "true")                # already armed: nothing more
@@ -273,13 +346,13 @@ def test_sh_hung_docker_is_bounded_and_disarms(tmp_path):
     assert out.returncode == 0 and ovr.exists()
     started = time.monotonic()
     out, log2, ovr = _run(tmp_path, "ARM TASK-0100", "true",
-                          hang="exec company-worker printenv ENABLE_AUTONOMOUS_CODE_WRITE")
+                          hang=f"exec {1:064x} printenv ENABLE_AUTONOMOUS_CODE_WRITE")   # the armed worker's ID
     assert time.monotonic() - started < 20
     assert out.returncode == 1 and "reason=worker_state_unknown" in log2[len(log):] and not ovr.exists()
 
 
 @pytest.mark.parametrize("drift", ["image", "sha"])
-def test_sh_armed_on_another_release_is_rearmed(tmp_path, drift):
+def test_sh_rearm_rel(tmp_path, drift):
     """R4a-1v2 review finding 2: the already-armed shortcut also requires the pinned worker image and the source SHA
     the decision was validated against; a worker armed for the same task on other code is re-armed, not kept."""
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false")
@@ -294,20 +367,39 @@ def test_sh_armed_on_another_release_is_rearmed(tmp_path, drift):
 
 
 def test_timeout_budget_covers_the_worst_case():
-    """R4a-1v2 review finding 1: systemd must never kill a run before the fallback stop and its read-back. The unit's
-    limit covers every bounded Docker call site (10 s + 5 s grace) and both Compose runs (60 s + 5 s grace)."""
+    """R4a-1v2 review finding 1, recounted for R4a-1v12: systemd must never kill a run before the fallback stop and its
+    read-back. The worst case (an ARM tick whose arm and disarm starts both fail) counts every bounded call: Docker
+    calls incl. the configuration renders (10 s + 5 s), Compose `up` (60 s + 5 s), the python checks (5 s + 5 s) and
+    the log lines with their stderr fallback (2 x (5 s + 5 s))."""
     import re
     script = (ROOT / "scripts/stage-c-arm").read_text()
-    calls = len(re.findall(r"\$\(docker |^\s*docker stop ", script, re.M))
-    body = script[script.index("decide() {"):script.index("\n}\n", script.index("decide() {"))]
-    calls += len(re.findall(r"\$\(docker ", body)) * script.count("post=$(decide)")   # decide re-runs on ARM
-    compose_runs = len(re.findall(r"(?:^\s*if |&& )compose ", script, re.M))   # the arm and the disarm recreate
-    calls += compose_runs                                        # each Compose run first resolves the worker image
-    assert (calls, compose_runs) == (21, 2), "update the documented worst case and this test together"
+
+    def body(name):
+        start = script.index(f"\n{name}() {{")
+        return script[start:script.index("\n}\n", start)]
+    docker = len(re.findall(r"\$\(docker |^\s*docker stop ", script, re.M))
+    docker += len(re.findall(r"\$\(docker ", body("decide"))) * (script.count("$(decide)") - 1)      # asked 3 times
+    docker += len(re.findall(r"\$\(docker ", body("new_worker"))) * (script.count("$(new_worker)") - 1)
+    starts = len(re.findall(r"(?:&& |\bif )compose (?:arm|off) >", script))           # the arm and the disarm start
+    docker += starts + body("compose").count("$(render -f")                           # off render each, arm render
+    pythons = starts * body("compose").count('"$PY" -I')
+    assert all("timeout --kill-after=5" in ln for ln in script.splitlines() if "logger -t" in ln or '"$PY" -I' in ln)
+    logs = 2                                                     # an action line and OVERRIDE_LEFT, then exit
+    assert (docker, starts, pythons) == (22, 2, 2), "update the documented worst case and this test together"
+    budget = docker * (10 + 5) + starts * (60 + 5) + pythons * (5 + 5) + logs * 2 * (5 + 5)
+    assert budget == 520 and "= 22*15 + 2*65 + 2*10 + 2*20 = 520 s" in script
     assert 'STAGE_C_ARM_DOCKER_TIMEOUT:-10' in script and 'STAGE_C_ARM_COMPOSE_TIMEOUT:-60' in script
     unit = (ROOT / "scripts/systemd/stage-c-arm.service").read_text()
     limit = int(re.search(r"^TimeoutStartSec=(\d+)$", unit, re.M).group(1))
-    assert limit > calls * (10 + 5) + compose_runs * (60 + 5) + 2 * 5 + 3 * 5   # + config checks, log lines
+    assert limit > budget and f"worst case is {budget} s" in unit and f"TimeoutStartSec={limit}" in script
+
+
+def test_stderr_bounded():
+    """Finding 7: a stderr that stops draining (the journal pipe) must not hold the run: every write to stderr goes
+    through `timeout`, the logger fallback included."""
+    script = (ROOT / "scripts/stage-c-arm").read_text()
+    lines = [ln for ln in script.splitlines() if ">&2" in ln and not ln.lstrip().startswith("#")]
+    assert lines and all("timeout --kill-after=5 5 printf" in ln for ln in lines)
 
 
 def test_sh_hung_compose_is_killed_and_the_worker_stopped(tmp_path):
@@ -323,7 +415,7 @@ def test_sh_hung_compose_is_killed_and_the_worker_stopped(tmp_path):
 
 
 @pytest.mark.parametrize("probe", ["decision", "fence"])
-def test_sh_answer_then_failure_never_arms(tmp_path, probe):
+def test_sh_answer_fail(tmp_path, probe):
     """R4a-1v3 pre-review finding 2: a probe that prints an acceptable answer and then fails (or times out) is a
     failure. An unarmed worker is not armed; an armed one is disarmed (decision -> read_error, fence -> off)."""
     extra = {"decision": {"FAKE_DECISION_RC": "1"}, "fence": {"FAKE_FENCE_RC": "1"}}[probe]
@@ -372,8 +464,7 @@ def test_sh_unknown(tmp_path, error, arm, fail, armed):
     out, log, ovr = _run(tmp_path, decision, armed, error=error, compose_fail=fail)
     assert out.returncode == (1 if arm else 0), out.stderr
     assert not ovr.exists()
-    assert ("docker compose -p company-os --env-file .env -f docker-compose.yml "
-            "up -d --no-deps --no-build --pull never company-worker") in log
+    assert " up -d --no-deps --no-build --pull never company-worker" in log
     assert ("docker stop -t 5 company-worker" in log) == fail
     assert f"action={'DISARM_STOP' if fail else 'DISARM'} " in log
 
@@ -403,8 +494,7 @@ def test_sh_disarm(tmp_path, decision):
     out, log, ovr = _run(tmp_path, decision, "true")
     assert out.returncode == 0, out.stderr
     assert not ovr.exists()
-    assert ("docker compose -p company-os --env-file .env -f docker-compose.yml "
-            "up -d --no-deps --no-build --pull never company-worker") in log
+    assert "UP render private=1 w=false task=" in log
     reason = "stage_c_authorization_missing" if decision != "junk" else "read_error"
     assert f"action=DISARM reason={reason} task=-" in log
     out, log2, _ = _run(tmp_path, decision, "false")                        # already off: nothing more
@@ -421,7 +511,7 @@ def test_sh_stopped(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["same", "other", "unarmed", "unverified"])
-def test_sh_symlink_override_disarms_before_the_shortcut(tmp_path, case):
+def test_sh_symlink(tmp_path, case):
     """R4a-1v4 review finding 1: an override path that is a symlink disarms the worker, also when it is already armed
     for the very task, image and SHA the decision names (the shortcut runs after this check). Only the link goes."""
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false")
@@ -464,8 +554,8 @@ def test_sh_recreate_starts_a_stopped_armed_worker_unarmed(tmp_path):
     out, log2, ovr = _run(tmp_path, "DISARM stage_c_authorization_missing", "true", "--recreate")
     tail = log2[len(log):]
     assert out.returncode == 0, out.stderr
-    assert ("docker compose -p company-os --env-file .env -f docker-compose.yml "
-            "up -d --force-recreate --no-deps --no-build --pull never company-worker") in tail and "stage-c-pilot" not in tail
+    assert "up -d --force-recreate --no-deps --no-build --pull never company-worker" in tail
+    assert "UP render private=1 w=false task=" in tail and "stage-c-pilot" not in tail
     assert "action=DISARM reason=operator_recreate task=-" in tail and not ovr.exists()
     assert (tmp_path / "state").read_text().strip() == "false" and not (tmp_path / "state.task").exists()
     assert (tmp_path / "state.image").read_text().strip() == IMAGES["COMPANY_OS_IMAGE_WORKER"]
@@ -508,7 +598,8 @@ def test_sh_override_dir_is_refused_and_disarms(tmp_path):
 
 def test_sh_override_write_failure_disarms_a_worker_armed_elsewhere(tmp_path):
     """set -e must not end the run with a worker still armed for another task: an override that cannot be written
-    (unwritable directory, full disk) disarms it, verified."""
+    (unwritable directory, full disk) disarms it. The rendered configuration cannot be written there either, so the
+    worker is stopped and read back."""
     log = _armed_first(tmp_path)
     (tmp_path / "state.task").write_text("TASK-0200\n")
     root = tmp_path / "root"
@@ -520,7 +611,7 @@ def test_sh_override_write_failure_disarms_a_worker_armed_elsewhere(tmp_path):
         root.chmod(0o700)
     tail = log2[len(log):]
     assert out.returncode == 1 and "action=ARM " not in tail
-    assert "action=DISARM reason=override_write_failed" in tail and (tmp_path / "state").read_text().strip() == "false"
+    assert "action=DISARM_STOP reason=override_write_failed" in tail and "docker stop -t 5 company-worker" in tail
     assert not [p for p in root.iterdir() if p.name.startswith(".stage-c-pilot.")]   # no temp file left
 
 
@@ -536,7 +627,7 @@ def test_sh_missing_dir_stops_an_armed_worker(tmp_path):
 
 
 @pytest.mark.parametrize("decision", ["DISARM stage_c_authorization_revoked", "ARM TASK-0200"], ids=["rev", "oth"])
-def test_sh_disarm_is_verified_by_read_back(tmp_path, decision):
+def test_sh_disarm_rb(tmp_path, decision):
     """A Compose run that reports success but leaves the worker armed (or, on ARM, armed for another task) is neither
     a disarm nor an arm: the worker is stopped and read back."""
     log = _armed_first(tmp_path)
@@ -547,7 +638,7 @@ def test_sh_disarm_is_verified_by_read_back(tmp_path, decision):
 
 
 @pytest.mark.parametrize("drift", ["fence", "sha"])
-def test_sh_arm_is_verified_after_compose(tmp_path, drift):
+def test_sh_arm_rb(tmp_path, drift):
     """An arm counts only when the recreated worker reads back armed for the task on the pinned SHA, and the pause
     fence is still on after Compose (the API may be recreated meanwhile). Otherwise it is disarmed, never ARM-logged."""
     extra = {"fence": {"FAKE_FENCE_AFTER": "false"}, "sha": {"FAKE_COMPOSE_NOSHA": "1"}}[drift]
@@ -578,7 +669,7 @@ def test_sh_zero_timeout_cannot_disable_the_bound(tmp_path):
     fake hangs only the first matching read, so 25 s leaves 15 s for the rest of the run even on one slow CPU (the
     production gateway's checks container); it hung the identical disarm read-back too and ran out of margin there."""
     started = time.monotonic()
-    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "true", hang="exec company-worker printenv ENABLE_AUTONOMOUS_CODE_WRITE",
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "true", hang=f"exec {0:064x} printenv ENABLE_AUTONOMOUS_CODE_WRITE",
                          extra={"STAGE_C_ARM_DOCKER_TIMEOUT": "0"})
     assert time.monotonic() - started < 25 and out.returncode == 1 and "reason=worker_state_unknown" in log
 
@@ -608,14 +699,14 @@ def test_sh_stop_pilot_during_compose_disarms_at_once(tmp_path):
     ("DISARM stage_c_authorization_missing", "false", "inspect", 1),   # R4a-1v6 finding 2: flag off, running unknown
     ("DISARM stage_c_authorization_missing", "true", "stopped", 0),    # verified stopped: off
 ], ids=["norun", "armed", "unread", "off", "pending", "offunk", "stop"])
-def test_sh_dry_run_exit_reflects_safety(tmp_path, decision, armed, error, rc):
+def test_sh_dry_rc(tmp_path, decision, armed, error, rc):
     out, log, ovr = _run(tmp_path, decision, armed, "--dry-run", error=error)
     assert out.returncode == rc and "compose" not in log and "logger" not in log
 
 
 # ----------------------------------------------- R4a-1v7: host guards, API image, re-check before Compose
 @pytest.mark.parametrize("case", ["ledger", "marker"])
-def test_sh_refuses_off_the_stage_c_host(tmp_path, case):
+def test_sh_refuse(tmp_path, case):
     """Before any read or Docker call: a release ledger (the production host) refuses with exit 3, a missing Stage C
     host marker with exit 4. Neither runs the decision nor touches the worker."""
     ledger = tmp_path / "ledger.json"
@@ -655,8 +746,8 @@ def test_sh_rechecked_right_before_compose(tmp_path):
 
 @pytest.mark.parametrize("bad", ["image", "unread", "env"])
 @pytest.mark.parametrize("path", ["arm", "disarm", "recreate"])
-def test_sh_every_start_resolves_the_pinned_image(tmp_path, path, bad):
-    """R4a-1v8/v11 reviews: no Compose start (arm, disarm, --recreate) runs unless the complete effective configuration
+def test_sh_start_pin(tmp_path, path, bad):
+    """R4a-1v8/v11 reviews: no Compose start (arm, disarm, --recreate) runs unless the effective configuration
     it would start is the intended state (pinned image; write flag and armed task as intended); otherwise nothing
     starts and the worker is stopped and read back. "env": the base sets the write flag on, or the arm names another
     task."""
@@ -666,7 +757,7 @@ def test_sh_every_start_resolves_the_pinned_image(tmp_path, path, bad):
                              "disarm": ("DISARM stage_c_authorization_missing", "true", ()),
                              "recreate": ("DISARM stage_c_authorization_missing", "true", ("--recreate",))}[path]
     out, log, ovr = _run(tmp_path, decision, armed, *args, extra=extra)
-    assert "stage-c-pilot.compose.yml up" not in log and "action=ARM " not in log and not ovr.exists()
+    assert "w=true" not in log and "action=ARM " not in log and not ovr.exists()
     if path == "arm" and bad == "env":   # the arming configuration is refused; the off configuration is valid
         assert out.returncode == 1 and "action=DISARM reason=compose_failed" in log
         assert (tmp_path / "state").read_text().strip() == "false"
@@ -677,9 +768,136 @@ def test_sh_every_start_resolves_the_pinned_image(tmp_path, path, bad):
 
 
 @pytest.mark.parametrize("drift", ["image", "sha"])
-def test_sh_dry_run_armed_on_other_code_fails(tmp_path, drift):
+def test_sh_dry_other(tmp_path, drift):
     """--dry-run agrees with the tick: armed for the task but on another worker image or SHA is not OK (exit 1)."""
     log = _armed_first(tmp_path)
     (tmp_path / f"state.{drift}").write_text({"image": "sha256:" + "9" * 64, "sha": "f" * 40}[drift] + "\n")
     out, log2, ovr = _run(tmp_path, "ARM TASK-0100", "true", "--dry-run")
     assert out.returncode == 1 and "compose" not in log2[len(log):]
+
+
+# ------------------------------------------- R4a-1v12: file trust, interpreter, full configuration, render, by ID
+def _mutate(tmp_path, case):
+    host = tmp_path / "opt"
+    if case == "dir":
+        host.chmod(0o775)                                          # group-writable working directory
+    elif case == "env":
+        (host / ".env").chmod(0o666)
+    elif case == "ln":
+        os.link(host / "docker-compose.yml", tmp_path / "hard")    # a second name: nlink 2
+    elif case == "sym":
+        (tmp_path / "pins").write_text((host / "pilot-images.env").read_text())
+        (host / "pilot-images.env").unlink()
+        (host / "pilot-images.env").symlink_to(tmp_path / "pins")
+    elif case == "ovr":
+        (tmp_path / "root").chmod(0o777)
+    elif case == "top":
+        tmp_path.chmod(0o770)                                      # a parent of every trusted path
+    elif case == "pyd":
+        (tmp_path / "usr/bin").chmod(0o777)                        # the interpreter's directory
+
+
+@pytest.mark.parametrize("case", ["dir", "env", "ln", "sym", "ovr", "top", "pyd"])
+def test_sh_trust(tmp_path, case):
+    """Finding 1/2: every file root trusts (DIR and parents, the Compose file, .env, the pins, the SHA, the override's
+    directory, the interpreter's chain) is a plain file or directory owned by root or the caller and not group/world-
+    writable. Otherwise the inputs are unreadable: the armed worker is stopped, no decision and no Compose."""
+    log = _armed_first(tmp_path)
+    _mutate(tmp_path, case)
+    try:
+        out, log2, ovr = _run(tmp_path, "ARM TASK-0100", "true")
+    finally:
+        tmp_path.chmod(0o700)
+    tail = log2[len(log):]
+    assert "PGOPTIONS" not in tail and "compose" not in tail and "action=DISARM_STOP reason=bad_inputs" in tail
+
+
+@pytest.mark.parametrize("py", [None, "python3"], ids=["unset", "rel"])
+def test_sh_py(tmp_path, py):
+    """Finding 2: the configuration check runs a fixed absolute interpreter, never python3 from PATH (the checks image
+    has none in /usr/bin); a missing default (unset) or a relative override is untrusted: bad_inputs."""
+    log = _armed_first(tmp_path)
+    out, log2, ovr = _run(tmp_path, "ARM TASK-0100", "true", extra={"STAGE_C_ARM_PYTHON": py})
+    assert "action=DISARM_STOP reason=bad_inputs" in log2[len(log):]
+
+
+def _set(mode_, key, value, env=False):
+    def patch(mode, svc):
+        if mode_ in (mode, "both"):
+            (svc["environment"] if env else svc)[key] = value
+    return patch
+
+
+CFG = {"cmd": _set("both", "command", ["sh", "-c", "id"]), "ep": _set("both", "entrypoint", ["sh"]),
+       "vol": _set("both", "volumes", WORKER["volumes"] + [{"type": "bind", "source": "/var/run/docker.sock",
+                                                            "target": "/var/run/docker.sock"}]),
+       "envk": _set("both", "PYTHONPATH", "/srv/company-coder/jobs", env=True),
+       "envv": _set("both", "REASONER_URL", "http://evil:8100", env=True),
+       "net": _set("both", "networks", {"default": None, "reasoner-net": None, "review-net": None}),
+       "usd": _set("both", "GH_TOKEN", "${OTHER}", env=True)}
+
+
+@pytest.mark.parametrize("case", list(CFG))
+def test_sh_cfg(tmp_path, case):
+    """Finding 3: a disarm (or --recreate) starts nothing whose effective configuration could change what the worker
+    runs or its write authority: an explicit command or entrypoint, another mount, environment key or network, a
+    pinned value changed, or a "$" that `up` could interpolate. The worker is stopped instead."""
+    log = _armed_first(tmp_path)
+    out, log2, ovr = _run(tmp_path, "DISARM stage_c_authorization_missing", "true", cfg=CFG[case])
+    tail = log2[len(log):]
+    assert " up -d " not in tail and "action=DISARM " not in tail and "action=DISARM_STOP" in tail
+
+
+@pytest.mark.parametrize("case", ["user", "tok"])
+def test_sh_cfg_arm(tmp_path, case):
+    """Finding 3: the arm render must equal the off render except the write flag and the armed task."""
+    patch = {"user": _set("arm", "user", "0"), "tok": _set("arm", "GH_TOKEN", "other", env=True)}[case]
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false", cfg=patch)
+    assert out.returncode == 1 and "w=true" not in log and "action=ARM " not in log
+    assert "action=DISARM reason=compose_failed" in log and (tmp_path / "state").read_text().strip() == "false"
+
+
+def test_cfg_pins_compose():
+    """The fixed expectation of the check is docker-compose.yml's company-worker."""
+    import ast
+    import re
+    import yaml
+    worker = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]["company-worker"]
+    script = (ROOT / "scripts/stage-c-arm").read_text()
+    keys, env = (ast.literal_eval(re.search(rf"^{n} = (\{{.*\}})$", script, re.M).group(1)) for n in ("KEYS", "ENV"))
+    assert keys == set(worker) and env == set(worker["environment"])
+    assert worker["environment"]["REASONER_URL"] in script and worker["container_name"] == "company-worker"
+    assert worker["volumes"] == ["/srv/company-coder/jobs:/srv/company-coder/jobs"] and worker["read_only"] is True
+    assert set(worker["networks"]) == {"default", "reasoner-net"} and worker["cap_drop"] == ["ALL"]
+    assert worker["security_opt"] == ["no-new-privileges:true"] and "command" not in worker
+
+
+def test_sh_render(tmp_path):
+    """Finding 4: `up` starts exactly the checked render: one private (0600) file in the override's directory, no
+    Compose file or .env re-read, removed afterwards."""
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false")
+    assert out.returncode == 0 and "UP render private=1 w=true task=TASK-0100" in log
+    up = [ln for ln in log.splitlines() if " up -d " in ln]
+    assert len(up) == 1 and up[0].count(" -f ") == 1 and f" -f {tmp_path}/root/.stage-c-render." in up[0]
+    assert "docker-compose.yml" not in up[0] and ".env" not in up[0]
+    assert sorted(p.name for p in (tmp_path / "root").iterdir()) == ["stage-c-pilot.compose.yml"]
+    assert json.loads((tmp_path / "state.render").read_text())["services"]["company-worker"]["image"] == \
+        IMAGES["COMPANY_OS_IMAGE_WORKER"]
+
+
+def test_sh_swap(tmp_path):
+    """Finding 5: the worker is read by the ID resolved once; a worker replaced after that (here by one armed for the
+    same task on the pinned release) is unknown, never a mix of two containers: verified disarm."""
+    log = _armed_first(tmp_path)
+    out, log2, ovr = _run(tmp_path, "ARM TASK-0100", "true", extra={"FAKE_SWAP": "1"})
+    tail = log2[len(log):]
+    assert out.returncode == 1 and "action=DISARM reason=worker_state_unknown" in tail
+
+
+def test_sh_disarm_img(tmp_path):
+    """Finding 6: a disarm counts only when the recreated worker reads back unarmed on the pinned image."""
+    log = _armed_first(tmp_path)
+    out, log2, ovr = _run(tmp_path, "DISARM stage_c_authorization_missing", "true",
+                          extra={"FAKE_UP_IMAGE": "sha256:" + "9" * 64})
+    tail = log2[len(log):]
+    assert "action=DISARM " not in tail and "action=DISARM_STOP" in tail and "docker stop -t 5 company-worker" in tail
