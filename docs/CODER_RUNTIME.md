@@ -308,14 +308,20 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   token before review and publication (`stage_c.renew` only extends the current, unexpired token and never re-takes a
   lost one) and releases it in the same commit that records how the run ended. So the timer stays ARM for the run's
   whole life and turns DISARM once it finishes; CONSUME_GAP only covers the moment between the consume and the first
-  lease acquire. Each Stage C run records the process that owns it (host boot id, PID namespace, container id,
-  pid and the pid's start time). When the long-running worker starts, it recovers a STARTED Stage C run immediately only on proof that the run's
-  recorded owner process is gone: in the same PID namespace its pid is absent or belongs to a process started at a
-  different time, or in the same container the PID namespace or host boot id has changed (the container restarted or
-  the host rebooted). Such a run is marked interrupted (no retry spent) and its lease is released, so the timer
-  disarms at its next tick. A run whose owner is still alive (such as a `python -m app.worker --once` started with
-  `docker exec` next to the daemon), owned by a process in another container or on another host, or with an
-  unreadable or unrecorded owner, is left to the one-hour stale-run recovery; a hung run is bounded by the one-hour lease TTL. `--once` itself never runs the boot recovery.
+  lease acquire. Each Stage C run records its owner: the host's worker slot (a random id the first worker writes once, 0600, under
+  `<jobs>/.control/worker-owner/`), and a token naming the owner lock file that process created there, flock'ed and holds
+  for its whole life, with that file's inode and ctime. The lock is taken before the run is written. When the
+  long-running worker starts, it recovers a STARTED Stage C run immediately only on proof that the owner process is
+  gone: on the same slot, the very lock file it recorded (same inode and ctime on the jobs filesystem, one link, owned
+  by the worker uid, every directory on the way owned by it and not group/other-writable, no symlink) can be flock'ed
+  now. The kernel drops a flock only when its process is gone, so a crash, a compose force-recreate (arm or disarm),
+  a restart and a host reboot all give that proof, and pid reuse is irrelevant. Such a run is marked interrupted (no
+  retry spent, `recovered_by` records the proof) and its lease is released, so the timer disarms at its next tick;
+  owner files are removed only after that commit. A run whose owner lock is held (a live `--once` or worker), on
+  another host's or an older slot, with a missing, replaced or foreign lock file, an untrusted directory, or an old or
+  unrecorded owner is left to the one-hour stale-run recovery, and the reason is logged; a hung run is bounded by
+  the one-hour lease TTL. The jobs directory must be a local filesystem (flock). `--once` itself never runs the boot
+  recovery.
 - Arm writes `/root/stage-c-pilot.compose.yml` (mode 600: the JSON above plus `"STAGE_C_ARMED_TASK": "<task key>"`,
   the one task the Start Pilot named) and recreates only
   `company-worker` with the four image IDs from `pilot-images.env` (each defined exactly once and well-formed, else
