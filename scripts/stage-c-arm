@@ -127,7 +127,9 @@ report_left() {
 # flag and publication both "false" (one container, by its ID). Anything else, unreadable included, is stopped
 # (`docker stop -t 5`) and read back; only a worker read back as not running counts (DISARM_STOP), otherwise
 # DISARM_FAILED and exit 1. The override and any rendered configuration the killed run left (it holds secrets) are
-# removed. A stopped worker stays stopped until the operator's --recreate.
+# removed. A stopped worker stays stopped until the operator's --recreate. An override still in place also counts as
+# not off: every disarm removes it first, so it means an arm was started and never verified off, and the Docker daemon
+# may still complete the one API call (such as starting the armed container) that the killed client had in flight.
 # Worst case: 4 Docker calls (inspect, read-back, stop, inspect) x 15 s + 2 log lines x 30 s + the sweep and the
 # override removal 2 x 10 s = 140 s; with the unit's lock wait (flock -w 30) and the marker check above (10 s) 180 s,
 # inside TimeoutStopSec, which systemd applies to the
@@ -141,7 +143,8 @@ if [ "$STOPPOST" = 1 ]; then
   if [[ "$wid" =~ ^[0-9a-f]{64}$ ]] && [ "$wrun" = true ]; then
     wenv=$(docker exec "$wid" printenv ENABLE_AUTONOMOUS_CODE_WRITE STAGE_C_PUBLISH_ENABLED 2>/dev/null) || wenv=-
   fi
-  if { [[ "$wid" =~ ^[0-9a-f]{64}$ ]] && [ "$wrun" = false ]; } || [ "$wenv" = "false"$'\n'"false" ]; then
+  if ! [ -e "$OVERRIDE" ] && ! [ -L "$OVERRIDE" ] \
+     && { { [[ "$wid" =~ ^[0-9a-f]{64}$ ]] && [ "$wrun" = false ]; } || [ "$wenv" = "false"$'\n'"false" ]; }; then
     remove_override
     log CHECKED_OFF "$REASON"
     report_left

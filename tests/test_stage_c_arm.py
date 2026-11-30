@@ -1176,7 +1176,8 @@ def _off_or_stopped(tmp_path):
     return "off" if (flag, pub) == ("false", "false") else f"ON {flag} {pub}"
 
 
-SP = {"off": ("false", "false", "", "", "CHECKED_OFF", 0), "arm": ("true", "true", "", "", "DISARM_STOP", 0),
+SP = {"off": ("false", "false", "", "", "CHECKED_OFF", 0), "ovr": ("false", "false", "", "", "DISARM_STOP", 0),
+      "arm": ("true", "true", "", "", "DISARM_STOP", 0),
       "pub": ("false", "true", "", "", "DISARM_STOP", 0), "unk": ("true", "true", "inspect", "", "DISARM_STOP", 0),
       "down": ("true", "true", "stopped", "", "CHECKED_OFF", 0),
       "fail": ("true", "true", "", "fail", "DISARM_FAILED", 1)}
@@ -1185,10 +1186,12 @@ SP = {"off": ("false", "false", "", "", "CHECKED_OFF", 0), "arm": ("true", "true
 @pytest.mark.parametrize("case", list(SP))
 def test_sp(tmp_path, case):
     """--stop-post: a worker verified off (or not running) is left as it is; anything else, unreadable included, is
-    stopped and read back. Override and rendered leftovers (secrets) go either way; no decision, no Compose."""
+    stopped and read back; so is any worker while the override is still in place (an arm never verified off).
+    Override and rendered leftovers (secrets) go either way; no decision, no Compose."""
     flag, pub, error, stop, action, rc = SP[case]
     (tmp_path / "root").mkdir()
-    for f in ("stage-c-pilot.compose.yml", ".stage-c-render.abc123"):
+    left = [".stage-c-render.abc123"] + ([] if case in ("off", "down") else ["stage-c-pilot.compose.yml"])
+    for f in left:
         (tmp_path / "root" / f).write_text("x")
     (tmp_path / "state.publish").write_text(pub + "\n")
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", flag, "--stop-post", error=error, stop=stop)
@@ -1253,7 +1256,7 @@ def test_intr(tmp_path, stage, sig):
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "", "--stop-post", reset=False)
     assert out.returncode == 0, out.stderr
     assert "action=ARM " not in log and not ovr.exists() and not list((tmp_path / "root").glob(".stage-c-*"))
-    want = {(15, "pre"): "off", (15, "up"): "off", (15, "post"): "off", (9, "pre"): "off"}.get((sig, stage), "stopped")
+    want = "off" if sig == 15 else "stopped"            # after a SIGKILL the override is still there: stopped
     assert _off_or_stopped(tmp_path) == want
 
 
@@ -1287,3 +1290,11 @@ def test_intr_off(tmp_path, mode, sig):
         assert out.returncode == -9 and (tmp_path / "state").read_text().strip() == "true"   # still armed
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "", "--stop-post", reset=False)
     assert out.returncode == 0 and _off_or_stopped(tmp_path) == "stopped" and not ovr.exists()
+
+
+def test_timer_unit():
+    """The timer is part of the component: it starts the service 20 s after each run and is enabled at boot."""
+    import re
+    timer = (ROOT / "scripts/systemd/stage-c-arm.timer").read_text()
+    for line in ("OnBootSec=30s", "OnUnitInactiveSec=20s", "Unit=stage-c-arm.service", "WantedBy=timers.target"):
+        assert re.search(rf"^{re.escape(line)}$", timer, re.M), line
