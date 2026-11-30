@@ -40,25 +40,10 @@ class Probe(Reviewer):
         return super()._run(prompt, schema, **kw)
 
 
-C1, C2 = "1" * 64, "2" * 64   # docker container ids
-
-
-def fake_proc(monkeypatch, root, procs, boot="boot-1", ns="pid:[1]", container=C1):
-    """A /proc with this host boot id, PID namespace, container and these {pid: start ticks}; comm holds spaces and ')'
-    like a real one can."""
-    (root / "sys/kernel/random").mkdir(parents=True, exist_ok=True)
-    (root / "sys/kernel/random/boot_id").write_text(boot + "\n")
-    (root / "self/ns").mkdir(parents=True, exist_ok=True)
-    (root / "self/ns/pid").unlink(missing_ok=True)
-    os.symlink(ns, root / "self/ns/pid")
-    (root / "self/mountinfo").write_text(f"1 2 0:1 /var/lib/docker/containers/{container}/hostname /etc/hostname rw - "
-                                         "ext4 /dev/x rw\n" if container else "1 2 0:1 / / rw - ext4 /dev/x rw\n")
-    for pid in [p.name for p in root.iterdir() if p.name.isdigit()]:
-        (root / pid / "stat").unlink()
-    for pid, start in procs.items():
-        (root / str(pid)).mkdir(exist_ok=True)
-        (root / str(pid) / "stat").write_text(f"{pid} (py ) x) S " + " ".join(["0"] * 18) + f" {start} 0 0\n")
-    monkeypatch.setattr(worker, "PROC", root, raising=False)
+def gone(owner_fd):
+    """The owner process ends (exit, crash, SIGKILL, its container stopped or recreated, the host rebooted): the
+    kernel drops its flock. In-process: close the descriptor that holds it."""
+    os.close(owner_fd)
 
 
 class Killed(BaseException):
@@ -70,7 +55,6 @@ def life(monkeypatch, tmp_path):
     """The real pipeline and real one-task grant on a file database; the timer reads it on its own connection, so it
     sees only what the worker committed."""
     hooks, seen = {}, []
-    fake_proc(monkeypatch, tmp_path / "proc", {os.getpid(): 100})   # the worker process that runs the attempt
     pipeline(monkeypatch, tmp_path, hooks, mock_authorization=False)
     monkeypatch.setenv("COMPANY_OS_GIT_SHA", SHA_A)
     engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}")
@@ -113,21 +97,27 @@ def test_life(life):
     assert "holder" not in db.get(models.ControlState, LEASE).value
 
 
-def test_crash(life, monkeypatch, tmp_path):
+def test_crash(life):
     db, engine, task, look, decide, seen = life
     with pytest.raises(Killed):
         worker.run_once(db, {"claude": Reviewer("claude"), "codex": Probe("codex", look, kill=True)}, SPECS)
     db.rollback()
     db.close()                                             # the process is gone; its run is still STARTED
     assert seen[-1] == ("review", ARM) and decide(_late()) == ARM
-    fake_proc(monkeypatch, tmp_path / "proc", {os.getpid(): 200})   # restarted: the same pid, another process
+    owner = db.query(models.AgentRun).one().tool_calls["owner"]
+    assert owner["token"] == worker._held[1] and owner["ino"] == worker._held[2] and owner["pid"] == os.getpid()
+    with Session(engine) as fresh:
+        assert worker.recover_stale(fresh, boot=True) == []   # its owner (this process) still holds the lock
+    gone(worker._held[4])                                  # the worker dies; same pid in the restarted container
+    worker._held = None
     with Session(engine) as fresh:                         # the restarted worker
-        assert fresh.query(models.AgentRun).one().tool_calls["owner"] == {
-            "boot": "boot-1", "ns": "pid:[1]", "container": C1, "pid": os.getpid(), "start": 100}
         assert worker.recover_stale(fresh) == []           # the hourly pass alone would leave it armed
         assert worker.recover_stale(fresh, boot=True) == ["TASK-0100"]
         run = fresh.query(models.AgentRun).one()
         assert run.status == enums.AgentRunStatus.FAILED and run.tool_calls["interrupted"] is True
+        assert run.tool_calls["recovered_by"] == {"proof": "owner_lock_free", "token": owner["token"],
+                                                  "ino": owner["ino"]}
+        assert not os.listdir(stage_c_worker.jobs_root() / ".control/worker-owner/owners")   # collected after commit
         assert "holder" not in fresh.get(models.ControlState, LEASE).value
     assert decide() == SPENT and decide(_late()) == SPENT
 
@@ -205,29 +195,82 @@ def test_boot(monkeypatch, once):
     assert calls == (["tick"] if once else [("boot", {"boot": True}), "tick"])
 
 
-# case: (the restarted worker's /proc: boot id, PID namespace, container, live {pid: start}), recovered at boot?
-OWNERS = {"dead": (("boot-1", "pid:[1]", C1, {}), True),            # same namespace, owner pid gone
-          "live": (("boot-1", "pid:[1]", C1, {7: 5}), False),       # a live `--once` beside the daemon
-          "restart": (("boot-1", "pid:[2]", C1, {7: 5}), True),     # same container, new namespace: restarted
-          "reboot": (("boot-2", "pid:[1]", C1, {}), True),          # same container, host rebooted
-          "other": (("boot-1", "pid:[2]", C2, {}), False),          # a live owner in another container
-          "host": (("boot-2", "pid:[1]", C2, {}), False),           # a live owner on another host
-          "none": (("boot-1", "pid:[1]", C1, {}), False)}           # no recorded owner (before this upgrade)
+def _owned():
+    """An owner lock taken as a separate owner process would (its own open file description), plus the record that
+    process wrote on its run."""
+    slot, token, ino, ctime, fd = worker._take_owner_lock()
+    return {"slot": slot, "token": token, "ino": ino, "ctime": ctime, "pid": os.getpid()}, fd
 
 
-@pytest.mark.parametrize("case", list(OWNERS))
-def test_owner(monkeypatch, tmp_path, case):
+KEEP = "live self child slot miss swap link sym mode old none".split()
+
+
+@pytest.mark.parametrize("group", ["gone", "kid", "keep"])
+def test_owner(monkeypatch, tmp_path, group):
+    for case in KEEP if group == "keep" else [group]:   # one id for the kept cases (the PASSED-line byte budget)
+        try:
+            _owner_case(monkeypatch, tmp_path / case, case)
+        except AssertionError as exc:
+            raise AssertionError(f"case {case}: {exc}") from exc
+        finally:
+            if worker._held is not None:   # each case is its own recovering worker process
+                os.close(worker._held[4])
+                worker._held = None
+
+
+def _owner_case(monkeypatch, tmp_path, case):
     """A 5-minute-old STARTED run with its live lease keeps the timer armed. The daemon's boot pass recovers it at once
-    only on proof its owner process is gone (worker.owner_gone); a live owner (a `--once` beside the daemon, a worker in
-    another container or on another host) or an unrecorded one keeps the run, its lease and the timer; the hourly pass
-    leaves a run that young alone either way."""
-    (boot, ns, container, procs), recovered = OWNERS[case]
-    worker_pid = 8  # The recovering worker and recorded owner are separate processes.
-    monkeypatch.setattr(os, "getpid", lambda: worker_pid)
-    fake_proc(monkeypatch, tmp_path / "proc", {**procs, worker_pid: 9}, boot, ns, container)
-    owner = None if case == "none" else {"boot": "boot-1", "ns": "pid:[1]", "container": C1, "pid": 7, "start": 5}
+    only on proof its owner is gone: that owner's own lock file (same inode and ctime) can be flock'ed now. Proven:
+    gone (crash, compose force-recreate, arm/disarm replacement, restart and reboot all end the owner process and
+    drop its lock; pid reuse is irrelevant, the record's pid is this live process) and kid (a separate process, as in
+    another container on this host, killed). Kept, with the age rule: a live owner in another open file description
+    (live: a concurrent `--once`) or process (child), this worker's own token (self), another host's or an older slot
+    (slot), a missing (miss), replaced (swap) or hard-linked (link) lock file, a symlinked (sym) or group-writable
+    (mode) owner directory, an old-format (old) or unrecorded (none) owner."""
     from tests.test_stage_c_worker import fully_accepted
-    db = fully_accepted(monkeypatch, tmp_path, SHA_A)
+    db = fully_accepted(monkeypatch, tmp_path / "jobs", SHA_A)
+    root = stage_c_worker.jobs_root()
+    os.chmod(root, 0o755)
+    owners = root / ".control/worker-owner/owners"
+    child = None
+    if case in ("old", "none"):
+        owner = None if case == "none" else {"boot": "boot-1", "ns": "pid:[1]", "container": "1" * 64, "pid": 7,
+                                             "start": 5}
+    elif case in ("child", "kid"):
+        import subprocess
+        import sys
+        worker.process_owner()   # the daemon's own lock creates the slot first
+        code = ("import json, sys; sys.path.insert(0, sys.argv[1]); from app import worker; "
+                "o = worker.process_owner(); print(json.dumps(o), flush=True); sys.stdin.read()")
+        child = subprocess.Popen([sys.executable, "-c", code, os.getcwd()], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, text=True, env={**os.environ, "STAGE_C_JOBS_ROOT": str(root)})
+        owner = json.loads(child.stdout.readline())   # barrier: printed only after its flock
+        assert owner.get("token"), owner
+        if case == "kid":
+            child.kill()
+            child.wait()                                  # its descriptors are closed once wait returns
+    elif case == "self":
+        owner = worker.process_owner()
+    else:
+        owner, fd = _owned()
+        lock = owners / f"{owner['token']}.lock"
+        if case != "live":
+            gone(fd)
+        if case == "slot":
+            owner["slot"] = "f" * 32
+        elif case == "miss":
+            lock.unlink()
+        elif case == "swap":
+            lock.unlink()
+            lock.write_text("")
+        elif case == "link":
+            os.link(lock, owners / "extra")
+        elif case == "sym":
+            (root / ".control/worker-owner").rename(root / ".control/real")
+            (root / ".control/worker-owner").symlink_to(root / ".control/real")
+        elif case == "mode":
+            os.chmod(owners, 0o770)
+    recovered = case in ("gone", "kid")
     runtime_report(db, SHA_A)
     task = write_task(db, status=enums.TaskStatus.IN_PROGRESS)
     control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
@@ -239,12 +282,42 @@ def test_owner(monkeypatch, tmp_path, case):
     assert control.consume_pilot_authorization(db, task.key, SHA_A, run.id) is None
     stage_c.acquire(db, stage_c_worker.REPOSITORY, f"stage-c-runner:{task.key}", timedelta(hours=1), run_id=run.id)
     db.commit()
-    assert stage_c_arm.decide(db, SHA_A, _late()) == ARM
-    assert worker.recover_stale(db) == [] and stage_c_arm.decide(db, SHA_A, _late()) == ARM
-    assert worker.recover_stale(db, boot=True) == ([task.key] if recovered else [])
+    try:
+        assert stage_c_arm.decide(db, SHA_A, _late()) == ARM
+        assert worker.recover_stale(db) == [] and stage_c_arm.decide(db, SHA_A, _late()) == ARM
+        assert worker.recover_stale(db, boot=True) == ([task.key] if recovered else [])
+    finally:
+        if child and child.poll() is None:
+            child.kill()
+            child.wait()
     if recovered:
         assert run.status == enums.AgentRunStatus.FAILED and "holder" not in db.get(models.ControlState, LEASE).value
+        assert run.tool_calls["recovered_by"]["proof"] == "owner_lock_free"
         assert stage_c_arm.decide(db, SHA_A) == SPENT
     else:
         assert run.status == enums.AgentRunStatus.STARTED and db.get(models.ControlState, LEASE).value["run_id"] == run.id
         assert stage_c_arm.decide(db, SHA_A, _late()) == ARM
+
+
+def test_retry(monkeypatch, tmp_path):
+    """A boot recovery whose transaction fails is retried on the next tick with the same proof: the owner's lock file
+    is removed only after its run's recovery committed."""
+    from tests.test_stage_c_worker import fully_accepted
+    db = fully_accepted(monkeypatch, tmp_path / "jobs", SHA_A)
+    os.chmod(stage_c_worker.jobs_root(), 0o755)
+    owner, fd = _owned()
+    gone(fd)
+    task = write_task(db, status=enums.TaskStatus.IN_PROGRESS)
+    db.add(models.AgentRun(task_id=task.id, agent_id=task.assigned_agent_id, provider="claude",
+                           status=enums.AgentRunStatus.STARTED, tool_calls={"stage_c": True, "owner": owner},
+                           started_at=worker._now() - timedelta(minutes=5)))
+    db.commit()
+    real = stage_c_worker.recover_interrupted
+    def fail(*a):
+        raise RuntimeError("database went away")
+    monkeypatch.setattr(stage_c_worker, "recover_interrupted", fail)
+    with pytest.raises(RuntimeError):
+        worker.recover_stale(db, boot=True)
+    db.rollback()
+    monkeypatch.setattr(stage_c_worker, "recover_interrupted", real)
+    assert worker.recover_stale(db, boot=True) == [task.key]
