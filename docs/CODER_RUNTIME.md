@@ -294,9 +294,11 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
 
 - **Start Pilot** is Desk "Authorize Stage C" (`POST /stage-c/authorization`, `control.authorize_pilot`): one task,
   the deployed SHA, about 30 minutes, single use. **Stop Pilot** is `POST /stage-c/authorization/revoke`.
-- The root timer `scripts/systemd/stage-c-arm.timer` starts `scripts/stage-c-arm` 20 seconds after the previous run
-  ended (`OnUnitInactiveSec=20s`), under
-  `flock /run/stage-c-arm.lock`. It asks `app/stage_c_arm.py` inside `company-api` (read-only PostgreSQL session,
+- The root timer `scripts/systemd/stage-c-arm.timer` starts `scripts/stage-c-arm` (installed as
+  `/usr/local/libexec/acthelm-stagec/stage-c-arm`; install, enable, verify and roll back with
+  `docs/runbooks/STAGE_C_ARM_INSTALL.md`) 20 seconds after the previous run ended (`OnUnitInactiveSec=20s`), under
+  `flock /run/stage-c-arm.lock`. It arms only while that timer is enabled and active (`timer_inactive` otherwise: a
+  run by hand with the timer stopped never arms and disarms). It asks `app/stage_c_arm.py` inside `company-api` (read-only PostgreSQL session,
   proven with `SHOW default_transaction_read_only`) and arms the worker only when all hold: host acceptance for
   the source SHA in `.pilot-source-sha`, agents not paused, a fresh watchdog readiness for that SHA, and either an
   unexpired, unrevoked authorization for that SHA or the authorized task's own run still in flight after it consumed
@@ -334,12 +336,12 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   tick logs `DISARM_FAILED` and exits 1. Every disarm path that runs to the end removes the override; a removal that
   fails is reported (`OVERRIDE_LEFT`, exit 1). A failed read of the worker's task, image or SHA disarms rather than
   re-arms. An override that cannot be written, and a missing or untrusted `/opt/company-os`, disarm the same way. A stop
-  signal during the arm transition runs one verified disarm (below); a SIGKILL acts on nothing more, and what bounds it
-  is the next tick and the worker's own grant checks below. Any read error, and any
+  signal during the arm transition runs one verified disarm (below); after a SIGKILL the unit's `ExecStopPost=`
+  fail-safe acts (below). Any read error, and any
   Docker call that fails or times out (even after printing an answer), disarms. A tick that already matches changes
   nothing; a worker already armed for the task is kept only while it runs the pinned worker image and source SHA.
   A worker verified as stopped is never started by ARM (`ARM_SKIPPED worker_stopped`). The supported restart is
-  `flock /run/stage-c-arm.lock /opt/company-os/scripts/stage-c-arm --recreate`: it recreates the worker from the
+  `flock /run/stage-c-arm.lock /usr/local/libexec/acthelm-stagec/stage-c-arm --recreate`: it recreates the worker from the
   pinned images without the override (unarmed, verified on the pinned image) and deletes the override; the next tick arms it only on an ARM
   decision. Never `docker start company-worker`: a stopped container keeps the environment it last ran with, so a
   formerly armed one would start armed. Documentation cannot prevent that manual command; what bounds it is the next
@@ -356,7 +358,8 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
 - Every file root trusts passes `compose-bound.sh`'s lstat rules: a regular file (never a symlink) with one link,
   owned by root or the caller, not group/world-writable, in a directory that, with every parent, is a real directory
   with the same owner and mode rules. Checked: `/opt/company-os` and its parents, `docker-compose.yml`, `.env`,
-  `pilot-images.env`, `.pilot-source-sha` and the override's directory (`/root`). The configuration check runs the
+  `pilot-images.env`, `.pilot-source-sha` and the override's directory (`/root`); all of these walks run as one
+  call bounded at 10 s + 5 s (a timeout counts as untrusted). The configuration check runs the
   fixed interpreter `/usr/bin/python3` (never `python3` from PATH); its symlink chain is followed one link at a time
   (`/usr/bin/python3 -> python3.12` on Ubuntu): each link owned by root in a trusted directory, the final file owned
   by root and not group/world-writable in a trusted directory; a directory symlink in the path is refused. Any failure
@@ -394,8 +397,14 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   (`reason=interrupted`; the interrupted arm's render is removed first) and ends the run non-zero;
   `TimeoutStopSec=300` covers one call in progress plus that disarm (255 s worst case). The
   unit is then left failed, which persists in `systemctl --failed` until reset, so an interrupted arm is visible even
-  with the timer stopped; an unverifiable disarm still logs `DISARM_FAILED`. SIGKILL cannot be trapped: after a
-  `kill -9` run `stage-c-arm` (or `--recreate`) by hand before leaving the timer stopped.
+  with the timer stopped; an unverifiable disarm still logs `DISARM_FAILED`. SIGKILL cannot be trapped, so the unit
+  has a fail-safe systemd runs after the run has ended for any reason, SIGKILL and start timeouts included:
+  `ExecStopPost=` runs `stage-c-arm --stop-post` (under the lock, waiting at most 30 s) whenever `SERVICE_RESULT` is
+  not `success`. It reads no input file and runs no Compose: a worker read back as not running, or running with the
+  write flag and publication `false` (one container ID), is left as it is (`CHECKED_OFF`); anything else, unreadable
+  included, is stopped and read back (`DISARM_STOP`, or `DISARM_FAILED` and exit 1), and the override and rendered
+  leftovers are removed. Its worst case is 140 s, inside `TimeoutStopSec`, which systemd applies to that phase on its
+  own. A tick skipped on a busy lock exits 75 (`SuccessExitStatus=75`) and triggers nothing.
 - Each arm/disarm logs one journal line (`journalctl -t stage-c-arm`): time, action, reason code, task key.
   `scripts/stage-c-arm --dry-run` prints the decision and the worker state and changes nothing; it exits 1 when the
   worker is unreadable or may write contrary to the decision.
@@ -403,9 +412,11 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   plus the time the Docker calls of that tick take), even mid-run: the worker is recreated and the run is recovered
   as an infrastructure interruption (`stage_c_worker.recover_interrupted`). Every Docker call is time-bounded
   (10 s, 60 s per Compose `up`, 5 s kill grace; an override of these limits is honoured only between 1 s and the
-  default), and so are the configuration checks, the log lines and their stderr fallback (5 s + 5 s each); one run's
-  worst case is 580 s (26 Docker calls, incl. the publication read, 2 Compose `up` runs, 2 configuration checks and 2 log lines), under the
-  unit's 660 s limit. If
+  default), and so are the configuration checks, the log lines and their stderr fallback, the host marker check and
+  the two timer checks (5 s + 5 s each) and the file trust phase (10 s + 5 s); one run's worst case is 625 s (26
+  Docker calls, incl. the publication read, 2 Compose `up` runs, 2 configuration checks, 2 log lines, the marker,
+  trust and timer checks), under the unit's 660 s limit. Bash builtins and coreutils on root's local files are not
+  bounded one by one; if even those hang, systemd stops the run at that limit and the fail-safe above runs. If
   Docker itself does not respond, no disarm can be confirmed and no stop time is promised: each tick that reaches
   the script (the unit requires `docker.service`) logs `DISARM_FAILED`, exits 1 and removes the override, so nothing
   re-arms from it. A worker armed by this timer (`STAGE_C_ARMED_TASK` set) still refuses any write without its task's
