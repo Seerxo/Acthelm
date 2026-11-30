@@ -218,7 +218,7 @@ def recover_interrupted(db, task, run):
     run.error = ("worker lost the Stage C run (restart, crash or disarm) before it finished; "
                  "infrastructure interruption, not a coding or test failure")
     run.tool_calls = {**(run.tool_calls or {}), "interrupted": True}
-    release_run_lease(db, run)   # a dead run's lease never keeps the repository, or the arm timer, busy
+    release_run_lease(db, run)   # a dead run's lease never keeps the repository, or the arming decision, busy
     if not task or task.status != enums.TaskStatus.IN_PROGRESS:
         return
     imp = (task.context or {}).get("improvement") or {}

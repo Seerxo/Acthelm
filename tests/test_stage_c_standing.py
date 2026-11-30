@@ -71,8 +71,8 @@ def _second_task(db, first):
 
 
 def test_a_worker_armed_for_one_task_never_writes_for_another(monkeypatch, tmp_path):
-    """scripts/stage-c-arm arms the worker for the one Start Pilot task (STAGE_C_ARMED_TASK). Another task that holds
-    a valid standing grant may neither claim nor spend a code write on that worker; nothing is consumed."""
+    """The host arming component arms the worker for the one Start Pilot task (STAGE_C_ARMED_TASK). Another task that
+    holds a valid standing grant may neither claim nor spend a code write on that worker; nothing is consumed."""
     db, x, ps = armed(monkeypatch, tmp_path)
     y = _second_task(db, x)
     control.issue_standing(db, [PATH], SHA_A, founder=FOUNDER_ID, max_per_day=3)
