@@ -1295,22 +1295,6 @@ def test_lost(w):
                         .where(models.AuditLog.action == "handoff.cancel")) == 1
 
 
-def test_compose_wires_the_handoff_settings():
-    """Without these the host .env never reaches the containers and the handoff can never be turned on. Defaults are
-    off; the Access service-token secret goes only to the sender worker, never to the API."""
-    import yaml
-    from pathlib import Path
-    services = yaml.safe_load((Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text())["services"]
-    api, worker = services["company-api"]["environment"], services["company-worker"]["environment"]
-    for env in (h.SENDER_FLAG, h.RECEIVER_FLAG, h.TOKEN_ENV, h.URL_ENV):
-        assert env in api, env
-    for env in (h.SENDER_FLAG, h.TOKEN_ENV, h.URL_ENV, h.ACCESS_ID_ENV, h.ACCESS_SECRET_ENV):
-        assert env in worker, env
-    assert h.ACCESS_SECRET_ENV not in api and h.RECEIVER_FLAG not in worker
-    assert api[h.SENDER_FLAG].endswith(":-false}") and api[h.RECEIVER_FLAG].endswith(":-false}")
-    assert worker[h.SENDER_FLAG].endswith(":-false}")
-
-
 # ------------------------------------------------------------------------------------------------ R4a-2 review
 def _reach(w):
     w.mp.setattr(h, "http_transport", w.transport)
@@ -1602,3 +1586,19 @@ def test_lease(w):
         with pytest.raises(h.HandoffError) as e:
             act(t0 + timedelta(minutes=21), t0 + timedelta(minutes=21))
         assert e.value.code == "CANCELLED"
+
+
+def test_compose_handoff_env():
+    """Without these the host .env never reaches the containers and the handoff can never be turned on. Defaults are
+    off; the Access service-token secret goes only to the sender worker, never to the API."""
+    import yaml
+    from pathlib import Path
+    services = yaml.safe_load((Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text())["services"]
+    api, worker = services["company-api"]["environment"], services["company-worker"]["environment"]
+    for env in (h.SENDER_FLAG, h.RECEIVER_FLAG, h.TOKEN_ENV, h.URL_ENV):
+        assert env in api, env
+    for env in (h.SENDER_FLAG, h.TOKEN_ENV, h.URL_ENV, h.ACCESS_ID_ENV, h.ACCESS_SECRET_ENV):
+        assert env in worker, env
+    assert h.ACCESS_SECRET_ENV not in api and h.RECEIVER_FLAG not in worker
+    assert api[h.SENDER_FLAG].endswith(":-false}") and api[h.RECEIVER_FLAG].endswith(":-false}")
+    assert worker[h.SENDER_FLAG].endswith(":-false}")
