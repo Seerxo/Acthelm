@@ -186,8 +186,9 @@ case "$*" in
     img="${FAKE_RESOLVED_IMAGE:-$COMPANY_OS_IMAGE_WORKER}"
     case "$*" in
       *stage-c-pilot*) f="$(printf '%s\n' "$@" | grep stage-c-pilot)"
-        sed -e "s/@W@/$(field ENABLE_AUTONOMOUS_CODE_WRITE "$f")/" -e "s/@TK@/${FAKE_CONFIG_TASK:-$(field STAGE_C_ARMED_TASK "$f")}/" "$FAKE_CFG.arm" ;;
-      *) sed -e "s/@W@/${FAKE_BASE_WRITE:-false}/" "$FAKE_CFG.off" ;;
+        sed -e "s/@W@/$(field ENABLE_AUTONOMOUS_CODE_WRITE "$f")/" -e "s/@TK@/${FAKE_CONFIG_TASK:-$(field STAGE_C_ARMED_TASK "$f")}/" \
+            -e "s/@PB@/${FAKE_CONFIG_PUB:-false}/" "$FAKE_CFG.arm" ;;
+      *) sed -e "s/@W@/${FAKE_BASE_WRITE:-false}/" -e "s/@PB@/${FAKE_BASE_PUB:-false}/" "$FAKE_CFG.off" ;;
     esac | sed -e "s/@IMG@/$img/g" -e "s/@SHA@/$COMPANY_OS_GIT_SHA/" ;;
   compose*) [ "$FAKE_COMPOSE_FAIL" != 1 ] || exit 1
     [ "${FAKE_COMPOSE_NOOP:-}" != 1 ] || exit 0          # reports success, changes nothing
@@ -219,7 +220,8 @@ WORKER = {
                     "DATABASE_URL": "postgresql+psycopg://company:pa$$w@company-postgres:5432/company",
                     "ENABLE_AUTOMATIC_EXTERNAL_RELEASE": "false", "ENABLE_AUTONOMOUS_CODE_WRITE": "@W@",
                     "GH_PR_TOKEN": "", "GH_TOKEN": "t", "PROPOSAL_AUTO_READY": "true",
-                    "REASONER_URL": "http://company-reasoner:8100", "TELEGRAM_ADMIN_CHAT_IDS": "",
+                    "REASONER_URL": "http://company-reasoner:8100", "STAGE_C_PUBLISH_ENABLED": "@PB@",
+                    "TELEGRAM_ADMIN_CHAT_IDS": "",
                     "TELEGRAM_BOT_TOKEN": "", "TZ": "UTC", "WORKER_IMAGE": "@IMG@"},
     "image": "@IMG@", "logging": {"driver": "json-file"}, "mem_limit": "2147483648",
     "networks": {"default": None, "reasoner-net": None}, "pids_limit": 256, "read_only": True,
@@ -753,21 +755,22 @@ def test_sh_recheck(tmp_path):
     assert "reason=changed_before_arm" in log
 
 
-@pytest.mark.parametrize("bad", ["image", "unread", "env"])
+@pytest.mark.parametrize("bad", ["image", "unread", "env", "pub"])
 @pytest.mark.parametrize("path", ["arm", "disarm", "recreate"])
 def test_sh_pin(tmp_path, path, bad):
     """R4a-1v8/v11 reviews: no Compose start (arm, disarm, --recreate) runs unless the effective configuration
     it would start is the intended state (pinned image; write flag and armed task as intended); otherwise nothing
     starts and the worker is stopped and read back. "env": the base sets the write flag on, or the arm names another
-    task."""
+    task. "pub": publication "true" in the arm render, or in the off render (a host .env that turns it on)."""
     extra = {"image": {"FAKE_RESOLVED_IMAGE": "sha256:" + "9" * 64}, "unread": {"FAKE_CONFIG_FAIL": "1"},
-             "env": {"FAKE_CONFIG_TASK": "TASK-9999"} if path == "arm" else {"FAKE_BASE_WRITE": "true"}}[bad]
+             "env": {"FAKE_CONFIG_TASK": "TASK-9999"} if path == "arm" else {"FAKE_BASE_WRITE": "true"},
+             "pub": {"FAKE_CONFIG_PUB": "true"} if path == "arm" else {"FAKE_BASE_PUB": "true"}}[bad]
     decision, armed, args = {"arm": ("ARM TASK-0100", "false", ()),
                              "disarm": ("DISARM stage_c_authorization_missing", "true", ()),
                              "recreate": ("DISARM stage_c_authorization_missing", "true", ("--recreate",))}[path]
     out, log, ovr = _run(tmp_path, decision, armed, *args, extra=extra)
     assert "w=true" not in log and "action=ARM " not in log and not ovr.exists()
-    if path == "arm" and bad == "env":   # the arming configuration is refused; the off configuration is valid
+    if path == "arm" and bad in ("env", "pub"):   # the arming configuration is refused; the off configuration is valid
         assert out.returncode == 1 and "action=DISARM reason=compose_failed" in log
         assert (tmp_path / "state").read_text().strip() == "false"
         return
@@ -880,6 +883,8 @@ def test_cfg_pins_compose():
     assert worker["environment"]["REASONER_URL"] in script and worker["container_name"] == "company-worker"
     assert worker["environment"]["ENABLE_AUTOMATIC_EXTERNAL_RELEASE"] == "${ENABLE_AUTOMATIC_EXTERNAL_RELEASE:-false}"
     assert 'e["ENABLE_AUTOMATIC_EXTERNAL_RELEASE"] == "false"' in script
+    assert worker["environment"]["STAGE_C_PUBLISH_ENABLED"] == "${STAGE_C_PUBLISH_ENABLED:-false}"
+    assert 'e["STAGE_C_PUBLISH_ENABLED"] == "false"' in script
     assert worker["volumes"] == ["/srv/company-coder/jobs:/srv/company-coder/jobs"] and worker["read_only"] is True
     assert set(worker["networks"]) == {"default", "reasoner-net"} and worker["cap_drop"] == ["ALL"]
     assert worker["security_opt"] == ["no-new-privileges:true"] and "command" not in worker
@@ -986,3 +991,11 @@ def test_sh_ext_rel(tmp_path):
     patch = _set("both", "ENABLE_AUTOMATIC_EXTERNAL_RELEASE", "true", env=True)
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false", cfg=patch)
     assert "w=true" not in log and "action=ARM " not in log and out.returncode == 1
+
+
+def test_sh_pub_arm(tmp_path):
+    """R4a-3: publication stays off; an arm render with STAGE_C_PUBLISH_ENABLED "true" is rejected (it is not the off
+    render plus the write flag and task), so nothing armed starts and the worker is disarmed."""
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false", extra={"FAKE_CONFIG_PUB": "true"})
+    assert out.returncode == 1 and "w=true" not in log and "action=ARM " not in log and not ovr.exists()
+    assert "action=DISARM reason=compose_failed" in log and (tmp_path / "state").read_text().strip() == "false"
