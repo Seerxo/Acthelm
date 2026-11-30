@@ -266,10 +266,8 @@ the existing GitHub CI runs those as required checks before READY_TO_MERGE.
 an explicitly approved compose override may set it true for one bounded pilot; changing
 `.env` alone cannot enable it. Guardian remains `enabled: false`.
 
-Production host only (it has the release ledger): the supported arming path there is
-`scripts/compose-bound.sh --stage-c-pilot up -d --no-deps company-worker`, run as root from `/opt/company-os`, only
-after founder approval and acceptance for the exact deployed SHA. The Stage C host never uses it; it arms through
-`scripts/stage-c-arm` (Founder Start/Stop from the Desk, below).
+The supported arming path is `scripts/compose-bound.sh --stage-c-pilot up -d --no-deps company-worker`,
+run as root from `/opt/company-os`, only after founder approval and acceptance for the exact deployed SHA.
 Before arming, the founder creates `/root/stage-c-pilot.compose.yml` as a regular root-owned file, with no
 group/other write permission, containing exactly this JSON (also valid YAML):
 
@@ -288,130 +286,41 @@ At abort/completion, revoke the standing authorization, drain/stop new work, the
 `scripts/compose-bound.sh up -d --no-deps company-worker` to restore the hard-coded OFF flag and verify it.
 Arming and disarming recreate the worker and require their own explicit founder authorization.
 
-### Founder Start/Stop from the Desk
+### Stage C runs: lease, ownership and the one-task guard (application side)
 
-On the Stage C host the flag is no longer left on. It follows the founder's existing one-task authorization:
+This release ships only the application side of Stage C arming: the read-only decision `app/stage_c_arm.py`
+(`decide()`), the run-bound repository lease, owner recovery and the worker's one-task guard. It ships no host
+component that sets the worker's write flag or `STAGE_C_ARMED_TASK`; Stage C keeps the founder-approved manual pilot
+above until the complete host arming component is delivered with its installation procedure.
 
-- **Start Pilot** is Desk "Authorize Stage C" (`POST /stage-c/authorization`, `control.authorize_pilot`): one task,
-  the deployed SHA, about 30 minutes, single use. **Stop Pilot** is `POST /stage-c/authorization/revoke`.
-- The root timer `scripts/systemd/stage-c-arm.timer` starts `scripts/stage-c-arm` 20 seconds after the previous run
-  ended (`OnUnitInactiveSec=20s`), under
-  `flock /run/stage-c-arm.lock`. It asks `app/stage_c_arm.py` inside `company-api` (read-only PostgreSQL session,
-  proven with `SHOW default_transaction_read_only`) and arms the worker only when all hold: host acceptance for
-  the source SHA in `.pilot-source-sha`, agents not paused, a fresh watchdog readiness for that SHA, and either an
-  unexpired, unrevoked authorization for that SHA or the authorized task's own run still in flight after it consumed
+- `decide()` answers whether the Stage C worker may carry `ENABLE_AUTONOMOUS_CODE_WRITE` now: only for host
+  acceptance of the source SHA, agents not paused, a fresh watchdog readiness for that SHA, and either an unexpired,
+  unrevoked one-task authorization for that SHA or the authorized task's own run still in flight after it consumed
   the authorization: the exact run that consumed it (`consumed_by_run_id`) still STARTED with its task IN_PROGRESS,
-  and either that run's own unexpired repository lease (`stage-c-runner:<task>`, the lease records the run id it
-  was taken for; an earlier run's lease never counts) or at most two minutes (CONSUME_GAP) since that run started).
-  The run that consumed the grant keeps one repository lease, recorded with its run id, from coding (or from a review
+  and either that run's own unexpired repository lease (`stage-c-runner:<task>`, the lease records the run id it was
+  taken for; an earlier run's lease never counts) or at most two minutes (CONSUME_GAP) since that run started. It
+  reads through a read-only PostgreSQL session and never locks, acquires or consumes; any error is DISARM.
+- The run that consumed the grant keeps one repository lease, recorded with its run id, from coding (or from a review
   resumed at INDEPENDENT_REVIEW) through independent review and PR creation: the worker renews that same fencing
   token before review and publication (`stage_c.renew` only extends the current, unexpired token and never re-takes a
-  lost one) and releases it in the same commit that records how the run ended. So the timer stays ARM for the run's
-  whole life and turns DISARM once it finishes; CONSUME_GAP only covers the moment between the consume and the first
-  lease acquire. Each Stage C run records its owner: the host's worker slot (a random id the first worker writes once, 0600, under
-  `<jobs>/.control/worker-owner/`), and a token naming the owner lock file that process created there, flock'ed and holds
-  for its whole life, with that file's inode and ctime. The lock is taken before the run is written. When the
+  lost one) and releases it in the same commit that records how the run ended.
+- Each Stage C run records its owner: the host's worker slot (a random id the first worker writes once, 0600, under
+  `<jobs>/.control/worker-owner/`), and a token naming the owner lock file that process created there, flock'ed and
+  holds for its whole life, with that file's inode and ctime. The lock is taken before the run is written. When the
   long-running worker starts, it recovers a STARTED Stage C run immediately only on proof that the owner process is
   gone: on the same slot, the very lock file it recorded (same inode and ctime on the jobs filesystem, one link, owned
   by the worker uid, every directory on the way owned by it and not group/other-writable, no symlink) can be flock'ed
-  now. The kernel drops a flock only when its process is gone, so a crash, a compose force-recreate (arm or disarm),
-  a restart and a host reboot all give that proof, and pid reuse is irrelevant. Such a run is marked interrupted (no
-  retry spent, `recovered_by` records the proof) and its lease is released, so the timer disarms at its next tick;
-  owner files are removed only after that commit. A run whose owner lock is held (a live `--once` or worker), on
-  another host's or an older slot, with a missing, replaced or foreign lock file, an untrusted directory, or an old or
-  unrecorded owner is left to the one-hour stale-run recovery, and the reason is logged; a hung run is bounded by
-  the one-hour lease TTL. The jobs directory must be a local filesystem (flock). `--once` itself never runs the boot
-  recovery.
-- Arm writes `/root/stage-c-pilot.compose.yml` (mode 600: the JSON above plus `"STAGE_C_ARMED_TASK": "<task key>"`,
-  the one task the Start Pilot named) and recreates only
-  `company-worker` with the four image IDs from `pilot-images.env` (each defined exactly once and well-formed, else
-  the inputs count as unreadable); it refuses unless `company-api` has
-  `CODER_PAUSE_FENCE_ENABLED=true`. An arm counts only when the recreated worker reads back armed for exactly that
-  task on the pinned image and SHA, the fence is still on and the decision, asked again, is unchanged; and a disarm
-  only when the worker recreated without the override runs the pinned worker image and reads back unarmed (both read
-  from one container ID); otherwise the worker is
-  stopped (`docker stop -t 5`) and read back: only a worker shown as not running logs `DISARM_STOP`; otherwise the
-  tick logs `DISARM_FAILED` and exits 1. Every disarm path that runs to the end removes the override; a removal that
-  fails is reported (`OVERRIDE_LEFT`, exit 1). A failed read of the worker's task, image or SHA disarms rather than
-  re-arms. An override that cannot be written, and a missing or untrusted `/opt/company-os`, disarm the same way. R4a-1
-  has no interrupt trap: a run that is killed (the unit's time limit, a signal) acts on nothing more; what bounds it
-  is the next tick and the worker's own grant checks below (R5 adds the trap). Any read error, and any
-  Docker call that fails or times out (even after printing an answer), disarms. A tick that already matches changes
-  nothing; a worker already armed for the task is kept only while it runs the pinned worker image and source SHA.
-  A worker verified as stopped is never started by ARM (`ARM_SKIPPED worker_stopped`). The supported restart is
-  `flock /run/stage-c-arm.lock /opt/company-os/scripts/stage-c-arm --recreate`: it recreates the worker from the
-  pinned images without the override (unarmed, verified on the pinned image) and deletes the override; the next tick arms it only on an ARM
-  decision. Never `docker start company-worker`: a stopped container keeps the environment it last ran with, so a
-  formerly armed one would start armed. Documentation cannot prevent that manual command; what bounds it is the next
-  tick (it disarms or re-arms against the current decision) and the worker's own checks below, which refuse a write
-  without the armed task's valid one-task grant (revoked, expired or consumed grants authorize nothing).
-  An override path that is a symlink or not a regular file is never written through: the worker is disarmed
-  (`override_symlink`), even when it is already armed for the requested task; a link is removed (never its target),
-  anything else is left in place and refused on every ARM tick.
-- The script runs on the Stage C host only: before any read or Docker call it refuses with exit 3 where a release
-  ledger exists (`/var/lib/release-host/ledger/ledger.json`, the production host) and with exit 4 unless the
-  root-owned, not group/world-writable marker `/etc/acthelm/stage-c-host` exists (`action=REFUSED`). Release control
-  here is the pinned image IDs and source SHA written by the founder-run Stage C rebuild; `compose-bound.sh` needs the
-  production ledger and is never used on this host.
-- Every file root trusts passes `compose-bound.sh`'s lstat rules: a regular file (never a symlink) with one link,
-  owned by root or the caller, not group/world-writable, in a directory that, with every parent, is a real directory
-  with the same owner and mode rules. Checked: `/opt/company-os` and its parents, `docker-compose.yml`, `.env`,
-  `pilot-images.env`, `.pilot-source-sha` and the override's directory (`/root`). The configuration check runs the
-  fixed interpreter `/usr/bin/python3` (never `python3` from PATH); its symlink chain is followed one link at a time
-  (`/usr/bin/python3 -> python3.12` on Ubuntu): each link owned by root in a trusted directory, the final file owned
-  by root and not group/world-writable in a trusted directory; a directory symlink in the path is refused. Any failure
-  makes the inputs unreadable (`bad_inputs`) and no input is opened (the checks use lstat only, so a FIFO cannot
-  block the run): the worker is stopped and read back.
-- The worker is resolved once per tick to its container ID (one inspect for ID, running state and image); its flag,
-  task and SHA are read from that ID. A worker replaced in between no longer has that ID, so the read fails and the
-  tick disarms (`worker_state_unknown`) rather than mixing two containers. A recreated worker is read back the same
-  way: resolved once, image and environment from that one ID.
-- The decision is trusted only from the pinned API image: the API image, the pause fence and the authorization are
-  read from one `company-api` container by its immutable ID, which must run exactly `COMPANY_OS_IMAGE_API`
-  (`DISARM api_image_mismatch` / `pause_fence_off` otherwise). The decision is asked again immediately before the
-  arming Compose (`changed_before_arm`), again immediately before the arming `up` (after the override, the
-  renders and the check; a change refuses the start) and once more after it. Every Compose start (arm, disarm, `--recreate`)
-  first renders the project configuration (`docker compose config`) from the files, pins and environment above and
-  checks `company-worker` in it. The render without the override must be the `company-worker` of
-  `docker-compose.yml`: only the keys that service defines (no `entrypoint`, `command`, `user`, `privileged`,
-  `cap_add`, `devices`, `volumes_from`, `network_mode`, ...; the image's own CMD runs), `container_name`
-  `company-worker`, the pinned image, exactly its environment keys with the write flag `false`, `WORKER_IMAGE` the
-  pinned image, `COMPANY_OS_GIT_SHA` the source SHA, the fixed `REASONER_URL` and `ENABLE_AUTOMATIC_EXTERNAL_RELEASE`
-  `false` (so the Stage C host .env must not enable it), exactly the one jobs bind mount,
-  exactly its two networks attached without options (no aliases or fixed addresses), whose top-level definitions in
-  both renders are exactly `docker-compose.yml`'s (name, internal; no driver or external), `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, and no `$` other than Compose's `$$`
-  escape. An arm render must equal it except the write flag `true` and `STAGE_C_ARMED_TASK` exactly the armed task.
-  Not pinned: credentials, `DATABASE_URL`, resource limits, logging, restart and tmpfs, which the trusted
-  `docker-compose.yml` and `.env` decide. The checked render is written to a private temp file (mode 600, in the
-  override's directory) and `up` reads only that file, so what starts is what was checked; the file is removed after,
-  and a leftover from a killed run is removed by the next tick that acts (not by `--dry-run`).
-  A refused or unreadable configuration fails the start, and the worker is then stopped and read back
-  (`DISARM_STOP`, or `DISARM_FAILED`). `--dry-run`
-  applies the same image, SHA and fence checks as a tick. Between Compose and the read-back the worker's own
-  claim check (`control.write_authorization_denial`) still refuses any write its one-task grant does not allow.
-- Each arm/disarm logs one journal line (`journalctl -t stage-c-arm`): time, action, reason code, task key.
-  `scripts/stage-c-arm --dry-run` prints the decision and the worker state and changes nothing; it exits 1 when the
-  worker is unreadable or may write contrary to the decision.
-- Stop Pilot takes effect on the next tick, normally within one or two timer periods (roughly 20 to 40 seconds,
-  plus the time the Docker calls of that tick take), even mid-run: the worker is recreated and the run is recovered
-  as an infrastructure interruption (`stage_c_worker.recover_interrupted`). Every Docker call is time-bounded
-  (10 s, 60 s per Compose `up`, 5 s kill grace; an override of these limits is honoured only between 1 s and the
-  default), and so are the configuration checks, the log lines and their stderr fallback (5 s + 5 s each); one run's
-  worst case is 565 s (25 Docker calls, 2 Compose `up` runs, 2 configuration checks and 2 log lines), under the
-  unit's 660 s limit. If
-  Docker itself does not respond, no disarm can be confirmed and no stop time is promised: each tick that reaches
-  the script (the unit requires `docker.service`) logs `DISARM_FAILED`, exits 1 and removes the override, so nothing
-  re-arms from it. A worker armed by this timer (`STAGE_C_ARMED_TASK` set) still refuses any write without its task's
-  valid one-task grant; a worker started some other way without that variable falls under the ordinary checks below. Every new claim, including a CI repair,
-  needs a new Start Pilot. The standing authorization does not arm the worker.
-- The armed worker is bound to that task: while `STAGE_C_ARMED_TASK` is set, `control.write_authorization_denial`
-  and `consume_write_authorization` refuse every other task (`stage_c_armed_for_other_task`), whatever
-  authorization it holds, and spend nothing. The armed task itself writes only under its own one-task grant: no
-  standing fallback, so once that grant is consumed or revoked it cannot claim another run before the next tick
-  disarms. A Start Pilot for another task re-arms the worker for that task.
-
-This host has no release ledger, so `scripts/compose-bound.sh` is not used here; the timer runs the same pinned
-Compose command the manual pilot used. The API gets no Docker socket and no new endpoint.
+  now. The kernel drops a flock only when its process is gone, so a crash, a compose force-recreate, a restart and a
+  host reboot all give that proof, and pid reuse is irrelevant. Such a run is marked interrupted (no retry spent,
+  `recovered_by` records the proof) and its lease is released; owner files are removed only after that commit. A run
+  whose owner lock is held (a live `--once` or worker), on another host's or an older slot, with a missing, replaced
+  or foreign lock file, an untrusted directory, or an old or unrecorded owner is left to the one-hour stale-run
+  recovery, and the reason is logged; a hung run is bounded by the one-hour lease TTL. The jobs directory must be a
+  local filesystem (flock). `--once` itself never runs the boot recovery.
+- One-task guard: while `STAGE_C_ARMED_TASK` is set on the worker, `control.write_authorization_denial` and
+  `consume_write_authorization` refuse every other task (`stage_c_armed_for_other_task`), whatever authorization it
+  holds, and spend nothing; the armed task itself writes only under its own one-task grant (no standing fallback).
+  Unset, the ordinary checks below apply unchanged; nothing in this release sets it.
 
 Every worker tick tracks already-published Stage C tasks, including when writes are OFF.
 It calls `stage_c_ci.ingest` (same PR, at most two CI repairs, normal daily/retry gates),
