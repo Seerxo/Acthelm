@@ -206,9 +206,11 @@ def test_boot(monkeypatch, once):
 
 
 # case: (the restarted worker's /proc: boot id, PID namespace, container, live {pid: start}), recovered at boot?
+# The fake owner pid is never this test process's own pid (in the gateway's checks container pytest runs as pid 7).
+OWN = os.getpid() + 1
 OWNERS = {"dead": (("boot-1", "pid:[1]", C1, {}), True),            # same namespace, owner pid gone
-          "live": (("boot-1", "pid:[1]", C1, {7: 5}), False),       # a live `--once` beside the daemon
-          "restart": (("boot-1", "pid:[2]", C1, {7: 5}), True),     # same container, new namespace: restarted
+          "live": (("boot-1", "pid:[1]", C1, {OWN: 5}), False),       # a live `--once` beside the daemon
+          "restart": (("boot-1", "pid:[2]", C1, {OWN: 5}), True),     # same container, new namespace: restarted
           "reboot": (("boot-2", "pid:[1]", C1, {}), True),          # same container, host rebooted
           "other": (("boot-1", "pid:[2]", C2, {}), False),          # a live owner in another container
           "host": (("boot-2", "pid:[1]", C2, {}), False),           # a live owner on another host
@@ -225,7 +227,7 @@ def test_owner(monkeypatch, tmp_path, case):
     worker_pid = 8  # The recovering worker and recorded owner are separate processes.
     monkeypatch.setattr(os, "getpid", lambda: worker_pid)
     fake_proc(monkeypatch, tmp_path / "proc", {**procs, worker_pid: 9}, boot, ns, container)
-    owner = None if case == "none" else {"boot": "boot-1", "ns": "pid:[1]", "container": C1, "pid": 7, "start": 5}
+    owner = None if case == "none" else {"boot": "boot-1", "ns": "pid:[1]", "container": C1, "pid": OWN, "start": 5}
     from tests.test_stage_c_worker import fully_accepted
     db = fully_accepted(monkeypatch, tmp_path, SHA_A)
     runtime_report(db, SHA_A)
