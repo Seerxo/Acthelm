@@ -23,7 +23,14 @@ iniconfig==2.3.1
 jmespath==1.1.0
 mako==1.4.3
 markupsafe==3.0.4
-opentelemetry-api==1.45.2  # not 1.45.1: GHSA-mf5v-w3w3-f6cg (the dependency scan fails on it); transitive
+# opentelemetry-api: the only OpenTelemetry distribution installed; transitive, from fastapi==0.162.0, which requires
+# opentelemetry-api>=1.44.0 (its opentelemetry-sdk/exporter requirements apply only to extras not installed here).
+# 1.45.2, not 1.45.1: GHSA-mf5v-w3w3-f6cg (CVE-2026-126360, quadratic-time traceparent parsing, medium) affects
+# <= 1.45.1 and is patched in 1.45.2; the dependency scan fails on 1.45.1. PyPI release 2026-10-29,
+# opentelemetry_api-1.45.2-py3-none-any.whl sha256 2cbd737377e710ee740d261c94e93fa0f08e6d037c18f17513cc0a2d94479a34;
+# it requires Python >=3.10 (the image is 3.12) and typing-extensions>=4.5.0 (pinned below at 4.16.0).
+# tests/test_requirements_pins.py checks these constraints against this file.
+opentelemetry-api==1.45.2
 packaging==26.3
 pluggy==1.7.0
 psycopg==3.2.10
