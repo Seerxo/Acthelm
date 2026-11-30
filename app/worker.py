@@ -971,8 +971,8 @@ def _gc_owner_locks(db: Session) -> None:
 def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False) -> list[str]:
     """Runs this worker lost. boot=True when the long-running worker process starts (main()): a STARTED Stage C run
     whose recorded owner process is provably gone (owner_check: its owner lock is free) is recovered now, whatever its
-    age, so its lease is released and the arm timer disarms instead of a recreated or restarted worker staying armed
-    for up to an hour on a run nothing executes. A run whose owner is alive or unknown keeps the age rule; the reason
+    age, so its lease is released and the arming decision turns DISARM instead of a recreated or restarted worker
+    staying armed for up to an hour on a run nothing executes. A run whose owner is alive or unknown keeps the age rule; the reason
     is logged."""
     cutoff = _now() - STALE_AFTER
     recovered = []

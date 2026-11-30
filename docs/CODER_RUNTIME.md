@@ -288,6 +288,45 @@ At abort/completion, revoke the standing authorization, drain/stop new work, the
 `scripts/compose-bound.sh up -d --no-deps company-worker` to restore the hard-coded OFF flag and verify it.
 Arming and disarming recreate the worker and require their own explicit founder authorization.
 
+### Stage C runs: lease, ownership and the one-task guard (application side)
+
+Stage C arming has two halves, both in this release: the application side here (the read-only decision
+`app/stage_c_arm.py` `decide()`, the run-bound repository lease, owner recovery and the worker's one-task guard), and
+the host component that acts on the decision (`scripts/stage-c-arm`, its service with the stop-post fail-safe and its
+timer; "Founder Start/Stop from the Desk" below), installed, enabled, verified and rolled back with
+`docs/runbooks/STAGE_C_ARM_INSTALL.md`. Until that component is installed and its timer enabled on the Stage C host,
+nothing arms the worker and the manual pilot above stays the only path.
+
+- `decide()` answers whether the Stage C worker may carry `ENABLE_AUTONOMOUS_CODE_WRITE` now: only for host
+  acceptance of the source SHA, agents not paused, a fresh watchdog readiness for that SHA, and either an unexpired,
+  unrevoked one-task authorization for that SHA or the authorized task's own run still in flight after it consumed
+  the authorization: the exact run that consumed it (`consumed_by_run_id`) still STARTED with its task IN_PROGRESS,
+  and either that run's own unexpired repository lease (`stage-c-runner:<task>`, the lease records the run id it was
+  taken for; an earlier run's lease never counts) or at most two minutes (CONSUME_GAP) since that run started. It
+  reads through a read-only PostgreSQL session and never locks, acquires or consumes; any error is DISARM.
+- The run that consumed the grant keeps one repository lease, recorded with its run id, from coding (or from a review
+  resumed at INDEPENDENT_REVIEW) through independent review and PR creation: the worker renews that same fencing
+  token before review and publication (`stage_c.renew` only extends the current, unexpired token and never re-takes a
+  lost one) and releases it in the same commit that records how the run ended.
+- Each Stage C run records its owner: the host's worker slot (a random id the first worker writes once, 0600, under
+  `<jobs>/.control/worker-owner/`), and a token naming the owner lock file that process created there, flock'ed and
+  holds for its whole life, with that file's inode and ctime. The lock is taken before the run is written. When the
+  long-running worker starts, it recovers a STARTED Stage C run immediately only on proof that the owner process is
+  gone: on the same slot, the very lock file it recorded (same inode and ctime on the jobs filesystem, one link, owned
+  by the worker uid, every directory on the way owned by it and not group/other-writable, no symlink) can be flock'ed
+  now. The kernel drops a flock only when its process is gone, so a crash, a compose force-recreate (arm or
+  disarm), a restart and a host reboot all give that proof, and pid reuse is irrelevant. Such a run is marked interrupted (no retry spent,
+  `recovered_by` records the proof) and its lease is released, so the timer disarms at its next tick; owner files are removed only after that commit. A run
+  whose owner lock is held (a live `--once` or worker), on another host's or an older slot, with a missing, replaced
+  or foreign lock file, an untrusted directory, or an old or unrecorded owner is left to the one-hour stale-run
+  recovery, and the reason is logged; a hung run is bounded by the one-hour lease TTL. The jobs directory must be a
+  local filesystem (flock). `--once` itself never runs the boot recovery.
+- One-task guard: while `STAGE_C_ARMED_TASK` is set on the worker, `control.write_authorization_denial` and
+  `consume_write_authorization` refuse every other task (`stage_c_armed_for_other_task`), whatever authorization it
+  holds, and spend nothing; the armed task itself writes only under its own one-task grant (no standing fallback).
+  Unset, the ordinary checks below apply unchanged; only the host component below sets it, on the worker it arms
+  for that task.
+
 ### Founder Start/Stop from the Desk
 
 On the Stage C host the flag is no longer left on. It follows the founder's existing one-task authorization:
@@ -298,32 +337,9 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   `/usr/local/libexec/acthelm-stagec/stage-c-arm`; install, enable, verify and roll back with
   `docs/runbooks/STAGE_C_ARM_INSTALL.md`) 20 seconds after the previous run ended (`OnUnitInactiveSec=20s`), under
   `flock /run/stage-c-arm.lock`. It arms only while that timer is enabled and active (`timer_inactive` otherwise: a
-  run by hand with the timer stopped never arms and disarms). It asks `app/stage_c_arm.py` inside `company-api` (read-only PostgreSQL session,
-  proven with `SHOW default_transaction_read_only`) and arms the worker only when all hold: host acceptance for
-  the source SHA in `.pilot-source-sha`, agents not paused, a fresh watchdog readiness for that SHA, and either an
-  unexpired, unrevoked authorization for that SHA or the authorized task's own run still in flight after it consumed
-  the authorization: the exact run that consumed it (`consumed_by_run_id`) still STARTED with its task IN_PROGRESS,
-  and either that run's own unexpired repository lease (`stage-c-runner:<task>`, the lease records the run id it
-  was taken for; an earlier run's lease never counts) or at most two minutes (CONSUME_GAP) since that run started).
-  The run that consumed the grant keeps one repository lease, recorded with its run id, from coding (or from a review
-  resumed at INDEPENDENT_REVIEW) through independent review and PR creation: the worker renews that same fencing
-  token before review and publication (`stage_c.renew` only extends the current, unexpired token and never re-takes a
-  lost one) and releases it in the same commit that records how the run ended. So the timer stays ARM for the run's
-  whole life and turns DISARM once it finishes; CONSUME_GAP only covers the moment between the consume and the first
-  lease acquire. Each Stage C run records its owner: the host's worker slot (a random id the first worker writes once, 0600, under
-  `<jobs>/.control/worker-owner/`), and a token naming the owner lock file that process created there, flock'ed and holds
-  for its whole life, with that file's inode and ctime. The lock is taken before the run is written. When the
-  long-running worker starts, it recovers a STARTED Stage C run immediately only on proof that the owner process is
-  gone: on the same slot, the very lock file it recorded (same inode and ctime on the jobs filesystem, one link, owned
-  by the worker uid, every directory on the way owned by it and not group/other-writable, no symlink) can be flock'ed
-  now. The kernel drops a flock only when its process is gone, so a crash, a compose force-recreate (arm or disarm),
-  a restart and a host reboot all give that proof, and pid reuse is irrelevant. Such a run is marked interrupted (no
-  retry spent, `recovered_by` records the proof) and its lease is released, so the timer disarms at its next tick;
-  owner files are removed only after that commit. A run whose owner lock is held (a live `--once` or worker), on
-  another host's or an older slot, with a missing, replaced or foreign lock file, an untrusted directory, or an old or
-  unrecorded owner is left to the one-hour stale-run recovery, and the reason is logged; a hung run is bounded by
-  the one-hour lease TTL. The jobs directory must be a local filesystem (flock). `--once` itself never runs the boot
-  recovery.
+  run by hand with the timer stopped never arms and disarms). Each tick asks `decide()` (above) inside `company-api`
+  (read-only PostgreSQL session, proven with `SHOW default_transaction_read_only`), so the worker stays armed for the
+  authorized run's whole life and is disarmed once it finishes, at Stop Pilot or at expiry.
 - Arm writes `/root/stage-c-pilot.compose.yml` (mode 600: the JSON above plus `"STAGE_C_ARMED_TASK": "<task key>"`,
   the one task the Start Pilot named) and recreates only
   `company-worker` with the four image IDs from `pilot-images.env` (each defined exactly once and well-formed, else

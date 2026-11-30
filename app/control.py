@@ -319,12 +319,12 @@ def _standing_denial(db: Session, row, wanted, sha: str, now: datetime) -> str |
     return None
 
 
-# Set by the Stage C host timer (scripts/stage-c-arm) on the worker it arms: the one task that Start Pilot armed it
-# for. While it is set (even empty), this process grants no code write to any other task, by any authorization, and
-# the armed task itself writes only under its own one-task (pilot) grant: no standing fallback, so once that grant is
-# consumed or revoked the task cannot claim another run before the timer disarms. Unset (a worker not armed by the
-# timer) leaves the authorization checks below as they are; the global ENABLE_AUTONOMOUS_CODE_WRITE gate is unchanged
-# either way.
+# Set on the Stage C worker by the host arming component (scripts/stage-c-arm): the one task that Start Pilot
+# armed it for. While it is set (even empty), this process grants no code write to any other task, by any
+# authorization, and the armed task itself writes only under its own one-task (pilot) grant: no standing fallback, so
+# once that grant is consumed or revoked the task cannot claim another run before the worker is disarmed. Unset (a
+# worker not armed for a task) leaves the authorization checks below as they are; the global
+# ENABLE_AUTONOMOUS_CODE_WRITE gate is unchanged either way.
 ARMED_TASK_ENV = "STAGE_C_ARMED_TASK"
 
 

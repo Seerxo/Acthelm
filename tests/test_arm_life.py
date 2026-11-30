@@ -1,4 +1,4 @@
-"""The arm timer's view (stage_c_arm.decide) over one real Stage C attempt: armed for the run's whole life (claim,
+"""The arming decision (stage_c_arm.decide) over one real Stage C attempt: armed for the run's whole life (claim,
 coding, checks, independent review, PR creation) on that run's own lease, disarmed the moment it ends, and disarmed
 right after a restarted worker recovers a run that died mid-review.
 Break caught: the lease was released after the checks, so a review starting more than CONSUME_GAP after the claim
@@ -22,12 +22,12 @@ SPENT = ("DISARM", "stage_c_authorization_consumed")
 
 
 def _late():
-    """The timer's clock well past the consume gap: only the run's own live lease can keep it armed."""
+    """The decision's clock well past the consume gap: only the run's own live lease can keep it armed."""
     return datetime.now(timezone.utc) + stage_c_arm.CONSUME_GAP + timedelta(seconds=60)
 
 
 class Probe(Reviewer):
-    """A reviewer that asks the timer during the review; kill=True dies there like an OOM-killed worker."""
+    """A reviewer that asks the decision during the review; kill=True dies there like an OOM-killed worker."""
     def __init__(self, name, look, kill=False):
         super().__init__(name)
         self.look, self.kill = look, kill
@@ -52,7 +52,7 @@ class Killed(BaseException):
 
 @pytest.fixture
 def life(monkeypatch, tmp_path):
-    """The real pipeline and real one-task grant on a file database; the timer reads it on its own connection, so it
+    """The real pipeline and real one-task grant on a file database; the decision reads it on its own connection, so it
     sees only what the worker committed."""
     hooks, seen = {}, []
     pipeline(monkeypatch, tmp_path, hooks, mock_authorization=False)
@@ -70,8 +70,8 @@ def life(monkeypatch, tmp_path):
     control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
 
     def decide(now=None):
-        with Session(engine) as timer:
-            return stage_c_arm.decide(timer, SHA_A, now)
+        with Session(engine) as reader:
+            return stage_c_arm.decide(reader, SHA_A, now)
 
     def look(phase, now=None):
         seen.append((phase, decide(now or _late())))
@@ -221,7 +221,7 @@ def test_owner(monkeypatch, tmp_path, group):
 
 
 def _owner_case(monkeypatch, tmp_path, case):
-    """A 5-minute-old STARTED run with its live lease keeps the timer armed. The daemon's boot pass recovers it at once
+    """A 5-minute-old STARTED run with its live lease keeps the decision ARM. The daemon's boot pass recovers it at once
     only on proof its owner is gone: that owner's own lock file (same inode and ctime) can be flock'ed now. Proven:
     gone (crash, compose force-recreate, arm/disarm replacement, restart and reboot all end the owner process and
     drop its lock; pid reuse is irrelevant, the record's pid is this live process) and kid (a separate process, as in

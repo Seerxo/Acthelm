@@ -63,7 +63,7 @@ fi
 # Every external call is time-bounded (a Compose recreate gets longer): a hung daemon or Compose run must never keep an
 # armed worker past the disarm window. A timed-out call fails like any other error, so the worker state reads UNKNOWN
 # and the script disarms (fail closed). Worst case of one run (an ARM tick whose arm and disarm recreates both fail
-# their read-back; tests/test_stage_c_arm.py recounts every row from this code):
+# their read-back; tests/test_arm.py recounts every row from this code):
 #   Docker calls, DOCKER_LIMIT 10 s + 5 s kill grace each:
 #     5  worker state (one inspect for ID, running state and image; flag, task, publication and SHA exec'd by that ID)
 #    12  the decision (API inspect, fence, query), asked four times on ARM (first, before the override, right
@@ -133,7 +133,7 @@ report_left() {
 # Worst case: 4 Docker calls (inspect, read-back, stop, inspect) x 15 s + 2 log lines x 30 s + the sweep and the
 # override removal 2 x 10 s = 140 s; with the unit's lock wait (flock -w 30) and the marker check above (10 s) 180 s,
 # inside TimeoutStopSec, which systemd applies to the
-# stop-post phase on its own (tests/test_stage_c_arm.py pins both).
+# stop-post phase on its own (tests/test_arm.py pins both).
 if [ "$STOPPOST" = 1 ]; then
   REASON=unclean_exit; TASK=-
   sweep

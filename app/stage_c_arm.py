@@ -1,8 +1,9 @@
 """Should the Stage C worker carry ENABLE_AUTONOMOUS_CODE_WRITE right now? (docs/CODER_RUNTIME.md)
 
 The founder's Start/Stop Pilot on the Desk is the existing one-task authorization (control.authorize_pilot /
-revoke_pilot_authorization). The root host timer scripts/stage-c-arm asks decide() every tick and arms the worker
-only while that authority exists, so the flag is task-bound, time-limited and closes by itself.
+revoke_pilot_authorization). decide() answers ARM only while that authority (or the authorized task's own run)
+exists. The root host component scripts/stage-c-arm (its timer, every tick) asks main() and arms the worker for that
+one task, or disarms it, so the flag stays task-bound and time-limited; nothing in this module sets the flag.
 
 Read-only: plain reads through the app's own validators, never a row lock, lease acquire or consume. Any error is
 a DISARM. Output contract of main(): exactly one line, `ARM <task key>` or `DISARM <reason>`.
