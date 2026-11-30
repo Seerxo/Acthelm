@@ -273,30 +273,12 @@ def _standing_denial(db: Session, row, wanted, sha: str, now: datetime) -> str |
     return None
 
 
-# Set on the Stage C worker by the host arming component (not part of this release): the one task that Start Pilot
-# armed it for. While it is set (even empty), this process grants no code write to any other task, by any
-# authorization, and the armed task itself writes only under its own one-task (pilot) grant: no standing fallback, so
-# once that grant is consumed or revoked the task cannot claim another run before the worker is disarmed. Unset (a
-# worker not armed for a task) leaves the authorization checks below as they are; the global
-# ENABLE_AUTONOMOUS_CODE_WRITE gate is unchanged either way.
-ARMED_TASK_ENV = "STAGE_C_ARMED_TASK"
-
-
-def armed_task_denial(task) -> str | None:
-    armed = os.environ.get(ARMED_TASK_ENV)
-    if armed is None:
-        return None
-    return None if _TASK_KEY.match(armed) and armed == getattr(task, "key", None) else "stage_c_armed_for_other_task"
-
-
 def write_authorization_denial(db: Session, task, sha: str, now: datetime | None = None) -> str | None:
     """None when this task may claim a code write: its own one-task authorization, else the standing one."""
     now = now or datetime.now(timezone.utc)
-    if (armed := armed_task_denial(task)) is not None:
-        return armed
     pilot = pilot_authorization_denial(db, task.key, sha, now)
-    if pilot is None or ARMED_TASK_ENV in os.environ:
-        return pilot                     # armed: the one-task grant only, never the standing fallback
+    if pilot is None:
+        return None
     row = db.get(models.ControlState, STANDING_AUTHORIZATION)
     standing = _standing_denial(db, row, _task_paths(task), sha, now)
     if standing is None:
@@ -363,11 +345,8 @@ def revoke_standing(db: Session, *, actor: str, reason: str = "revoked") -> bool
 def consume_write_authorization(db: Session, task, sha: str, run_id: int, now: datetime | None = None) -> str | None:
     """Spend the one-task authorization if it is valid, else one run of the standing one. Caller commits."""
     now = now or datetime.now(timezone.utc)
-    if (armed := armed_task_denial(task)) is not None:
-        return armed                     # nothing spent: the armed worker belongs to another task
-    pilot = consume_pilot_authorization(db, task.key, sha, run_id, now)
-    if pilot is None or ARMED_TASK_ENV in os.environ:
-        return pilot                     # armed: the one-task grant only, never the standing fallback
+    if consume_pilot_authorization(db, task.key, sha, run_id, now) is None:
+        return None
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == STANDING_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
     denial = _standing_denial(db, row, _task_paths(task), sha, now)
