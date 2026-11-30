@@ -286,44 +286,6 @@ At abort/completion, revoke the standing authorization, drain/stop new work, the
 `scripts/compose-bound.sh up -d --no-deps company-worker` to restore the hard-coded OFF flag and verify it.
 Arming and disarming recreate the worker and require their own explicit founder authorization.
 
-### Stage C runs: lease, ownership and the one-task guard (application side)
-
-This release ships only the application side of Stage C arming: the read-only decision `app/stage_c_arm.py`
-(`decide()`), the run-bound repository lease, owner recovery and the worker's one-task guard. It ships no host
-component that sets the worker's write flag or `STAGE_C_ARMED_TASK`; Stage C keeps the founder-approved manual pilot
-above until the complete host arming component is delivered with its installation procedure.
-
-- `decide()` answers whether the Stage C worker may carry `ENABLE_AUTONOMOUS_CODE_WRITE` now: only for host
-  acceptance of the source SHA, agents not paused, a fresh watchdog readiness for that SHA, and either an unexpired,
-  unrevoked one-task authorization for that SHA or the authorized task's own run still in flight after it consumed
-  the authorization: the exact run that consumed it (`consumed_by_run_id`) still STARTED with its task IN_PROGRESS,
-  and either that run's own unexpired repository lease (`stage-c-runner:<task>`, the lease records the run id it was
-  taken for; an earlier run's lease never counts) or at most two minutes (CONSUME_GAP) since that run started. It
-  reads through a read-only PostgreSQL session and never locks, acquires or consumes; any error is DISARM.
-- The run that consumed the grant keeps one repository lease, recorded with its run id, from coding (or from a review
-  resumed at INDEPENDENT_REVIEW) through independent review and PR creation: the worker renews that same fencing
-  token before review and publication (`stage_c.renew` only extends the current, unexpired token and never re-takes a
-  lost one) and releases it in the same commit that records how the run ended.
-- Each Stage C run records its owner: the host's worker slot (a random id the first worker writes once, 0600, under
-  `<jobs>/.control/worker-owner/`), and a token naming the owner lock file that process created there, flock'ed and
-  holds for its whole life, with that file's inode and ctime. The lock is taken before the run is written. Every
-  recovery pass decides a STARTED Stage C run by that owner. Owner gone: on the same slot, the very lock file it
-  recorded (same inode and ctime on the jobs filesystem, one link, owned by the worker uid, every directory on the way
-  owned by it and not group/other-writable, no symlink) can be flock'ed now. The kernel drops a flock only when its
-  process is gone, so a crash, a compose force-recreate, a restart and a host reboot all give that proof, and pid
-  reuse is irrelevant. Such a run is recovered at once, whatever its age, marked interrupted (no retry spent,
-  `recovered_by` records the proof), and only then is its repository lease released; owner files are removed only
-  after that commit. Owner alive (its lock held: a live `--once` or worker): the run is never recovered, whatever its
-  age, and its lease stays with it; a hung owner is ended by its liveness watchdog, which frees the lock. Owner
-  unknown (on another host's or an older slot, a missing, replaced or foreign lock file, an untrusted directory, or an
-  old or unrecorded owner): the one-hour stale-run recovery, and the lease is left to expire by its own one-hour TTL.
-  The reason a run is kept is logged. The jobs directory must be a local filesystem (flock). `--once` itself never
-  runs the boot recovery.
-- One-task guard: while `STAGE_C_ARMED_TASK` is set on the worker, `control.write_authorization_denial` and
-  `consume_write_authorization` refuse every other task (`stage_c_armed_for_other_task`), whatever authorization it
-  holds, and spend nothing; the armed task itself writes only under its own one-task grant (no standing fallback).
-  Unset, the ordinary checks below apply unchanged; nothing in this release sets it.
-
 Every worker tick tracks already-published Stage C tasks, including when writes are OFF.
 It calls `stage_c_ci.ingest` (same PR, at most two CI repairs, normal daily/retry gates),
 records only a verified founder merge and calls `stage_c_verify.step`. The existing host

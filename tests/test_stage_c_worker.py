@@ -3,7 +3,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 import json
-import os
 import re
 import subprocess
 import sys
@@ -536,9 +535,6 @@ def saved_review(monkeypatch, tmp_path):
         worker.run_once(db, ps, SPECS)
     db.rollback()
     assert len(ps["codex"].packets) == 1 and task.context["improvement"]["approval"]
-    if worker._held is not None:   # the stopped worker process is gone: the kernel drops its owner lock
-        os.close(worker._held[4])
-        worker._held = None
     run = db.query(models.AgentRun).one()
     run.started_at = worker._now() - timedelta(hours=2)
     db.commit()
