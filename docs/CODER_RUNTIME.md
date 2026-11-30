@@ -306,17 +306,19 @@ above until the complete host arming component is delivered with its installatio
   lost one) and releases it in the same commit that records how the run ended.
 - Each Stage C run records its owner: the host's worker slot (a random id the first worker writes once, 0600, under
   `<jobs>/.control/worker-owner/`), and a token naming the owner lock file that process created there, flock'ed and
-  holds for its whole life, with that file's inode and ctime. The lock is taken before the run is written. When the
-  long-running worker starts, it recovers a STARTED Stage C run immediately only on proof that the owner process is
-  gone: on the same slot, the very lock file it recorded (same inode and ctime on the jobs filesystem, one link, owned
-  by the worker uid, every directory on the way owned by it and not group/other-writable, no symlink) can be flock'ed
-  now. The kernel drops a flock only when its process is gone, so a crash, a compose force-recreate, a restart and a
-  host reboot all give that proof, and pid reuse is irrelevant. Such a run is marked interrupted (no retry spent,
-  `recovered_by` records the proof) and its lease is released; owner files are removed only after that commit. A run
-  whose owner lock is held (a live `--once` or worker), on another host's or an older slot, with a missing, replaced
-  or foreign lock file, an untrusted directory, or an old or unrecorded owner is left to the one-hour stale-run
-  recovery, and the reason is logged; a hung run is bounded by the one-hour lease TTL. The jobs directory must be a
-  local filesystem (flock). `--once` itself never runs the boot recovery.
+  holds for its whole life, with that file's inode and ctime. The lock is taken before the run is written. Every
+  recovery pass decides a STARTED Stage C run by that owner. Owner gone: on the same slot, the very lock file it
+  recorded (same inode and ctime on the jobs filesystem, one link, owned by the worker uid, every directory on the way
+  owned by it and not group/other-writable, no symlink) can be flock'ed now. The kernel drops a flock only when its
+  process is gone, so a crash, a compose force-recreate, a restart and a host reboot all give that proof, and pid
+  reuse is irrelevant. Such a run is recovered at once, whatever its age, marked interrupted (no retry spent,
+  `recovered_by` records the proof), and only then is its repository lease released; owner files are removed only
+  after that commit. Owner alive (its lock held: a live `--once` or worker): the run is never recovered, whatever its
+  age, and its lease stays with it; a hung owner is ended by its liveness watchdog, which frees the lock. Owner
+  unknown (on another host's or an older slot, a missing, replaced or foreign lock file, an untrusted directory, or an
+  old or unrecorded owner): the one-hour stale-run recovery, and the lease is left to expire by its own one-hour TTL.
+  The reason a run is kept is logged. The jobs directory must be a local filesystem (flock). `--once` itself never
+  runs the boot recovery.
 - One-task guard: while `STAGE_C_ARMED_TASK` is set on the worker, `control.write_authorization_denial` and
   `consume_write_authorization` refuse every other task (`stage_c_armed_for_other_task`), whatever authorization it
   holds, and spend nothing; the armed task itself writes only under its own one-task grant (no standing fallback).
