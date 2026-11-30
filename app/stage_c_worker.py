@@ -328,7 +328,7 @@ def execute(db, task, spec, usable):
         db.commit()  # the founder's takeover waits until the coder process has started
     calls, out = 0, {"outcome": "FAILED"}
     # This run's repository lease (run_id=run.id) from coding or the review resume through publication, released in
-    # the attempt's final commit: app/stage_c_arm.py keeps the worker armed exactly while this run holds it.
+    # the attempt's final commit: app/stage_c_arm.decide() answers ARM exactly while this run holds it.
     lease = None
     def hold_lease():
         """Keep the lease run() handed over (same token, renewed), or take this run's own on the review resume. An
