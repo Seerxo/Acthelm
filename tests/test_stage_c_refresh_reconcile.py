@@ -357,7 +357,7 @@ def test_no_founder_request_does_not_reconcile(scene):
 
 @pytest.mark.parametrize("mode,expected", [("apply", "BLOCKED"), ("dry-run", "DRY_RUN")],
                          ids=["refused", "dry-run"])
-def test_worker_refusal_or_dry_run_never_changes_block(scene, monkeypatch, mode, expected):
+def test_refusal_keeps_block(scene, monkeypatch, mode, expected):
     db, task, request, _, facts, chain, mirror, *_ = scene
     from app import repo_guardian_github
     monkeypatch.setenv("STAGE_C_REFRESH_RECONCILE", mode)
@@ -399,7 +399,7 @@ def worker_facts(monkeypatch, scene, *, mode, chain=None):
 
 
 @pytest.mark.parametrize("mode", ["off", "expired"], ids=["off", "expired"])
-def test_pending_request_falls_to_normal_merge_recovery(blocked_scene, monkeypatch, mode):
+def test_pending_to_merge_rec(blocked_scene, monkeypatch, mode):
     db, task, request, *_ = blocked_scene
     if mode == "expired":
         request.occurred_at = datetime.now(timezone.utc) - timedelta(hours=25)
@@ -425,7 +425,7 @@ def test_dry_run_skips_normal(blocked_scene, monkeypatch):
     assert len(out) == 1 and out[0]["task"] == task.key and out[0]["outcome"] == "DRY_RUN"
 
 
-def test_dry_run_is_audited_once_per_request_and_recovers_normally(blocked_scene, monkeypatch):
+def test_dry_run_audited_once(blocked_scene, monkeypatch):
     db, task, request, *_ = blocked_scene
     calls = []
     worker_facts(monkeypatch, blocked_scene, mode="dry-run",
@@ -607,7 +607,7 @@ def test_refused_refresh_recoverable(blocked_scene, after):
 
 
 @pytest.mark.parametrize("how", ["raised", "returned"])
-def test_apply_evidence_error_keeps_merge_recovery(blocked_scene, monkeypatch, how):
+def test_apply_err_keeps_rec(blocked_scene, monkeypatch, how):
     """R4 pre-review finding 4: in apply mode an evidence failure (GitHub or git unavailable) is not a refusal: the
     request stays pending for a later tick, but it must not suppress the normal merge recovery of this tick (else a
     persistent failure blocks it for the request's whole 24h life). R4a finding 4: the same when reconcile_refreshed
