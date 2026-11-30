@@ -149,6 +149,8 @@ case "$*" in
     echo "$(printf a%.0s $(seq 64)) ${FAKE_API_IMAGE:-sha256:$(printf 1%.0s $(seq 64))}" ;;
   "exec -i -e PGOPTIONS"*) cat > "$FAKE_SNIPPET"
     n=$(cat "$FAKE_STATE.dn" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FAKE_STATE.dn"
+    # FAKE_HANG_DN: the n-th decision query of the run hangs (3: right before the arming `up`; 4: after it)
+    [ "$n" != "${FAKE_HANG_DN:-0}" ] || { echo "hang-dn" >> "$FAKE_LOG"; exec sleep 60; }
     if [ "$n" -ge 3 ] && [ -n "${FAKE_DECISION_3:-}" ]; then echo "$FAKE_DECISION_3"; exit 0; fi
     if [ "$n" -ge 2 ] && [ -n "${FAKE_DECISION_2:-}" ]; then echo "$FAKE_DECISION_2"; exit 0; fi
     if [ -e "$FAKE_STATE.recreated" ] && [ -n "${FAKE_DECISION_AFTER:-}" ]; then echo "$FAKE_DECISION_AFTER"; else echo "$FAKE_DECISION"; fi
@@ -157,6 +159,7 @@ case "$*" in
   "inspect -f {{.Id}} {{.State.Running}} {{.Image}} company-worker") r=$(running) || exit 1
     if [ -n "${FAKE_SWAP:-}" ]; then echo "$(printf %064x 999999) $r $(image)"; else echo "$cur $r $(image)"; fi ;;
   "inspect -f {{.Id}} {{.Image}} company-worker") echo "$cur $(image)" ;;
+  "inspect -f {{.Id}} {{.State.Running}} company-worker") r=$(running) || exit 1; echo "$cur $r" ;;
   "inspect -f {{.Image}} company-worker") image ;;
   "exec $cur printenv ENABLE_AUTONOMOUS_CODE_WRITE"|"exec company-worker printenv ENABLE_AUTONOMOUS_CODE_WRITE")
     if [ ! -e "$FAKE_STATE.recreated" ]; then [ "$FAKE_ERROR" != flag ] && [ "$FAKE_ERROR" != stopped ] || exit 1; fi
@@ -208,15 +211,15 @@ case "$*" in
          echo "UP render private=$(find "$f" -perm 600 | wc -l | tr -d ' ') w=$w task=$tk" >> "$FAKE_LOG"
          cp "$f" "$FAKE_STATE.render" ;;
     esac
-    # FAKE_HANG_ARM: the arming `up` hangs (the interrupt test stops the unit while it runs)
-    [ "${FAKE_HANG_ARM:-}" != 1 ] || [ "$w" != true ] || { echo "arming" >> "$FAKE_LOG"; exec sleep 60; }
     : > "$FAKE_STATE.recreated"                           # this run's errors were about the old container
     rm -f "$FAKE_STATE.stopped"
     echo $(( $(cat "$FAKE_STATE.n" 2>/dev/null || echo 0) + 1 )) > "$FAKE_STATE.n"
     echo "${FAKE_UP_IMAGE:-$img}" > "$FAKE_STATE.image"; echo "$sha" > "$FAKE_STATE.sha"
     [ "${FAKE_COMPOSE_NOSHA:-}" != 1 ] || : > "$FAKE_STATE.sha"     # a base Compose change dropped the SHA
     echo "$w" > "$FAKE_STATE"; echo "$pb" > "$FAKE_STATE.publish"
-    if [ -n "$tk" ]; then echo "$tk" > "$FAKE_STATE.task"; else rm -f "$FAKE_STATE.task"; fi ;;
+    if [ -n "$tk" ]; then echo "$tk" > "$FAKE_STATE.task"; else rm -f "$FAKE_STATE.task"; fi
+    # FAKE_HANG_ARM: the arming `up` hangs once it has started the armed worker (the interrupt tests stop the unit)
+    [ "${FAKE_HANG_ARM:-}" != 1 ] || [ "$w" != true ] || { echo "arming" >> "$FAKE_LOG"; exec sleep 60; } ;;
 esac
 """
 # The effective company-worker configuration as Compose renders it (long volume syntax, network map); "$$" is
@@ -331,14 +334,15 @@ def _alive(pid):
 
 
 def _run(tmp_path, decision, armed, *args, error="", compose_fail=False, stop="", fence="true", hang="", extra=None,
-         pins_extra="", marker=True, cfg=None, interrupt_on=None):
+         pins_extra="", marker=True, cfg=None, interrupt_on=None, sig=15, reset=True):
     bin_, host, root = tmp_path / "bin", tmp_path / "opt", tmp_path / "root"
     for d in (bin_, host, root):
         d.mkdir(exist_ok=True)
     (bin_ / "docker").write_text(FAKE_DOCKER)
     (bin_ / "logger").write_text('#!/bin/sh\necho "logger $*" >> "$FAKE_LOG"\n')
     (bin_ / "python3").write_text("#!/bin/sh\nexit 1\n")       # the checks image: no python3 on this PATH
-    for f in ("docker", "logger", "python3"):
+    (bin_ / "systemctl").write_text('#!/bin/sh\necho "systemctl $*" >> "$FAKE_LOG"\n[ "${FAKE_TIMER:-on}" = on ]\n')
+    for f in ("docker", "logger", "python3", "systemctl"):
         (bin_ / f).chmod(0o755)
     for name, text in ((".pilot-source-sha", SHA_A + "\n"),
                        ("pilot-images.env", "".join(f"{k}={v}\n" for k, v in IMAGES.items()) + pins_extra)):
@@ -348,9 +352,10 @@ def _run(tmp_path, decision, armed, *args, error="", compose_fail=False, stop=""
         if not (host / f).exists():
             (host / f).write_text("")
     _cfg(tmp_path, cfg)
-    (tmp_path / "state").write_text(armed + "\n")
-    for f in ("recreated", "hung", "dn"):
-        (tmp_path / f"state.{f}").unlink(missing_ok=True)
+    if reset:                                                      # reset=False: the next run on the same worker
+        (tmp_path / "state").write_text(armed + "\n")
+        for f in ("recreated", "hung", "dn"):
+            (tmp_path / f"state.{f}").unlink(missing_ok=True)
     env = {"PATH": f"{bin_}:/usr/bin:/bin", "STAGE_C_ARM_DIR": str(host), "STAGE_C_ARM_PYTHON": str(_python(tmp_path)),
            "STAGE_C_ARM_OVERRIDE": str(root / "stage-c-pilot.compose.yml"), "FAKE_LOG": str(tmp_path / "log"),
            "FAKE_STATE": str(tmp_path / "state"), "FAKE_CFG": str(tmp_path / "cfg"), "FAKE_DECISION": decision,
@@ -362,8 +367,7 @@ def _run(tmp_path, decision, armed, *args, error="", compose_fail=False, stop=""
     argv = ["bash", str(_script(tmp_path, marker)), *args]
     if interrupt_on is None:
         out = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
-    else:  # systemd's stop: SIGTERM to the whole unit once the log shows `interrupt_on`
-        import signal
+    else:  # systemd's stop: `sig` (SIGTERM, or SIGKILL) to the whole unit once the log shows `interrupt_on`
         proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 start_new_session=True)
         log_file, deadline = tmp_path / "log", time.monotonic() + 20
@@ -378,7 +382,7 @@ def _run(tmp_path, decision, armed, *args, error="", compose_fail=False, stop=""
             todo += [int(c) for c, pp in table if int(pp) == pid and int(c) not in tree]
         for pid in tree:
             try:
-                os.kill(pid, signal.SIGTERM)
+                os.kill(pid, sig)
             except ProcessLookupError:
                 pass
         assert len(tree) > 2, tree               # the script, timeout and the hanging Compose at least: the tree was read
@@ -454,9 +458,10 @@ def test_timeout_budget_covers_the_worst_case():
     """R4a-1v2 review finding 1, recounted for R4a-1v12: systemd must never kill a run before the fallback stop and its
     read-back. The worst case (an ARM tick whose arm and disarm starts both fail) counts every bounded call: Docker
     calls incl. the configuration renders (10 s + 5 s), Compose `up` (60 s + 5 s), the python checks (5 s + 5 s) and
-    the log lines with their stderr fallback (2 x (5 s + 5 s))."""
+    the log lines with their stderr fallback (2 x (5 s + 5 s)); R5: the host marker check, the file trust phase and
+    the two timer checks. The --stop-post branch is a separate run, budgeted in test_stop_post_budget."""
     import re
-    script = (ROOT / "scripts/stage-c-arm").read_text()
+    script = _tick((ROOT / "scripts/stage-c-arm").read_text())
 
     def body(name):
         start = script.index(f"\n{name}() {{")
@@ -470,12 +475,30 @@ def test_timeout_budget_covers_the_worst_case():
     assert all("timeout --kill-after=5" in ln for ln in script.splitlines() if "logger -t" in ln or '"$PY" -I' in ln)
     logs = 2                                                     # an action line and OVERRIDE_LEFT, then exit
     assert (docker, starts, pythons) == (26, 2, 2), "update the documented worst case and this test together"
-    budget = docker * (10 + 5) + starts * (60 + 5) + pythons * (5 + 5) + logs * 2 * (5 + 5)
-    assert budget == 580 and "= 26*15 + 2*65 + 2*10 + 2*20 = 580 s" in script
+    # every lstat walk runs inside the one bounded trust call; the only other find is the marker's, bounded
+    finds = [ln for ln in script.splitlines() if "$(find " in ln or "find \"$MARKER\"" in ln]
+    assert sum("timeout --kill-after=5 5 find" in ln for ln in finds) == 1
+    walks = "".join(script[script.index(f"\n{w}() {{"):script.index("\n}\n", script.index(f"\n{w}() {{"))]
+                    for w in ("trusted_dir", "trusted_file", "trusted_exec"))
+    assert all(ln in walks for ln in finds if "timeout" not in ln)
+    assert re.search(r'TRUST_LIMIT=10\n.*\nif timeout --kill-after=5 "\$TRUST_LIMIT" "\$BASH" -c \\\n\s+"\$\(declare -f '
+                     r'plain_path trusted_dir trusted_file trusted_exec trust_all;', script)
+    timers = script.count("timeout --kill-after=5 5 systemctl is-")
+    code = "\n".join(ln for ln in script.splitlines() if not ln.lstrip().startswith("#"))
+    assert timers == len(re.findall(r"\bsystemctl ", code)) == 2
+    budget = (docker * (10 + 5) + starts * (60 + 5) + pythons * (5 + 5) + logs * 2 * (5 + 5) + (5 + 5) + (10 + 5)
+              + timers * (5 + 5))
+    assert budget == 625 and "= 26*15 + 2*65 + 2*10 + 2*20 + 10 + 15 + 2*10 = 625 s" in script
     assert 'STAGE_C_ARM_DOCKER_TIMEOUT:-10' in script and 'STAGE_C_ARM_COMPOSE_TIMEOUT:-60' in script
     unit = (ROOT / "scripts/systemd/stage-c-arm.service").read_text()
     limit = int(re.search(r"^TimeoutStartSec=(\d+)$", unit, re.M).group(1))
     assert limit > budget and f"worst case is {budget} s" in unit and f"TimeoutStartSec={limit}" in script
+
+
+def _tick(script):
+    """The script without its --stop-post branch (a separate run with its own budget)."""
+    start = script.index('if [ "$STOPPOST" = 1 ]; then')
+    return script[:start] + script[script.index("\nfi\n", start) + 4:]
 
 
 def test_stderr_bounded():
@@ -1124,3 +1147,108 @@ def test_stop_timeout_covers_the_interrupted_disarm():
     stop = int(re.search(r"^TimeoutStopSec=(\d+)$", unit, re.M).group(1))
     disarm = (10 + 5) + (5 + 5) + (60 + 5) + 2 * (10 + 5) + 2 * (10 + 5) + 2 * 2 * (5 + 5)
     assert disarm == 190 and stop > (60 + 5) + disarm and "= 65 + 190" in unit
+
+
+# ------------------------------------------------------------- R5: the SIGKILL-safe fail-safe (ExecStopPost=)
+def _unit():
+    return (ROOT / "scripts/systemd/stage-c-arm.service").read_text()
+
+
+def _off_or_stopped(tmp_path):
+    st = tmp_path / "state.stopped"
+    if st.exists() and st.read_text().strip() == "false":
+        return "stopped"
+    flag, pub = ((tmp_path / f).read_text().strip() for f in ("state", "state.publish"))
+    return "off" if (flag, pub) == ("false", "false") else f"ON {flag} {pub}"
+
+
+SP = {"off": ("false", "false", "", "", "CHECKED_OFF", 0), "arm": ("true", "true", "", "", "DISARM_STOP", 0),
+      "pub": ("false", "true", "", "", "DISARM_STOP", 0), "unk": ("true", "true", "inspect", "", "DISARM_STOP", 0),
+      "down": ("true", "true", "stopped", "", "CHECKED_OFF", 0),
+      "fail": ("true", "true", "", "fail", "DISARM_FAILED", 1)}
+
+
+@pytest.mark.parametrize("case", list(SP))
+def test_sp(tmp_path, case):
+    """--stop-post: a worker verified off (or not running) is left as it is; anything else, unreadable included, is
+    stopped and read back. Override and rendered leftovers (secrets) go either way; no decision, no Compose."""
+    flag, pub, error, stop, action, rc = SP[case]
+    (tmp_path / "root").mkdir()
+    for f in ("stage-c-pilot.compose.yml", ".stage-c-render.abc123"):
+        (tmp_path / "root" / f).write_text("x")
+    (tmp_path / "state.publish").write_text(pub + "\n")
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", flag, "--stop-post", error=error, stop=stop)
+    assert out.returncode == rc, out.stderr
+    assert f"action={action} reason=unclean_exit" in log and "compose" not in log and "PGOPTIONS" not in log
+    assert ("docker stop" in log) == (action != "CHECKED_OFF")
+    assert not ovr.exists() and not list((tmp_path / "root").glob(".stage-c-*"))
+
+
+def test_unit_stop_post(tmp_path):
+    """The unit runs --stop-post, under the tick lock, after every run whose SERVICE_RESULT is not success (a SIGKILL
+    gives "signal", a start timeout "timeout"); a tick skipped on a busy lock exits 75, which counts as success."""
+    import re
+    import shlex
+    unit = _unit()
+    arm = re.search(r"^ExecStart=/usr/bin/flock -n -E 75 /run/stage-c-arm.lock (/\S+/stage-c-arm)$", unit, re.M).group(1)
+    assert re.search(r"^SuccessExitStatus=75$", unit, re.M) and not re.search(r"\bexit 75\b", (ROOT / "scripts/stage-c-arm").read_text())
+    post = re.findall(r"^ExecStopPost=(.*)$", unit, re.M)
+    assert len(post) == 1 and post[0].startswith("/bin/sh -c '") and arm in post[0]
+    cmd = shlex.split(post[0].replace("$$", "$"))[2].replace("/usr/bin/flock", str(tmp_path / "flock"))
+    (tmp_path / "flock").write_text('#!/bin/sh\necho "$*" > "$OUT"\n')
+    (tmp_path / "flock").chmod(0o755)
+    for result in ("success", "signal", "timeout", "exit-code", ""):
+        out = tmp_path / "out"
+        out.unlink(missing_ok=True)
+        subprocess.run(["sh", "-c", cmd], env={"SERVICE_RESULT": result, "OUT": str(out), "PATH": "/usr/bin:/bin"},
+                       check=True, timeout=10)
+        assert (out.read_text().strip() if out.exists() else None) == (
+            None if result == "success" else f"-w 30 /run/stage-c-arm.lock {arm} --stop-post")
+
+
+def test_stop_post_budget():
+    """The fail-safe fits TimeoutStopSec on its own: the lock wait, the marker check, 4 Docker calls, 2 log lines."""
+    import re
+    script = (ROOT / "scripts/stage-c-arm").read_text()
+    start = script.index('if [ "$STOPPOST" = 1 ]; then')
+    block = script[start:script.index("\nfi\n", start)]
+    docker = len(re.findall(r"\$\(docker |^\s*docker stop ", block, re.M))
+    assert docker == 4 and "compose" not in block and "decide" not in block and "trusted_" not in block
+    assert script.index("TRUST_OK=0") > start                     # no trust walk before the branch
+    budget = 30 + (5 + 5) + docker * (10 + 5) + 2 * 2 * (5 + 5)
+    stop = int(re.search(r"^TimeoutStopSec=(\d+)$", _unit(), re.M).group(1))
+    assert budget == 140 and stop > budget and "needs at most 140 s" in _unit() and "lock wait (flock -w 30)" in script
+
+
+@pytest.mark.parametrize("sig", [15, 9], ids=["T", "K"])
+@pytest.mark.parametrize("stage", ["pre", "up", "post"])
+def test_intr(tmp_path, stage, sig):
+    """Founder requirement: the run is killed (SIGTERM: systemd's stop; SIGKILL: TimeoutStopSec expired) right before
+    the arming `up` (override written), while `up` runs with the armed worker started, or after it and before the
+    final check. Then the unit's ExecStopPost (--stop-post) runs. The worker ends off or stopped, never ARM logged,
+    no override, no rendered configuration left."""
+    extra = {"pre": {"FAKE_HANG_DN": "3"}, "up": {"FAKE_HANG_ARM": "1"}, "post": {"FAKE_HANG_DN": "4"}}[stage]
+    (tmp_path / "state.publish").write_text("false\n")              # an unarmed R5 worker
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false", extra=extra, sig=sig,
+                         interrupt_on="arming" if stage == "up" else "hang-dn")
+    assert out.returncode == (143 if sig == 15 else -9), out.stderr
+    if stage != "pre":
+        assert (tmp_path / "state").read_text().strip() == "true" or sig == 15     # it was armed when killed
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "", "--stop-post", reset=False)
+    assert out.returncode == 0, out.stderr
+    assert "action=ARM " not in log and not ovr.exists() and not list((tmp_path / "root").glob(".stage-c-*"))
+    want = {(15, "pre"): "off", (15, "up"): "off", (15, "post"): "off", (9, "pre"): "off"}.get((sig, stage), "stopped")
+    assert _off_or_stopped(tmp_path) == want
+
+
+def test_sh_timer(tmp_path):
+    """ARM only while stage-c-arm.timer is enabled and active: a run by hand with the timer stopped never arms and
+    disarms a worker armed before (timer_inactive)."""
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false", extra={"FAKE_TIMER": "off"})
+    assert out.returncode == 1 and "reason=timer_inactive" in log and "w=true" not in log and not ovr.exists()
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false")
+    assert out.returncode == 0 and "systemctl is-enabled --quiet stage-c-arm.timer" in log
+    (tmp_path / "log").unlink()
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "true", extra={"FAKE_TIMER": "off"})
+    assert out.returncode == 1 and "action=DISARM reason=timer_inactive" in log and not ovr.exists()
+    assert (tmp_path / "state").read_text().strip() == "false"
