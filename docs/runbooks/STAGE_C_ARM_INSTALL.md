@@ -75,6 +75,10 @@ step 4 already ran, roll step 4 back first: this script must never run on a tree
 B=/var/lib/acthelm-stagec/install-backups/$(date -u +%Y%m%dT%H%M%SZ); install -d -m 0700 "$B"
 for f in /usr/local/libexec/acthelm-stagec/stage-c-arm /etc/systemd/system/stage-c-arm.service \
          /etc/systemd/system/stage-c-arm.timer; do test -e "$f" && cp -p "$f" "$B/"; done; ls -l "$B"   # record $B
+# the Stage C host marker: the script refuses (exit 4) without it; on a host that has it, this changes nothing
+test -f /etc/acthelm/stage-c-host || { install -d -o root -g root -m 0755 /etc/acthelm \
+  && install -o root -g root -m 0644 /dev/null /etc/acthelm/stage-c-host; }
+stat -c '%U %a %F' /etc/acthelm /etc/acthelm/stage-c-host   # root 755 directory / root 644 regular empty file
 install -d -o root -g root -m 0755 /usr/local/libexec/acthelm-stagec
 install -o root -g root -m 0644 /opt/company-os/scripts/systemd/stage-c-arm.service /etc/systemd/system/stage-c-arm.service
 install -o root -g root -m 0644 /opt/company-os/scripts/systemd/stage-c-arm.timer   /etc/systemd/system/stage-c-arm.timer
@@ -84,7 +88,7 @@ cmp /opt/company-os/scripts/stage-c-arm "$ARM" && sha256sum "$ARM" /etc/systemd/
 systemd-analyze verify /etc/systemd/system/stage-c-arm.service /etc/systemd/system/stage-c-arm.timer
 for p in FragmentPath DropInPaths NeedDaemonReload TimeoutStartUSec TimeoutStopUSec SuccessExitStatus; do
   printf '%s=%s\n' $p "$(systemctl show -p $p --value stage-c-arm.service)"; done
-#   /etc/systemd/system/stage-c-arm.service, (empty), no, 11min, 5min, a list containing 75
+#   /etc/systemd/system/stage-c-arm.service, (empty), no, 13min 20s, 6min, a list containing 75
 systemctl show -p ExecStart -p ExecStopPost --value stage-c-arm.service
 #   flock -n -E 75 /run/stage-c-arm.lock $ARM ; /bin/sh -c '... flock -w 30 /run/stage-c-arm.lock $ARM --stop-post ...'
 $ARM --dry-run; echo "exit=$?"
@@ -128,14 +132,29 @@ and `COMPANY_API_TOKEN_HANDOFF` (the same value as production's, at least 32 cha
 sender flag here, and production's sender configured for this host's URL; changing `.env` is a separate **[GO]**
 step followed by recreating `company-api` with the pause fence overlay.
 
-## Disabling or uninstalling (never leave an armed worker without its timer)
-1. Stop Pilot (or `companyctl stage-c revoke`); wait for `action=DISARM` and for `$ARM --dry-run` to exit 0 with
-   `ENABLE_AUTONOMOUS_CODE_WRITE=false ... STAGE_C_PUBLISH_ENABLED=false`.
-2. **[GO]** `systemctl disable --now stage-c-arm.timer`.
-3. **[GO]** `flock -w 30 /run/stage-c-arm.lock "$ARM" --stop-post`: exit 0 with `CHECKED_OFF` (worker off) or
-   `DISARM_STOP` (it was not off and is now stopped; `$ARM --recreate` restarts it unarmed). `DISARM_FAILED`: stop and
-   investigate; Docker did not confirm the stop.
-4. Uninstall only: remove the three installed files, `systemctl daemon-reload`.
+## Disabling, uninstalling or rolling back the component (never leave an armed worker without its timer)
+1. Stop Pilot (or `companyctl stage-c revoke`); wait for `action=DISARM` in `journalctl -t stage-c-arm`.
+2. **[GO]** `systemctl disable --now stage-c-arm.timer`. From here no run arms (`timer_inactive`).
+3. **[GO]** `flock -w 30 /run/stage-c-arm.lock "$ARM" --recreate; echo "exit=$?"`: exit 0 and `action=DISARM
+   reason=operator_recreate` (the worker recreated from the pinned images without the override, verified unarmed);
+   exit 1 means it was stopped instead (`DISARM_STOP`) or not confirmed (`DISARM_FAILED`: stop and investigate).
+4. Verify, read-only:
+   ```bash
+   "$ARM" --dry-run; echo "exit=$?"
+   #   worker:   ENABLE_AUTONOMOUS_CODE_WRITE=false STAGE_C_ARMED_TASK=- STAGE_C_PUBLISH_ENABLED=false running=true
+   #   exit=0
+   test -e /root/stage-c-pilot.compose.yml || echo no-override
+   systemctl is-enabled stage-c-arm.timer; systemctl is-active stage-c-arm.timer      # disabled / inactive
+   ```
+5. **[GO]** Remove the units (uninstall) or restore the backup `$B` (rollback, step 4's rollback), then:
+   ```bash
+   rm -f /etc/systemd/system/stage-c-arm.service /etc/systemd/system/stage-c-arm.timer "$ARM"   # uninstall only
+   systemctl daemon-reload
+   systemctl reset-failed stage-c-arm.service 2>/dev/null || true
+   systemctl list-units --all 'stage-c-arm*' --no-pager                                  # nothing loaded (uninstall)
+   ```
+   The host marker stays: it identifies the host, not the component.
 
-A timer stopped by any other path while the worker was armed: run step 3 at once. With the timer stopped nothing
-arms again (`timer_inactive`).
+If the timer was stopped any other way while the worker was armed, run
+`flock -w 30 /run/stage-c-arm.lock "$ARM" --stop-post` at once: it leaves a worker that reads back off as it is
+(`CHECKED_OFF`) and stops anything else (`DISARM_STOP`; `--recreate` later restarts it unarmed).
