@@ -79,7 +79,7 @@ def life(monkeypatch, tmp_path):
     hooks["during_coder_start"] = lambda: look("code")
     hooks["during_open_pr"] = lambda db, task: look("pr")
     run = stage_c_runner.run
-    def claimed(*a, **kw):   # consumed, before the run takes its lease: the only window the consume gap covers
+    def claimed(*a, **kw):   # consumed, with the run's lease reserved in the same commit
         seen.append(("claim", decide()))
         return run(*a, **kw)
     monkeypatch.setattr(stage_c_runner, "run", claimed)
@@ -327,12 +327,13 @@ def test_retry(monkeypatch, tmp_path):
     assert worker.recover_stale(db, boot=True) == [task.key]
 
 
-@pytest.mark.parametrize("owner", ["held", "unknown"])
+@pytest.mark.parametrize("owner", ["held", "unknown", "beat"])
 def test_aged(monkeypatch, tmp_path, owner):
     """A Stage C run older than the hour with its lease. Its owner alive (lock held): never recovered, on any pass,
     and its lease stays with it (a run may outlive the hour; its lease is renewed before review and publication).
     Its owner unknown (an old-format record): the age rule recovers the run, but its lease is not released: it
-    expires by its own TTL, as before owners were recorded."""
+    expires by its own TTL, as before owners were recorded. beat: an unknown owner whose run still beats (its agent's
+    heartbeat after the run began, within RUN_MAX_AGE) is kept: the one fallback for an owner the lock cannot prove."""
     from tests.test_stage_c_worker import fully_accepted
     db = fully_accepted(monkeypatch, tmp_path / "jobs", SHA_A)
     os.chmod(stage_c_worker.jobs_root(), 0o755)
@@ -341,16 +342,18 @@ def test_aged(monkeypatch, tmp_path, owner):
         task = write_task(db, status=enums.TaskStatus.IN_PROGRESS)
         run = models.AgentRun(task_id=task.id, agent_id=task.assigned_agent_id, provider="claude",
                               status=enums.AgentRunStatus.STARTED, tool_calls={"stage_c": True, "owner": record},
-                              started_at=worker._now() - timedelta(hours=2))
+                              started_at=worker._now() - timedelta(minutes=90 if owner == "beat" else 120))
+        if owner == "beat":
+            db.get(models.Agent, task.assigned_agent_id).last_heartbeat_at = worker._now()
         db.add(run)
         db.flush()
         stage_c.acquire(db, stage_c_worker.REPOSITORY, f"stage-c-runner:{task.key}", timedelta(hours=1),
                         run_id=run.id)
         db.commit()
-        want = [] if owner == "held" else [task.key]
+        want = [] if owner in ("held", "beat") else [task.key]
         assert worker.recover_stale(db) == want and worker.recover_stale(db, boot=True) == []
         db.refresh(run)
-        assert run.status == (enums.AgentRunStatus.STARTED if owner == "held" else enums.AgentRunStatus.FAILED)
+        assert run.status == (enums.AgentRunStatus.FAILED if want else enums.AgentRunStatus.STARTED)
         assert db.get(models.ControlState, LEASE).value["run_id"] == run.id   # the lease is never taken from it
     finally:
         if fd is not None:
@@ -366,12 +369,14 @@ def _stage_c_run(db, task, owner, *, age=timedelta(minutes=5)):
     return run
 
 
-@pytest.mark.parametrize("state", ["queued", "claimed", "running", "stale"])
+@pytest.mark.parametrize("state", ["queued", "claimed", "running", "stale", "newer"])
 def test_quiesce(monkeypatch, tmp_path, state):
     """Recovery of a dead owner's run first fences the host launcher under its launch lock: a request not yet
     started, queued or already claimed by the launcher, is cancelled (cancel.json) so it can never be admitted after
     the run ended; a coder the host already started (started.json, no result) keeps the run until its result is in,
-    but not past LEASE_TTL from that start (stale: its launcher died, as on a host reboot, and no result will come)."""
+    but not past LEASE_TTL from that start (stale: its launcher died, as on a host reboot, and no result will come),
+    with one Desk event per kept run. newer: the job directory belongs to a newer run of the task (Codex v17 #2):
+    fenced only under the task lock for the task's newest run, so the newer attempt's request is never cancelled."""
     from tests.test_stage_c_worker import fully_accepted
     db = fully_accepted(monkeypatch, tmp_path / "jobs", SHA_A)
     os.chmod(stage_c_worker.jobs_root(), 0o755)
@@ -379,6 +384,9 @@ def test_quiesce(monkeypatch, tmp_path, state):
     gone(fd)
     task = write_task(db, status=enums.TaskStatus.IN_PROGRESS)
     run = _stage_c_run(db, task, owner)
+    if state == "newer":
+        db.add(models.AgentRun(task_id=task.id, agent_id=task.assigned_agent_id, provider="claude",
+                               status=enums.AgentRunStatus.FAILED, tool_calls={"stage_c": True}))
     db.commit()
     job = stage_c_worker.jobs_root() / task.key
     (job / "done").mkdir(parents=True)
@@ -390,13 +398,18 @@ def test_quiesce(monkeypatch, tmp_path, state):
         os.utime(job / "done/started.json", (old, old))
     assert worker.recover_stale(db) == ([] if state == "running" else [task.key])
     db.refresh(run)
-    if state == "stale":
+    if state == "newer":
+        assert run.status == enums.AgentRunStatus.FAILED and (job / "request.json").exists()
+        assert not (job / "cancel.json").exists()
+    elif state == "stale":
         assert run.status == enums.AgentRunStatus.FAILED
     elif state != "running":
         assert run.status == enums.AgentRunStatus.FAILED
         assert (job / "cancel.json").exists() and not (job / "request.json").exists()
     else:
         assert run.status == enums.AgentRunStatus.STARTED and not (job / "cancel.json").exists()
+        assert worker.recover_stale(db) == []
+        assert db.query(models.Event).filter(models.Event.payload["title"].as_string().contains("kept")).count() == 1
         (job / "done/result.json").write_text("{}")   # the admitted coder ended: now it can be recovered
         assert worker.recover_stale(db) == [task.key]
 
@@ -412,11 +425,21 @@ def test_lease_run(monkeypatch, tmp_path):
     assert stage_c.acquire(db, repo, holder, ttl, run_id=1) == first + 1
     later = datetime.now(timezone.utc) + timedelta(hours=2)
     assert stage_c.acquire(db, repo, holder, ttl, now=later, run_id=2) is not None
+    # Codex v17 #6: never across run-bound and unbound while live; legacy frees only an unbound lease
+    assert stage_c.acquire(db, repo, holder, ttl, now=later) is None
+    legacy = type("T", (), {"key": "TASK-0100"})()
+    stage_c_worker._release_task_lease(db, legacy, True)
+    assert db.get(models.ControlState, LEASE).value.get("run_id") == 2          # bound: left to its owner and TTL
+    unbound = stage_c.acquire(db, repo, holder, ttl, now=later + timedelta(hours=2))
+    assert unbound and stage_c.acquire(db, repo, holder, ttl, now=later + timedelta(hours=2), run_id=3) is None
+    stage_c_worker._release_task_lease(db, legacy, True)
+    assert "holder" not in db.get(models.ControlState, LEASE).value
 
 
 def test_busy_spends_nothing(life):
     """A repository busy under another run's live lease: the attempt is refused before any authority is spent; the
-    task goes back to READY with its one-task grant still unconsumed."""
+    task goes back to READY with its one-task grant still unconsumed. The only row is E5's no-progress record: a
+    FAILED capacity-only run with no owner, nothing reserved or started."""
     db, _, task, look, decide, seen = life
     stage_c.acquire(db, stage_c_worker.REPOSITORY, "stage-c-runner:TASK-0999", timedelta(hours=1), run_id=999)
     db.commit()
@@ -424,7 +447,9 @@ def test_busy_spends_nothing(life):
     db.refresh(task)
     assert out.get("verdict") in (None, "LEASE_BUSY") and task.status == enums.TaskStatus.READY, out
     assert control.consume_pilot_authorization(db, task.key, SHA_A, 4242) is None   # still unspent
-    assert db.query(models.AgentRun).count() == 0
+    runs = db.query(models.AgentRun).all()
+    assert len(runs) == 1 and runs[0].status == enums.AgentRunStatus.FAILED and worker._capacity_only(runs[0])
+    assert "owner" not in runs[0].tool_calls and runs[0].ended_at is not None
 
 
 def test_kept_owner(life, monkeypatch):
@@ -475,3 +500,58 @@ def test_unknown_lease(stage):
     assert worker.recover_stale(db) == [task.key]
     db.refresh(run)
     assert run.status == enums.AgentRunStatus.FAILED and db.get(models.ControlState, LEASE).value == before
+
+
+def test_token(life, monkeypatch):
+    """Codex v17 #7: the run's reserved token goes through the runner: renewed, never rotated, and not released after
+    a checks failure; the attempt's final commit releases it."""
+    db, _, task, look, decide, seen = life
+    leases, real = [], stage_c_runner.run
+    def run(*a, **kw):
+        leases.append(dict(db.get(models.ControlState, LEASE).value))
+        out = real(*a, **kw)
+        leases.append(dict(db.get(models.ControlState, LEASE).value))
+        return out
+    monkeypatch.setattr(stage_c_runner, "run", run)
+    monkeypatch.setattr(stage_c_runner, "launcher_checks", lambda repo, **kw: lambda d: {"passed": False,
+                                                                                         "summary": "1 failed"})
+    out = worker.run_once(db, {"claude": Reviewer("claude"), "codex": Probe("codex", look)}, SPECS)
+    assert out["verdict"] == "CHECKS_FAILED", out
+    before, after = leases
+    assert after["token"] == before["token"] and after["run_id"] == before["run_id"] == out["run_id"]
+    assert "holder" not in db.get(models.ControlState, LEASE).value
+
+
+def test_slot(monkeypatch, tmp_path):
+    """Codex v17 #5: a slot left with two links (a creator killed between link and unlink) or a creator's leftover is
+    repaired under the init lock, the slot id kept; GC leaves a young unpublished owner file to its creator."""
+    from tests.test_stage_c_worker import fully_accepted
+    fully_accepted(monkeypatch, tmp_path / "jobs", SHA_A)
+    os.chmod(stage_c_worker.jobs_root(), 0o755)
+    dev, slot_dir, owners = worker._owner_dirs(create=True)
+    try:
+        sid = worker._slot(slot_dir, dev, create=True)
+        os.link("slot", ".slot-dead", src_dir_fd=slot_dir, dst_dir_fd=slot_dir)
+        with pytest.raises(ValueError):
+            worker._slot(slot_dir, dev, create=False)
+        assert worker._slot(slot_dir, dev, create=True) == sid
+        os.close(os.open(".tmp-" + "b" * 32, os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=owners))
+    finally:
+        os.close(slot_dir)
+        os.close(owners)
+    from tests.test_stage_c_worker import _db
+    worker._gc_owner_locks(_db())
+    assert (stage_c_worker.jobs_root() / ".control/worker-owner/owners" / (".tmp-" + "b" * 32)).exists()
+
+
+def test_main():
+    """Codex v17 #4: `python -m app.worker` (the image's CMD) and Stage C's `from app import worker` are one module, so
+    the owner lock the loop checks (OWN_IDLE) is the one each run records."""
+    import subprocess
+    import sys
+    code = ("import runpy, sys; sys.argv = ['app.worker', '--help']\n"
+            "try:\n    runpy.run_module('app.worker', run_name='__main__', alter_sys=True)\nexcept SystemExit:\n    pass\n"
+            "from app import stage_c_worker, worker; print(worker.__name__, worker.process_owner is "
+            "sys.modules['app.worker'].process_owner)")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, cwd=os.getcwd())
+    assert out.stdout.strip().splitlines()[-1] == "__main__ True", out.stderr[-2000:]

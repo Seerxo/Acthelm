@@ -157,19 +157,27 @@ class CoderFailed(RuntimeError):
 
 def run(db: Session, task: models.Task, job: Job, coder: Coder, checks: Checks, workdir: Path,
         ttl: timedelta = timedelta(minutes=30), *, before_write: Callable[[], None] | None = None,
-        run_id: int | None = None, keep_lease: bool = False) -> dict:
+        run_id: int | None = None, keep_lease: bool = False, lease_token: int | None = None) -> dict:
     """One attempt. Outcomes: LEASE_BUSY, CODER_FAILED, REJECTED, CHECKS_FAILED, LEASE_LOST,
     READY_FOR_REVIEW. Only READY_FOR_REVIEW leaves the task at INDEPENDENT_REVIEW; failures
     leave it at IMPLEMENTING for a bounded repair the caller decides on.
 
     The lease is released on every outcome, except that with keep_lease a READY_FOR_REVIEW hands it to the caller
-    (out["lease_token"]): the run's review and publication stay under the same lease, and the caller releases it."""
-    kept = False
+    (out["lease_token"]): the run's review and publication stay under the same lease, and the caller releases it.
+    With lease_token (the caller's own lease, reserved before the attempt) that token is renewed, never rotated or
+    released here: the caller releases it in the run's final commit, whatever the outcome."""
+    kept = lease_token is not None
     root = Path(workdir) / job.task_key
     if root.exists():
         raise FileExistsError(f"{root} exists; clean up the previous attempt first")
-    token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl, run_id=run_id)
-    db.commit()
+    if lease_token is not None:
+        token = lease_token if stage_c.renew(db, job.repository, lease_token, ttl) else None
+        db.commit()
+        if token is None:
+            return {"outcome": "LEASE_LOST", "detail": f"{job.repository} lease not held by this run"}
+    else:
+        token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl, run_id=run_id)
+        db.commit()
     if token is None:
         return {"outcome": "LEASE_BUSY", "detail": f"{job.repository} is leased by another task"}
     try:
@@ -259,7 +267,7 @@ def run(db: Session, task: models.Task, job: Job, coder: Coder, checks: Checks, 
             stage_c.advance(db, task, "IMPLEMENTING", HOLDER, evidence)
             return _stop(db, "CHECKS_REPEATED" if repeated else "CHECKS_FAILED", summary, fingerprint=fingerprint)
         stage_c.advance(db, task, "INDEPENDENT_REVIEW", HOLDER, evidence)
-        kept = keep_lease
+        kept = kept or keep_lease
         return _stop(db, "READY_FOR_REVIEW", summary, fingerprint=fingerprint,
                      diff=change["diff"], worktree=str(worktree), **({"lease_token": token} if kept else {}))
     finally:

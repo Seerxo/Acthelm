@@ -9,6 +9,13 @@ Rollout is staged (docs/AUTONOMOUS_AGENT_ARCHITECTURE.md §7). Stage B reasons w
 tools. Explicit LOW-risk writes use the existing Stage C runtime only after its flag,
 host acceptance and scoped admission pass. Neither path merges or deploys.
 """
+import sys
+
+if __name__ == "__main__":
+    # `python -m app.worker` (the image's CMD) runs this file as __main__, while Stage C imports app.worker. One module
+    # object for both, so the owner lock (_held) that process_owner() takes is the one recover_stale() checks.
+    sys.modules.setdefault("app.worker", sys.modules[__name__])
+
 import argparse
 import dataclasses
 import fcntl
@@ -776,7 +783,8 @@ def _requeue_unstarted_claim(db: Session, task_id: int) -> bool:
 def _run_alive(db: Session, run: models.AgentRun) -> bool:
     """A Stage C run still beating: stage_c_worker.execute's wait() stamps its agent's last_heartbeat_at on every
     launcher poll, so a fresh beat after the run began means a live worker (another process, e.g. a deploy overlap)
-    still owns it. A dead worker's run stops beating, and RUN_MAX_AGE bounds the protection either way."""
+    still owns it. A dead worker's run stops beating, and RUN_MAX_AGE bounds the protection either way. Consulted only
+    for a run whose owner the lock cannot prove (recover_stale): a provable owner, alive or gone, decides alone."""
     if not (run.tool_calls or {}).get("stage_c") or _aware(run.started_at) <= _now() - RUN_MAX_AGE:
         return False
     agent = db.get(models.Agent, run.agent_id) if run.agent_id is not None else None
@@ -822,20 +830,32 @@ def _owner_dirs(create: bool) -> tuple[int, int, int]:
 
 
 def _slot(slot_dir: int, dev: int, create: bool) -> str:
-    """This host's worker slot: a random id the first worker writes once (0600, published atomically by link) on the
-    jobs filesystem. Another host's jobs directory has another slot. OSError/ValueError where it is not trustworthy."""
+    """This host's worker slot: a random id the first worker writes once (0600) on the jobs filesystem. Another host's
+    jobs directory has another slot. OSError/ValueError where it is not trustworthy.
+    Created under an init lock (.init.lock, flock): leftover temp files of a killed creator are removed, and the new slot
+    is published by rename, so no kill at any point can leave a two-link or half-written slot; with the lock, two
+    creators never both publish one."""
     if create:
-        tmp = f".slot-{uuid.uuid4().hex}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=slot_dir)
+        lock = os.open(".init.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=slot_dir)
         try:
-            os.write(fd, uuid.uuid4().hex.encode() + b"\n")
-            os.fsync(fd)
-            os.link(tmp, "slot", src_dir_fd=slot_dir, dst_dir_fd=slot_dir, follow_symlinks=False)
-        except FileExistsError:
-            pass   # another worker published it first: use theirs
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for name in os.listdir(slot_dir):
+                if name.startswith(".slot-"):
+                    os.unlink(name, dir_fd=slot_dir)
+            try:
+                os.stat("slot", dir_fd=slot_dir, follow_symlinks=False)
+            except FileNotFoundError:
+                tmp = f".slot-{uuid.uuid4().hex}"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                             dir_fd=slot_dir)
+                try:
+                    os.write(fd, uuid.uuid4().hex.encode() + b"\n")
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.rename(tmp, "slot", src_dir_fd=slot_dir, dst_dir_fd=slot_dir)
         finally:
-            os.close(fd)
-            os.unlink(tmp, dir_fd=slot_dir)
+            os.close(lock)
     fd = os.open("slot", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=slot_dir)
     try:
         st = os.fstat(fd)
@@ -963,6 +983,14 @@ def _gc_owner_locks(db: Session) -> None:
             token = name[:-5] if name.endswith(".lock") else name[5:] if name.startswith(".tmp-") else None
             if token is None or token in live or token == own:
                 continue
+            if name.startswith(".tmp-"):
+                # An unpublished owner file: its creator may be about to lock it, so it is left alone unless it is
+                # older than any creator's window (ponytail: one hour, far beyond create-then-flock).
+                try:
+                    if time.time() - os.stat(name, dir_fd=owners, follow_symlinks=False).st_mtime < 3600:
+                        continue
+                except OSError:
+                    continue
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=owners)
             except OSError:
@@ -1001,8 +1029,11 @@ def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False)
       is renewed before review and publication), and a hung owner is ended by its liveness watchdog, which frees the
       lock;
     - owner unknown (no or old-format record, another host or slot, a missing or replaced file): the one-hour age
-      rule, as before owners were recorded, and its lease is left to expire by its own TTL.
-    The reason a run is kept is logged."""
+      rule, as before owners were recorded, extended while the run still beats (_run_alive, at most RUN_MAX_AGE),
+      and its lease is left to expire by its own TTL (freed by holder name only for a pre-owner run's unbound lease).
+    Before a Stage C run is ended, under the task lock and only for the task's newest run, the host launcher is fenced
+    (stage_c_worker.quiesce_job); a run kept for its started coder gets one Desk event. The reason a run is kept is
+    logged."""
     cutoff = _now() - STALE_AFTER
     recovered = []
     runs = db.execute(select(models.AgentRun).where(
@@ -1019,11 +1050,6 @@ def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False)
             if proof and (boot or proof == "held"):
                 log.info("recovery keeps Stage C run %s: %s", run.id, proof)
             continue
-        if stage_c_run:
-            job = stage_c_worker.quiesce_job(db.get(models.Task, run.task_id))
-            if job:   # a coder the host already admitted is still running: never end its run under it
-                log.info("recovery keeps Stage C run %s: %s", run.id, job)
-                continue
         if not (run.tool_calls or {}).get("stage_c") and "result_checkpoint" in (run.tool_calls or {}):
             if _resume_result(db, run.id, registry.load() if specs is None else specs) is not None:
                 recovered.append(db.get(models.Task, run.task_id).key)
@@ -1035,6 +1061,21 @@ def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False)
         if run is None or run.status != enums.AgentRunStatus.STARTED:
             db.rollback()
             continue
+        # The host launcher is fenced only for this run's own job: under the task lock, with the run re-read as still
+        # STARTED and as the task's newest run (the job directory is per task, and a newer attempt's request exists only
+        # after its run row). A newer run's job is never touched; it is that attempt's to fence.
+        if stage_c_run and task is not None and db.scalar(select(func.max(models.AgentRun.id)).where(
+                models.AgentRun.task_id == task.id)) == run.id:
+            job = stage_c_worker.quiesce_job(task)
+            if job:   # a coder the host already admitted may still be running: never end its run under it
+                db.rollback()
+                log.info("recovery keeps Stage C run %s: %s", run.id, job)
+                key = fingerprint("STAGE_C_RUN_KEPT", str(run.id), job)
+                if db.scalar(select(models.Event.id).where(models.Event.dedupe_key == key).limit(1)) is None:
+                    _event(db, "TASK_BLOCKED", enums.Severity.MEDIUM,
+                           f"{task.key} Stage C run {run.id} kept: {job}", task=task, dedupe=key,
+                           detail="recovery waits for the host launcher; a started job is kept at most one hour")
+                continue
         owns = holds_attempt(db, task, run)  # a cancelled, taken-over or re-claimed task is not this run's
         run.status = enums.AgentRunStatus.FAILED
         run.ended_at = _now()

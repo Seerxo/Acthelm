@@ -16,7 +16,8 @@ from sqlalchemy import select, text
 
 from app import control, enums, models, stage_c, stage_c_runner, stage_c_worker
 
-# execute() commits the consume with its STARTED run, then run() takes the repository lease within seconds.
+# execute() commits the consume, the STARTED run and that run's reserved repository lease in one transaction; the gap
+# is only a margin for a run whose lease is already gone.
 CONSUME_GAP = timedelta(seconds=120)
 
 

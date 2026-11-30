@@ -268,9 +268,14 @@ def _release_task_lease(db, task, legacy: bool) -> None:
     """A run from before owners were recorded (legacy) is recovered as before: its task's lease is freed by holder
     name (those leases carry no run id). Any other run's lease is released only by release_run_lease, on proof its
     owner is gone; otherwise it expires by its own TTL."""
-    lease = db.get(models.ControlState, stage_c.lease_key(REPOSITORY))
-    if legacy and lease and (lease.value or {}).get("holder") == f"stage-c-runner:{task.key}":
-        stage_c.release(db, REPOSITORY, lease.value["token"])
+    if not legacy:
+        return
+    row = db.scalar(select(models.ControlState).where(models.ControlState.key == stage_c.lease_key(REPOSITORY))
+                    .with_for_update().execution_options(populate_existing=True))
+    value = row.value if row is not None and isinstance(row.value, dict) else {}
+    # Only an unbound lease (no run id: taken before leases were run-bound) is freed by holder name.
+    if value.get("holder") == f"stage-c-runner:{task.key}" and "run_id" not in value:
+        stage_c.release(db, REPOSITORY, value["token"])
 
 
 JOB_UNFINISHED = "STAGE_C_JOB_UNFINISHED:"
@@ -304,6 +309,17 @@ def quiesce_job(task) -> str | None:
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def _stall_if_no_progress(db, task, run) -> None:
+    """E5: every no-progress wait is bounded; the founder decides when it is worth trying again."""
+    from app import worker
+    if (task.status == enums.TaskStatus.READY and worker._capacity_only(run)
+            and worker._trailing_no_progress(db, task.id, exclude=run.id) >= worker.MAX_NO_PROGRESS_RUNS - 1):
+        run.tool_calls = {**(run.tool_calls or {}), "stalled": True}
+        task.status = enums.TaskStatus.BLOCKED
+        task.error = (f"STALLED: {worker.MAX_NO_PROGRESS_RUNS} attempts in a row made no progress (provider capacity, "
+                      "no independent reviewer, publication or lease wait); check providers and the task, then set READY")
 
 
 def unfinished_job(task) -> bool:
@@ -341,10 +357,20 @@ def execute(db, task, spec, usable):
     db.flush()
     # The repository lease is reserved for this run before any authority is spent, and committed with the
     # consumption and the STARTED run: a busy repository never costs a grant or standing quota.
-    if stage_c.acquire(db, REPOSITORY, f"{stage_c_runner.HOLDER}:{task.key}", LEASE_TTL, run_id=run.id) is None:
+    lease = stage_c.acquire(db, REPOSITORY, f"{stage_c_runner.HOLDER}:{task.key}", LEASE_TTL, run_id=run.id)
+    if lease is None:
         db.rollback()
         if worker.owns_claim(db, task):
             task.status = enums.TaskStatus.READY
+            # E5: a busy repository is a no-progress attempt. It is recorded as one (nothing was reserved, consumed or
+            # started) so the no-progress backoff and the STALLED block still bound a task that keeps finding it busy.
+            busy = models.AgentRun(agent_id=task.assigned_agent_id, task_id=task.id, provider=run.provider,
+                                   status=enums.AgentRunStatus.FAILED, ended_at=worker._now(), error="LEASE_BUSY",
+                                   tool_calls={"stage_c": True, "attempts": [{"health": "DISABLED"}],
+                                               "capacity_failure": True})
+            db.add(busy)
+            db.flush()
+            _stall_if_no_progress(db, task, busy)
         db.commit()
         worker._heartbeat(db, last="LEASE_BUSY")
         db.refresh(task)
@@ -385,17 +411,12 @@ def execute(db, task, spec, usable):
         calls += int(started)
         db.commit()  # the founder's takeover waits until the coder process has started
     calls, out = 0, {"outcome": "FAILED"}
-    # This run's repository lease (run_id=run.id) from coding or the review resume through publication, released in
-    # the attempt's final commit: app/stage_c_arm.decide() answers ARM exactly while this run holds it.
-    lease = None
+    # This run's repository lease (run_id=run.id), reserved above, kept with the same token through coding, review and
+    # publication and released only in the attempt's final commit: app/stage_c_arm.decide() answers ARM exactly while
+    # this run holds it, and no other run can reserve the repository while this one is STARTED.
     def hold_lease():
-        """Keep the lease run() handed over (same token, renewed), or take this run's own on the review resume. An
-        outcome when that fails: LEASE_LOST for a lease this run lost, LEASE_BUSY for another holder's."""
-        nonlocal lease
-        if lease is not None:
-            return None if stage_c.renew(db, REPOSITORY, lease, LEASE_TTL) else "LEASE_LOST"
-        lease = stage_c.acquire(db, REPOSITORY, f"{stage_c_runner.HOLDER}:{task.key}", LEASE_TTL, run_id=run.id)
-        return None if lease is not None else "LEASE_BUSY"
+        """Renew the reserved lease (same token). LEASE_LOST when this run no longer holds it."""
+        return None if stage_c.renew(db, REPOSITORY, lease, LEASE_TTL) else "LEASE_LOST"
     try:
         repository = f"https://github.com/{REPOSITORY}.git"
         # Task branches go to the configured publish fork (B5: the agent only reads REPOSITORY), else REPOSITORY.
@@ -449,8 +470,7 @@ def execute(db, task, spec, usable):
                 out = stage_c_runner.run(db, task, job, coder_call,
                                         stage_c_runner.launcher_checks("sez-company", sleep=wait), jobs_root(),
                                         ttl=LEASE_TTL, before_write=before_task_write, run_id=run.id,
-                                        keep_lease=True)
-                lease = out.get("lease_token")
+                                        lease_token=lease)
                 if out["outcome"] == "OWNER_CHANGED":
                     raise PublishedPRRefused(out["detail"])
             if (out["outcome"] == "READY_FOR_REVIEW" and reviewer is None
@@ -651,13 +671,8 @@ def execute(db, task, spec, usable):
                     "fingerprint": approval["fingerprint"], "review_audit_id": approval["audit_id"]}}
         elif owns_attempt:
             failure_event = worker._set_failure(db, task, outcome)
-    if (owns_attempt and task.status == enums.TaskStatus.READY and worker._capacity_only(run)
-            and worker._trailing_no_progress(db, task.id, exclude=run.id) >= worker.MAX_NO_PROGRESS_RUNS - 1):
-        # E5: every no-progress wait is bounded; the founder decides when it is worth trying again.
-        run.tool_calls = {**(run.tool_calls or {}), "stalled": True}
-        task.status = enums.TaskStatus.BLOCKED
-        task.error = (f"STALLED: {worker.MAX_NO_PROGRESS_RUNS} attempts in a row made no progress (provider capacity, "
-                      "no independent reviewer, publication or lease wait); check providers and the task, then set READY")
+    if owns_attempt:
+        _stall_if_no_progress(db, task, run)
     orphan_pr = None
     if not owns_attempt:
         # Never a delivery or a successful run for this task. A PR pushed while the attempt still owned the task

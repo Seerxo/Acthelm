@@ -306,30 +306,40 @@ nothing arms the worker and the manual pilot above stays the only path.
   reads through a read-only PostgreSQL session and never locks, acquires or consumes; any error is DISARM.
 - The repository lease is reserved for the run, with its run id, before any authority is spent, in the same commit
   as the grant consumption and the STARTED run: a busy repository refuses the attempt and spends nothing. That run
-  keeps the lease from coding (or from a review resumed at INDEPENDENT_REVIEW) through independent review and PR
-  creation: the worker renews that same fencing token before review and publication (`stage_c.renew` only extends
-  the current, unexpired token and never re-takes a lost one) and releases it in the same commit that records how the
-  run ended. An unexpired lease is never taken over by another run, even of the same task.
+  keeps that one fencing token from coding (or from a review resumed at INDEPENDENT_REVIEW) through independent review
+  and PR creation: the runner, review and publication only renew it (`stage_c.renew` only extends the current,
+  unexpired token and never re-takes a lost one), never rotate or release it, also after a checks failure; it is
+  released only in the same commit that records how the run ended. An unexpired lease is never taken over by another
+  run, even of the same task, nor across run-bound and unbound ownership (a run-id-less acquire never rotates a
+  run-bound lease).
 - Each Stage C run records its owner: the host's worker slot (a random id the first worker writes once, 0600, under
-  `<jobs>/.control/worker-owner/`), and a token naming the owner lock file that process created there, flock'ed and
+  `<jobs>/.control/worker-owner/`, published by rename under an init lock that also removes a killed creator's
+  leftovers), and a token naming the owner lock file that process created there, flock'ed and
   holds for its whole life, with that file's inode and ctime. The lock is taken before the run is written. Every
   recovery pass decides a STARTED Stage C run by that owner. Owner gone: on the same slot, the very lock file it
   recorded (same inode and ctime on the jobs filesystem, one link, owned by the worker uid, every directory on the way
   owned by it and not group/other-writable, no symlink) can be flock'ed now. The kernel drops a flock only when its
   process is gone, so a crash, a compose force-recreate (arm or disarm), a restart and a host reboot all give that proof, and pid
-  reuse is irrelevant. The owner is also proven idle when it is the recovering worker itself: recovery runs only
+  reuse is irrelevant. The owner is also proven idle when it is the recovering worker itself (`python -m app.worker`
+  and Stage C's `from app import worker` are one module object, so that is the very lock each run recorded): recovery runs only
   between that single-threaded worker's attempts, so its own STARTED run is one an exception escaped from. Such a run
   is recovered at once, whatever its age, marked interrupted (no retry spent, `recovered_by` records the proof), and
-  only then is its repository lease released, so the arm timer disarms at its next tick; owner files are removed only after that commit, and only if a re-read
-  under their lock finds no STARTED run naming them. Before any Stage C run is recovered, the host launcher is fenced
-  under the job's launch lock: a request not yet started, queued or already claimed by the launcher, is cancelled
+  only then is its repository lease released, so the arm timer disarms at its next tick; owner files are removed only
+  after that commit, and only if a re-read under their lock finds no STARTED run naming them (an unpublished owner
+  file younger than an hour is left to its creator). Before any Stage C run is recovered, under the task row lock with
+  the run re-read as STARTED and as the task's newest run (so a newer attempt's job is never touched), the host
+  launcher is fenced under the job's launch lock: a request not yet started, queued or already claimed by the launcher, is cancelled
   (`cancel.json`), and a run whose container the host already started is kept until its result is in, but at most
-  one hour (the lease TTL) after that start, since a start whose launcher died, as on a host reboot, never writes one. Owner alive (its lock held by another process: a live `--once`
+  one hour (the lease TTL) after that start, since a start whose launcher died, as on a host reboot, never writes one;
+  each kept run gets one Desk event. Residual: a container whose launcher died could outlive that hour; the run is
+  then recovered, nothing publishes, and the next attempt stops at `JOB_UNFINISHED` for the founder. Owner alive (its lock held by another process: a live `--once`
   or worker): the run is never recovered, whatever its age, and its lease stays with it; a hung owner is ended by its
   liveness watchdog, which frees the lock. Owner unknown (on another host's or an older slot, a missing, replaced or
-  foreign lock file, or an untrusted directory): the one-hour stale-run recovery, and the lease is left to expire by
-  its own one-hour TTL. A run from before owners were recorded is recovered as before: by the age rule, its task's
-  lease freed by holder name. The reason a run is kept is logged. The jobs directory must be a local filesystem (flock). `--once` itself never
+  foreign lock file, or an untrusted directory): the one-hour stale-run recovery, extended while the run still beats
+  (its agent's heartbeat after the run began, at most `HANG_EXIT_S`), and the lease is left to expire by its own
+  one-hour TTL. This is the one liveness model: the owner lock decides when it can, the beat only when it cannot. A
+  run from before owners were recorded (no owner record at all) is recovered as before: by the age rule, its task's
+  lease freed by holder name only while that lease is unbound (no run id), checked under the lease row lock. The reason a run is kept is logged. The jobs directory must be a local filesystem (flock). `--once` itself never
   runs the boot recovery.
 - One-task guard: while `STAGE_C_ARMED_TASK` is set on the worker, `control.write_authorization_denial` and
   `consume_write_authorization` refuse every other task (`stage_c_armed_for_other_task`), whatever authorization it
