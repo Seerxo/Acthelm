@@ -227,7 +227,7 @@ def _owner_case(monkeypatch, tmp_path, case):
     drop its lock; pid reuse is irrelevant, the record's pid is this live process) and kid (a separate process, as in
     another container on this host, killed). Kept, with the age rule: a live owner in another open file description
     (live: a concurrent `--once`) or process (child), this worker's own token (self), another host's or an older slot
-    (slot), a missing (miss), replaced (swap) or hard-linked (link) lock file, a symlinked (sym) or group-writable
+    (slot), a missing (miss), replaced while the owner lives (swap) or hard-linked (link) lock file, a symlinked (sym) or group-writable
     (mode) owner directory, an old-format (old) or unrecorded (none) owner."""
     from tests.test_stage_c_worker import fully_accepted
     db = fully_accepted(monkeypatch, tmp_path / "jobs", SHA_A)
@@ -256,7 +256,7 @@ def _owner_case(monkeypatch, tmp_path, case):
     else:
         owner, fd = _owned()
         lock = owners / f"{owner['token']}.lock"
-        if case != "live":
+        if case not in ("live", "swap"):   # swap: replaced while its owner lives (a freed inode may be reused)
             gone(fd)
         if case == "slot":
             owner["slot"] = "f" * 32
