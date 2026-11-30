@@ -73,10 +73,8 @@ def _expired(value: dict, now: datetime) -> bool:
 
 
 def acquire(db: Session, repository: str, holder: str, ttl: timedelta,
-            now: datetime | None = None, *, run_id: int | None = None) -> int | None:
-    """Fencing token for `holder`, or None while another holder's lease is live. Caller commits.
-    `run_id` records which AgentRun holds the lease (app/stage_c_arm.py proves run-to-lease ownership with it);
-    a lease taken without one carries none, never an earlier run's."""
+            now: datetime | None = None) -> int | None:
+    """Fencing token for `holder`, or None while another holder's lease is live. Caller commits."""
     now = now or datetime.now(timezone.utc)
     row = _locked(db, lease_key(repository))
     value = dict(row.value)
@@ -84,9 +82,6 @@ def acquire(db: Session, repository: str, holder: str, ttl: timedelta,
         return None
     value.update(holder=holder, token=int(value.get("token", 0)) + 1,
                  expires_at=(now + ttl).isoformat())
-    value.pop("run_id", None)
-    if type(run_id) is int:
-        value["run_id"] = run_id
     row.value, row.updated_by = value, holder
     return value["token"]
 
@@ -96,19 +91,6 @@ def holds(db: Session, repository: str, token: int, now: datetime | None = None)
     now = now or datetime.now(timezone.utc)
     value = _locked(db, lease_key(repository)).value
     return value.get("token") == token and not _expired(value, now)
-
-
-def renew(db: Session, repository: str, token: int, ttl: timedelta, now: datetime | None = None) -> bool:
-    """Extend the current, unexpired lease of `token` to at least now + ttl; holder, token and run id stay. False
-    (nothing changed) once the token is no longer current or expired: a lost lease is never silently re-taken."""
-    now = now or datetime.now(timezone.utc)
-    row = _locked(db, lease_key(repository))
-    value = dict(row.value)
-    if value.get("token") != token or _expired(value, now):
-        return False
-    value["expires_at"] = max(datetime.fromisoformat(value["expires_at"]), now + ttl).isoformat()
-    row.value = value
-    return True
 
 
 def release(db: Session, repository: str, token: int) -> None:

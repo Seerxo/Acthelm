@@ -156,19 +156,14 @@ class CoderFailed(RuntimeError):
 
 
 def run(db: Session, task: models.Task, job: Job, coder: Coder, checks: Checks, workdir: Path,
-        ttl: timedelta = timedelta(minutes=30), *, before_write: Callable[[], None] | None = None,
-        run_id: int | None = None, keep_lease: bool = False) -> dict:
+        ttl: timedelta = timedelta(minutes=30), *, before_write: Callable[[], None] | None = None) -> dict:
     """One attempt. Outcomes: LEASE_BUSY, CODER_FAILED, REJECTED, CHECKS_FAILED, LEASE_LOST,
     READY_FOR_REVIEW. Only READY_FOR_REVIEW leaves the task at INDEPENDENT_REVIEW; failures
-    leave it at IMPLEMENTING for a bounded repair the caller decides on.
-
-    The lease is released on every outcome, except that with keep_lease a READY_FOR_REVIEW hands it to the caller
-    (out["lease_token"]): the run's review and publication stay under the same lease, and the caller releases it."""
-    kept = False
+    leave it at IMPLEMENTING for a bounded repair the caller decides on."""
     root = Path(workdir) / job.task_key
     if root.exists():
         raise FileExistsError(f"{root} exists; clean up the previous attempt first")
-    token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl, run_id=run_id)
+    token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl)
     db.commit()
     if token is None:
         return {"outcome": "LEASE_BUSY", "detail": f"{job.repository} is leased by another task"}
@@ -259,15 +254,13 @@ def run(db: Session, task: models.Task, job: Job, coder: Coder, checks: Checks, 
             stage_c.advance(db, task, "IMPLEMENTING", HOLDER, evidence)
             return _stop(db, "CHECKS_REPEATED" if repeated else "CHECKS_FAILED", summary, fingerprint=fingerprint)
         stage_c.advance(db, task, "INDEPENDENT_REVIEW", HOLDER, evidence)
-        kept = keep_lease
         return _stop(db, "READY_FOR_REVIEW", summary, fingerprint=fingerprint,
-                     diff=change["diff"], worktree=str(worktree), **({"lease_token": token} if kept else {}))
+                     diff=change["diff"], worktree=str(worktree))
     finally:
-        if not kept:
-            try:
-                stage_c.release(db, job.repository, token)
-            except stage_c.LeaseLost:
-                pass  # someone else holds it now; theirs to release
+        try:
+            stage_c.release(db, job.repository, token)
+        except stage_c.LeaseLost:
+            pass  # someone else holds it now; theirs to release
         db.commit()
 
 
@@ -930,8 +923,7 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             open_pr: PrOpener, ttl: timedelta = timedelta(minutes=10),
             before_publish: Callable[[], None] | None = None,
             find_pr: Callable[[str, str], str] | None = None,
-            pr_absent: Callable[[str], bool] | None = None, run_id: int | None = None,
-            lease_token: int | None = None) -> dict:
+            pr_absent: Callable[[str], bool] | None = None) -> dict:
     """Push task/<KEY> and open its PR. Outcomes: NOT_APPROVED, LEASE_BUSY, DRIFT, LEASE_LOST,
     PUSH_FAILED, PR_FAILED (branch pushed, delivery unverified), PR_OPEN.
 
@@ -940,10 +932,7 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
     reviewer did not see can ride along). An existing reviewed commit is recovered read-only.
     The refspec is built here from the validated task key:
     task/<KEY> is only created, or after a repair replaced at exactly the commit this task last
-    published, so no one else's work, main or any other ref can be written.
-
-    With lease_token (the caller's lease, kept since run()) publication renews that exact lease instead of taking a
-    new one, LEASE_LOST if it is no longer current, and leaves releasing it to the caller."""
+    published, so no one else's work, main or any other ref can be written."""
     if not publication_enabled():  # the worker holds first; this is the last stop before any push or PR
         return {"outcome": "HELD_BEFORE_PUBLISH"}
     imp = dict((task.context or {}).get("improvement") or {})
@@ -956,12 +945,7 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
     if protocol is None:
         raise ValueError("remote must be an https URL or an absolute local path")
     branch = f"task/{task.key}"
-    if lease_token is not None:
-        token = lease_token
-        if not stage_c.renew(db, job.repository, token, ttl):
-            return _stop(db, "LEASE_LOST", "lease expired or was taken before publication")
-    else:
-        token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl, run_id=run_id)
+    token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl)
     db.commit()
     if token is None:
         return {"outcome": "LEASE_BUSY", "detail": f"{job.repository} is leased by another task"}
@@ -1095,11 +1079,10 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
                                                       "fingerprint": approved, "pr": url})
         return _stop(db, "PR_OPEN", url, branch=branch, commit=commit, pr=url)
     finally:
-        if lease_token is None:   # a caller's lease is the caller's to release
-            try:
-                stage_c.release(db, job.repository, token)
-            except stage_c.LeaseLost:
-                pass
+        try:
+            stage_c.release(db, job.repository, token)
+        except stage_c.LeaseLost:
+            pass
         db.commit()
 
 
