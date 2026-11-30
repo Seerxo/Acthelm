@@ -1,6 +1,6 @@
 """The Stage C host component (scripts/stage-c-arm, its service and timer) with a fake Docker: it arms the worker
 only while decide() says ARM and the timer runs, disarms (verified) otherwise, and an interrupted or killed run ends
-with the worker off or stopped. The decision itself: tests/test_stage_c_arm_decide.py.
+with the worker off or stopped. The decision itself: tests/test_arm_decide.py.
 Break caught: the code-write flag stays on without live founder authority, or a read error leaves it on."""
 import json
 import os

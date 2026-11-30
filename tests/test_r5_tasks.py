@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app import audit, enums, main, models, stage_c
 from app import stage_c_handoff as h
-from tests.test_phasec_integrity_done import (DONE, FOUNDER_LOGIN, KEY, MERGE, _founder, _post, _refused,
+from tests.test_integ_done import (DONE, FOUNDER_LOGIN, KEY, MERGE, _founder, _post, _refused,
                                               _stage_c_task)
 from tests.test_task_ready_guard import engine  # noqa: F401  (pytest fixture)
 
