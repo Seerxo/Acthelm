@@ -305,7 +305,8 @@ nothing arms the worker and the manual pilot above stays the only path.
   taken for; an earlier run's lease never counts) or at most two minutes (CONSUME_GAP) since that run started. It
   reads through a read-only PostgreSQL session and never locks, acquires or consumes; any error is DISARM.
 - The repository lease is reserved for the run, with its run id, before any authority is spent, in the same commit
-  as the grant consumption and the STARTED run: a busy repository refuses the attempt and spends nothing. That run
+  as the grant consumption and the STARTED run: a busy repository refuses the attempt and spends nothing (it is
+  recorded only as a FAILED, capacity-only no-progress attempt, so the E5 backoff and STALLED block still bound it). That run
   keeps that one fencing token from coding (or from a review resumed at INDEPENDENT_REVIEW) through independent review
   and PR creation: the runner, review and publication only renew it (`stage_c.renew` only extends the current,
   unexpired token and never re-takes a lost one), never rotate or release it, also after a checks failure; it is
@@ -335,7 +336,7 @@ nothing arms the worker and the manual pilot above stays the only path.
   then recovered, nothing publishes, and the next attempt stops at `JOB_UNFINISHED` for the founder. Owner alive (its lock held by another process: a live `--once`
   or worker): the run is never recovered, whatever its age, and its lease stays with it; a hung owner is ended by its
   liveness watchdog, which frees the lock. Owner unknown (on another host's or an older slot, a missing, replaced or
-  foreign lock file, or an untrusted directory): the one-hour stale-run recovery, extended while the run still beats
+  foreign lock file, an untrusted directory, or an owner recorded without a lock): the one-hour stale-run recovery, extended while the run still beats
   (its agent's heartbeat after the run began, at most `HANG_EXIT_S`), and the lease is left to expire by its own
   one-hour TTL. This is the one liveness model: the owner lock decides when it can, the beat only when it cannot. A
   run from before owners were recorded (no owner record at all) is recovered as before: by the age rule, its task's
