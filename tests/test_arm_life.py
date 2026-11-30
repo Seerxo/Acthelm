@@ -6,6 +6,7 @@ disarmed the worker mid-run; a crashed run kept a restarted worker armed for up 
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import time
 
 import pytest
 from sqlalchemy import create_engine
@@ -363,11 +364,12 @@ def _stage_c_run(db, task, owner, *, age=timedelta(minutes=5)):
     return run
 
 
-@pytest.mark.parametrize("state", ["queued", "running"])
+@pytest.mark.parametrize("state", ["queued", "claimed", "running", "stale"])
 def test_quiesce(monkeypatch, tmp_path, state):
     """Recovery of a dead owner's run first fences the host launcher under its launch lock: a request not yet
-    started is cancelled (cancel.json, request removed) so it can never be admitted after the run ended; a coder the
-    host already started (started.json, no result) keeps the run until its result is in."""
+    started, queued or already claimed by the launcher, is cancelled (cancel.json) so it can never be admitted after
+    the run ended; a coder the host already started (started.json, no result) keeps the run until its result is in,
+    but not past LEASE_TTL from that start (stale: its launcher died, as on a host reboot, and no result will come)."""
     from tests.test_stage_c_worker import fully_accepted
     db = fully_accepted(monkeypatch, tmp_path / "jobs", SHA_A)
     os.chmod(stage_c_worker.jobs_root(), 0o755)
@@ -378,12 +380,17 @@ def test_quiesce(monkeypatch, tmp_path, state):
     db.commit()
     job = stage_c_worker.jobs_root() / task.key
     (job / "done").mkdir(parents=True)
-    (job / "request.json").write_text("{}")
-    if state == "running":
+    (job / ("request.claimed.json" if state == "claimed" else "request.json")).write_text("{}")
+    if state in ("running", "stale"):
         (job / "done/started.json").write_text("")
-    assert worker.recover_stale(db) == ([task.key] if state == "queued" else [])
+    if state == "stale":
+        old = time.time() - stage_c_worker.LEASE_TTL.total_seconds() - 60
+        os.utime(job / "done/started.json", (old, old))
+    assert worker.recover_stale(db) == ([] if state == "running" else [task.key])
     db.refresh(run)
-    if state == "queued":
+    if state == "stale":
+        assert run.status == enums.AgentRunStatus.FAILED
+    elif state != "running":
         assert run.status == enums.AgentRunStatus.FAILED
         assert (job / "cancel.json").exists() and not (job / "request.json").exists()
     else:
@@ -451,14 +458,16 @@ def test_gc_recheck(monkeypatch, tmp_path):
     assert worker.recover_stale(db) == [task.key]
 
 
-@pytest.mark.parametrize("stage", ["IMPLEMENTING", "repair"])
+@pytest.mark.parametrize("stage", ["IMPLEMENTING", "repair", "pid"])
 def test_unknown_lease(stage):
     """A recorded (modern) owner that cannot be verified here: the age rule ends the run and the task, but the lease
-    is not freed by holder name, in the abandon branch nor the CI-repair branch: it expires by its own TTL."""
+    is not freed by holder name, in the abandon branch nor the CI-repair branch: it expires by its own TTL. pid: an
+    owner recorded without a lock (process_owner() could not take one) is still not a legacy run."""
     from tests.test_stage_c_worker import _db, interrupted, interrupted_repair
     db = _db()
     task, run = interrupted(db, "IMPLEMENTING") if stage == "IMPLEMENTING" else interrupted_repair(db, "IMPLEMENTING")
-    run.tool_calls = {**run.tool_calls, "owner": {"slot": "f" * 32, "token": "a" * 32, "ino": 1, "ctime": 1}}
+    run.tool_calls = {**run.tool_calls, "owner": {"pid": 7} if stage == "pid" else
+                      {"slot": "f" * 32, "token": "a" * 32, "ino": 1, "ctime": 1}}
     db.commit()
     before = dict(db.get(models.ControlState, LEASE).value)
     assert worker.recover_stale(db) == [task.key]

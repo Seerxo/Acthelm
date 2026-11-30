@@ -318,8 +318,9 @@ above until the complete host arming component is delivered with its installatio
   is recovered at once, whatever its age, marked interrupted (no retry spent, `recovered_by` records the proof), and
   only then is its repository lease released; owner files are removed only after that commit, and only if a re-read
   under their lock finds no STARTED run naming them. Before any Stage C run is recovered, the host launcher is fenced
-  under the job's launch lock: a request not yet started is cancelled (`cancel.json`), and a run whose container the
-  host already started is kept until its result is in. Owner alive (its lock held by another process: a live `--once`
+  under the job's launch lock: a request not yet started, queued or already claimed by the launcher, is cancelled
+  (`cancel.json`), and a run whose container the host already started is kept until its result is in, but at most
+  one hour (the lease TTL) after that start, since a start whose launcher died, as on a host reboot, never writes one. Owner alive (its lock held by another process: a live `--once`
   or worker): the run is never recovered, whatever its age, and its lease stays with it; a hung owner is ended by its
   liveness watchdog, which frees the lock. Owner unknown (on another host's or an older slot, a missing, replaced or
   foreign lock file, or an untrusted directory): the one-hour stale-run recovery, and the lease is left to expire by

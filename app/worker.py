@@ -992,7 +992,7 @@ def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False)
                     "proof": proof, "token": owner["token"], "ino": owner["ino"]}}
             # not a coding failure: no retry spent; the lease is released only on proof its owner is gone
             stage_c_worker.recover_interrupted(db, task if owns else None, run, release_lease=dead,
-                                               legacy=proof == "no_token")
+                                               legacy="owner" not in (run.tool_calls or {}))
         elif owns:
             _finish_failure(db, task, run.error)
         blocked = False

@@ -258,8 +258,11 @@ JOB_UNFINISHED = "STAGE_C_JOB_UNFINISHED:"
 def quiesce_job(task) -> str | None:
     """Before recovery ends a Stage C run: under the job's launch lock (the one the host launcher takes before it
     starts a coder or checks container), a request not yet started is cancelled (cancel.json, request removed), so
-    the launcher can never admit it after its run ended. A request the host already started and that has no result
-    yet means its container may still run: returns why the run must be kept; None when it is safe to recover."""
+    the launcher can never admit it after its run ended: queued (request.json) or already claimed by the launcher
+    (request.claimed.json, which it re-checks for cancel.json under this lock before it starts). A request the host
+    already started, with no result yet, may still have its container running: the run is kept, but only within
+    LEASE_TTL of that start (a coder or checks container is bounded far below it; a start whose launcher and container
+    died, as on a host reboot, never writes a result). Returns why the run is kept; None when it is safe to recover."""
     job_dir = jobs_root() / task.key if task is not None else None
     if job_dir is None or not job_dir.is_dir():
         return None
@@ -268,10 +271,12 @@ def quiesce_job(task) -> str | None:
     except (OSError, TimeoutError):
         return "launch_lock_busy"
     try:
-        started, done = (job_dir / "done/started.json").exists(), (job_dir / "done/result.json").exists()
-        if started and not done:
-            return "coder_running"
-        if not started and (job_dir / "request.json").exists():
+        started, done = job_dir / "done/started.json", (job_dir / "done/result.json").exists()
+        if started.exists() and not done:
+            age = time.time() - started.stat().st_mtime
+            return "coder_running" if age < LEASE_TTL.total_seconds() else None
+        if not started.exists() and ((job_dir / "request.json").exists()
+                                     or (job_dir / "request.claimed.json").exists()):
             (job_dir / "cancel.json").write_text("cancelled: its Stage C run was recovered")
             (job_dir / "request.json").unlink(missing_ok=True)
         return None
