@@ -788,7 +788,8 @@ def _run_alive(db: Session, run: models.AgentRun) -> bool:
 
 OWNER_DIR = (".control", "worker-owner")   # under jobs_root(): this host's worker slot and its owner locks
 SLOT, TOKEN = re.compile(r"[0-9a-f]{32}\n?"), re.compile(r"[0-9a-f]{32}")
-OWNER_LOCK_FREE = "owner_lock_free"         # the only proof that a run's owner process is gone
+OWNER_LOCK_FREE = "owner_lock_free"         # proof that a run's owner process is gone
+OWN_IDLE = "own_process_idle"              # proof the owner is this process, between attempts (not executing it)
 _held: tuple | None = None                  # (slot, token, ino, ctime_ns, fd): this process's owner lock, held until exit
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -890,7 +891,13 @@ def owner_check(owner) -> str:
     locked (same inode and ctime on the jobs filesystem, one link, owned by this uid) can be flock'ed now. Container
     recreation, restart, host reboot and pid reuse all end in that one case. Anything else is the reason the run keeps
     the age rule: no or old-format owner, no trustworthy slot here, another host's or an older slot, a missing,
-    replaced or foreign lock file, or a lock still held (a live owner, which includes this process's own)."""
+    replaced or foreign lock file, or a lock still held by another live process.
+    OWN_IDLE: the owner is this very process. Recovery runs only between this single-threaded worker's attempts (at
+    the start of run_once, never inside execute()), so a STARTED run naming this process's own token is not being
+    executed: an exception escaped its attempt. It is recovered like a dead owner's."""
+    if (_held is not None and isinstance(owner, dict) and owner.get("token") == _held[1]
+            and owner.get("slot") == _held[0] and owner.get("ino") == _held[2]):
+        return OWN_IDLE
     if (not isinstance(owner, dict) or not isinstance(owner.get("slot"), str)
             or not (isinstance(owner.get("token"), str) and TOKEN.fullmatch(owner["token"]))
             or type(owner.get("ino")) is not int or type(owner.get("ctime")) is not int):
@@ -933,19 +940,24 @@ def owner_check(owner) -> str:
         os.close(owners)
 
 
+def _started_owner_tokens(db: Session) -> set:
+    return {(r.tool_calls or {}).get("owner", {}).get("token") for r in db.execute(select(models.AgentRun).where(
+        models.AgentRun.status == enums.AgentRunStatus.STARTED)).scalars() if isinstance(
+            (r.tool_calls or {}).get("owner"), dict)}
+
+
 def _gc_owner_locks(db: Session) -> None:
     """After the boot pass committed: remove owner files whose lock is free and that no STARTED run names, and
     leftover .tmp- files. A file is removed only while this pass holds its lock, never before its run's recovery
     committed (a failed recovery is retried on the same file).
     ponytail: one directory scan per daemon start; files of processes that never started a run wait for it."""
-    live = {(r.tool_calls or {}).get("owner", {}).get("token") for r in db.execute(select(models.AgentRun).where(
-        models.AgentRun.status == enums.AgentRunStatus.STARTED)).scalars() if isinstance(
-            (r.tool_calls or {}).get("owner"), dict)}
+    live = _started_owner_tokens(db)
     own = _held[1] if _held else None
     try:
         _, slot_dir, owners = _owner_dirs(create=False)
     except OSError:
         return
+    locked = {}   # name -> (token, fd): free files, held locked by this pass until the re-check below
     try:
         for name in os.listdir(owners):
             token = name[:-5] if name.endswith(".lock") else name[5:] if name.startswith(".tmp-") else None
@@ -958,22 +970,39 @@ def _gc_owner_locks(db: Session) -> None:
             try:
                 if stat.S_ISREG(os.fstat(fd).st_mode):
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    os.unlink(name, dir_fd=owners)
+                    locked[name] = (token, fd)
+                    continue
             except OSError:
                 pass
-            finally:
-                os.close(fd)
+            os.close(fd)
+        # Re-read after taking the locks: a run committed (and its owner died) after the first read still names its
+        # token, and its file is the only proof its recovery needs.
+        db.rollback()
+        live = _started_owner_tokens(db)
+        for name, (token, _) in locked.items():
+            if token not in live:
+                try:
+                    os.unlink(name, dir_fd=owners)
+                except OSError:
+                    pass
     finally:
+        for _, fd in locked.values():
+            os.close(fd)
         os.close(slot_dir)
         os.close(owners)
 
 
 def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False) -> list[str]:
-    """Runs this worker lost. boot=True when the long-running worker process starts (main()): a STARTED Stage C run
-    whose recorded owner process is provably gone (owner_check: its owner lock is free) is recovered now, whatever its
-    age, so its lease is released and the arming decision turns DISARM instead of a recreated or restarted worker
-    staying armed for up to an hour on a run nothing executes. A run whose owner is alive or unknown keeps the age rule; the reason
-    is logged."""
+    """Runs this worker lost (boot=True when the long-running worker process starts, main()). A STARTED Stage C run is
+    decided by its recorded owner (owner_check), on every pass:
+    - owner provably gone (its owner lock is free): recovered now, whatever its age, and only then is its repository
+      lease released, so the arming decision turns DISARM instead of staying ARM on a run nothing executes;
+    - owner provably alive (its lock is held): never recovered, whatever its age; a run may outlive the hour (its lease
+      is renewed before review and publication), and a hung owner is ended by its liveness watchdog, which frees the
+      lock;
+    - owner unknown (no or old-format record, another host or slot, a missing or replaced file): the one-hour age
+      rule, as before owners were recorded, and its lease is left to expire by its own TTL.
+    The reason a run is kept is logged."""
     cutoff = _now() - STALE_AFTER
     recovered = []
     runs = db.execute(select(models.AgentRun).where(
@@ -982,12 +1011,19 @@ def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False)
     for run in runs:
         stage_c_run = bool((run.tool_calls or {}).get("stage_c"))
         run_cutoff = _now() - timedelta(hours=1) if stage_c_run else cutoff
-        proof = owner_check((run.tool_calls or {}).get("owner")) if boot and stage_c_run else None
-        dead = proof == OWNER_LOCK_FREE
-        if not dead and (_aware(run.started_at) > run_cutoff or _run_alive(db, run)):
-            if proof:
-                log.info("boot recovery keeps Stage C run %s: %s", run.id, proof)
+        proof = owner_check((run.tool_calls or {}).get("owner")) if stage_c_run else None
+        dead = proof in (OWNER_LOCK_FREE, OWN_IDLE)
+        # One liveness model: the owner lock decides when it can (held keeps, free or own-idle recovers now); only an
+        # unknown owner falls back to the age rule, extended while the run still beats (_run_alive).
+        if proof == "held" or (not dead and (_aware(run.started_at) > run_cutoff or _run_alive(db, run))):
+            if proof and (boot or proof == "held"):
+                log.info("recovery keeps Stage C run %s: %s", run.id, proof)
             continue
+        if stage_c_run:
+            job = stage_c_worker.quiesce_job(db.get(models.Task, run.task_id))
+            if job:   # a coder the host already admitted is still running: never end its run under it
+                log.info("recovery keeps Stage C run %s: %s", run.id, job)
+                continue
         if not (run.tool_calls or {}).get("stage_c") and "result_checkpoint" in (run.tool_calls or {}):
             if _resume_result(db, run.id, registry.load() if specs is None else specs) is not None:
                 recovered.append(db.get(models.Task, run.task_id).key)
@@ -1004,11 +1040,13 @@ def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False)
         run.ended_at = _now()
         run.error = "worker lost the run (restart or crash); requeued"
         if (run.tool_calls or {}).get("stage_c"):
-            if dead:   # how the boot pass knew: the owner's own lock file, free
+            if dead:   # how the pass knew: the owner's own lock file, free
                 owner = run.tool_calls["owner"]
                 run.tool_calls = {**run.tool_calls, "recovered_by": {
-                    "proof": OWNER_LOCK_FREE, "token": owner["token"], "ino": owner["ino"]}}
-            stage_c_worker.recover_interrupted(db, task if owns else None, run)  # not a coding failure: no retry spent
+                    "proof": proof, "token": owner["token"], "ino": owner["ino"]}}
+            # not a coding failure: no retry spent; the lease is released only on proof its owner is gone
+            stage_c_worker.recover_interrupted(db, task if owns else None, run, release_lease=dead,
+                                               legacy="owner" not in (run.tool_calls or {}))
         elif owns:
             _finish_failure(db, task, run.error)
         blocked = False

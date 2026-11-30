@@ -26,8 +26,8 @@ def _in_flight(db, value: dict, now: datetime) -> bool:
     Only the exact run that consumed this authorization counts (value["consumed_by_run_id"]): it must belong to the
     authorized task, be STARTED, and the task IN_PROGRESS. Then either the live repository lease is THAT run's lease
     (the runner records the run id it acquired the lease for; a lease of an earlier run, of another task or without a
-    run id never counts), or the run started within CONSUME_GAP (execute() commits the consume and its STARTED run
-    together, before run() takes the lease)."""
+    run id never counts), or the run started within CONSUME_GAP (execute() reserves the run's lease and commits it
+    with the consume and the STARTED run, so the gap is only a margin for a run whose lease is already gone)."""
     task_key = value.get("task_key")
     task = db.scalar(select(models.Task).where(models.Task.key == task_key))
     run_id = value.get("consumed_by_run_id")

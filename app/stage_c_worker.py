@@ -2,6 +2,7 @@
 
 No container, importer, reviewer or lifecycle implementation lives here.
 """
+import fcntl
 import json
 import os
 import re
@@ -210,7 +211,7 @@ def release_run_lease(db, run) -> None:
         stage_c.release(db, REPOSITORY, value["token"])
 
 
-def recover_interrupted(db, task, run):
+def recover_interrupted(db, task, run, *, release_lease: bool = False, legacy: bool = False):
     """A Stage C run whose worker died (restart, crash, disarm) is an infrastructure interruption,
     not a coding failure: no retry is spent, nothing is published, no model is called and no job
     artifact is deleted. Before review the attempt is ABANDONED (its bytes and base are unproven);
@@ -221,7 +222,8 @@ def recover_interrupted(db, task, run):
     run.error = ("worker lost the Stage C run (restart, crash or disarm) before it finished; "
                  "infrastructure interruption, not a coding or test failure")
     run.tool_calls = {**(run.tool_calls or {}), "interrupted": True}
-    release_run_lease(db, run)   # a dead run's lease never keeps the repository, or the arming decision, busy
+    if release_lease:   # only on proof its owner is gone: a live owner's lease is never taken from it
+        release_run_lease(db, run)
     if not task or task.status != enums.TaskStatus.IN_PROGRESS:
         return
     imp = (task.context or {}).get("improvement") or {}
@@ -240,9 +242,7 @@ def recover_interrupted(db, task, run):
         task.status = enums.TaskStatus.BLOCKED
         task.error = (f"{REPAIR_INTERRUPTED} worker lost a CI repair of {published_pr(task)['pr']} at {stage}; "
                       "the PR stays tracked. Inspect and discard the job directory, then set READY to retry.")
-        lease = db.get(models.ControlState, stage_c.lease_key(REPOSITORY))
-        if lease and (lease.value or {}).get("holder") == f"stage-c-runner:{task.key}":
-            stage_c.release(db, REPOSITORY, lease.value["token"])
+        _release_task_lease(db, task, legacy)
     else:
         def seen(key):
             return next((h["evidence"][key] for h in reversed(history) if h.get("evidence", {}).get(key)), None)
@@ -252,9 +252,7 @@ def recover_interrupted(db, task, run):
             "source_sha": os.environ.get("COMPANY_OS_GIT_SHA")})
         task.status = enums.TaskStatus.CANCELLED
         task.completed_at = worker._now()
-        lease = db.get(models.ControlState, stage_c.lease_key(REPOSITORY))
-        if lease and (lease.value or {}).get("holder") == f"stage-c-runner:{task.key}":
-            stage_c.release(db, REPOSITORY, lease.value["token"])  # the repository is free again
+        _release_task_lease(db, task, legacy)
     # Its own row, not "task.status": merge_recovery_block reads a "task.status" BLOCKED row as a founder decision.
     audit.record(db, actor="company-worker", action="task.stage-c.interrupted", entity_type="task",
                  entity_key=task.key, reason=task.error, before=before,
@@ -266,7 +264,46 @@ def recover_interrupted(db, task, run):
                   task=task, detail=run.error)
 
 
+def _release_task_lease(db, task, legacy: bool) -> None:
+    """A run from before owners were recorded (legacy) is recovered as before: its task's lease is freed by holder
+    name (those leases carry no run id). Any other run's lease is released only by release_run_lease, on proof its
+    owner is gone; otherwise it expires by its own TTL."""
+    lease = db.get(models.ControlState, stage_c.lease_key(REPOSITORY))
+    if legacy and lease and (lease.value or {}).get("holder") == f"stage-c-runner:{task.key}":
+        stage_c.release(db, REPOSITORY, lease.value["token"])
+
+
 JOB_UNFINISHED = "STAGE_C_JOB_UNFINISHED:"
+
+
+def quiesce_job(task) -> str | None:
+    """Before recovery ends a Stage C run: under the job's launch lock (the one the host launcher takes before it
+    starts a coder or checks container), a request not yet started is cancelled (cancel.json, request removed), so
+    the launcher can never admit it after its run ended: queued (request.json) or already claimed by the launcher
+    (request.claimed.json, which it re-checks for cancel.json under this lock before it starts). A request the host
+    already started, with no result yet, may still have its container running: the run is kept, but only within
+    LEASE_TTL of that start (a coder or checks container is bounded far below it; a start whose launcher and container
+    died, as on a host reboot, never writes a result). Returns why the run is kept; None when it is safe to recover."""
+    job_dir = jobs_root() / task.key if task is not None else None
+    if job_dir is None or not job_dir.is_dir():
+        return None
+    try:
+        fd = stage_c_runner._launch_lock(job_dir, stage_c_runner.LAUNCH_LOCK_TIMEOUT)
+    except (OSError, TimeoutError):
+        return "launch_lock_busy"
+    try:
+        started, done = job_dir / "done/started.json", (job_dir / "done/result.json").exists()
+        if started.exists() and not done:
+            age = time.time() - started.stat().st_mtime
+            return "coder_running" if age < LEASE_TTL.total_seconds() else None
+        if not started.exists() and ((job_dir / "request.json").exists()
+                                     or (job_dir / "request.claimed.json").exists()):
+            (job_dir / "cancel.json").write_text("cancelled: its Stage C run was recovered")
+            (job_dir / "request.json").unlink(missing_ok=True)
+        return None
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def unfinished_job(task) -> bool:
@@ -302,6 +339,17 @@ def execute(db, task, spec, usable):
                 "run_id": None, "model_calls": 0, "blocked": "job_unfinished"}
     db.add(run)  # under the task row lock taken by owns_claim, committed with the authorization below
     db.flush()
+    # The repository lease is reserved for this run before any authority is spent, and committed with the
+    # consumption and the STARTED run: a busy repository never costs a grant or standing quota.
+    if stage_c.acquire(db, REPOSITORY, f"{stage_c_runner.HOLDER}:{task.key}", LEASE_TTL, run_id=run.id) is None:
+        db.rollback()
+        if worker.owns_claim(db, task):
+            task.status = enums.TaskStatus.READY
+        db.commit()
+        worker._heartbeat(db, last="LEASE_BUSY")
+        db.refresh(task)
+        return {"task": task.key, "provider": None, "verdict": "LEASE_BUSY", "task_status": task.status.value,
+                "run_id": None, "model_calls": 0, "blocked": "lease_busy"}
     denial = control.consume_write_authorization(db, task, os.environ.get("COMPANY_OS_GIT_SHA", ""), run.id)
     if denial:  # lost the authorization between selection and claim: undo the claim, spend nothing
         db.rollback()
@@ -476,7 +524,8 @@ def execute(db, task, spec, usable):
     outcome = out["outcome"]
     run.ended_at = worker._now()
     run.estimated_cost_usd = 0
-    run.tool_calls = {"stage_c": True, "model_calls": calls, "outcome": outcome,
+    run.tool_calls = {"stage_c": True, "owner": (run.tool_calls or {}).get("owner"),   # kept for crash recovery
+                      "model_calls": calls, "outcome": outcome,
                       "company_os_git_sha": os.environ.get("COMPANY_OS_GIT_SHA")}
     if out.get("privacy"):   # categories, paths and line numbers only; never the matched text
         run.tool_calls["privacy"] = out["privacy"]

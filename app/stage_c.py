@@ -80,8 +80,9 @@ def acquire(db: Session, repository: str, holder: str, ttl: timedelta,
     now = now or datetime.now(timezone.utc)
     row = _locked(db, lease_key(repository))
     value = dict(row.value)
-    if not _expired(value, now) and value["holder"] != holder:
-        return None
+    if not _expired(value, now) and (value["holder"] != holder or (
+            type(run_id) is int and type(value.get("run_id")) is int and value["run_id"] != run_id)):
+        return None   # another holder's, or another run's of the same task: never rotated away from a live run
     value.update(holder=holder, token=int(value.get("token", 0)) + 1,
                  expires_at=(now + ttl).isoformat())
     value.pop("run_id", None)
