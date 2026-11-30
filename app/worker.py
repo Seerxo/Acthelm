@@ -917,11 +917,16 @@ def _gc_owner_locks(db: Session) -> None:
 
 
 def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False) -> list[str]:
-    """Runs this worker lost. boot=True when the long-running worker process starts (main()): a STARTED Stage C run
-    whose recorded owner process is provably gone (owner_check: its owner lock is free) is recovered now, whatever its
-    age, so its lease is released and the arming decision turns DISARM instead of a recreated or restarted worker
-    staying armed for up to an hour on a run nothing executes. A run whose owner is alive or unknown keeps the age rule; the reason
-    is logged."""
+    """Runs this worker lost (boot=True when the long-running worker process starts, main()). A STARTED Stage C run is
+    decided by its recorded owner (owner_check), on every pass:
+    - owner provably gone (its owner lock is free): recovered now, whatever its age, and only then is its repository
+      lease released, so the arming decision turns DISARM instead of staying ARM on a run nothing executes;
+    - owner provably alive (its lock is held): never recovered, whatever its age; a run may outlive the hour (its lease
+      is renewed before review and publication), and a hung owner is ended by its liveness watchdog, which frees the
+      lock;
+    - owner unknown (no or old-format record, another host or slot, a missing or replaced file): the one-hour age
+      rule, as before owners were recorded, and its lease is left to expire by its own TTL.
+    The reason a run is kept is logged."""
     cutoff = _now() - STALE_AFTER
     recovered = []
     runs = db.execute(select(models.AgentRun).where(
@@ -930,11 +935,11 @@ def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False)
     for run in runs:
         stage_c_run = bool((run.tool_calls or {}).get("stage_c"))
         run_cutoff = _now() - timedelta(hours=1) if stage_c_run else cutoff
-        proof = owner_check((run.tool_calls or {}).get("owner")) if boot and stage_c_run else None
+        proof = owner_check((run.tool_calls or {}).get("owner")) if stage_c_run else None
         dead = proof == OWNER_LOCK_FREE
-        if not dead and _aware(run.started_at) > run_cutoff:
-            if proof:
-                log.info("boot recovery keeps Stage C run %s: %s", run.id, proof)
+        if proof == "held" or (not dead and _aware(run.started_at) > run_cutoff):
+            if proof and (boot or proof == "held"):
+                log.info("recovery keeps Stage C run %s: %s", run.id, proof)
             continue
         if not (run.tool_calls or {}).get("stage_c") and "result_checkpoint" in (run.tool_calls or {}):
             if _resume_result(db, run.id, registry.load() if specs is None else specs) is not None:
@@ -952,11 +957,12 @@ def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False)
         run.ended_at = _now()
         run.error = "worker lost the run (restart or crash); requeued"
         if (run.tool_calls or {}).get("stage_c"):
-            if dead:   # how the boot pass knew: the owner's own lock file, free
+            if dead:   # how the pass knew: the owner's own lock file, free
                 owner = run.tool_calls["owner"]
                 run.tool_calls = {**run.tool_calls, "recovered_by": {
                     "proof": OWNER_LOCK_FREE, "token": owner["token"], "ino": owner["ino"]}}
-            stage_c_worker.recover_interrupted(db, task if owns else None, run)  # not a coding failure: no retry spent
+            # not a coding failure: no retry spent; the lease is released only on proof its owner is gone
+            stage_c_worker.recover_interrupted(db, task if owns else None, run, release_lease=dead)
         elif owns:
             _finish_failure(db, task, run.error)
         blocked = False

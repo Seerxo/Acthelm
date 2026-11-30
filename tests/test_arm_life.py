@@ -111,12 +111,12 @@ def test_crash(life):
     gone(worker._held[4])                                  # the worker dies; same pid in the restarted container
     worker._held = None
     with Session(engine) as fresh:                         # the restarted worker
-        assert worker.recover_stale(fresh) == []           # the hourly pass alone would leave it armed
-        assert worker.recover_stale(fresh, boot=True) == ["TASK-0100"]
+        assert worker.recover_stale(fresh) == ["TASK-0100"]   # proof of death: any pass recovers it at once
         run = fresh.query(models.AgentRun).one()
         assert run.status == enums.AgentRunStatus.FAILED and run.tool_calls["interrupted"] is True
         assert run.tool_calls["recovered_by"] == {"proof": "owner_lock_free", "token": owner["token"],
                                                   "ino": owner["ino"]}
+        assert worker.recover_stale(fresh, boot=True) == []
         assert not os.listdir(stage_c_worker.jobs_root() / ".control/worker-owner/owners")   # collected after commit
         assert "holder" not in fresh.get(models.ControlState, LEASE).value
     assert decide() == SPENT and decide(_late()) == SPENT
@@ -284,8 +284,8 @@ def _owner_case(monkeypatch, tmp_path, case):
     db.commit()
     try:
         assert stage_c_arm.decide(db, SHA_A, _late()) == ARM
-        assert worker.recover_stale(db) == [] and stage_c_arm.decide(db, SHA_A, _late()) == ARM
-        assert worker.recover_stale(db, boot=True) == ([task.key] if recovered else [])
+        assert worker.recover_stale(db) == ([task.key] if recovered else [])   # decided by the owner on every pass
+        assert worker.recover_stale(db, boot=True) == []
     finally:
         if child and child.poll() is None:
             child.kill()
@@ -313,7 +313,7 @@ def test_retry(monkeypatch, tmp_path):
                            started_at=worker._now() - timedelta(minutes=5)))
     db.commit()
     real = stage_c_worker.recover_interrupted
-    def fail(*a):
+    def fail(*a, **kw):
         raise RuntimeError("database went away")
     monkeypatch.setattr(stage_c_worker, "recover_interrupted", fail)
     with pytest.raises(RuntimeError):
@@ -321,3 +321,33 @@ def test_retry(monkeypatch, tmp_path):
     db.rollback()
     monkeypatch.setattr(stage_c_worker, "recover_interrupted", real)
     assert worker.recover_stale(db, boot=True) == [task.key]
+
+
+@pytest.mark.parametrize("owner", ["held", "unknown"])
+def test_aged(monkeypatch, tmp_path, owner):
+    """A Stage C run older than the hour with its lease. Its owner alive (lock held): never recovered, on any pass,
+    and its lease stays with it (a run may outlive the hour; its lease is renewed before review and publication).
+    Its owner unknown (an old-format record): the age rule recovers the run, but its lease is not released: it
+    expires by its own TTL, as before owners were recorded."""
+    from tests.test_stage_c_worker import fully_accepted
+    db = fully_accepted(monkeypatch, tmp_path / "jobs", SHA_A)
+    os.chmod(stage_c_worker.jobs_root(), 0o755)
+    record, fd = _owned() if owner == "held" else ({"boot": "boot-1", "ns": "pid:[1]", "pid": 7}, None)
+    try:
+        task = write_task(db, status=enums.TaskStatus.IN_PROGRESS)
+        run = models.AgentRun(task_id=task.id, agent_id=task.assigned_agent_id, provider="claude",
+                              status=enums.AgentRunStatus.STARTED, tool_calls={"stage_c": True, "owner": record},
+                              started_at=worker._now() - timedelta(hours=2))
+        db.add(run)
+        db.flush()
+        stage_c.acquire(db, stage_c_worker.REPOSITORY, f"stage-c-runner:{task.key}", timedelta(hours=1),
+                        run_id=run.id)
+        db.commit()
+        want = [] if owner == "held" else [task.key]
+        assert worker.recover_stale(db) == want and worker.recover_stale(db, boot=True) == []
+        db.refresh(run)
+        assert run.status == (enums.AgentRunStatus.STARTED if owner == "held" else enums.AgentRunStatus.FAILED)
+        assert db.get(models.ControlState, LEASE).value["run_id"] == run.id   # the lease is never taken from it
+    finally:
+        if fd is not None:
+            gone(fd)

@@ -196,7 +196,7 @@ def release_run_lease(db, run) -> None:
         stage_c.release(db, REPOSITORY, value["token"])
 
 
-def recover_interrupted(db, task, run):
+def recover_interrupted(db, task, run, *, release_lease: bool = False):
     """A Stage C run whose worker died (restart, crash, disarm) is an infrastructure interruption,
     not a coding failure: no retry is spent, nothing is published, no model is called and no job
     artifact is deleted. Before review the attempt is ABANDONED (its bytes and base are unproven);
@@ -207,7 +207,8 @@ def recover_interrupted(db, task, run):
     run.error = ("worker lost the Stage C run (restart, crash or disarm) before it finished; "
                  "infrastructure interruption, not a coding or test failure")
     run.tool_calls = {**(run.tool_calls or {}), "interrupted": True}
-    release_run_lease(db, run)   # a dead run's lease never keeps the repository, or the arming decision, busy
+    if release_lease:   # only on proof its owner is gone: a live owner's lease is never taken from it
+        release_run_lease(db, run)
     if not task or task.status != enums.TaskStatus.IN_PROGRESS:
         return
     imp = (task.context or {}).get("improvement") or {}
