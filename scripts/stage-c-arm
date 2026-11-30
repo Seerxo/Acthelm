@@ -19,6 +19,8 @@ export LC_ALL=C
 
 DIR=${STAGE_C_ARM_DIR:-/opt/company-os}
 OVERRIDE=${STAGE_C_ARM_OVERRIDE:-/root/stage-c-pilot.compose.yml}
+OVR_DIR=${OVERRIDE%/*}; OVR_DIR=${OVR_DIR:-/}       # its directory, without running dirname
+INTR=                                               # set by a stop signal during a disarm (see disarm)
 DRY=0; RECREATE=0; STOPPOST=0
 case "${1:-}" in
   "") ;;
@@ -30,6 +32,9 @@ esac
 # Every write to stderr is bounded like every other call: a stderr that stops draining (a journal pipe) must not hold
 # the run. Each line is at most 5 s plus the 5 s kill grace.
 err() { timeout --kill-after=5 5 printf 'stage-c-arm: %s\n' "$1" >&2 || true; }
+# Every local file operation of a run (read, temp file, write, rename, removal, the clock) is one call bounded the same
+# way: 5 s plus the 5 s kill grace. A timed-out operation fails like any other error.
+fsop() { timeout --kill-after=5 5 "$@"; }
 if [ "${USAGE:-0}" = 1 ]; then err "usage: stage-c-arm [--dry-run|--recreate|--stop-post]"; exit 2; fi
 # Stage C host only, before any read or Docker call: never on the production host (a release ledger exists there) and
 # only where the root-owned Stage C host marker exists. The fixed ledger path is always checked; the variable can only
@@ -39,7 +44,7 @@ if [ "${USAGE:-0}" = 1 ]; then err "usage: stage-c-arm [--dry-run|--recreate|--s
 for ledger in /var/lib/release-host/ledger/ledger.json ${STAGE_C_ARM_EXTRA_LEDGER:+"$STAGE_C_ARM_EXTRA_LEDGER"}; do
   if [ -e "$ledger" ] || [ -L "$ledger" ]; then
     timeout --kill-after=5 5 logger -t stage-c-arm -- \
-      "$(date -u +%Y-%m-%dT%H:%M:%SZ) action=REFUSED reason=production_ledger task=-" 2>/dev/null || true
+      "$(fsop date -u +%Y-%m-%dT%H:%M:%SZ) action=REFUSED reason=production_ledger task=-" 2>/dev/null || true
     err "refusing: production release ledger present ($ledger); this runs on the Stage C host only"
     exit 3
   fi
@@ -49,7 +54,7 @@ MARKER=/etc/acthelm/stage-c-host
 if [ -L "$MARKER" ] \
    || [ -z "$(timeout --kill-after=5 5 find "$MARKER" -maxdepth 0 -type f -user 0 ! -perm -020 ! -perm -002 2>/dev/null)" ]; then
   timeout --kill-after=5 5 logger -t stage-c-arm -- \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ) action=REFUSED reason=not_stage_c_host task=-" 2>/dev/null || true
+    "$(fsop date -u +%Y-%m-%dT%H:%M:%SZ) action=REFUSED reason=not_stage_c_host task=-" 2>/dev/null || true
   err "refusing: no root-owned Stage C host marker at $MARKER; this runs on the Stage C host only"
   exit 4
 fi
@@ -68,16 +73,18 @@ fi
 #     2  the fallback stop and its read-back
 #   2 Compose `up` runs, COMPOSE_LIMIT 60 s + 5 s each
 #   2 configuration checks (python), 5 s + 5 s each
-#   2 log lines (the action and OVERRIDE_LEFT), logger 5 s + 5 s and its stderr fallback 5 s + 5 s each
+#   2 log lines (the action and OVERRIDE_LEFT): the clock (date), logger and its stderr fallback, 5 s + 5 s each
 #   1 host marker check (find), 5 s + 5 s
 #   1 file trust phase (below: every lstat walk in one bounded child shell), TRUST_LIMIT 10 s + 5 s
 #   2 timer checks on ARM (systemctl is-enabled, is-active), 5 s + 5 s each
-#   = 26*15 + 2*65 + 2*10 + 2*20 + 10 + 15 + 2*10 = 625 s.
-# stage-c-arm.service allows more than that (TimeoutStartSec=660, pinned by the test), so systemd never kills the run
-# before the fallback stop and its read-back. Not individually bounded: bash builtins and coreutils on root's own local
-# files (date, dirname, tr, grep, mktemp, chmod, mv, rm, the ledger [ -e ]); the Stage C host keeps /, /opt, /root and
-# /usr on local ext4. Should even those hang, systemd stops the run at TimeoutStartSec and the stop-post fail-safe
-# above still leaves the worker off or stopped.
+#  11 local file operations (fsop), 5 s + 5 s each: the two input reads, the leftover sweep, the override write (one
+#     child), the override removal, and per Compose start the rendered file's mktemp, write (tee) and removal
+#   = 26*15 + 2*65 + 2*10 + 2*30 + 10 + 15 + 2*10 + 11*10 = 755 s.
+# stage-c-arm.service allows more than that (TimeoutStartSec=800, pinned by the test), so systemd never kills the run
+# before the fallback stop and its read-back. Left to bash itself: builtins (cd into the directory the trust phase
+# has just walked, [ -e ] tests, variable work) and pipes between bounded calls; the Stage C host keeps /, /opt,
+# /root and /usr on local ext4. Should even those hang, systemd stops the run at TimeoutStartSec and the stop-post
+# fail-safe above still leaves the worker off or stopped.
 # A limit override is honoured only as 1..default seconds: 0 would disable `timeout`, more would break the budget.
 limit_of() { if [[ "$1" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$1" -le "$2" ]; then echo "$1"; else echo "$2"; fi; }
 DOCKER_LIMIT=$(limit_of "${STAGE_C_ARM_DOCKER_TIMEOUT:-10}" 10)
@@ -90,7 +97,7 @@ docker() {
 
 log() {  # one line per action: timestamp, action, reason code, task key. Never secrets. Never ends the run.
   local ts line
-  ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || ts=time_unknown
+  ts=$(fsop date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || ts=time_unknown
   line="$ts action=$1 reason=$2 task=${3:--}"
   # Bounded: a syslog that stops draining must not hold the tick; neither may the stderr fallback (err).
   timeout --kill-after=5 5 logger -t stage-c-arm -- "$line" 2>/dev/null || err "$line"
@@ -100,7 +107,12 @@ log() {  # one line per action: timestamp, action, reason code, task key. Never 
 # filesystem) is reported after the action's own line and fails the run (exit 1); every ARM tick refuses it.
 OVERRIDE_LEFT=0
 remove_override() {
-  if ! rm -f -- "$OVERRIDE" 2>/dev/null || [ -e "$OVERRIDE" ] || [ -L "$OVERRIDE" ]; then OVERRIDE_LEFT=1; fi
+  if ! fsop rm -f -- "$OVERRIDE" 2>/dev/null || [ -e "$OVERRIDE" ] || [ -L "$OVERRIDE" ]; then OVERRIDE_LEFT=1; fi
+}
+# Temp files a killed run may have left in the override's directory (the rendered one holds secrets): one bounded find.
+sweep() {
+  fsop find "$OVR_DIR" -maxdepth 1 \( -name '.stage-c-render.*' -o -name '.stage-c-pilot.*' \) ! -type d -delete \
+    2>/dev/null || true
 }
 report_left() {
   if [ "$OVERRIDE_LEFT" = 1 ]; then log OVERRIDE_LEFT "$REASON" "$TASK"; exit 1; fi
@@ -116,12 +128,13 @@ report_left() {
 # (`docker stop -t 5`) and read back; only a worker read back as not running counts (DISARM_STOP), otherwise
 # DISARM_FAILED and exit 1. The override and any rendered configuration the killed run left (it holds secrets) are
 # removed. A stopped worker stays stopped until the operator's --recreate.
-# Worst case: 4 Docker calls (inspect, read-back, stop, inspect) x 15 s + 2 log lines x 20 s = 100 s; with the unit's
-# lock wait (flock -w 30) and the marker check above (10 s) 140 s, inside TimeoutStopSec, which systemd applies to the
+# Worst case: 4 Docker calls (inspect, read-back, stop, inspect) x 15 s + 2 log lines x 30 s + the sweep and the
+# override removal 2 x 10 s = 140 s; with the unit's lock wait (flock -w 30) and the marker check above (10 s) 180 s,
+# inside TimeoutStopSec, which systemd applies to the
 # stop-post phase on its own (tests/test_stage_c_arm.py pins both).
 if [ "$STOPPOST" = 1 ]; then
   REASON=unclean_exit; TASK=-
-  rm -f -- "$(dirname "$OVERRIDE")"/.stage-c-render.* "$(dirname "$OVERRIDE")"/.stage-c-pilot.* 2>/dev/null || true
+  sweep
   winfo=$(docker inspect -f '{{.Id}} {{.State.Running}}' company-worker 2>/dev/null) || winfo=-
   wid=${winfo%% *}; wrun=${winfo#* }
   wenv=-
@@ -215,18 +228,21 @@ fi
 # unreadable (below), which disarms by the fallback stop. A stop signal between writing the override and logging ARM
 # runs one verified disarm (on_interrupt below); a SIGKILL cannot be trapped, and then the unit's stop-post fail-safe
 # (--stop-post above) leaves the worker off or stopped.
-CD_OK=1
-cd "$DIR" 2>/dev/null || CD_OK=0
+# Only into a directory the bounded trust phase has just walked (a builtin cannot be put under `timeout`).
+CD_OK=0
+if [ "$TRUST_OK" = 1 ] && cd "$DIR" 2>/dev/null; then CD_OK=1; fi
 
 # ---------------------------------------------------------------- inputs (validated, never sourced)
 # Opened only after the trust checks passed: those use lstat (find) and never open a file, and they admit only
 # regular files, so no read here can block on a FIFO or a device. Untrusted inputs are not read at all (bad_inputs).
 SHA=; IMAGES=()
 if [ "$TRUST_OK" = 1 ] && [ "$CD_OK" = 1 ]; then
-  SHA=$(tr -d ' \n' < .pilot-source-sha 2>/dev/null) || SHA=         # a failed read never counts, even after output
+  SHA=$(fsop cat .pilot-source-sha 2>/dev/null) || SHA=         # a failed read never counts, even after output
+  SHA=${SHA//[$' \n']/}
+  pins=$(fsop cat pilot-images.env 2>/dev/null) || pins=
   for name in API WORKER REASONER EGRESS; do
     # Exactly one definition, and a valid one: a duplicate or malformed pin makes the inputs unreadable.
-    lines=$(grep -E "^COMPANY_OS_IMAGE_${name}=" pilot-images.env 2>/dev/null) || lines=
+    lines=$(printf '%s\n' "$pins" | grep -E "^COMPANY_OS_IMAGE_${name}=") || lines=
     if [[ "$lines" =~ ^COMPANY_OS_IMAGE_${name}=sha256:[0-9a-f]{64}$ ]]; then IMAGES+=("$lines"); fi
   done
 fi
@@ -322,7 +338,7 @@ fi
 # transition) leaves it in the override's directory; the rendered one holds secrets. Every acting tick (under the flock) removes such leftovers
 # first.
 if [ "$TRUST_OK" = 1 ]; then
-  rm -f -- "$(dirname "$OVERRIDE")"/.stage-c-render.* "$(dirname "$OVERRIDE")"/.stage-c-pilot.* 2>/dev/null || true
+  sweep
 fi
 
 UP_FLAGS=()
@@ -407,18 +423,18 @@ compose() {
   printf '[%s,%s]' "$off" "$started" \
     | timeout --kill-after=5 5 "$PY" -I -c "$EFFECTIVE_PY" "$mode" "$EXP_WIMG" "$TASK" "$SHA" >/dev/null 2>&1 \
     || return 1
-  rendered=$(umask 077 && mktemp "$(dirname "$OVERRIDE")/.stage-c-render.XXXXXX" 2>/dev/null) || return 1
+  rendered=$(umask 077 && fsop mktemp "$OVR_DIR/.stage-c-render.XXXXXX" 2>/dev/null) || return 1
   # Arm: the decision (pinned API image, pause fence, authorization, one API container ID) once more immediately
   # before `up`, after the override, the renders and the check: a Stop Pilot or a fence change during those steps
   # starts nothing armed. A changed decision refuses the start like any other failure (the caller disarms).
-  if ! { printf '%s\n' "$started" > "$rendered" \
+  if ! { printf '%s\n' "$started" | fsop tee -- "$rendered" >/dev/null \
          && { [ "$mode" != arm ] || { now=$(decide) && [ "$now" = "$DECISION" ]; }; } \
          && timeout --kill-after=5 "$COMPOSE_LIMIT" env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
             docker compose -p company-os -f "$rendered" \
             up -d ${UP_FLAGS[@]+"${UP_FLAGS[@]}"} --no-deps --no-build --pull never company-worker; }; then
     rc=1
   fi
-  rm -f -- "$rendered" 2>/dev/null || true
+  fsop rm -f -- "$rendered" 2>/dev/null || true
   return "$rc"
 }
 
@@ -432,12 +448,13 @@ new_worker() {
 
 # Writes the override through a private temp file and an atomic rename (which replaces a symlink itself, never its
 # target). Any failure returns 1 and leaves no temp file; the caller disarms.
+# The whole write is one bounded call (a child of this interpreter); one killed half-way leaves at most a temp file,
+# which the next acting run sweeps.
 write_override() {
-  local tmp
-  tmp=$(umask 077 && mktemp "$(dirname "$OVERRIDE")/.stage-c-pilot.XXXXXX" 2>/dev/null) || return 1
-  if printf '%s\n' "$OVERRIDE_JSON" > "$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$OVERRIDE"; then return 0; fi
-  rm -f -- "$tmp" 2>/dev/null || true
-  return 1
+  printf '%s\n' "$OVERRIDE_JSON" | fsop "$BASH" -c 'umask 077
+    tmp=$(mktemp "$1/.stage-c-pilot.XXXXXX") || exit 1
+    if cat > "$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$2"; then exit 0; fi
+    rm -f -- "$tmp"; exit 1' _ "$OVR_DIR" "$OVERRIDE" 2>/dev/null
 }
 
 # A disarm counts only when verified: the recreated worker runs the pinned worker image and reads back unarmed with
@@ -445,7 +462,11 @@ write_override() {
 # container, by its ID), or the worker reads back as not running. Anything else is DISARM_FAILED and exit 1.
 disarm() {
   local post id
-  trap - EXIT TERM INT HUP             # a disarm is already the cleanup; never re-entered from a trap
+  # A disarm always runs to its end, whichever path called it (a tick, --recreate, on_interrupt): a stop signal now is
+  # recorded, not obeyed. systemd's stop signals the whole unit, so the call in progress fails, which leads to the
+  # verified fallback stop below; the run then exits with that signal's code. A SIGKILL is the stop-post's case.
+  trap - EXIT
+  trap 'INTR=143' TERM; trap 'INTR=130' INT; trap 'INTR=129' HUP
   if [ "$INPUTS_OK" = 1 ] && compose off >/dev/null 2>&1 && id=$(new_worker) \
      && post=$(docker exec "$id" printenv ENABLE_AUTONOMOUS_CODE_WRITE STAGE_C_PUBLISH_ENABLED 2>/dev/null) \
      && [ "$post" = "false"$'\n'"false" ]; then
@@ -453,6 +474,7 @@ disarm() {
     RECREATED=1
     log DISARM "$REASON" "$TASK"
     report_left
+    [ -z "$INTR" ] || exit "$INTR"
   else
     # Cannot recreate it safely (unreadable or untrusted inputs, a refused configuration, a Compose failure, or a
     # recreated worker that does not read back unarmed on the pinned image): stop it. A stopped worker writes nothing
@@ -467,24 +489,25 @@ disarm() {
     if [ "$after" != false ]; then
       log DISARM_FAILED "$REASON" "$TASK"
       [ "$OVERRIDE_LEFT" = 0 ] || log OVERRIDE_LEFT "$REASON" "$TASK"
-      exit 1
+      exit "${INTR:-1}"
     fi
     log DISARM_STOP "$REASON" "$TASK"
     report_left
+    [ -z "$INTR" ] || exit "$INTR"
   fi
 }
 
-# The arm transition (override written .. ARM logged) is the one stretch where an interruption could leave a worker
-# armed with no tick to follow (`systemctl disable --now` stops the timer too). A stop signal or an unexpected exit
-# there runs one verified disarm and ends the run non-zero; a disarm that cannot be verified is DISARM_FAILED, as
-# always. Bash runs the trap once the current bounded call returns: systemd's stop SIGTERMs the whole unit, so that is
-# at most one Compose limit (65 s) before the disarm itself (190 s); see TimeoutStopSec in stage-c-arm.service.
+# The arm transition (override written .. ARM logged): a stop signal or an unexpected exit there runs one verified
+# disarm and ends the run non-zero; a disarm that cannot be verified is DISARM_FAILED, as always. A disarm itself is
+# never cut short by a stop signal (disarm above). Bash runs the trap once the current bounded call returns: systemd's
+# stop SIGTERMs the whole unit, so that is at most one Compose limit (65 s) before the sweep (10 s) and the disarm
+# (250 s); see TimeoutStopSec in stage-c-arm.service. A SIGKILL anywhere is the stop-post fail-safe's case.
 on_interrupt() {
   local rc=${1:-$?}
   trap - EXIT TERM INT HUP
   set +e
   REASON=interrupted
-  rm -f -- "$(dirname "$OVERRIDE")"/.stage-c-render.* 2>/dev/null || true   # an interrupted arm's render (secrets)
+  sweep                                  # an interrupted arm's render (secrets)
   disarm
   exit "$(( rc == 0 ? 1 : rc ))"
 }

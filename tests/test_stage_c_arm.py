@@ -211,6 +211,8 @@ case "$*" in
          echo "UP render private=$(find "$f" -perm 600 | wc -l | tr -d ' ') w=$w task=$tk" >> "$FAKE_LOG"
          cp "$f" "$FAKE_STATE.render" ;;
     esac
+    # FAKE_HANG_OFF: the disarming `up` hangs before it changes the worker (the interrupt tests stop the unit)
+    [ "${FAKE_HANG_OFF:-}" != 1 ] || [ "$w" != false ] || { echo "disarming" >> "$FAKE_LOG"; exec sleep 60; }
     : > "$FAKE_STATE.recreated"                           # this run's errors were about the old container
     rm -f "$FAKE_STATE.stopped"
     echo $(( $(cat "$FAKE_STATE.n" 2>/dev/null || echo 0) + 1 )) > "$FAKE_STATE.n"
@@ -485,10 +487,22 @@ def test_timeout_budget_covers_the_worst_case():
                      r'plain_path trusted_dir trusted_file trusted_exec trust_all;', script)
     timers = script.count("timeout --kill-after=5 5 systemctl is-")
     code = "\n".join(ln for ln in script.splitlines() if not ln.lstrip().startswith("#"))
+    # no unbounded file command outside the bounded children (the trust walks, the override write)
+    children = walks + body("trust_all") + body("write_override")
+    loose = [ln for ln in code.splitlines() if re.search(r"(?<![-\w.])(rm|mktemp|date|find|chmod|mv|readlink|dirname|"
+             r"cat|tee|tr) ", ln) and not re.search(r"fsop |timeout --kill-after", ln) and ln not in children]
+    assert loose == [], loose
     assert timers == len(re.findall(r"\bsystemctl ", code)) == 2
-    budget = (docker * (10 + 5) + starts * (60 + 5) + pythons * (5 + 5) + logs * 2 * (5 + 5) + (5 + 5) + (10 + 5)
-              + timers * (5 + 5))
-    assert budget == 625 and "= 26*15 + 2*65 + 2*10 + 2*20 + 10 + 15 + 2*10 = 625 s" in script
+    # local file operations: every call site is fsop (5 s + 5 s); the Compose ones run once per start
+    sites = [ln for ln in code.splitlines() if "fsop " in ln and not ln.startswith("fsop()")]
+    refusals = sum("action=REFUSED" in ln for ln in sites)        # those paths end the run at once
+    clock = sum("ts=$(fsop date" in ln for ln in sites)            # counted with each log line
+    in_compose = body("compose").count("fsop ")
+    fs = len(sites) - refusals - clock - in_compose + starts * in_compose
+    assert (refusals, clock, in_compose, fs) == (2, 1, 3, 11)
+    budget = (docker * (10 + 5) + starts * (60 + 5) + pythons * (5 + 5) + logs * 3 * (5 + 5) + (5 + 5) + (10 + 5)
+              + timers * (5 + 5) + fs * (5 + 5))
+    assert budget == 755 and "= 26*15 + 2*65 + 2*10 + 2*30 + 10 + 15 + 2*10 + 11*10 = 755 s" in script
     assert 'STAGE_C_ARM_DOCKER_TIMEOUT:-10' in script and 'STAGE_C_ARM_COMPOSE_TIMEOUT:-60' in script
     unit = (ROOT / "scripts/systemd/stage-c-arm.service").read_text()
     limit = int(re.search(r"^TimeoutStartSec=(\d+)$", unit, re.M).group(1))
@@ -1145,8 +1159,8 @@ def test_stop_timeout_covers_the_interrupted_disarm():
     import re
     unit = (ROOT / "scripts/systemd/stage-c-arm.service").read_text()
     stop = int(re.search(r"^TimeoutStopSec=(\d+)$", unit, re.M).group(1))
-    disarm = (10 + 5) + (5 + 5) + (60 + 5) + 2 * (10 + 5) + 2 * (10 + 5) + 2 * 2 * (5 + 5)
-    assert disarm == 190 and stop > (60 + 5) + disarm and "= 65 + 190" in unit
+    disarm = (10 + 5) + (5 + 5) + 3 * (5 + 5) + (60 + 5) + 2 * (10 + 5) + 2 * (10 + 5) + (5 + 5) + 2 * 3 * (5 + 5)
+    assert disarm == 250 and stop > (60 + 5) + (5 + 5) + disarm and "= 65 + 10 + 250" in unit
 
 
 # ------------------------------------------------------------- R5: the SIGKILL-safe fail-safe (ExecStopPost=)
@@ -1215,9 +1229,11 @@ def test_stop_post_budget():
     docker = len(re.findall(r"\$\(docker |^\s*docker stop ", block, re.M))
     assert docker == 4 and "compose" not in block and "decide" not in block and "trusted_" not in block
     assert script.index("TRUST_OK=0") > start                     # no trust walk before the branch
-    budget = 30 + (5 + 5) + docker * (10 + 5) + 2 * 2 * (5 + 5)
+    calls = [ln.strip().split()[0] for ln in block.splitlines() if re.match(r"\s*(sweep|remove_override)$", ln)]
+    assert calls == ["sweep", "remove_override", "remove_override"]   # one of the two removals per path
+    budget = 30 + (5 + 5) + docker * (10 + 5) + 2 * 3 * (5 + 5) + 2 * (5 + 5)
     stop = int(re.search(r"^TimeoutStopSec=(\d+)$", _unit(), re.M).group(1))
-    assert budget == 140 and stop > budget and "needs at most 140 s" in _unit() and "lock wait (flock -w 30)" in script
+    assert budget == 180 and stop > budget and "needs at most 180 s" in _unit() and "lock wait (flock -w 30)" in script
 
 
 @pytest.mark.parametrize("sig", [15, 9], ids=["T", "K"])
@@ -1252,3 +1268,22 @@ def test_sh_timer(tmp_path):
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "true", extra={"FAKE_TIMER": "off"})
     assert out.returncode == 1 and "action=DISARM reason=timer_inactive" in log and not ovr.exists()
     assert (tmp_path / "state").read_text().strip() == "false"
+
+
+@pytest.mark.parametrize("sig", [15, 9], ids=["T", "K"])
+@pytest.mark.parametrize("mode", ["tick", "rec"])
+def test_intr_off(tmp_path, mode, sig):
+    """Validator finding 2: an interrupt during a disarm (a DISARM tick's recreate, or --recreate) never leaves the
+    armed worker running. SIGTERM: the disarm runs to its end (the killed recreate falls through to the verified stop)
+    and the run exits 143; SIGKILL: the stop-post fail-safe stops it."""
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false")
+    assert out.returncode == 0 and (tmp_path / "state").read_text().strip() == "true"
+    args = ("--recreate",) if mode == "rec" else ()
+    out, log, ovr = _run(tmp_path, "DISARM stage_c_authorization_revoked", "true", *args,
+                         extra={"FAKE_HANG_OFF": "1"}, sig=sig, interrupt_on="disarming")
+    if sig == 15:
+        assert out.returncode == 143 and "action=DISARM_STOP" in log and not ovr.exists(), out.stderr
+    else:
+        assert out.returncode == -9 and (tmp_path / "state").read_text().strip() == "true"   # still armed
+    out, log, ovr = _run(tmp_path, "ARM TASK-0100", "", "--stop-post", reset=False)
+    assert out.returncode == 0 and _off_or_stopped(tmp_path) == "stopped" and not ovr.exists()

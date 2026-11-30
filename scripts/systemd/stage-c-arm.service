@@ -17,14 +17,16 @@ SuccessExitStatus=75
 # (TimeoutStopSec expired, `systemctl kill -s KILL`) and after a start timeout, and passes the run's result as
 # SERVICE_RESULT. Whenever that is not "success", `stage-c-arm --stop-post` leaves the worker verified off (not running,
 # or write flag and publication "false") or stops it and reads it back, and removes the override and any leftover
-# rendered configuration. It runs under the same lock (waiting at most 30 s) and needs at most 140 s (scripts/stage-c-arm),
+# rendered configuration. It runs under the same lock (waiting at most 30 s) and needs at most 180 s (scripts/stage-c-arm),
 # inside TimeoutStopSec, which systemd applies to the stop-post phase on its own. ($$ is a literal $ for the shell.)
 ExecStopPost=/bin/sh -c 'if [ "$$SERVICE_RESULT" != success ]; then exec /usr/bin/flock -w 30 /run/stage-c-arm.lock /usr/local/libexec/acthelm-stagec/stage-c-arm --stop-post; fi'
-# Every external call is bounded inside the script; its worst case is 625 s (see scripts/stage-c-arm). The whole run
+# Every external call is bounded inside the script; its worst case is 755 s (see scripts/stage-c-arm). The whole run
 # gets more than that, so the fallback stop and its read-back always run before systemd could stop the script.
-TimeoutStartSec=660
-# Stopping the unit mid-arm runs one verified disarm (scripts/stage-c-arm on_interrupt). Worst case: the bounded call in
-# progress (a Compose run, 60 s + 5 s kill grace) plus the disarm (configuration render 15 s and check 10 s, Compose
-# 65 s, read-back of the new worker 2 x 15 s, fallback stop 15 s and read-back 15 s, two log lines 2 x 20 s) = 65 + 190
-# = 255 s. 300 s leaves room; systemd's default 90 s would SIGKILL it, and after a SIGKILL ExecStopPost still runs.
-TimeoutStopSec=300
+TimeoutStartSec=800
+# Stopping the unit mid-arm (or mid-disarm) runs the disarm to its end (scripts/stage-c-arm disarm, on_interrupt).
+# Worst case: the bounded call in progress (a Compose run, 60 s + 5 s kill grace) plus on an interrupted arm the leftover sweep 10 s, plus the disarm (configuration render
+# 15 s and check 10 s, rendered file mktemp, write and removal 3 x 10 s, Compose 65 s, read-back of the new worker
+# 2 x 15 s, fallback stop 15 s and read-back 15 s, override removal 10 s, two log lines 2 x 30 s) = 65 + 10 + 250
+# = 325 s.
+# 360 s leaves room; systemd's default 90 s would SIGKILL it, and after a SIGKILL ExecStopPost still runs.
+TimeoutStopSec=360

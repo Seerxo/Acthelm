@@ -395,7 +395,9 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   claim check (`control.write_authorization_denial`) still refuses any write its one-task grant does not allow.
 - Stopping the unit (or any unexpected exit) between writing the override and logging `ARM` runs one verified disarm
   (`reason=interrupted`; the interrupted arm's render is removed first) and ends the run non-zero;
-  `TimeoutStopSec=300` covers one call in progress plus that disarm (255 s worst case). The
+  a stop signal during any disarm (a tick's, `--recreate`'s or this one) is recorded and the disarm runs to its
+  verified end before the run exits with that signal's code; `TimeoutStopSec=360` covers one call in progress plus
+  that disarm (325 s worst case). The
   unit is then left failed, which persists in `systemctl --failed` until reset, so an interrupted arm is visible even
   with the timer stopped; an unverifiable disarm still logs `DISARM_FAILED`. SIGKILL cannot be trapped, so the unit
   has a fail-safe systemd runs after the run has ended for any reason, SIGKILL and start timeouts included:
@@ -403,7 +405,7 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   not `success`. It reads no input file and runs no Compose: a worker read back as not running, or running with the
   write flag and publication `false` (one container ID), is left as it is (`CHECKED_OFF`); anything else, unreadable
   included, is stopped and read back (`DISARM_STOP`, or `DISARM_FAILED` and exit 1), and the override and rendered
-  leftovers are removed. Its worst case is 140 s, inside `TimeoutStopSec`, which systemd applies to that phase on its
+  leftovers are removed. Its worst case is 180 s, inside `TimeoutStopSec`, which systemd applies to that phase on its
   own. A tick skipped on a busy lock exits 75 (`SuccessExitStatus=75`) and triggers nothing.
 - Each arm/disarm logs one journal line (`journalctl -t stage-c-arm`): time, action, reason code, task key.
   `scripts/stage-c-arm --dry-run` prints the decision and the worker state and changes nothing; it exits 1 when the
@@ -412,10 +414,10 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   plus the time the Docker calls of that tick take), even mid-run: the worker is recreated and the run is recovered
   as an infrastructure interruption (`stage_c_worker.recover_interrupted`). Every Docker call is time-bounded
   (10 s, 60 s per Compose `up`, 5 s kill grace; an override of these limits is honoured only between 1 s and the
-  default), and so are the configuration checks, the log lines and their stderr fallback, the host marker check and
-  the two timer checks (5 s + 5 s each) and the file trust phase (10 s + 5 s); one run's worst case is 625 s (26
+  default), and so are the configuration checks, the log lines and their stderr fallback, the host marker check,
+  the two timer checks and every local file operation (5 s + 5 s each) and the file trust phase (10 s + 5 s); one run's worst case is 755 s (26
   Docker calls, incl. the publication read, 2 Compose `up` runs, 2 configuration checks, 2 log lines, the marker,
-  trust and timer checks), under the unit's 660 s limit. Bash builtins and coreutils on root's local files are not
+  trust and timer checks, and 11 bounded local file operations), under the unit's 800 s limit. Only bash builtins (`cd`, tests) are not
   bounded one by one; if even those hang, systemd stops the run at that limit and the fail-safe above runs. If
   Docker itself does not respond, no disarm can be confirmed and no stop time is promised: each tick that reaches
   the script (the unit requires `docker.service`) logs `DISARM_FAILED`, exits 1 and removes the override, so nothing
