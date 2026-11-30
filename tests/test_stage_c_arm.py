@@ -294,6 +294,42 @@ def _python(tmp_path):
     return d / "python3"
 
 
+def _ppids():
+    """(pid, ppid) of every process: /proc where it exists (the gateway checks image has no procps), else ps."""
+    proc = Path("/proc")
+    if (proc / "self/stat").exists():
+        table = []
+        for d in proc.iterdir():
+            try:
+                stat = (d / "stat").read_text() if d.name.isdigit() else ""
+            except OSError:
+                continue                                        # exited meanwhile
+            if stat:
+                table.append((d.name, stat[stat.rindex(")") + 2:].split()[1]))   # after "(comm)": state, ppid
+        return table
+    return [ln.split() for ln in subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True,
+                                                text=True).stdout.splitlines()]
+
+
+def _alive(pid):
+    """pid names a live process (not a zombie): /proc where it exists, else signal 0."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat[stat.rindex(")") + 2] != "Z"
+    except FileNotFoundError:
+        if Path("/proc/self/stat").exists():
+            return False
+    except OSError:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
 def _run(tmp_path, decision, armed, *args, error="", compose_fail=False, stop="", fence="true", hang="", extra=None,
          pins_extra="", marker=True, cfg=None, interrupt_on=None):
     bin_, host, root = tmp_path / "bin", tmp_path / "opt", tmp_path / "root"
@@ -334,8 +370,7 @@ def _run(tmp_path, decision, armed, *args, error="", compose_fail=False, stop=""
         while interrupt_on not in (log_file.read_text() if log_file.exists() else "") and time.monotonic() < deadline:
             time.sleep(0.05)
         # every process of the run, as systemd's cgroup kill does (timeout(1) puts its child in its own group)
-        table = [ln.split() for ln in subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True,
-                                                      text=True).stdout.splitlines()]
+        table = _ppids()
         tree, todo = set(), [proc.pid]
         while todo:
             pid = todo.pop()
@@ -346,8 +381,13 @@ def _run(tmp_path, decision, armed, *args, error="", compose_fail=False, stop=""
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+        assert len(tree) > 2, tree               # the script, timeout and the hanging Compose at least: the tree was read
         stdout, stderr = proc.communicate(timeout=30)
         out = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+        end = time.monotonic() + 10                 # every process of the run is gone (a zombie counts as gone)
+        while (left := [p for p in tree if _alive(p)]) and time.monotonic() < end:
+            time.sleep(0.05)
+        assert not left, left
     log = (tmp_path / "log").read_text() if (tmp_path / "log").exists() else ""
     return out, log, root / "stage-c-pilot.compose.yml"
 
@@ -919,6 +959,7 @@ def test_cfg_pins_compose():
     assert worker["environment"]["REASONER_URL"] in script and worker["container_name"] == "company-worker"
     assert worker["environment"]["ENABLE_AUTOMATIC_EXTERNAL_RELEASE"] == "${ENABLE_AUTOMATIC_EXTERNAL_RELEASE:-false}"
     assert 'e["ENABLE_AUTOMATIC_EXTERNAL_RELEASE"] == "false"' in script
+    assert worker["environment"]["STAGE_C_PUBLISH_ENABLED"] == "false" and 'e["STAGE_C_PUBLISH_ENABLED"] == "false"' in script
     assert worker["volumes"] == ["/srv/company-coder/jobs:/srv/company-coder/jobs"] and worker["read_only"] is True
     assert set(worker["networks"]) == {"default", "reasoner-net"} and worker["cap_drop"] == ["ALL"]
     assert worker["security_opt"] == ["no-new-privileges:true"] and "command" not in worker
