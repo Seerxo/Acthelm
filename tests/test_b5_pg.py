@@ -11,6 +11,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy import create_engine, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
@@ -19,6 +20,19 @@ from app import audit, control, enums, models, stage_c, stage_c_handoff as h
 
 BODY = {"title": "Fix goal rounding", "objective": "Round progress once", "success_criteria": "Tests pass",
         "paths": ["app/goals.py", "tests/test_goals.py"], "context": []}
+KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))   # production's release key (Stage C: its public key)
+
+
+def _signed(p):
+    rel = {"released_by": "founder:access:founder@example.invalid", "audit_id": 1}
+    sig = KEY.sign(h._statement("import", id=p["id"], payload_sha256=p["payload_sha256"], **rel)).hex()
+    return {**p, "release": {**rel, "signature": sig}}
+
+
+def _activate(s, hid, sha):
+    at = datetime.now(timezone.utc)
+    sig = KEY.sign(h._statement("activate", id=hid, payload_sha256=sha, sent_at=at.isoformat())).hex()
+    return h.activate_import(s, hid, sha, sent_at=at, signature=sig)
 
 
 @pytest.fixture
@@ -32,6 +46,7 @@ def engine(monkeypatch):
         pytest.fail("Only the disposable external-release test database is allowed")
     from app import worker
     monkeypatch.setattr(worker, "worker_state", lambda db: {})
+    monkeypatch.setenv(h.RELEASE_PUBKEY_ENV, KEY.public_key().public_bytes_raw().hex())
     engine = create_engine(url)
     models.Base.metadata.drop_all(engine)
     models.Base.metadata.create_all(engine)
@@ -52,9 +67,9 @@ def _imported(engine, activate=True):
               "task": BODY}
     packet["payload_sha256"] = h.digest(packet)
     with Session(engine) as s:
-        _, receipt = h.import_packet(s, packet["id"], packet)
+        _, receipt = h.import_packet(s, packet["id"], _signed(packet))
         if activate:
-            h.activate_import(s, packet["id"], packet["payload_sha256"], sent_at=now)
+            _activate(s, packet["id"], packet["payload_sha256"])
     return packet["id"], packet["payload_sha256"], receipt["task_key"]
 
 
@@ -117,7 +132,7 @@ def test_pg_ca(engine, first):
                 errors.append(e.code)
     with Session(engine) as holder:
         _task(holder, key, lock=True)
-        order = [h.cancel_import, lambda s, i, p: h.activate_import(s, i, p, sent_at=datetime.now(timezone.utc))]
+        order = [h.cancel_import, _activate]
         threads = [threading.Thread(target=run, args=(fn,)) for fn in (order if first == "cancel" else order[::-1])]
         for t in threads:
             t.start()
@@ -140,7 +155,7 @@ def _packet(issued):
          "expires_at": (issued + timedelta(hours=1)).isoformat(), "risk": "LOW", "kind": "code_change",
          "task": BODY}
     p["payload_sha256"] = h.digest(p)
-    return p
+    return _signed(p)
 
 
 def test_pg_or(engine, monkeypatch):

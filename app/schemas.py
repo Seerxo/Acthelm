@@ -315,7 +315,8 @@ class HandoffRelease(BaseModel):
 class HandoffActivate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    sent_at: datetime | None = None   # production's decision time: starts the confirmation lease (none: no lease)
+    sent_at: datetime                 # production's decision time: starts the confirmation lease
+    signature: str = Field(pattern=r"^[0-9a-f]{128}$")   # production's release key over id, digest and sent_at
 
 
 class HandoffCancel(BaseModel):
