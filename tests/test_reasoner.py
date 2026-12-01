@@ -22,8 +22,8 @@ class Fake(providers.Provider):
     def version(self):
         return "2.1.286 (Claude Code)"
 
-    def _run(self, prompt, schema, *, cwd, timeout_s, max_turns, **kw):
-        self.calls.append((prompt, cwd, timeout_s, max_turns, *kw.values()))
+    def _run(self, prompt, schema, *, cwd, timeout_s, max_turns):
+        self.calls.append((prompt, cwd, timeout_s, max_turns))
         return ProviderResult("claude", Health.AVAILABLE, output={"verdict": "ok"}, model="sonnet",
                               input_tokens=10, output_tokens=2)
 
@@ -85,7 +85,7 @@ def test_compose_keeps_control_plane_secrets_and_logins_apart():
     # Break caught: a model CLI shares a container or network with the database and tokens.
     assert set(rsn["environment"]).isdisjoint(
         {"DATABASE_URL", "GH_TOKEN", "TELEGRAM_BOT_TOKEN", "POSTGRES_PASSWORD"})
-    assert rsn["networks"] == ["reasoner-net"] and "ports" not in rsn   # the reviewer is company-review-reasoner
+    assert rsn["networks"] == ["reasoner-net", "review-net"] and "ports" not in rsn
     assert not any("docker.sock" in v for v in rsn.get("volumes", []))
     assert {"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_2"}.isdisjoint(worker["environment"])
     assert not any(".codex" in v or ".claude" in v for v in worker.get("volumes", []))
@@ -100,8 +100,7 @@ def test_compose_reasoner_egress_is_the_allowlist_proxy_only():
     # Break caught: provider logins in a container that can reach any host on the internet.
     assert cfg["networks"]["reasoner-net"]["internal"] is True
     assert rsn["environment"]["HTTPS_PROXY"] == "http://company-reasoner-egress:8888"
-    assert egress["build"]["target"] == "egress"
-    assert set(egress["networks"]) == {"reasoner-net", "reasoner-egress", "review-reasoner-net"}
+    assert egress["build"]["target"] == "egress" and set(egress["networks"]) == {"reasoner-net", "reasoner-egress"}
     assert "HTTPS_PROXY" in providers.PASS_ENV  # the CLIs must see the proxy
     allow = (root / "scripts" / "coder" / "allowlist").read_text().split()
     assert allow == [r"^api\.anthropic\.com$", r"^chatgpt\.com$", r"^auth\.openai\.com$"]
@@ -141,25 +140,3 @@ def test_release_components_require_bound_ids_and_auxiliary_images_keep_the_rele
     auxiliary = {n: s["image"] for n, s in services.items() if s.get("image", "").startswith("company-os-")}
     assert set(auxiliary) == {"company-egress", "company-review-signer"}
     assert all(i.endswith(":${COMPANY_OS_IMAGE_TAG:-latest}") for i in auxiliary.values()), auxiliary
-
-
-def test_a_checkout_is_refused_unless_reader_mode_is_set_and_required_when_it_is(tmp_path, monkeypatch):
-    body = {"provider": "claude", "prompt": "p", "schema": SCHEMA, "timeout_s": 5, "max_turns": 1}
-    fake = Fake()
-    monkeypatch.setattr(reasoner, "CHECKOUT_ROOT", None)                 # company-reasoner: unchanged
-    assert reasoner.run({"claude": fake}, body | {"checkout": "ab" * 16})[0] == 400 and fake.calls == []
-    assert reasoner.run({"claude": fake}, body)[0] == 200
-    (tmp_path / ("ab" * 16) / "tree").mkdir(parents=True)
-    monkeypatch.setattr(reasoner, "CHECKOUT_ROOT", str(tmp_path))       # company-review-reasoner
-    assert reasoner.run({"claude": fake}, body)[0] == 400                # no checkout: no review
-    proof = {"path": "app/x.py", "line": "def reviewed_function_here():"}
-    for bad in ("../" + "ab" * 16, "cd" * 16, 1):
-        assert reasoner.run({"claude": fake}, body | {"checkout": bad, "proof": proof})[0] == 400
-    # The signer's read proof is required, and its path is plain (it is appended to the prompt).
-    for bad in (None, {"path": "app/x.py"}, {"path": "a; rm -rf /", "line": proof["line"]},
-                {"path": "app/x.py", "line": "short"}):
-        assert reasoner.run({"claude": fake}, body | {"checkout": "ab" * 16, "proof": bad})[0] == 400
-    calls = len(fake.calls)
-    assert reasoner.run({"claude": fake}, body | {"checkout": "ab" * 16, "proof": proof})[0] == 200
-    assert fake.calls[-1][1] == str(tmp_path / ("ab" * 16) / "tree") and len(fake.calls) == calls + 1
-    assert fake.calls[-1][4] == ("app/x.py", "def reviewed_function_here():")

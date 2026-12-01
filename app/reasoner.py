@@ -7,7 +7,7 @@ So the CLIs run here instead, with only the provider logins: no database network
 control-plane secrets, no Docker socket. The worker sends one bounded JSON request and
 gets a ProviderResult back (providers.RemoteProvider).
 
-    POST /run     {provider, prompt, schema, timeout_s, max_turns[, checkout, proof]} -> ProviderResult
+    POST /run     {provider, prompt, schema, timeout_s, max_turns} -> ProviderResult
     GET  /health  {provider: {health, why, version}}
 
 Reachable only on the reasoner network, which only company-worker joins.
@@ -17,7 +17,6 @@ Usage: python -m app.reasoner   (port REASONER_PORT, default 8100)
 """
 import json
 import os
-import re
 import tempfile
 import time
 import urllib.request
@@ -31,11 +30,6 @@ MAX_TIMEOUT_S = 1800
 MAX_TURNS = 20
 # No served liveness probe for this long: exit so docker restarts the reasoner (app/liveness.py).
 HANG_EXIT_S = float(os.environ.get("REASONER_HANG_EXIT_S", "300"))
-# Reader mode, set only by docker-compose.yml for company-review-reasoner: every run is a Codex release review whose
-# working directory is the gateway's read-only checkout <root>/<nonce>/tree, already verified by the review signer
-# to be exactly the candidate commit's tree. Unset (company-reasoner, which holds the Claude tokens), a request that
-# names a checkout is refused and nothing else changes.
-CHECKOUT_ROOT = os.environ.get("REASONER_CHECKOUT_ROOT") or None
 
 
 def run(local: dict[str, providers.Provider], body: dict) -> tuple[int, dict]:
@@ -49,21 +43,6 @@ def run(local: dict[str, providers.Provider], body: dict) -> tuple[int, dict]:
             and isinstance(timeout_s, int) and 0 < timeout_s <= MAX_TIMEOUT_S
             and isinstance(max_turns, int) and 0 < max_turns <= MAX_TURNS):
         return 400, {"error": "prompt, schema, timeout_s and max_turns are required and bounded"}
-    checkout = body.get("checkout")
-    if (checkout is None) != (CHECKOUT_ROOT is None):
-        return 400, {"error": "a checkout is accepted only in reader mode, and required there"}
-    if checkout is not None:
-        tree = os.path.join(CHECKOUT_ROOT, str(checkout), "tree")
-        if not (isinstance(checkout, str) and re.fullmatch(r"[0-9a-f]{32,64}", checkout) and os.path.isdir(tree)):
-            return 400, {"error": "checkout must name an existing checkout by its nonce"}
-        # The signer's read proof (review_signer.choose_proof): path and first line of one verified file, required.
-        proof = body.get("proof")
-        if not (isinstance(proof, dict) and isinstance(proof.get("path"), str) and isinstance(proof.get("line"), str)
-                and re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", proof["path"]) and 16 <= len(proof["line"]) <= 200):
-            return 400, {"error": "a checkout review requires the signer's read proof"}
-        result = prov.run(prompt, schema, cwd=tree, timeout_s=timeout_s, max_turns=max_turns,
-                          proof=(proof["path"], proof["line"]))
-        return 200, {**asdict(result), "health": result.health.value}
     # Same as the worker did before: an empty scratch directory, nothing to read in it.
     with tempfile.TemporaryDirectory(prefix="reasoner-") as scratch:
         result = prov.run(prompt, schema, cwd=scratch, timeout_s=timeout_s, max_turns=max_turns)
@@ -130,11 +109,7 @@ def live_progress(url: str, clock=time.monotonic):
 
 def main() -> None:
     # Local CLIs only: this process must never forward to another reasoner.
-    env = {k: v for k, v in os.environ.items() if k != "REASONER_URL"}
-    local = providers.default_providers(env)
-    if CHECKOUT_ROOT:   # reader mode: the Codex reviewer only, with a read-only shell (providers.READER_TOOLS)
-        local = {"codex": providers.CodexProvider(model=env.get("WORKER_CODEX_MODEL") or None, environ=env,
-                                                  reader=True)}
+    local = providers.default_providers({k: v for k, v in os.environ.items() if k != "REASONER_URL"})
     port = int(os.environ.get("REASONER_PORT", "8100"))
     server = ThreadingHTTPServer(("0.0.0.0", port), handler(local))
     liveness.start(live_progress(f"http://127.0.0.1:{port}"), limit_s=HANG_EXIT_S)

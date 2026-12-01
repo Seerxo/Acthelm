@@ -22,6 +22,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -32,14 +33,15 @@ IDENTITY_MAX_AGE = timedelta(minutes=15)
 MANIFEST_LIFETIME = timedelta(hours=2)
 REVIEW_TIMEOUT_S = 900
 MAX_BUILD_RECORD = 1 << 20           # a build record is a few KiB; the gateway reads nothing bigger
-# The candidate's read-only checkout for the reviewer (docker-compose.yml mounts it :ro into company-review-signer
-# and company-review-reasoner). Fixed like the signer's paths; absent, no checkout is exported and the review is
+# The candidate's checkout, verified by the signer and read into the review prompt as data (docker-compose.yml
+# mounts it :ro into company-review-signer only; no model container sees it). Fixed like the signer's paths; absent, no checkout is exported and the review is
 # diff-only, unless the signer is configured to require one, which then refuses (fail closed).
 REVIEW_CHECKOUT_ROOT = Path("/var/lib/review-checkout")
 # Export bounds, refused above (fail closed: the reviewer is not asked). This repository is ~500 files / ~7 MB, so
-# these leave ~40x headroom; review_signer.MAX_CHECKOUT_* holds the same numbers. EXPORT_TIMEOUT_S bounds each git/tar
-# step.
+# these leave ~40x headroom; review_signer.MAX_CHECKOUT_* / MAX_COMMIT_BYTES hold the same numbers (a test pins
+# them). EXPORT_TIMEOUT_S bounds each git/tar step.
 MAX_CHECKOUT_FILES, MAX_CHECKOUT_BYTES, EXPORT_TIMEOUT_S = 20_000, 256 << 20, 120
+MAX_COMMIT_BYTES = 1 << 20   # review_signer.MAX_COMMIT_BYTES; a real commit object is a few KiB
 
 
 class CheckoutTooLarge(ValueError):
@@ -188,21 +190,51 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.socket_path)
 
 
+def _check_listing(git: list, sha: str) -> None:
+    """Raise CheckoutTooLarge once the streamed `git ls-tree -r -l -z` passes MAX_CHECKOUT_FILES entries or
+    MAX_CHECKOUT_BYTES of blob size; at most one 64 KiB read plus one entry (a path is <= 4 KiB) is held."""
+    ls = subprocess.Popen([*git, "ls-tree", "-r", "-l", "-z", "--full-tree", sha], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL)
+    count = total = 0
+    pending = b""
+    try:
+        # ponytail: the deadline is checked between reads; a git that hangs without output blocks one read.
+        deadline = time.monotonic() + EXPORT_TIMEOUT_S
+        while chunk := ls.stdout.read(1 << 16):
+            *records, pending = (pending + chunk).split(b"\0")
+            for rec in records:
+                fields = rec.split(b"\t", 1)[0].split()
+                count += 1
+                total += int(fields[3]) if fields[3] != b"-" else 0
+                if count > MAX_CHECKOUT_FILES or total > MAX_CHECKOUT_BYTES:
+                    raise CheckoutTooLarge(f"over {count} entries or {total} bytes")
+            if len(pending) > 8192 or time.monotonic() > deadline:
+                raise CheckoutTooLarge("tree listing entry too long or too slow")
+        code = ls.wait(timeout=EXPORT_TIMEOUT_S)
+    finally:
+        ls.stdout.close()
+        if ls.poll() is None:
+            ls.kill()
+            ls.wait()
+    if code != 0 or pending:
+        raise subprocess.CalledProcessError(code, "git ls-tree")
+
+
 def export_checkout(clone: Path, sha: str, dest: Path) -> None:
     """dest/commit = the raw commit object, dest/tree = `git archive` of it, from the gateway's own verified clone,
-    world-readable (0644/0755, `tar -p`) and owned by the gateway: the reviewer containers mount it read-only.
+    readable by the signer's uid (0644/0755, `tar -p`) and owned by the gateway; the signer mounts it read-only.
     The signer re-derives the tree id from these files (review_signer.checkout_problem). ponytail: git archive
     honours the commit's .gitattributes (export-ignore/export-subst); that can only make the tree differ, which the
     signer refuses (no review, never a wrong one). The repository has no .gitattributes today."""
     git = ["git", "-C", str(clone), "-c", "core.hooksPath=/dev/null"]
-    # Size first, from the tree listing (uncompressed blob sizes, so a highly compressible blob is caught too), before
-    # anything is written. Submodule entries have size "-". ponytail: the listing itself is buffered (~100 B/entry).
-    listing = subprocess.run([*git, "ls-tree", "-r", "-l", "-z", "--full-tree", sha], check=True,
-                             capture_output=True, timeout=EXPORT_TIMEOUT_S).stdout.split(b"\0")
-    entries = [e.split(b"\t", 1)[0].split() for e in listing if e]
-    total = sum(int(e[3]) for e in entries if e[3] != b"-")
-    if len(entries) > MAX_CHECKOUT_FILES or total > MAX_CHECKOUT_BYTES:
-        raise CheckoutTooLarge(f"{len(entries)} entries, {total} bytes")
+    # Size first, before anything is written: the commit object's size, then the tree listing (uncompressed blob
+    # sizes, so a highly compressible blob is caught too), counted while it streams so neither an entry flood nor a
+    # huge commit object is ever held in memory. Submodule entries have size "-".
+    size = int(subprocess.run([*git, "cat-file", "-s", sha], check=True, capture_output=True,
+                              timeout=EXPORT_TIMEOUT_S).stdout)
+    if size > MAX_COMMIT_BYTES:
+        raise CheckoutTooLarge(f"commit object {size} bytes")
+    _check_listing(git, sha)
     dest.mkdir(mode=0o755)
     os.chmod(dest, 0o755)
     (dest / "commit").write_bytes(subprocess.run([*git, "cat-file", "commit", sha], check=True,
