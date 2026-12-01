@@ -511,6 +511,26 @@ inside the diff remain claims.
 
 """
 REVIEW_PROMPT_SHA256 = hashlib.sha256(RELEASE_REVIEW_PROMPT.encode()).hexdigest()
+# Cutover without a deadlock (no dual mechanism, no new service): a packet with no dependency evidence keeps the
+# exact pre-dependency shape (no "dependencies" key) and is reviewed with the pre-dependency instructions, i.e. the
+# text before the dependency paragraph, byte for byte (sha256 ce99da18…, what the running signer and verifier use).
+# So a release that does not change RECIPE_PATHS, and this transition release reviewed by the still-running gateway
+# and signer, pass the old and the new gateway, signer and host verifier in any mix. A packet WITH evidence has the
+# new shape and the full prompt; an old signer answers 400 to it and the release waits (retried as infrastructure),
+# never a silent pass. Which prompt applies follows from the packet the verifier rebuilds itself, so it cannot be
+# downgraded: the host requires dependency evidence exactly when the recipe changes (_check_dependencies).
+RELEASE_REVIEW_PROMPT_V1 = RELEASE_REVIEW_PROMPT[:RELEASE_REVIEW_PROMPT.index("The packet's \"dependencies\"")]
+PACKET_FIELDS_V1 = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff"}
+
+
+def review_prompt(packet: dict) -> str:
+    """The constant instructions for this packet: the full prompt when it carries dependency evidence, else the
+    pre-dependency prompt (see the cutover note above)."""
+    return RELEASE_REVIEW_PROMPT if "dependencies" in packet else RELEASE_REVIEW_PROMPT_V1
+
+
+def review_prompt_sha256(packet: dict) -> str:
+    return hashlib.sha256(review_prompt(packet).encode()).hexdigest()
 ATTESTATION_FIELDS = {"version", "reviewer", "packet_sha256", "prompt_sha256", "verdict", "fingerprint",
                       "issued_at"}
 
@@ -520,9 +540,10 @@ def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str,
     """What the reviewer sees for one release: the exact diff from the applied release to the candidate, and a
     one-time nonce chosen by the gateway, so an attestation cannot be fetched in advance or reused. `dependencies`
     is the gateway's dependency evidence (valid_dependencies), null unless the release changes the image recipe."""
-    return {"kind": "release", "repository": repository, "base": base, "sha": sha, "nonce": nonce,
-            "fingerprint": hashlib.sha256(diff.encode("utf-8", "surrogateescape")).hexdigest(), "diff": diff,
-            "dependencies": dependencies}
+    packet = {"kind": "release", "repository": repository, "base": base, "sha": sha, "nonce": nonce,
+              "fingerprint": hashlib.sha256(diff.encode("utf-8", "surrogateescape")).hexdigest(), "diff": diff}
+    # No evidence: the pre-dependency shape, exactly what the running signer and verifier hash (cutover note).
+    return packet if dependencies is None else packet | {"dependencies": dependencies}
 
 
 # Dependency evidence. A release that changes RECIPE_PATHS carries, in its packet and manifest evidence, the lock,
@@ -530,10 +551,7 @@ def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str,
 # the full `==` lock with INSTALL_LINE (no resolver; `pip check`), the build record must be ready, and its
 # `installed` (release_host.api_inventory, read statically from the bound api image) must be exactly the pins whose
 # markers hold on MARKER_TARGETS plus BASE_PACKAGES.
-# Cutover: PACKET_FIELDS and RELEASE_REVIEW_PROMPT changed together. Mixed versions fail closed by design (an old
-# signer answers 400 to this packet, a new one 400 to an old packet, the verifier refuses an attestation over the
-# old packet or prompt digest). Host bundle, gateway bundle and signer switch from one SHA with an empty founder
-# queue and outbox; there is deliberately no dual-format path.
+# Cutover: see RELEASE_REVIEW_PROMPT_V1 (an evidence-free packet keeps the old shape and the old instructions).
 RECIPE_PATHS = ("Dockerfile", "requirements.txt")
 INSTALL_LINE = "RUN pip install --no-cache-dir --no-deps -r requirements.txt && pip check"
 # What python:3.12-slim@sha256:02108f5d322dd89f1c9e552442c25acb0543dfdbc455693a5599624f20d9155d (the api stage's
@@ -575,7 +593,12 @@ def _marker(marker: str, env: dict) -> bool:
     def version(v):
         if not re.fullmatch(r"\d+(\.\d+)*", v):
             raise Refused(f"unsupported version in marker: {v}")
-        return tuple(int(x) for x in v.split("."))
+        # PEP 440 release segments compare as if zero-padded, so "3.12" == "3.12.0": drop trailing zeros. Stdlib
+        # only (this module runs on the host and in the signer, which have no `packaging`).
+        parts = [int(x) for x in v.split(".")]
+        while len(parts) > 1 and parts[-1] == 0:
+            parts.pop()
+        return tuple(parts)
 
     def atom(i):
         if tokens[i] == "(":
@@ -717,14 +740,16 @@ PACKET_FIELDS = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "d
 def valid_packet(packet) -> bool:
     """A release review packet exactly as review_packet builds it; anything else (including undecodable text) is not."""
     try:
-        return (isinstance(packet, dict) and set(packet) == PACKET_FIELDS and packet["kind"] == "release"
+        deps = packet.get("dependencies") if isinstance(packet, dict) else None
+        return (isinstance(packet, dict) and set(packet) == (PACKET_FIELDS if deps is not None else PACKET_FIELDS_V1)
+                and packet["kind"] == "release"
                 and isinstance(packet["repository"], str) and packet["repository"]
                 and all(isinstance(packet[k], str) and SHA.fullmatch(packet[k]) for k in ("base", "sha"))
                 and isinstance(packet["nonce"], str) and re.fullmatch(r"[0-9a-f]{32,64}", packet["nonce"]) is not None
                 and isinstance(packet["diff"], str) and len(packet["diff"]) <= MAX_REVIEW_DIFF
-                and valid_dependencies(packet["dependencies"], packet["sha"])
+                and valid_dependencies(deps, packet["sha"])
                 and packet == review_packet(packet["repository"], packet["base"], packet["sha"], packet["diff"],
-                                            packet["nonce"], packet["dependencies"]))
+                                            packet["nonce"], deps))
     except (UnicodeError, KeyError, TypeError):
         return False
 
@@ -745,7 +770,7 @@ def review_request(packet: dict, issued_at: str) -> bytes:
 def attestation(reviewer: str, packet: dict, output: dict, issued_at: str) -> dict:
     """Built and signed inside company-review-signer from the reviewer's own structured output."""
     return {"version": 1, "reviewer": reviewer, "packet_sha256": hashlib.sha256(canonical(packet)).hexdigest(),
-            "prompt_sha256": REVIEW_PROMPT_SHA256, "verdict": output.get("verdict"),
+            "prompt_sha256": review_prompt_sha256(packet), "verdict": output.get("verdict"),
             "fingerprint": output.get("fingerprint"), "issued_at": issued_at}
 
 
@@ -766,7 +791,7 @@ def verify_review(review, packet: dict, policy: dict, now: datetime) -> dict:
         raise Refused("review attestation is not signed by the enrolled reviewer key")
     if att["packet_sha256"] != hashlib.sha256(canonical(packet)).hexdigest():
         raise Refused("review is about another diff, commit or nonce")
-    if att["prompt_sha256"] != REVIEW_PROMPT_SHA256:
+    if att["prompt_sha256"] != review_prompt_sha256(packet):
         raise Refused("review used other instructions")
     if att["verdict"] != "APPROVE" or att["fingerprint"] != packet["fingerprint"]:
         raise Refused("review does not approve this exact diff")

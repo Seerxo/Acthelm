@@ -93,10 +93,13 @@ path or a migration, because the host re-classifies the change from its own diff
      plus a successful build, not an observed pip transcript.
    - `osv`: the gateway's own query of `api.osv.dev` (stdlib, bounded) at `queried_at`, after the checks pass; an
      error is a counted infrastructure retry and the reviewer is not asked.
-   Cutover: mixed versions fail closed by design. An old signer answers 400 to the new packet, a new signer 400 to
-   an old one, and the new verifier refuses an attestation over the old packet or prompt digest. The host bundle,
-   gateway bundle and signer image switch together from one SHA (same `REVIEW_PROMPT_SHA256`), with an empty
-   founder queue and outbox. There is deliberately no dual-format path; a half-done cutover only refuses.
+   Cutover without a deadlock: a packet with no dependency evidence keeps the running format byte for byte (no
+   `dependencies` key) and the running instructions (`RELEASE_REVIEW_PROMPT_V1`, sha256 `ce99da18…`). So this
+   transition release (reviewed by the running gateway and signer) and every release that does not change the
+   recipe pass any mix of old and new gateway, signer and host verifier. A recipe-changing release carries evidence:
+   the new packet shape and the full prompt. An old signer answers 400 to it (retried as infrastructure), and the
+   verifier derives the expected prompt from the packet it rebuilds, so a downgraded attestation is refused. Upgrading
+   the lagging component recovers; nothing passes silently.
 5. `release_transaction` on the host, under one exclusive lock: refuse unless bootstrapped and production runs
    exactly the ledger's release (BLOCKED, nothing written); load the founder-signed policy (no older than the
    newest applied), `verify_release` against the host's own fetch (`git_changed_paths`: `--no-renames -z`, so a

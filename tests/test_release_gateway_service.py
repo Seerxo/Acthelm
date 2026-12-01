@@ -188,7 +188,7 @@ def test_a_low_risk_commit_becomes_a_manifest_the_host_accepts(w):
     assert out["outcome"] == "SIGNED" and out["sha"] == sha
     assert w.host_verify(out["detail"])["sha"] == sha
     assert len(w.check_calls) == 1 and len(w.review_calls) == 1
-    assert w.packets[0]["dependencies"] is None and w.osv_calls == []        # unchanged recipe: no evidence, no OSV
+    assert "dependencies" not in w.packets[0] and w.osv_calls == []   # unchanged recipe: running format, no OSV
     assert not w.cfg.founder_queue.exists()
 
 

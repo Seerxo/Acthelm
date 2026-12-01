@@ -1569,17 +1569,29 @@ def test_deps_packet():
         assert not rg.valid_packet(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, d)), d
     assert rg.valid_packet(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, deps()))
     old = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)
-    assert rg.valid_packet(old) and not rg.valid_packet({k: v for k, v in old.items() if k != "dependencies"})
+    # Evidence-free: the running (pre-dependency) shape stays valid; an explicit null is neither format.
+    assert rg.valid_packet(old) and set(old) == rg.PACKET_FIELDS_V1 and not rg.valid_packet(old | {"dependencies": None})
 
 
-def test_deps_signer_400(keys, tmp_path):
+def test_deps_signer_takes_the_running_gateways_request(keys, tmp_path):
+    """Transition: the NEW signer answers the RUNNING gateway's old-format request with the running instructions, so
+    its attestation carries the running prompt digest an old host verifier expects (cutover note)."""
     from app import review_signer
     key = tmp_path / "key"
     key.write_bytes(keys["reviewer"][0].read_bytes())
     key.chmod(0o600)
-    signer = review_signer.Signer(str(key), keys["gateway"][1], ask=lambda body: pytest.fail("reviewer asked"))
-    old = {k: v for k, v in rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE).items() if k != "dependencies"}
-    assert signer.handle({"packet": old, "issued_at": NOW.isoformat(), "request_signature": "x"})[0] == 400
+    asked = []
+
+    def ask(body):
+        asked.append(body)
+        return {"provider": "codex", "health": "AVAILABLE", "output": {
+            "verdict": "APPROVE", "fingerprint": old["fingerprint"], "findings": []}}
+    signer = review_signer.Signer(str(key), keys["gateway"][1], ask=ask, clock=lambda: NOW)
+    old = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)
+    sig = rg.sign(rg.review_request(old, NOW.isoformat()), keys["gateway"][0], rg.NS_REVIEW_REQUEST)
+    status, answer = signer.handle({"packet": old, "issued_at": NOW.isoformat(), "request_signature": sig})
+    assert status == 200 and asked[0]["prompt"] == rg.RELEASE_REVIEW_PROMPT_V1 + json.dumps(old)
+    assert answer["attestation"]["prompt_sha256"] == PROD_PROMPT_SHA256
 
 
 def test_deps_host_ok(keys, policy):
@@ -1607,16 +1619,54 @@ def test_deps_host_refusals(keys, policy):
         refused(why, dep_release, keys, policy, **kw)
 
 
-def test_deps_cutover(keys, policy):
-    """Mixed versions fail closed: an attestation over the old packet shape (queued before the cutover) is refused by
-    the new verifier, and the new packet is not the old signer's PACKET_FIELDS set (its valid_packet answers 400)."""
-    old = {k: v for k, v in rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE).items() if k != "dependencies"}
-    out = {"verdict": "APPROVE", "fingerprint": old["fingerprint"], "findings": []}
-    att = rg.attestation("codex", old, out, NOW.isoformat())
-    review = {"nonce": NONCE, "attestation": att, "signature": rg.sign(rg.canonical(att), KEYS["reviewer"][0],
-                                                                       rg.NS_REVIEW)}
+PROD_PROMPT_SHA256 = "ce99da189a9dcf20331a3d1fb068e65366441cf22a8d9881fd9aad8d4732598d"   # running signer/verifier
+
+
+def _signed(packet, prompt_sha256, keys):
+    """An APPROVE attestation as a signer built it, with the given prompt digest (old signer: PROD_PROMPT_SHA256)."""
+    att = {"version": 1, "reviewer": "codex", "packet_sha256": __import__("hashlib").sha256(
+        rg.canonical(packet)).hexdigest(), "prompt_sha256": prompt_sha256, "verdict": "APPROVE",
+        "fingerprint": packet["fingerprint"], "issued_at": NOW.isoformat()}
+    return {"nonce": packet["nonce"], "attestation": att,
+            "signature": rg.sign(rg.canonical(att), keys["reviewer"][0], rg.NS_REVIEW)}
+
+
+def test_deps_cutover_old_to_new_transition(keys, policy):
+    """r-ev finding: the packet/prompt switch must not deadlock. An evidence-free packet keeps the running format
+    byte for byte (old fields, old instructions ce99da18…), so (1) this transition release, reviewed by the running
+    gateway and signer, passes the NEW verifier, and (2) the NEW signer's attestation is exactly what the OLD
+    verifier recomputes (old-shape packet hash, old prompt digest)."""
+    assert __import__("hashlib").sha256(rg.RELEASE_REVIEW_PROMPT_V1.encode()).hexdigest() == PROD_PROMPT_SHA256
+    old_packet = {"kind": "release", "repository": "seerxo/os", "base": PARENT, "sha": SHA, "nonce": NONCE,
+                  "fingerprint": __import__("hashlib").sha256(DIFF.encode()).hexdigest(), "diff": DIFF}
+    assert rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE) == old_packet and rg.valid_packet(old_packet)
     m = manifest()
-    m["evidence"]["review"] = review
-    refused("another diff, commit or nonce", release, keys, policy, m)
-    old_fields = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff"}
-    assert set(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)) != old_fields
+    m["evidence"]["review"] = _signed(old_packet, PROD_PROMPT_SHA256, keys)       # old gateway + old signer
+    release(keys, policy, m)                                                       # new host verifier: accepted
+    att = rg.attestation("codex", old_packet, {"verdict": "APPROVE", "fingerprint": old_packet["fingerprint"]},
+                         NOW.isoformat())                                          # new signer, old-format request
+    assert att == _signed(old_packet, PROD_PROMPT_SHA256, keys)["attestation"]     # what an old verifier expects
+
+
+def test_deps_cutover_partial_switch_fails_closed_and_recovers(keys, policy):
+    """A packet WITH dependency evidence is the new format: an old signer refuses it (its field set), a forged
+    downgrade to the old instructions is refused by the verifier, and once the signer is new the same packet is
+    reviewed with the full prompt and verifies. Nothing passes silently; switching the lagging part recovers."""
+    new_packet = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, deps())
+    assert rg.valid_packet(new_packet) and set(new_packet) != rg.PACKET_FIELDS_V1   # old signer: HTTP 400, retried
+    downgraded = {"nonce": NONCE, **{k: v for k, v in _signed(new_packet, PROD_PROMPT_SHA256, keys).items()
+                                      if k != "nonce"}}
+    refused("review used other instructions", rg.verify_review, downgraded, new_packet, policy, NOW)
+    assert rg.review_prompt(new_packet) == rg.RELEASE_REVIEW_PROMPT                 # new signer: full prompt
+    rg.verify_review(_signed(new_packet, rg.REVIEW_PROMPT_SHA256, keys), new_packet, policy, NOW)
+    stripped = dict(new_packet, dependencies=None)                                   # null is not the old shape
+    assert not rg.valid_packet(stripped)
+
+
+def test_python_version_markers_normalize_trailing_zeros():
+    """r-ev finding: '3.12' and '3.12.0' are the same version (PEP 440 zero padding)."""
+    env = rg.MARKER_TARGETS[0]
+    assert rg._marker("python_version == '3.12.0'", env) and rg._marker("python_version == '3.12'", env)
+    assert not rg._marker("python_version != '3.12.0'", env)
+    assert rg._marker("python_full_version == '3.12.15.0'", env) and rg._marker("python_version < '3.12.1'", env)
+    assert rg._marker("python_version >= '3.12.0'", env) and not rg._marker("python_version > '3.12.0'", env)
