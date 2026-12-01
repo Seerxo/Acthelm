@@ -335,9 +335,13 @@ def caller_context_refusal(ctx) -> str | None:
 def _remote(task: models.Task) -> dict | None:
     ctx = task.context if isinstance(task.context, dict) else {}
     remote = ctx.get("remote_stage_c")
-    # Defense in depth for rows written before the boundary: the id is a UUID (it is put in request paths).
+    # Defense in depth for rows written before the boundary: only the shape release() writes is a release (a UUID
+    # id, which goes in request paths; its own packet; a founder releaser). Anything else is ordinary context.
+    packet = remote.get("packet") if isinstance(remote, dict) else None
     return (remote if isinstance(remote, dict) and remote.get("origin") is None
-            and isinstance(remote.get("id"), str) and re.fullmatch(UUID_RE, remote["id"]) else None)
+            and isinstance(remote.get("id"), str) and re.fullmatch(UUID_RE, remote["id"])
+            and isinstance(packet, dict) and packet.get("id") == remote["id"]
+            and approval_identity.is_founder_id(remote.get("released_by")) else None)
 
 
 def released(task: models.Task) -> bool:

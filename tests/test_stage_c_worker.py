@@ -2472,3 +2472,11 @@ def test_b5_lease_before_push(monkeypatch, tmp_path):
                             capture_output=True)
     assert pushed.returncode != 0 and run.error == "stage_c_handoff_open_stale"
     assert task.status == enums.TaskStatus.READY
+    from app import stage_c_handoff   # the refused push left no local commit: the retry publishes normally
+    monkeypatch.setattr(stage_c_handoff, "run_denial", lambda db, t: None)
+    from sqlalchemy.orm import object_session
+    monkeypatch.setattr(worker, "NO_PROGRESS_BACKOFF", [timedelta(0)] * len(worker.NO_PROGRESS_BACKOFF))   # R4a-3 E5
+    db = object_session(task)
+    worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
+    db.refresh(task)
+    assert task.context["improvement"]["stage"] == "PR_OPEN", (task.status, task.error)
