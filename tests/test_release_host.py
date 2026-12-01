@@ -1747,18 +1747,42 @@ def site_tar(dists, extra=()):
     return buf.getvalue()
 
 
-def inventory(tar, create=0):
-    calls = []
+class Copy:
+    """`docker cp ... -` as a stream; records whether it was killed."""
+
+    def __init__(self, data, code=0):
+        self.stdout, self.returncode, self.killed = io.BytesIO(data), None, False
+        self.code = code
+
+    def poll(self):
+        return None if self.stdout.tell() < len(self.stdout.getvalue()) else self.code
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        self.returncode = -9 if self.killed else self.code
+        return self.returncode
+
+
+def inventory(tar, create=0, cp=0, rm=0):
+    calls, copies = [], []
 
     def docker(argv, **kw):
         calls.append(argv[1])
-        out = {"create": (create, CTR + "\n"), "cp": (0, tar), "rm": (0, "")}[argv[1]]
+        out = {"create": (create, CTR + "\n"), "rm": (rm, "")}[argv[1]]
         return subprocess.CompletedProcess(argv, out[0], stdout=out[1], stderr="")
+
+    def popen(argv, **kw):
+        calls.append(argv[1])
+        copies.append(Copy(tar, cp))
+        return copies[-1]
     try:
-        return host.api_inventory(API, docker)
+        return host.api_inventory(API, docker, popen)
     finally:
         assert calls[-1] == "rm" or create, calls        # the stopped container is always removed
         assert not {"start", "run", "exec"} & set(calls)  # the candidate image is never started
+        inventory.copies = copies
 
 
 def test_inventory_ok():
@@ -1784,3 +1808,17 @@ def test_inventory_refused():
             inventory(tar)
     with pytest.raises(rg.Refused, match="stopped container"):
         inventory(b"", create=1)
+    good = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n"})
+    with pytest.raises(rg.Refused, match="exited 1"):
+        inventory(good, cp=1)
+    with pytest.raises(rg.Refused, match="could not remove"):
+        inventory(good, rm=1)                                                  # a lingering container fails closed
+
+
+def test_inventory_bounded(monkeypatch):
+    """The copy is read through a cap and killed past it: never buffered whole."""
+    tar = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n" + "x" * 50_000})
+    monkeypatch.setattr(host, "MAX_SITE_PACKAGES", 20_000)
+    with pytest.raises(rg.Refused, match="exceeds"):
+        inventory(tar)
+    assert inventory.copies[0].killed and inventory.copies[0].stdout.tell() <= 20_001

@@ -76,20 +76,27 @@ path or a migration, because the host re-classifies the change from its own diff
    send no verdict, no prompt and no extra field. The gateway builds the manifest and calls `gateway_approve`.
    Low risk → signs with namespace `seerxo-release`. High risk → queues for the founder.
    Dependency evidence (a release that changes `Dockerfile` or `requirements.txt`; the packet field `dependencies`,
-   null otherwise, also copied to `manifest.evidence.dependencies`): before any attempt is counted the gateway
-   requires the candidate `Dockerfile` to contain `INSTALL_LINE` (`pip install --no-deps -r requirements.txt && pip
-   check`: exactly the lock, mutually compatible), every lock line to be one exact `==` pin, and the root-written
-   build record for the candidate's `inputs_digest` to be `ready` with an `installed` inventory of its bound api
-   image (`release_host.api_inventory`: `docker create` / `cp` / `rm`, never started; only `*.dist-info/METADATA`
-   headers are parsed) that is exactly the lock plus `BASE_PACKAGES` (pip 25.0.1 of the pinned `python:3.12-slim`
-   digest; a pin whose marker is false on the host may be absent). A record without `installed` waits (founder
-   `prepare --retry` under the new host bundle); any mismatch is refused. After the checks pass the gateway asks
-   OSV (`api.osv.dev`, stdlib, bounded) about every installed and pinned version and each changed pin's old
-   version; an OSV error is a counted infrastructure retry and the reviewer is not asked. The evidence is inside
-   the packet, so the attestation's `packet_sha256` binds it to the candidate SHA, nonce and diff fingerprint.
-   Compatibility: an old signer answers 400 to the new packet (unknown field); a new signer answers 400 to an old
-   packet (missing field); a new host refuses an old-format review (packet digest differs). Host bundle, gateway
-   bundle and signer image must therefore switch together, from one source SHA (same `REVIEW_PROMPT_SHA256`).
+   null otherwise, also copied to `manifest.evidence.dependencies`, bound by the attestation's `packet_sha256`).
+   What each part proves, and what it does not:
+   - `pins` / `pins_changed`: the commit's `requirements.txt`, every line one `==` pin, and its difference from the
+     running release (version or environment marker). The host re-parses both blobs from its own clone and refuses
+     any difference.
+   - `installed`: the name and version in each `*.dist-info/METADATA` in the bound api image's site-packages,
+     read by root in `prepare` (`release_host.api_inventory`: `docker create`, a streamed and size-bounded
+     `docker cp`, `docker rm`; never started). It is not proof of the code Python loads or of other import paths;
+     an egg or a top-level `.pth` there is refused. It must be exactly the pins whose markers hold on the target
+     (CPython 3.12.15 Linux, x86_64 and aarch64 alike; an unknown marker is refused) plus `BASE_PACKAGES` (pip
+     25.0.1 of the pinned `python:3.12-slim` digest). A record without it waits (founder `prepare --retry` under
+     the new host bundle); a mismatch is refused before any attempt is counted.
+   - `install`: the build record says the build of these inputs succeeded, and the gateway found `INSTALL_LINE`
+     (`pip install --no-deps -r requirements.txt && pip check`) in this commit's api stage. That is Dockerfile text
+     plus a successful build, not an observed pip transcript.
+   - `osv`: the gateway's own query of `api.osv.dev` (stdlib, bounded) at `queried_at`, after the checks pass; an
+     error is a counted infrastructure retry and the reviewer is not asked.
+   Cutover: mixed versions fail closed by design. An old signer answers 400 to the new packet, a new signer 400 to
+   an old one, and the new verifier refuses an attestation over the old packet or prompt digest. The host bundle,
+   gateway bundle and signer image switch together from one SHA (same `REVIEW_PROMPT_SHA256`), with an empty
+   founder queue and outbox. There is deliberately no dual-format path; a half-done cutover only refuses.
 5. `release_transaction` on the host, under one exclusive lock: refuse unless bootstrapped and production runs
    exactly the ledger's release (BLOCKED, nothing written); load the founder-signed policy (no older than the
    newest applied), `verify_release` against the host's own fetch (`git_changed_paths`: `--no-renames -z`, so a

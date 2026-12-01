@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -298,10 +299,10 @@ def read_build_record(digest: str) -> tuple[dict | None, str | None]:
     return record, None
 
 
-def _bounded_call(docker, args: list[str], text: bool = True, timeout: int = 30) -> subprocess.CompletedProcess:
+def _bounded_call(docker, args: list[str]) -> subprocess.CompletedProcess:
     """Run a Docker read as root. A transport error is infrastructure (retry), never a verdict."""
     try:
-        return docker(["docker", *args], capture_output=True, text=text, timeout=timeout)
+        return docker(["docker", *args], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as error:
         raise RetryLater(f"docker {args[0]} failed: {type(error).__name__}") from None
 
@@ -342,42 +343,74 @@ def observe_bound(docker=subprocess.run) -> dict | None:
 
 
 SITE_PACKAGES = "/usr/local/lib/python3.12/site-packages"    # python:3.12-slim's; a Python bump must change it
-MAX_SITE_PACKAGES, MAX_METADATA = 1 << 30, 1 << 20
+MAX_SITE_PACKAGES, MAX_METADATA, COPY_TIMEOUT_S = 1 << 30, 1 << 20, 300
 _DIST_NAME, _DIST_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*"), re.compile(r"[A-Za-z0-9.!+-]+")
 
 
-def api_inventory(image_id: str, docker=subprocess.run) -> dict:
+class _Capped:
+    """A read-only stream that raises Refused once more than `limit` bytes were read: the bound holds while reading."""
+
+    def __init__(self, stream, limit: int):
+        self.stream, self.left = stream, limit
+
+    def read(self, n: int = -1) -> bytes:
+        data = self.stream.read(self.left + 1 if n is None or n < 0 else min(n, self.left + 1))
+        self.left -= len(data)
+        if self.left < 0:
+            raise rg.Refused(f"the api image's site-packages exceeds {MAX_SITE_PACKAGES} bytes")
+        return data
+
+
+def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) -> dict:
     """Every Python distribution in a built api image, read statically (rg.inventory_ok shape): the image is only
-    created, never started, its site-packages copied out as a tar and only *.dist-info/METADATA headers parsed, so no
-    candidate code runs as root. Refused on anything unexpected: an egg, a .pth (it could put unmeasured directories
-    on sys.path), a dist-info without one regular, bounded, well-formed METADATA, or a duplicate name.
-    ponytail: the whole tar is held in memory (bounded by MAX_SITE_PACKAGES); stream it if site-packages grows."""
+    created, never started, its site-packages streamed out by `docker cp` (killed past MAX_SITE_PACKAGES or
+    COPY_TIMEOUT_S, never buffered whole) and only *.dist-info/METADATA headers parsed, so no candidate code runs as
+    root. This is the dist-info metadata in that one directory, not proof of what code Python loads. Refused on
+    anything unexpected: an egg, a .pth (it could put unmeasured directories on sys.path), a dist-info without one
+    regular, bounded, well-formed METADATA, a duplicate name, or a container that could not be removed."""
     made = _bounded_call(docker, ["create", "--network", "none", image_id])
     ctr = made.stdout.strip()
     if made.returncode != 0 or not re.fullmatch(r"[0-9a-f]{64}", ctr):
         raise rg.Refused("could not create a stopped container from the api image")
-    try:
-        copied = _bounded_call(docker, ["cp", f"{ctr}:{SITE_PACKAGES}", "-"], text=False, timeout=300)
-    finally:
-        _bounded_call(docker, ["rm", ctr])
-    if copied.returncode != 0 or len(copied.stdout) > MAX_SITE_PACKAGES:
-        raise rg.Refused("could not copy the api image's site-packages")
     found, dists = {}, set()
     try:
-        with tarfile.open(fileobj=io.BytesIO(copied.stdout)) as tar:
-            for member in tar:
-                parts = member.name.split("/")
-                if len(parts) > 1 and parts[1].endswith((".egg-info", ".egg", ".egg-link", ".pth")):
-                    raise rg.Refused(f"unexpected egg or .pth in the api image: {parts[1][:80]}")
-                if len(parts) > 1 and parts[1].endswith(".dist-info"):
-                    dists.add(parts[1])
-                    if parts[2:] == ["METADATA"]:
-                        if not member.isfile() or member.size > MAX_METADATA:
-                            raise rg.Refused(f"{parts[1][:80]}/METADATA is not a bounded regular file")
-                        head = HeaderParser().parsestr(tar.extractfile(member).read().decode("utf-8"))
-                        found[parts[1]] = [str(head.get("Name") or "").strip(), str(head.get("Version") or "").strip()]
-    except (tarfile.TarError, UnicodeError, ValueError) as error:
-        raise rg.Refused(f"the api image's site-packages is unreadable ({type(error).__name__})") from None
+        proc = popen(["docker", "cp", f"{ctr}:{SITE_PACKAGES}", "-"], stdout=subprocess.PIPE,
+                     stderr=subprocess.DEVNULL)
+        timer = threading.Timer(COPY_TIMEOUT_S, proc.kill)
+        timer.start()
+        try:
+            stream = _Capped(proc.stdout, MAX_SITE_PACKAGES)
+            with tarfile.open(fileobj=stream, mode="r|") as tar:
+                for member in tar:
+                    parts = member.name.split("/")
+                    if len(parts) > 1 and parts[1].endswith((".egg-info", ".egg", ".egg-link", ".pth")):
+                        raise rg.Refused(f"unexpected egg or .pth in the api image: {parts[1][:80]}")
+                    if len(parts) > 1 and parts[1].endswith(".dist-info"):
+                        dists.add(parts[1])
+                        if parts[2:] == ["METADATA"]:
+                            if not member.isfile() or member.size > MAX_METADATA:
+                                raise rg.Refused(f"{parts[1][:80]}/METADATA is not a bounded regular file")
+                            head = HeaderParser().parsestr(tar.extractfile(member).read().decode("utf-8"))
+                            found[parts[1]] = [str(head.get("Name") or "").strip(),
+                                               str(head.get("Version") or "").strip()]
+            while stream.read(1 << 16):     # drain the tar's padding so docker cp exits on its own, still bounded
+                pass
+        except rg.Refused:
+            raise
+        except (tarfile.TarError, UnicodeError, ValueError, OSError) as error:
+            raise rg.Refused(f"the api image's site-packages is unreadable ({type(error).__name__})") from None
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        if proc.returncode != 0:
+            raise rg.Refused(f"docker cp of the api image's site-packages exited {proc.returncode}")
+    finally:
+        removed = _bounded_call(docker, ["rm", ctr])
+        if removed.returncode != 0:       # fail closed: the record must not be ready while a container lingers
+            print(f"release-host: docker rm {ctr} exited {removed.returncode}", file=sys.stderr)
+            raise rg.Refused(f"could not remove the inventory container {ctr[:12]}")
     rows = sorted([rg.pep503(n), v] for n, v in found.values())
     if set(found) != dists or not rows or len({r[0] for r in rows}) != len(rows) \
             or not all(_DIST_NAME.fullmatch(n) and _DIST_VERSION.fullmatch(v) for n, v in rows):
@@ -391,6 +424,14 @@ def images_present(ids: dict, docker=subprocess.run) -> bool:
 
 def images_anchored(ids: dict, docker=subprocess.run) -> bool:
     return rg.images_ok(ids) and set(ids.values()) <= anchored_images(docker)
+
+
+def _lock_text(cfg: Config, sha: str) -> str | None:
+    """requirements.txt at `sha` in the host's own clone (None when absent): the host parses the lock itself."""
+    try:
+        return _git(cfg, "show", f"{sha}:requirements.txt")
+    except (OSError, subprocess.CalledProcessError):
+        return None
 
 
 def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run) -> dict:
@@ -441,6 +482,7 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
              "parent_migration_heads": sorted(rg.alembic_heads(cfg.clone, running)),
              "nonregular_paths": rg.git_nonregular_paths(cfg.clone, running, sha, scope),
              "inputs_digest": digest, "build_record": record, "build_record_problem": record_problem,
+             "requirements": {"running": _lock_text(cfg, running), "release": _lock_text(cfg, sha)},
              "driver_bound": bound, "driver_sha256": rg.git_blob_sha256(cfg.clone, sha, "scripts/deploy-company-os.sh"),
              "images_present": images_present(wanted, docker) if rg.images_ok(wanted) else False,
              "anchored_images": images_anchored(wanted, docker) if rg.images_ok(wanted) else False}

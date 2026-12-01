@@ -169,7 +169,9 @@ class World:
                  "changed_paths": rg.git_changed_paths(self.work, ledger["last_sha"], m["sha"]),
                  "ancestor_of_parent": True, "diff": rg.git_release_diff(self.work, ledger["last_sha"], m["sha"]),
                  "inputs_digest": digest, "build_record": record, "driver_bound": True, "driver_sha256": DRIVER,
-                 "images_present": True, "anchored_images": True}
+                 "images_present": True, "anchored_images": True,
+                 "requirements": {k: sh(self.work, "git", "show", f"{c}:requirements.txt") + "\n"
+                                  for k, c in (("running", ledger["last_sha"]), ("release", m["sha"]))}}
         return rg.verify_release(raw, sig, policy=policy, founder_key=self.keys["founder"][1], host_facts=facts,
                                  state=ledger, now=NOW)
 

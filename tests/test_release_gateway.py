@@ -1500,7 +1500,9 @@ def test_a_reconcile_statement_already_in_history_is_refused_even_if_the_ledger_
 
 # --------------------------------------------------------------------------- dependency evidence (R-ev)
 
-LOCK = "# lock\na==1.0\nb_x==2.0 ; sys_platform == 'win32'  # win only\n"
+LOCK = "# lock\na==1.0\nb_x==2.0 ; sys_platform == 'win32'  # win only\nc==3 ; python_version < '3.14'\n"
+RUNNING_LOCK = "a==0.9\nb_x==2.0 ; sys_platform == 'win32'\nc==3 ; python_version < '3.14'\n"
+GOOD = [["a", "1.0"], ["c", "3"], ["pip", "25.0.1"]]
 PINS = rg.parse_pins(LOCK)
 RECIPE = ["requirements.txt"]
 
@@ -1509,7 +1511,7 @@ def deps(**over):
     return {"sha": SHA, "inputs_digest": INPUTS,
             "install": {"status": "ready", "recipe": "founder", "attempt": 1, "built_at": NOW.isoformat(),
                         "built_from_sha": SHA, "command": rg.INSTALL_LINE},
-            "installed": {"image": bound(PARENT)["api"], "packages": [["a", "1.0"], ["pip", "25.0.1"]]},
+            "installed": {"image": bound(PARENT)["api"], "packages": GOOD},
             "pins": PINS, "pins_changed": [["a", "0.9", "1.0"]],
             "osv": {"source": "api.osv.dev", "queried_at": NOW.isoformat(), "response_sha256": "ab" * 32,
                     "vulnerable": {"a==0.9": ["GHSA-x"]}, "fixed": {"GHSA-x": {"a": ["1.0"]}}}} | over
@@ -1522,24 +1524,35 @@ def dep_release(keys, policy, d, *, reviewed="same", paths=RECIPE, record=None, 
     m["evidence"] |= {"review": signed_review(deps=seen), "dependencies": d}
     installed = (d or deps())["installed"]
     rec = {"inputs_digest": INPUTS, "status": "ready", "installed": installed} if record is None else record
-    return release(keys, policy, m, "founder", host=facts(changed_paths=paths, build_record=rec) | host)
+    lock = {"running": RUNNING_LOCK, "release": LOCK}
+    return release(keys, policy, m, "founder",
+                   host=facts(changed_paths=paths, build_record=rec, requirements=lock) | host)
 
 
 def test_deps_pins():
-    assert PINS == [["a", "1.0", ""], ["b-x", "2.0", "sys_platform == 'win32'"]]
+    assert PINS[:2] == [["a", "1.0", ""], ["b-x", "2.0", "sys_platform == 'win32'"]]
+    assert rg.pins_changed(PINS, rg.parse_pins("a==1.0\nc==3\n")) == [         # a marker-only edit is a change
+        ["b-x", "2.0 ; sys_platform == 'win32'", None], ["c", "3 ; python_version < '3.14'", "3"]]
     for text in ("a>=1\n", "a==1\n-r x.txt\n", "-e .\n", "a[x]==1\n", "a==1\nA==2\n", "# c\n", "a==1 junk\n",
                  "a==1 \\\n"):
         refused("not an exact == pin|pins a name twice", rg.parse_pins, text)
 
 
 def test_deps_inventory():
-    """Exactly the lock plus the base image's own packages; a pin whose marker is false may be absent."""
-    for packages, ok in [([["a", "1.0"], ["pip", "25.0.1"]], True),
-                         ([["a", "1.0"], ["b-x", "2.0"], ["pip", "25.0.1"]], True),
-                         ([["a", "1.0"], ["pip", "25.0.1"], ["evil", "1"]], False),
-                         ([["a", "1.1"], ["pip", "25.0.1"]], False), ([["pip", "25.0.1"]], False),
-                         ([["a", "1.0"]], False), ([["a", "1.0"], ["pip", "24.0"]], False)]:
+    """Exactly the pins whose markers hold on the target plus the base image's own packages, nothing else."""
+    for packages, ok in [(GOOD, True),
+                         (GOOD + [["b-x", "2.0"]], False),                   # its marker is false: not installed
+                         ([["a", "1.0"], ["pip", "25.0.1"]], False),          # its marker is true: must be there
+                         (GOOD + [["evil", "1"]], False), ([["a", "1.1"], ["c", "3"], ["pip", "25.0.1"]], False),
+                         ([["a", "1.0"], ["c", "3"]], False), ([["a", "1.0"], ["c", "3"], ["pip", "24.0"]], False)]:
         assert (rg.inventory_problem(packages, PINS) is None) is ok, packages
+    for marker in ("python_version in '3.12'", "extra == 'x'", "platform_machine == 'x86_64'", "os_name == 'posix' and",
+                   "(os_name == 'posix'", "sys_platform < 'linux'", "python_version < '3.x'", "'linux' == sys_platform"):
+        refused("environment marker", rg.inventory_problem, GOOD, rg.parse_pins(f"a==1.0 ; {marker}\n"))
+    assert rg.marker_holds("(python_full_version < '3.14' and platform_machine == 'AMD64') or (python_full_version "
+                           "< '3.14' and platform_machine == 'x86_64') or (python_full_version < '3.14' and "
+                           "platform_machine == 'aarch64')")
+    assert not rg.marker_holds("platform_python_implementation != 'PyPy' and sys_platform == 'cygwin'")
 
 
 def _big():
@@ -1582,11 +1595,28 @@ def test_deps_host_refusals(keys, policy):
          "other image inputs"),
         ({"d": deps(), "record": {"inputs_digest": INPUTS, "installed": None}}, "build record inventory"),
         ({"d": deps(), "build_record": None}, "build record inventory"),
-        ({"d": deps(installed={"image": bound(SHA)["api"], "packages": [["a", "1.0"], ["pip", "25.0.1"]]})},
+        ({"d": deps(installed={"image": bound(SHA)["api"], "packages": GOOD})},
          "another api image"),
-        ({"d": deps(installed=deps()["installed"] | {"packages": [["a", "1.0"], ["evil", "1"], ["pip", "25.0.1"]]})},
-         "not exactly the lock"),
+        ({"d": deps(installed=deps()["installed"] | {"packages": GOOD + [["evil", "1"]]})}, "not exactly the lock"),
+        ({"d": deps(), "requirements": {"running": RUNNING_LOCK, "release": "a==1.1\n"}}, "host's own clone"),
+        ({"d": deps(), "requirements": {"running": "a==0.8\n", "release": LOCK}}, "host's own clone"),
+        ({"d": deps(), "requirements": None}, "cannot read the lock"),
         ({"d": deps(pins_changed=[]), "reviewed": deps()}, "another diff, commit or nonce"),   # changed after review
         ({"d": None, "reviewed": deps()}, "another diff, commit or nonce"),                    # stripped after review
     ]:
         refused(why, dep_release, keys, policy, **kw)
+
+
+def test_deps_cutover(keys, policy):
+    """Mixed versions fail closed: an attestation over the old packet shape (queued before the cutover) is refused by
+    the new verifier, and the new packet is not the old signer's PACKET_FIELDS set (its valid_packet answers 400)."""
+    old = {k: v for k, v in rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE).items() if k != "dependencies"}
+    out = {"verdict": "APPROVE", "fingerprint": old["fingerprint"], "findings": []}
+    att = rg.attestation("codex", old, out, NOW.isoformat())
+    review = {"nonce": NONCE, "attestation": att, "signature": rg.sign(rg.canonical(att), KEYS["reviewer"][0],
+                                                                       rg.NS_REVIEW)}
+    m = manifest()
+    m["evidence"]["review"] = review
+    refused("another diff, commit or nonce", release, keys, policy, m)
+    old_fields = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff"}
+    assert set(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)) != old_fields

@@ -166,8 +166,7 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
     if not installs:
         raise rg.Refused(f"the Dockerfile does not install the lock with `{rg.INSTALL_LINE}`: no dependency evidence")
     pins = rg.parse_pins(_blob(cfg, sha, "requirements.txt"))
-    old = {n: v for n, v, _ in rg.parse_pins(_blob(cfg, running, "requirements.txt"))}
-    new = {n: v for n, v, _ in pins}
+    old = rg.parse_pins(_blob(cfg, running, "requirements.txt"))
     record, problem = read_build_record(cfg.builds, inputs)
     if problem or not isinstance(record, dict) or record.get("status") != "ready":
         return None, f"no ready build record for the dependency evidence: {problem or 'the founder must run prepare'}"
@@ -180,9 +179,7 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
         raise rg.Refused(f"the built api image is not exactly the lock: {problem}")
     install = {k: record.get(k) for k in ("status", "recipe", "attempt", "built_at", "built_from_sha")}
     return {"sha": sha, "inputs_digest": inputs, "install": {**install, "command": rg.INSTALL_LINE},
-            "installed": installed, "pins": pins,
-            "pins_changed": [[n, old.get(n), new.get(n)] for n in sorted(old.keys() | new.keys())
-                             if old.get(n) != new.get(n)]}, None
+            "installed": installed, "pins": pins, "pins_changed": rg.pins_changed(old, pins)}, None
 
 
 def _osv_fetch(path: str, body: dict | None = None) -> bytes:
@@ -200,7 +197,7 @@ def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch) -> dict:
     which advisories affect which name==version, and each advisory's fixed versions. Any error raises (the caller
     counts it as infrastructure and never asks the reviewer). response_sha256 covers every raw answer in order."""
     queries = sorted({(n, v) for n, v in facts["installed"]["packages"]} | {(n, v) for n, v, _ in facts["pins"]}
-                     | {(n, o) for n, o, _ in facts["pins_changed"] if o})
+                     | {(n, o.split(" ; ")[0]) for n, o, _ in facts["pins_changed"] if o})
     raws = [fetch("querybatch", {"queries": [{"package": {"name": n, "ecosystem": "PyPI"}, "version": v}
                                              for n, v in queries]})]
     results = json.loads(raws[0])["results"]
