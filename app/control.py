@@ -166,7 +166,7 @@ def pilot_authorization_denial(db: Session, task_key: str, sha: str, now: dateti
 
 def after_locks(now: datetime | None) -> datetime:
     """The decision time: callers call this only after their row locks are held, so a lock wait can never let an
-    expired grant or lease pass under a time read before it. Production callers pass None (the clock is read here);
+    expired grant pass under a time read before it. Production callers pass None (the clock is read here);
     an explicit `now` is a test's simulated clock."""
     return now if now is not None else datetime.now(timezone.utc)
 
@@ -183,7 +183,7 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
         raise PermissionError("only a verified founder identity may issue a Stage C authorization")
     if not _TASK_KEY.match(task_key) or not _SHA.match(sha) or not (timedelta(0) < ttl <= AUTH_MAX_TTL):
         raise ValueError("authorization needs a task key, a 40-hex source SHA and a ttl up to one hour")
-    # Lock order task -> grant -> handoff row, the same as a claim (consume_write_authorization) and activation.
+    # Lock order task -> grant -> handoff row, the same as a claim (consume_write_authorization).
     task = db.scalar(select(models.Task).where(models.Task.key == task_key).with_for_update()
                      .execution_options(populate_existing=True))
     if task is None:

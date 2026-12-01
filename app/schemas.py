@@ -312,14 +312,6 @@ class HandoffRelease(BaseModel):
     source_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
-class HandoffActivate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    sent_at: datetime                 # production's decision time: starts the confirmation lease
-    renew: bool = False               # a renewal of an activated import, never a first activation
-    end: bool = False                 # the founder closed the production task: the lease ends now, for good
-    signature: str = Field(pattern=r"^[0-9a-f]{128}$")   # production's release key over the op, id, digest, sent_at
-
 
 class StageCRefreshReconcile(BaseModel):
     task_key: str = Field(pattern=r"^[A-Z]+-\d{1,6}$")

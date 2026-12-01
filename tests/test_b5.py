@@ -46,17 +46,6 @@ def _signed(p, by=FID, audit_id=1, key=KEY):
     return {**p, "release": {**rel, "signature": sig}}
 
 
-def _asig(hid, sha, at, key=KEY, op="activate"):
-    return key.sign(h._statement(op, id=hid, payload_sha256=sha, sent_at=at.isoformat())).hex()
-
-
-def _act(hid, sha, at=None, key=KEY, renew=False):
-    """A signed activation (or renewal) body, decided at `at` (now)."""
-    at = at or datetime.now(timezone.utc)
-    return h.canonical({"payload_sha256": sha, "sent_at": at.isoformat(), "renew": renew,
-                        "signature": _asig(hid, sha, at, key, "renew" if renew else "activate")})
-
-
 def _packet(issued, origin="TASK-0001"):
     p = {"version": 1, "id": str(uuid.uuid4()), "origin": "production", "origin_task_key": origin,
          "repository": "seerxo/acthelm", "issued_at": issued.isoformat(),
@@ -75,6 +64,7 @@ def _engine():
 class World:
     def __init__(self, monkeypatch):
         self.mp, self.prod, self.sc, self.calls, self.sent = monkeypatch, _engine(), _engine(), [], {}
+        self.headers = {}   # e.g. the Access service assertion Cloudflare adds in front of Stage C
         with Session(self.sc) as s:
             s.add_all([models.Project(key="company-os", name="Company OS", status=enums.ProjectStatus.ACTIVE),
                        models.Agent(key="developer", role="dev")])
@@ -121,8 +111,7 @@ class World:
         self.sent[(method, path)] = body
         with self.on("sc"):
             r = self.client().request(method, path, content=body, headers={
-                "authorization": f"Bearer {TOKEN}", "cf-access-jwt-assertion": "service-assertion",
-                "content-type": "application/json"})
+                "authorization": f"Bearer {TOKEN}", "content-type": "application/json", **self.headers})
         self.last = (r.status_code, r.content, r.headers.get(h.MAC_HEADER))
         return self.last
 
@@ -206,16 +195,10 @@ def _pipeline(w, key, upto="MERGED"):
         s.commit()
 
 
-def _activated(w, hid):
-    with Session(w.sc) as s:
-        return s.scalar(select(func.count()).select_from(models.AuditLog).where(
-            models.AuditLog.action == "handoff.activate", models.AuditLog.entity_key == h.KEY_PREFIX + hid))
-
-
 def _live(w):
-    """Released, imported, activated and polled once: the import is authorizable."""
+    """Released, imported and polled once: the import is authorizable by the Stage C founder."""
     r = w.release().json()
-    assert [w.sync()["requests"][0]["outcome"] for _ in range(3)] == ["IMPORTED", "ACTIVATED", "OBSERVED"]
+    assert [w.sync()["requests"][0]["outcome"] for _ in range(2)] == ["IMPORTED", "OBSERVED"]
     [imp] = w.sc_tasks()
     return r, imp
 
@@ -295,10 +278,7 @@ def test_e2e(w):
     assert w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL
     assert w.sync()["requests"][0]["outcome"] == "IMPORTED"
     [imp] = w.sc_tasks()
-    # Phase 1 only: the import cannot be authorized or run before production's signed activation.
-    assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha).status_code == 422
-    assert _try_claim(w, imp.key) is not None
-    assert w.sync()["requests"][0]["outcome"] == "ACTIVATED"
+    assert _try_claim(w, imp.key) is not None                                # nothing runs without the founder's grant
     assert imp.status == enums.TaskStatus.BACKLOG and imp.created_by == h.SERVICE
     assert imp.context["remote_stage_c"] == {"id": hid, "origin": "production", "origin_task_key": "TASK-0001",
                                              "payload_sha256": sha}
@@ -310,15 +290,13 @@ def test_e2e(w):
     assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha).status_code == 201
     assert _claim(w, imp.key) is None
     assert _claim(w, imp.key) == "stage_c_authorization_consumed"
-    # A resubmitted packet or activation (lost reply, retry, replay): same receipt, nothing new.
+    # A resubmitted packet (lost reply, retry, replay): same receipt, nothing new.
     status, body, _ = w.transport("PUT", h.API_PREFIX + hid, w.sent[("PUT", h.API_PREFIX + hid)])
     assert status == 200 and json.loads(body)["task_key"] == imp.key
-    for _ in range(2):
-        assert w.transport("POST", f"{h.API_PREFIX}{hid}/activate", _act(hid, sha))[0] == 200
     with Session(w.sc) as s:
         assert s.scalar(select(func.count()).select_from(models.Task)) == 1
         assert s.scalar(select(func.count()).select_from(models.AgentRun)) == 1
-        for action in ("handoff.import", "handoff.activate"):
+        for action in ("handoff.import",):
             assert s.scalar(select(func.count()).select_from(models.AuditLog)
                             .where(models.AuditLog.action == action)) == 1
     _pipeline(w, imp.key)
@@ -327,22 +305,23 @@ def test_e2e(w):
         [row] = w.client().get("/desk/handoffs", headers=ASSERT).json()["handoffs"]
         detail = w.client().get("/tasks/TASK-0001", headers=ASSERT).json()["remote_stage_c"]
     snap = row["handoff"]["snapshot"]
-    assert row["handoff"]["freshness"] == "FRESH" and detail["snapshot"] == snap and "merge" not in snap
+    assert row["handoff"]["freshness"] == "FRESH" and detail["snapshot"] == snap
+    assert set(snap) == {"version", "id", "payload_sha256", "task_key", "generated_at", "authorization", "task"}
+    assert snap["authorization"] == {"status": "CONSUMED"}                  # a status code, no internals
     assert snap["task"]["stage"] == "MERGED" and snap["task"]["pr"] == {"number": 7, "head_sha": HEAD}
-    assert snap["authorization"]["status"] == "CONSUMED" and snap["task_key"] == imp.key
+    assert snap["task_key"] == imp.key
     assert w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL       # a report never closes production work
     with Session(w.prod) as s:
         actions = [a for (a,) in s.execute(select(models.AuditLog.action).order_by(models.AuditLog.id))]
-        assert actions == ["handoff.release", "handoff.delivery", "handoff.activation", "handoff.observed"]
+        assert actions == ["handoff.release", "handoff.delivery", "handoff.observed"]
     with w.on("prod"):   # production never runs it; the founder closes it by hand, with evidence
         assert w.client().post("/tasks/TASK-0001/status", json={"status": "READY", "actor": "x"},
                                headers=ASSERT).status_code == 409
         r = w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
             "status": "DONE", "actor": "founder", "evidence": f"merged {MERGE}"})
         assert r.status_code == 200, r.text
-    assert w.sync()["requests"][0]["outcome"] == "ENDED"                    # closed: the lease ends once (signed)
     before = len(w.calls)
-    assert w.sync()["requests"] == [] and len(w.calls) == before            # then nothing more is read or sent
+    assert w.sync()["requests"] == [] and len(w.calls) == before            # closed: nothing more is read or sent
 
 
 # ------------------------------------------------------------------------------------------------ release checks
@@ -400,7 +379,8 @@ def test_deps(w):
     assert w.sync()["requests"][0]["outcome"] == "DEPENDENCIES_OPEN" and w.calls == [] and w.sc_tasks() == []
 
 
-@pytest.mark.parametrize("change", ["high", "gated", "agent", "noscope", "closed", "wait", "project", "running"])
+@pytest.mark.parametrize("change", ["high", "gated", "agent", "noscope", "closed", "wait", "project", "running",
+                                    "repository", "branch"])
 def test_eligible(w, change):
     """Production releases only an ungated LOW-risk developer code task with a valid scope, in an open status and an
     active project, with no external-wait condition (class D) and no run of its own going."""
@@ -426,6 +406,8 @@ def test_eligible(w, change):
             task.project_id = project.id
         elif change == "running":
             s.add(models.AgentRun(task_id=task.id, status=enums.AgentRunStatus.STARTED))
+        elif change in ("repository", "branch"):   # Stage C works only on its own repository and branch
+            task.context = {**task.context, change: "other"}
         else:
             task.status = enums.TaskStatus.CANCELLED
         s.commit()
@@ -504,30 +486,6 @@ def test_receiver(w):
     assert len(w.sc_tasks()) == 1
 
 
-def test_act_auth(w):
-    """Class A on activation: only the handoff service, and only with production's signature over this id, digest
-    and decision time; a renewal never performs the first activation."""
-    hid = w.release().json()["id"]
-    sha = w.prod_task().context["remote_stage_c"]["payload_sha256"]
-    w.sync()
-    path, body = f"{h.API_PREFIX}{hid}/activate", _act(hid, sha)
-    with w.on("sc"):
-        for headers, peer, host, code in (({}, "172.18.0.5", SC_HOST, 401), (ASSERT, "172.18.0.5", SC_HOST, 403),
-                                          ({"authorization": f"Bearer {ADMIN}"}, "172.18.0.5", "api.example.invalid", 403),
-                                          ({}, "127.0.0.1", "api.example.invalid", 403)):
-            assert w.client(host=host, peer=peer).post(path, content=body, headers=headers).status_code == code
-    other = Ed25519PrivateKey.from_private_bytes(b"\x07" * 32)
-    unknown = f"{'9' * 8}-0000-4000-8000-{'0' * 12}"
-    assert w.transport("POST", path, h.canonical({"payload_sha256": sha}))[0] == 422
-    assert w.transport("POST", path, body.replace(sha.encode(), b"0" * 64))[0] == 403
-    assert w.transport("POST", path, _act(unknown, sha))[0] == 403
-    assert w.transport("POST", path, _act(hid, sha, key=other))[0] == 403
-    assert w.transport("POST", path, _act(hid, sha, renew=True))[0] == 409            # renew is not activate
-    assert w.transport("POST", path, _act(hid, "0" * 64))[0] == 409
-    assert w.transport("POST", f"{h.API_PREFIX}{unknown}/activate", _act(unknown, sha))[0] == 404
-    assert _activated(w, hid) == 0
-
-
 @pytest.mark.parametrize("reply", ["bare", "forged", "verified"])
 def test_replies(w, reply):
     """Class A on replies: a refusal stops a delivery for good only when Stage C's MAC'd error body says so; a bare
@@ -551,7 +509,6 @@ def test_reports(w):
     """Reports are authenticated (bound to the request and status) and only a newer one replaces the stored one."""
     hid = w.release().json()["id"]
     t0 = datetime.now(timezone.utc)
-    w.sync(now=t0)
     w.sync(now=t0)
     [imp] = w.sc_tasks()
     assert w.sync(now=t0)["requests"][0]["outcome"] == "OBSERVED"
@@ -598,52 +555,15 @@ def test_backoff(w):
 
 
 # ------------------------------------------------------------------------------------------------ class B
-def test_lease(w):
-    """The lease is ACTIVATION_LEASE from production's signed decision time, never shortened: the same body replayed
-    never extends it, and a decision time beyond CLOCK_SKEW ahead or a re-dated body is refused, writing nothing."""
-    t0, lease = datetime.now(timezone.utc), h.ACTIVATION_LEASE
-    p = _signed(_packet(t0))
-    hid, sha = p["id"], p["payload_sha256"]
-    with w.on("sc"), Session(w.sc) as s:
-        assert h.import_packet(s, hid, p)[0] == 201
-
-        def act(at, sent_at, sig=None, renew=False):
-            h.activate_import(s, hid, sha, now=at, sent_at=sent_at, renew=renew,
-                              signature=sig or _asig(hid, sha, sent_at, op="renew" if renew else "activate"))
-            value = h._row(s, hid).value
-            return h._utc(value.get("confirmed_until")), value
-
-        def refused(at, sent_at, sig=None, renew=False):
-            before = dict(h._row(s, hid).value)
-            with pytest.raises(h.HandoffError) as e:
-                act(at, sent_at, sig, renew)
-            s.rollback()
-            assert h._row(s, hid).value == before
-            return e.value.code
-        assert refused(t0, t0 + h.CLOCK_SKEW + timedelta(seconds=5)) == "CLOCK_SKEW"
-        assert refused(t0, t0, sig=_asig(hid, sha, t0 + timedelta(minutes=1))) == "ACTIVATION_UNVERIFIED"
-        assert refused(t0, t0, renew=True) == "NOT_ACTIVATED"
-        sent = t0 + timedelta(seconds=30)
-        assert act(t0, sent)[0] == sent + lease
-        for later in (timedelta(seconds=10), timedelta(minutes=2), timedelta(minutes=4)):   # the same body, replayed
-            assert act(t0 + later, sent)[0] == sent + lease
-        assert act(t0 + timedelta(minutes=2), t0 - timedelta(hours=1), renew=True)[0] == sent + lease
-        until, value = act(t0 + timedelta(minutes=20), t0 + timedelta(minutes=1), renew=True)
-        assert until == t0 + timedelta(minutes=1) + lease and not h.confirmed(value, t0 + timedelta(minutes=20))
-
-
 def test_lock_time(w):
-    """Class B: the decision time is read after the row locks are held, never before a lock wait. The clock jumps
-    past the confirmation lease at the first locked read (as a lock wait would): authorize, claim and a first
-    activation all refuse, where a time read before the locks would have allowed them."""
+    """Class B: the decision time is read after the row locks, never before a lock wait. The clock jumps past the
+    grant's expiry at the first locked read (as a lock wait would): the claim refuses, where a time read before the
+    locks would have spent the grant."""
     from sqlalchemy import event
     old, imp = _live(w)
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
-    p = _signed(_packet(datetime.now(timezone.utc), origin="TASK-0009"))
-    with w.on("sc"), Session(w.sc) as s:
-        assert h.import_packet(s, p["id"], p)[0] == 201
-    later = {"lease": h._utc(_hv(w, old["id"])["confirmed_until"]) + timedelta(seconds=1),
-             "expiry": h._utc(_hv(w, p["id"])["expires_at"]) + timedelta(seconds=1)}
+    with Session(w.sc) as s:
+        late = h._utc(s.get(models.ControlState, control.PILOT_AUTHORIZATION).value["expires_at"]) + timedelta(seconds=1)
 
     class Clock(datetime):
         at = None
@@ -660,23 +580,12 @@ def test_lock_time(w):
     event.listen(w.sc, "before_cursor_execute", jump)
     try:
         with w.on("sc"), Session(w.sc) as s:
-            armed["to"] = later["lease"]
-            with pytest.raises(ValueError, match="unconfirmed"):
-                control.authorize_pilot(s, imp.key, SHA, founder=FID, handoff_id=old["id"],
-                                        payload_sha256=old["payload_sha256"])
-            s.rollback()
-            Clock.at, armed["to"] = None, later["lease"]
+            armed["to"] = late
             task = s.get(models.Task, imp.id)
             run = models.AgentRun(task_id=task.id, status=enums.AgentRunStatus.STARTED, tool_calls={"stage_c": True})
             s.add(run)
             s.flush()
-            assert control.consume_write_authorization(s, task, SHA, run.id) == "stage_c_handoff_unconfirmed"
-            s.rollback()
-            Clock.at, armed["to"] = None, later["expiry"]
-            at = datetime.now(timezone.utc)
-            with pytest.raises(h.HandoffError) as e:
-                h.activate_import(s, p["id"], p["payload_sha256"], sent_at=at, signature=_asig(p["id"], p["payload_sha256"], at))
-            assert e.value.code == "EXPIRED"
+            assert control.consume_write_authorization(s, task, SHA, run.id) == "stage_c_authorization_expired"
     finally:
         event.remove(w.sc, "before_cursor_execute", jump)
 
@@ -707,14 +616,14 @@ def test_no_lock(w):
         def probe(method, path, body):
             seen.append(s.in_transaction())
             return w.transport(method, path, body)
-        assert [h.sync(s, probe)["requests"][0]["outcome"] for _ in range(3)] == ["IMPORTED", "ACTIVATED", "OBSERVED"]
-    assert seen == [False] * 4
+        assert [h.sync(s, probe)["requests"][0]["outcome"] for _ in range(2)] == ["IMPORTED", "OBSERVED"]
+    assert seen == [False] * 2
 
 
 def test_off_loop(w):
     """The async receiver routes run their database work (queries, row locks, commits) off the event loop."""
     on_loop = []
-    for name in ("import_packet", "activate_import"):
+    for name in ("import_packet",):
         def spy(*a, _real=getattr(h, name), **kw):
             try:
                 asyncio.get_running_loop()
@@ -724,13 +633,13 @@ def test_off_loop(w):
             return _real(*a, **kw)
         w.mp.setattr(h, name, spy)
     w.release()
-    assert [w.sync()["requests"][0]["outcome"] for _ in range(2)] == ["IMPORTED", "ACTIVATED"]
-    assert on_loop == [False, False]
+    assert w.sync()["requests"][0]["outcome"] == "IMPORTED"
+    assert on_loop == [False]
 
 
 # ------------------------------------------------------------------------------------------------ class C
 def test_receiver_off(w):
-    """Class C: with the receiver off, an import gets no grant, no claim and no run, even inside a live lease."""
+    """Class C: with the receiver off, an import gets no grant, no claim and no run."""
     old, imp = _live(w)
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
     assert _try_claim(w, imp.key) is None
@@ -773,38 +682,6 @@ def test_drift(w, drift):
     with w.on("sc"), Session(w.sc) as s:
         assert h.run_denial(s, s.get(models.Task, imp.id)) is not None
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 422
-
-
-def test_close(w):
-    """Fix 5: the founder closes the production task by hand; production sends one signed lease end, so Stage C
-    refuses a new claim and stops a run at once (not only when the last lease runs out), and never accepts an
-    activation or renewal of that import again."""
-    old, imp = _live(w)
-    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
-    with w.on("sc"), Session(w.sc) as s:
-        assert h.run_denial(s, s.get(models.Task, imp.id)) is None                # a run going is fine before
-    with w.on("prod"):
-        assert w.client().post("/tasks/TASK-0001/status", headers=ASSERT,
-                               json={"status": "CANCELLED", "actor": "founder"}).status_code == 200
-    w.calls.clear()
-    assert w.sync()["requests"][0]["outcome"] == "ENDED" and w.calls == [("POST", f"{h.API_PREFIX}{old['id']}/activate")]
-    assert _try_claim(w, imp.key) == "stage_c_handoff_unconfirmed"              # no new claim, right now
-    with w.on("sc"), Session(w.sc) as s:
-        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_unconfirmed"   # no continued run
-    for renew in (False, True):
-        assert w.transport("POST", f"{h.API_PREFIX}{old['id']}/activate",
-                           _act(old["id"], old["payload_sha256"], renew=renew))[0] == 410
-    assert _try_claim(w, imp.key) == "stage_c_handoff_unconfirmed"
-    w.calls.clear()
-    assert w.sync()["requests"] == [] and w.calls == []                            # ended once, then nothing
-
-
-def test_lease_lapse(w):
-    """Fix 5: a run in progress also stops when production stops confirming and the lease runs out."""
-    old, imp = _live(w)
-    _hv(w, old["id"], confirmed_until=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat())
-    with w.on("sc"), Session(w.sc) as s:
-        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_unconfirmed"
 
 
 def test_shown(w):
@@ -857,15 +734,17 @@ def test_no_key(w):
     w.mp.setattr(main.worker, "worker_state", lambda db: {"runtime": {"git_sha": SHA},
                                                           "autonomy": {"code_write_flag": False, "handoff_signing_key": True}})
     assert w.release().status_code == 201
-    with w.on("prod", **{h.RELEASE_KEY_ENV: None}), Session(w.prod) as s:
+    with w.on("prod", **{h.RELEASE_KEY_ENV: None}), Session(w.prod) as s:   # reports it; writes nothing unlocked
+        before = dict(w.prod_task().context["remote_stage_c"])
         assert h.sync(s, w.transport) == {"handoff": "no_signing_key"}
-    assert w.prod_task().context["remote_stage_c"]["last_error_code"] == "SIGNING_KEY_MISSING" and w.calls == []
+    assert w.prod_task().context["remote_stage_c"] == before and w.calls == []
 
 
 def test_lock_order(w):
-    """Fix 4: authorize_pilot reads its time after the handoff row lock (the last lock), not after the grant lock."""
+    """authorize_pilot reads its time after the handoff row lock (the last lock), not after the grant lock: a wait
+    there past the release's expiry refuses the first authorization."""
     old, imp = _live(w)
-    late = h._utc(_hv(w, old["id"])["confirmed_until"]) + timedelta(seconds=1)
+    late = h._utc(_hv(w, old["id"])["expires_at"]) + timedelta(seconds=1)
 
     class Clock(datetime):
         at = None
@@ -876,43 +755,16 @@ def test_lock_order(w):
     w.mp.setattr(control, "datetime", Clock)
     real = h._row
 
-    def row(db, hid, lock=False):   # the handoff row lock is granted only after a wait past the lease
+    def row(db, hid, lock=False):   # the handoff row lock is granted only after a wait past the expiry
         out = real(db, hid, lock)
         if lock:
             Clock.at = late
         return out
     w.mp.setattr(h, "_row", row)
     with w.on("sc"), Session(w.sc) as s:
-        with pytest.raises(ValueError, match="unconfirmed"):
+        with pytest.raises(ValueError, match="expired before its first authorization"):
             control.authorize_pilot(s, imp.key, SHA, founder=FID, handoff_id=old["id"],
                                     payload_sha256=old["payload_sha256"])
-
-
-def test_renew_checks(w):
-    """A renewal is signed only while the release still stands: paused, changed or a reopened dependency stops it."""
-    old, _ = _live(w)
-    act, get = ("POST", f"{h.API_PREFIX}{old['id']}/activate"), ("GET", h.API_PREFIX + old["id"])
-    t = datetime.now(timezone.utc)
-
-    def tick(n):
-        w.calls.clear()
-        w.sync(now=t + timedelta(seconds=61 * n))
-        return w.calls
-    assert tick(1) == [act, get]
-    with Session(w.prod) as s:   # paused after the tick read it: re-read under the row lock, no renewal signed
-        s.add(models.ControlState(key=control._PAUSE_KEY, value={"paused": True}, updated_by="founder"))
-        s.commit()
-    assert tick(2) == [get]
-    with Session(w.prod) as s:
-        s.get(models.ControlState, control._PAUSE_KEY).value = {"paused": False}
-        s.commit()
-    _depend(w, enums.TaskStatus.BACKLOG)
-    assert tick(3) == [get]
-    _depend(w, enums.TaskStatus.DONE)
-    with Session(w.prod) as s:
-        s.scalar(select(models.Task).where(models.Task.key == "TASK-0001")).objective = "edited"
-        s.commit()
-    assert tick(4) == [get]
 
 
 def test_g2(w):
@@ -968,11 +820,10 @@ def test_rollback(w):
     [imp] = w.sc_tasks()
     assert "autonomous" not in imp.context                                   # previous admission: not_opted_in
     with w.on("sc"), Session(w.sc) as s:
-        assert worker._admission_gate(s, s.get(models.Task, imp.id), {})[0] == "stage_c_handoff_not_runnable"
-    w.sync()
-    with w.on("sc"), Session(w.sc) as s:
         assert worker._admission_gate(s, s.get(models.Task, imp.id), {})[0] not in (
             "stage_c_handoff_not_runnable", "not_opted_in")
+    with w.on("sc", **{h.RECEIVER_FLAG: None}), Session(w.sc) as s:   # receiver off: not admitted
+        assert worker._admission_gate(s, s.get(models.Task, imp.id), {})[0] == "stage_c_handoff_not_runnable"
     assert old["id"]
 
 
@@ -1047,3 +898,32 @@ def test_compose_handoff_env():
     assert h.ACCESS_SECRET_ENV not in api and h.RELEASE_KEY_ENV not in api
     for env in (api, worker):
         assert env[h.SENDER_FLAG].endswith(":-false}") and env[h.RECEIVER_FLAG].endswith(":-false}")
+
+
+def test_view_repo():
+    """The digests the founder's release is bound to cover the task's repository and branch too."""
+    base = models.Task(key="TASK-0001", title="t", objective="o", success_criteria="s",
+                       context={"write": True, "stage_c": {"paths": ["app/goals.py"]}})
+    other = models.Task(key="TASK-0001", title="t", objective="o", success_criteria="s",
+                        context={**base.context, "repository": "x/y", "branch": "dev"})
+
+    class Db:
+        def get(self, *a):
+            return None
+    assert h.view_digest(Db(), base) != h.view_digest(Db(), other)
+    assert h.source_digest(base) != h.source_digest(other)
+
+
+@pytest.mark.parametrize("assertion", ["valid", "invalid"])
+def test_service_assertion(w, assertion):
+    """A present Access assertion on the machine routes must verify as the handoff's service token; only an absent
+    one is accepted with the bearer alone."""
+    async def service(token, common_name, **kw):
+        return token == "good" and common_name == "client-id"
+    w.mp.setattr(cloudflare_access, "verify_service", service)
+    w.mp.setenv("STAGE_C_HANDOFF_ACCESS_CLIENT_ID", "client-id")
+    w.headers = {"cf-access-jwt-assertion": "good" if assertion == "valid" else "forged"}
+    w.release()
+    out = w.sync()["requests"][0]["outcome"]
+    assert out == ("IMPORTED" if assertion == "valid" else "HTTP_401"), out
+    assert len(w.sc_tasks()) == (1 if assertion == "valid" else 0)
