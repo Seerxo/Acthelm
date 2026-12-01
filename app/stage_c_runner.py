@@ -42,7 +42,7 @@ from urllib.parse import quote
 
 from sqlalchemy.orm import Session
 
-from app import (audit, coder_diff, coder_source, merge_authorization, models, providers, repo_guardian,
+from app import (audit, coder_diff, coder_source, control, merge_authorization, models, providers, repo_guardian,
                  repo_guardian_github, stage_c)
 from app.redact import (_CREDENTIAL, _CREDENTIAL_SHAPES, _ENV_ASSIGN, _KV_BASE, _WITHHELD,  # noqa: F401 (re-exported)
                         _has_credential, _has_jose_header, _jwts, _must_withhold, _redact, _redact_secrets)
@@ -156,15 +156,28 @@ class CoderFailed(RuntimeError):
 
 
 def run(db: Session, task: models.Task, job: Job, coder: Coder, checks: Checks, workdir: Path,
-        ttl: timedelta = timedelta(minutes=30), *, before_write: Callable[[], None] | None = None) -> dict:
+        ttl: timedelta = timedelta(minutes=30), *, before_write: Callable[[], None] | None = None,
+        run_id: int | None = None, keep_lease: bool = False, lease_token: int | None = None) -> dict:
     """One attempt. Outcomes: LEASE_BUSY, CODER_FAILED, REJECTED, CHECKS_FAILED, LEASE_LOST,
     READY_FOR_REVIEW. Only READY_FOR_REVIEW leaves the task at INDEPENDENT_REVIEW; failures
-    leave it at IMPLEMENTING for a bounded repair the caller decides on."""
+    leave it at IMPLEMENTING for a bounded repair the caller decides on.
+
+    The lease is released on every outcome, except that with keep_lease a READY_FOR_REVIEW hands it to the caller
+    (out["lease_token"]): the run's review and publication stay under the same lease, and the caller releases it.
+    With lease_token (the caller's own lease, reserved before the attempt) that token is renewed, never rotated or
+    released here: the caller releases it in the run's final commit, whatever the outcome."""
+    kept = lease_token is not None
     root = Path(workdir) / job.task_key
     if root.exists():
         raise FileExistsError(f"{root} exists; clean up the previous attempt first")
-    token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl)
-    db.commit()
+    if lease_token is not None:
+        token = lease_token if stage_c.renew(db, job.repository, lease_token, ttl) else None
+        db.commit()
+        if token is None:
+            return {"outcome": "LEASE_LOST", "detail": f"{job.repository} lease not held by this run"}
+    else:
+        token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl, run_id=run_id)
+        db.commit()
     if token is None:
         return {"outcome": "LEASE_BUSY", "detail": f"{job.repository} is leased by another task"}
     try:
@@ -254,13 +267,15 @@ def run(db: Session, task: models.Task, job: Job, coder: Coder, checks: Checks, 
             stage_c.advance(db, task, "IMPLEMENTING", HOLDER, evidence)
             return _stop(db, "CHECKS_REPEATED" if repeated else "CHECKS_FAILED", summary, fingerprint=fingerprint)
         stage_c.advance(db, task, "INDEPENDENT_REVIEW", HOLDER, evidence)
+        kept = kept or keep_lease
         return _stop(db, "READY_FOR_REVIEW", summary, fingerprint=fingerprint,
-                     diff=change["diff"], worktree=str(worktree))
+                     diff=change["diff"], worktree=str(worktree), **({"lease_token": token} if kept else {}))
     finally:
-        try:
-            stage_c.release(db, job.repository, token)
-        except stage_c.LeaseLost:
-            pass  # someone else holds it now; theirs to release
+        if not kept:
+            try:
+                stage_c.release(db, job.repository, token)
+            except stage_c.LeaseLost:
+                pass  # someone else holds it now; theirs to release
         db.commit()
 
 
@@ -504,6 +519,69 @@ class PrivacyGateError(Exception):
 
 class PushLeaseConflict(PrivacyGateError):
     """A readable remote task branch conflicts with the expected publication lease."""
+
+
+class RefreshRefused(ValueError):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def refresh_chain(mirror: Path, number: int, published: str, final_head: str, merge_commit: str, *,
+                  repository: str = "seerxo/acthelm", remote: str | None = None,
+                  pr_commits: list[str] | None = None) -> dict:
+    """Prove every moved PR commit is a clean merge of target-branch history."""
+    if (type(number) is not int or number <= 0 or
+            any(not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
+                for sha in (published, final_head, merge_commit))):
+        raise RefreshRefused("REQUEST_MISMATCH")
+    remote = remote or f"https://github.com/{repository}.git"
+    protocol = "file" if Path(remote).is_absolute() else "https"
+    _git_bytes(mirror, "fetch", "--no-tags", remote,
+               f"+refs/pull/{number}/head:refs/e1/pr/{number}",
+               "+refs/heads/main:refs/e1/main", protocol=protocol)
+    git = lambda *args: _git_bytes(mirror, *args).decode().strip()
+    if git("rev-parse", f"refs/e1/pr/{number}") != final_head:
+        raise RefreshRefused("REQUEST_MISMATCH")
+    if pr_commits is None:
+        out = subprocess.run(["gh", "api", "--method", "GET",
+                              f"repos/{repository}/pulls/{number}/commits?per_page=100", "--jq", ".[].sha"],
+                             capture_output=True, text=True, timeout=20)
+        if out.returncode:
+            raise RuntimeError("PR commit list unavailable")
+        pr_commits = out.stdout.splitlines()
+    main = git("rev-list", "--first-parent", "refs/e1/main").splitlines()
+    if merge_commit not in main:
+        raise RefreshRefused("MERGE_FACTS")
+    merge_parents = git("rev-list", "--parents", "-n", "1", merge_commit).split()
+    if len(merge_parents) != 2:
+        raise RefreshRefused("MERGE_FACTS")
+    landed_base = merge_parents[1]
+    commits = git("rev-list", "--first-parent", "--reverse", f"{published}..{final_head}").splitlines()
+    if not commits or pr_commits != [published, *commits]:
+        raise RefreshRefused("EXTRA_COMMIT")
+    branch_only = set(git("rev-list", final_head, f"^{published}", f"^{landed_base}").splitlines())
+    if branch_only != set(commits):
+        raise RefreshRefused("EXTRA_COMMIT")
+    updates = []
+    previous = published
+    for sha in commits:
+        parents = git("rev-list", "--parents", "-n", "1", sha).split()
+        if len(parents) != 3 or parents[1] != previous or parents[2] not in main:
+            raise RefreshRefused("EXTRA_COMMIT")
+        expected = subprocess.run(["git", "--no-pager", "-C", str(mirror), "merge-tree", "--write-tree",
+                                   parents[1], parents[2]], env=coder_diff._env(), capture_output=True, timeout=30)
+        tree = git("rev-parse", f"{sha}^{{tree}}")
+        if expected.returncode not in (0, 1):
+            raise RuntimeError("merge-tree unavailable")
+        if expected.returncode == 1 or expected.stdout.decode().strip() != tree:
+            raise RefreshRefused("CONFLICT_RESOLVED")
+        updates.append({"sha": sha, "p1": parents[1], "p2": parents[2], "tree": tree})
+        previous = sha
+    if updates[-1]["p2"] != landed_base or git("rev-parse", f"{merge_commit}^{{tree}}") != git("rev-parse", f"{final_head}^{{tree}}"):
+        raise RefreshRefused("NOT_UP_TO_DATE")
+    return {"published_head": published, "refreshed_heads": commits, "update_merges": updates,
+            "fingerprint_base": landed_base}
 
 
 def _git_bytes(repo: Path, *args: str, protocol: str = "") -> bytes:
@@ -804,6 +882,17 @@ def _privacy_gate(worktree: Path, base: str, sha: str, task: models.Task, public
         raise PrivacyGateError("unreadable") from None
 
 
+def _unpublished_back_to_base(worktree: Path, base: str, remote: str, branch: str, protocol: str) -> None:
+    """After a refused push: if the fork has no such branch, un-commit (the change stays staged), so the retry takes the
+    normal scanned push path instead of the recovery path, which assumes a pushed commit (TASK-0007, 2026-11-09).
+    A branch that exists, or an unreadable remote, keeps the commit: recovery then verifies it as before."""
+    try:
+        if _git(worktree, "ls-remote", remote, f"refs/heads/{branch}", protocol=protocol).strip() == "":
+            _git(worktree, "reset", "-q", "--soft", base)
+    except Exception:
+        pass
+
+
 def _privacy_stop(db: Session, worktree: Path, base: str, sha: str, task: models.Task, texts: dict[str, str],
                   remote: str | None = None, protocol: str = "", expected_remote: str | None = None) -> dict | None:
     """None when `sha` may be published; else the BLOCKED outcome, naming categories, paths and lines only."""
@@ -838,11 +927,26 @@ def _privacy_unchanged(worktree: Path, branch: str, sha: str, base: str, tree: s
             and not _git(worktree, "status", "--porcelain", "--untracked-files=all"))
 
 
+PUBLISH_ENV = "STAGE_C_PUBLISH_ENABLED"
+
+
+def publication_enabled(task_key: str | None) -> bool:
+    """Fail closed: an approved result is pushed to the public fork and opened as a PR only by a worker armed for
+    exactly this task with publication on. Both come from the Start Pilot arm alone (scripts/stage-c-arm's override sets
+    STAGE_C_PUBLISH_ENABLED=true and STAGE_C_ARMED_TASK=<task>; docker-compose.yml pins the flag to "false"), and
+    disarm recreates the worker without them. Anything else holds the result for the founder before any GitHub call.
+    A held result is not resumed: publishing it later is a new grant and a new run."""
+    armed = os.environ.get(control.ARMED_TASK_ENV)
+    return (os.environ.get(PUBLISH_ENV, "false") == "true"   # exactly "true": no case or space folding
+            and isinstance(task_key, str) and bool(task_key) and armed == task_key)
+
+
 def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Path, remote: str,
             open_pr: PrOpener, ttl: timedelta = timedelta(minutes=10),
             before_publish: Callable[[], None] | None = None,
             find_pr: Callable[[str, str], str] | None = None,
-            pr_absent: Callable[[str], bool] | None = None) -> dict:
+            pr_absent: Callable[[str], bool] | None = None, run_id: int | None = None,
+            lease_token: int | None = None) -> dict:
     """Push task/<KEY> and open its PR. Outcomes: NOT_APPROVED, LEASE_BUSY, DRIFT, LEASE_LOST,
     PUSH_FAILED, PR_FAILED (branch pushed, delivery unverified), PR_OPEN.
 
@@ -851,7 +955,12 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
     reviewer did not see can ride along). An existing reviewed commit is recovered read-only.
     The refspec is built here from the validated task key:
     task/<KEY> is only created, or after a repair replaced at exactly the commit this task last
-    published, so no one else's work, main or any other ref can be written."""
+    published, so no one else's work, main or any other ref can be written.
+
+    With lease_token (the caller's lease, kept since run()) publication renews that exact lease instead of taking a
+    new one, LEASE_LOST if it is no longer current, and leaves releasing it to the caller."""
+    if not publication_enabled(getattr(task, "key", None)):  # the worker holds first; last stop before any push or PR
+        return {"outcome": "HELD_BEFORE_PUBLISH"}
     imp = dict((task.context or {}).get("improvement") or {})
     if imp.get("stage") != "INDEPENDENT_REVIEW" or task.key != job.task_key:
         raise ValueError(f"{task.key}: publish needs INDEPENDENT_REVIEW for its own job")
@@ -862,7 +971,12 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
     if protocol is None:
         raise ValueError("remote must be an https URL or an absolute local path")
     branch = f"task/{task.key}"
-    token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl)
+    if lease_token is not None:
+        token = lease_token
+        if not stage_c.renew(db, job.repository, token, ttl):
+            return _stop(db, "LEASE_LOST", "lease expired or was taken before publication")
+    else:
+        token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl, run_id=run_id)
     db.commit()
     if token is None:
         return {"outcome": "LEASE_BUSY", "detail": f"{job.repository} is leased by another task"}
@@ -984,6 +1098,7 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             remote_head = _git(worktree, "ls-remote", remote, f"refs/heads/{branch}",
                                protocol=protocol).split("\t")[0]
         except subprocess.CalledProcessError as e:
+            _unpublished_back_to_base(worktree, job.base, remote, branch, protocol)
             return _stop(db, "PUSH_FAILED", _redact(e.stderr.decode(errors="replace")))
         if remote_head != commit:
             return _stop(db, "PUSH_FAILED", f"remote {branch} is {remote_head!r}, not {commit}")
@@ -995,10 +1110,11 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
                                                       "fingerprint": approved, "pr": url})
         return _stop(db, "PR_OPEN", url, branch=branch, commit=commit, pr=url)
     finally:
-        try:
-            stage_c.release(db, job.repository, token)
-        except stage_c.LeaseLost:
-            pass
+        if lease_token is None:   # a caller's lease is the caller's to release
+            try:
+                stage_c.release(db, job.repository, token)
+            except stage_c.LeaseLost:
+                pass
         db.commit()
 
 
@@ -1111,7 +1227,11 @@ def coder_prompt(job: Job) -> str:
             f"{read_only}"
             "Read the code you depend on before writing against it. Make the smallest correct change; do not add, "
             "rename or delete files. You cannot run anything; independent tests and a review "
-            "by another model follow.")
+            "by another model follow.\n"
+            # The pre-push privacy gate treats the task text as private: a name or comment that repeats 8+ of its
+            # words blocks publication (TASK-0006, 2026-11-09). Asking for own wording avoids that false stop.
+            "The objective and criteria are private notes: name tests and write comments in your own words; "
+            "never copy phrases from them into the files.")
 
 
 def _launch_lock(job_dir: Path, timeout_s: int = LAUNCH_LOCK_TIMEOUT) -> int:

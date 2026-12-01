@@ -151,7 +151,7 @@ def test_frontend_tests_run_in_exactly_one_place():
     root = Path(__file__).resolve().parents[1]
     assert not (root / ".circleci").exists()            # the only CI is GitHub Actions (frontend.yml, python-tests.yml)
     frontend = (root / ".github/workflows/frontend.yml").read_text()
-    for step in ("npm ci --prefix desk", "npm run build --prefix desk", "git diff --exit-code -- app/static",
+    for step in ("npm ci --prefix desk", "npm run build --prefix desk", "Verify the built Desk bundle",
                  "npm test --prefix desk", "npm run lint --prefix desk"):
         assert step in frontend
 
@@ -241,7 +241,7 @@ def test_b5_publish_fork_is_optional_exact_and_canonical(tmp_path):
 def test_b5_repository_policy_in_git_publishes_from_the_agent_fork():
     from pathlib import Path
     policy = github.load_policy(Path(github.__file__).resolve().parents[1] / "agents/repository_guardian.yaml")
-    assert github.publish_repository(policy, "seerxo/acthelm") == "seerxo-agent/seerxo-os"
+    assert github.publish_repository(policy, "seerxo/acthelm") == "seerxo-agent/acthelm"
 
 
 @pytest.mark.parametrize("declaration", [

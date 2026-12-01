@@ -1,0 +1,32 @@
+# Runs scripts/stage-c-arm once: arms the Stage C worker only while the founder's one-task authorization
+# (Desk Start Pilot) exists, disarms it otherwise. Root, because it recreates the worker container.
+# Installed copy: /usr/local/libexec/acthelm-stagec/stage-c-arm, outside the tree a Stage C image update swaps
+# (docs/runbooks/STAGE_C_ARM_INSTALL.md installs, enables, verifies and rolls back this unit and its timer).
+# flock keeps a manual run and the timer from acting at the same time; a busy lock skips this tick with exit 75, which
+# counts as success (SuccessExitStatus), so the fail-safe below does not run for a skipped tick.
+[Unit]
+Description=Company OS Stage C worker arm/disarm (founder authorization bound)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/flock -n -E 75 /run/stage-c-arm.lock /usr/local/libexec/acthelm-stagec/stage-c-arm
+SuccessExitStatus=75
+# The SIGKILL-safe fail-safe. systemd runs ExecStopPost= after the run has ended for ANY reason, also after a SIGKILL
+# (TimeoutStopSec expired, `systemctl kill -s KILL`) and after a start timeout, and passes the run's result as
+# SERVICE_RESULT. Whenever that is not "success", `stage-c-arm --stop-post` leaves the worker verified off (not running,
+# or write flag and publication "false") or stops it and reads it back, and removes the override and any leftover
+# rendered configuration. It runs under the same lock (waiting at most 30 s) and needs at most 180 s (scripts/stage-c-arm),
+# inside TimeoutStopSec, which systemd applies to the stop-post phase on its own. ($$ is a literal $ for the shell.)
+ExecStopPost=/bin/sh -c 'if [ "$$SERVICE_RESULT" != success ]; then exec /usr/bin/flock -w 30 /run/stage-c-arm.lock /usr/local/libexec/acthelm-stagec/stage-c-arm --stop-post; fi'
+# Every external call is bounded inside the script; its worst case is 755 s (see scripts/stage-c-arm). The whole run
+# gets more than that, so the fallback stop and its read-back always run before systemd could stop the script.
+TimeoutStartSec=800
+# Stopping the unit mid-arm (or mid-disarm) runs the disarm to its end (scripts/stage-c-arm disarm, on_interrupt).
+# Worst case: the bounded call in progress (a Compose run, 60 s + 5 s kill grace) plus on an interrupted arm the leftover sweep 10 s, plus the disarm (configuration render
+# 15 s and check 10 s, rendered file mktemp, write and removal 3 x 10 s, Compose 65 s, read-back of the new worker
+# 2 x 15 s, fallback stop 15 s and read-back 15 s, override removal 10 s, two log lines 2 x 30 s) = 65 + 10 + 250
+# = 325 s.
+# 360 s leaves room; systemd's default 90 s would SIGKILL it, and after a SIGKILL ExecStopPost still runs.
+TimeoutStopSec=360
