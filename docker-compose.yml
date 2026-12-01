@@ -59,6 +59,14 @@ services:
       COMPANY_API_TOKEN_ADMIN: ${COMPANY_API_TOKEN_ADMIN:-}
       COMPANY_API_TOKEN_DESK: ${COMPANY_API_TOKEN_DESK:-}
       COMPANY_API_TOKEN_YOUTUBE: ${COMPANY_API_TOKEN_YOUTUBE:-}
+      # B5 production -> Stage C handoff (app/stage_c_handoff.py), off unless the host .env turns one role on.
+      # Production: the founder's Release route and the Desk list (sender); Stage C: the machine routes (receiver).
+      ENABLE_STAGE_C_HANDOFF: ${ENABLE_STAGE_C_HANDOFF:-false}
+      ENABLE_STAGE_C_HANDOFF_RECEIVER: ${ENABLE_STAGE_C_HANDOFF_RECEIVER:-false}
+      COMPANY_API_TOKEN_HANDOFF: ${COMPANY_API_TOKEN_HANDOFF:-}
+      STAGE_C_HANDOFF_URL: ${STAGE_C_HANDOFF_URL:-}
+      # Stage C verifies production's release signatures with this public key (the private key: worker only).
+      STAGE_C_HANDOFF_RELEASE_PUBKEY: ${STAGE_C_HANDOFF_RELEASE_PUBKEY:-}
       # Optional direct Founder Desk Access identity; API only, no worker credentials.
       CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN:-}
       CF_ACCESS_DESK_AUD: ${CF_ACCESS_DESK_AUD:-}
@@ -135,6 +143,17 @@ services:
       GH_TOKEN: ${COMPANY_STAGE_C_GITHUB_TOKEN:-}
       # Optional PR-only token (fine-grained, upstream Pull requests: write, no Contents): used only by gh pr create.
       GH_PR_TOKEN: ${COMPANY_STAGE_C_PR_TOKEN:-}
+      # B5 handoff, off unless the host .env turns one role on. Production's worker is the sender (delivery,
+      # activation, polls); only it holds the Ed25519 release key, without which nothing is sent. Stage C's worker is
+      # a receiver too: its grant and claim checks need the receiver flag and the public key (never the private key).
+      ENABLE_STAGE_C_HANDOFF: ${ENABLE_STAGE_C_HANDOFF:-false}
+      ENABLE_STAGE_C_HANDOFF_RECEIVER: ${ENABLE_STAGE_C_HANDOFF_RECEIVER:-false}
+      COMPANY_API_TOKEN_HANDOFF: ${COMPANY_API_TOKEN_HANDOFF:-}
+      STAGE_C_HANDOFF_URL: ${STAGE_C_HANDOFF_URL:-}
+      STAGE_C_HANDOFF_ACCESS_CLIENT_ID: ${STAGE_C_HANDOFF_ACCESS_CLIENT_ID:-}
+      STAGE_C_HANDOFF_ACCESS_CLIENT_SECRET: ${STAGE_C_HANDOFF_ACCESS_CLIENT_SECRET:-}
+      STAGE_C_HANDOFF_RELEASE_KEY: ${STAGE_C_HANDOFF_RELEASE_KEY:-}
+      STAGE_C_HANDOFF_RELEASE_PUBKEY: ${STAGE_C_HANDOFF_RELEASE_PUBKEY:-}
       # Only explicitly configured, low-risk external waits may be released.
       ENABLE_AUTOMATIC_EXTERNAL_RELEASE: ${ENABLE_AUTOMATIC_EXTERNAL_RELEASE:-false}
       # Founder decision 2026-10-06: read-only research/analysis proposals start on their own
