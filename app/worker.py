@@ -338,7 +338,10 @@ def _eligible(db: Session, task: models.Task, specs: dict) -> tuple[str | None, 
     if task.retry_count and last and _aware(last) + wait > _now():
         return "backoff", None
     idle = _trailing_no_progress(db, task.id) if (task.context or {}).get("write") else 0   # Stage C (E5) only
-    if idle and last and _aware(last) + NO_PROGRESS_BACKOFF[min(idle, len(NO_PROGRESS_BACKOFF)) - 1] > _now():
+    # `idle` counts the trailing no-progress runs from 1, so run 1 waits NO_PROGRESS_BACKOFF[0] (1 minute), run 2
+    # [1] (5 minutes), run 3 [2] (15 minutes), and every later one the last entry (tests: test_e5_backoff).
+    step = min(idle, len(NO_PROGRESS_BACKOFF)) - 1
+    if idle and last and _aware(last) + NO_PROGRESS_BACKOFF[step] > _now():
         return "no_progress_backoff", None
     return None, spec
 

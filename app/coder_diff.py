@@ -100,38 +100,37 @@ def render_range(repo: Path, base: str, head: str) -> bytes:
     entries = git("diff", "--name-status", "--no-renames", "-z", base, head).split(b"\0")
     if len(entries) // 2 > MAX_FILES:   # the limits refuse before any blob is read or written
         raise RejectedChange("committed range has no reviewable changes")
-    changed = []
-    total = 0
+    # Pass 1 reads only names, modes and sizes (git ls-tree, git cat-file -s) and enforces every limit; no blob is
+    # read or written until the whole range has passed. Pass 2 then reads exactly the blobs pass 1 accepted.
+    changed, wanted, total = [], [], 0
+    for status, name in zip(entries[::2], entries[1::2]):
+        if status not in (b"A", b"M"):
+            raise RejectedChange("committed range contains an unsupported change")
+        rel = name.decode("utf-8")
+        if not _safe_path(rel) or rel in changed:
+            raise RejectedChange("committed range contains a restricted path")
+        changed.append(rel)
+        for side, sha in enumerate((base, head)):
+            if status == b"A" and side == 0:
+                continue
+            mode = git("ls-tree", sha, "--", rel).split(b" ", 1)[0]
+            if mode != b"100644":
+                raise RejectedChange("committed range contains a non-regular or executable file")
+            size = int(git("cat-file", "-s", f"{sha}:{rel}"))
+            if size > MAX_FILE_BYTES:
+                raise RejectedChange("committed range exceeds the reviewable file limit")
+            total += size if side == 1 else 0
+            wanted.append((side, sha, rel))
+    if not changed or total > MAX_TOTAL_BYTES:
+        raise RejectedChange("committed range has no reviewable changes")
     with tempfile.TemporaryDirectory(prefix="coder-range-") as tmp:
         sides = ({}, {})
-        for status, name in zip(entries[::2], entries[1::2]):
-            if status not in (b"A", b"M"):
-                raise RejectedChange("committed range contains an unsupported change")
-            rel = name.decode("utf-8")
-            if not _safe_path(rel) or rel in changed:
-                raise RejectedChange("committed range contains a restricted path")
-            changed.append(rel)
-            for side, sha in enumerate((base, head)):
-                if status == b"A" and side == 0:
-                    continue
-                mode = git("ls-tree", sha, "--", rel).split(b" ", 1)[0]
-                if mode != b"100644":
-                    raise RejectedChange("committed range contains a non-regular or executable file")
-                size = int(git("cat-file", "-s", f"{sha}:{rel}"))
-                if size > MAX_FILE_BYTES:
-                    raise RejectedChange("committed range exceeds the reviewable file limit")
-                if side == 1:
-                    total += size
-                    if total > MAX_TOTAL_BYTES:
-                        raise RejectedChange("committed range has no reviewable changes")
-                blob = git("show", f"{sha}:{rel}")
-                path = Path(tmp, str(side), rel)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(blob)
-                _text(rel, path)
-                sides[side][rel] = path
-        if not changed or len(changed) > MAX_FILES or total > MAX_TOTAL_BYTES:
-            raise RejectedChange("committed range has no reviewable changes")
+        for side, sha, rel in wanted:
+            path = Path(tmp, str(side), rel)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(git("show", f"{sha}:{rel}"))
+            _text(rel, path)
+            sides[side][rel] = path
         return _render(*sides, changed)
 
 

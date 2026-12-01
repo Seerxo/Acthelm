@@ -38,6 +38,11 @@ from app.redact import redact
 
 MAX_BODY = 4_000_000
 REVIEW_TIMEOUT_S = 900
+# The reviewer is the one the release policy enrolls: agents/release_policy.json (the template the founder signs)
+# lists "codex" under reviewer_keys and "claude" as the only coder, and the gateway accepts an attestation only from
+# an enrolled reviewer that is not a coder (release_gateway.verify_review). tests/test_review_signer.py pins this
+# constant to that file, so the signer and the policy cannot drift apart unnoticed. A host whose signed policy
+# enrolled another reviewer would refuse these attestations (fail closed) until its policy is re-signed.
 REVIEW_PROVIDER = "codex"             # the model CLI company-reasoner runs for the review
 REVIEWER_ID = "codex"                 # the identity signed into the attestation; never a coder identity
 MAX_FINDINGS, MAX_FINDING_CHARS = 50, 4000

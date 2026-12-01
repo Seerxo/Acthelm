@@ -922,9 +922,18 @@ def reconcile(db):
         models.Task.error.startswith(stage_c_ci.MERGE_NOT_RECORDED))))
     blocked_publications = list(db.scalars(select(models.Task.id).where(
         models.Task.status == enums.TaskStatus.BLOCKED, models.Task.error == "PR_FAILED")))
-    requested_ids = list(db.scalars(select(models.AuditLog.task_id).where(
-        models.AuditLog.action == "stage-c.refresh_reconcile.requested",
-        models.AuditLog.task_id.is_not(None))))
+    # Refresh requests: nothing when the feature is off, and only requests still alive (24 h) that no result names
+    # (a result carries the request's own audit id), so the scan never grows with the audit history.
+    requested_ids = []
+    if os.environ.get("STAGE_C_REFRESH_RECONCILE", "dry-run") != "off":
+        alive = models.AuditLog.occurred_at >= datetime.now(timezone.utc) - timedelta(hours=24)
+        answered = {(row or {}).get("request_audit_id") for row in db.scalars(select(models.AuditLog.after).where(
+            models.AuditLog.action.in_(("improvement.refresh_reconciled", "improvement.refresh_reconcile_refused")),
+            alive))}
+        requested_ids = [task_id for audit_id, task_id in db.execute(
+            select(models.AuditLog.id, models.AuditLog.task_id).where(
+                models.AuditLog.action == "stage-c.refresh_reconcile.requested",
+                models.AuditLog.task_id.is_not(None), alive)) if audit_id not in answered]
     ids = list(dict.fromkeys([*review_ids, *blocked_merge_ids, *blocked_publications, *requested_ids]))
     # A CI repair leaves a published task READY at IMPLEMENTING: it must not reach the coder
     # before GitHub says its PR is still open. A repair that stopped BLOCKED (interrupted, runtime or
@@ -953,15 +962,15 @@ def reconcile(db):
             models.AuditLog.action == "stage-c.refresh_reconcile.requested")
             .order_by(models.AuditLog.id.desc()).limit(1)) if task.status == enums.TaskStatus.BLOCKED else None
         if request:
-            consumed = db.scalar(select(models.AuditLog.id).where(
+            # Consumed only by a result that names THIS request (request_audit_id): the result of an older request,
+            # even one written later, never consumes a newer request.
+            results = db.scalars(select(models.AuditLog.after).where(
                 models.AuditLog.task_id == task.id, models.AuditLog.id > request.id,
                 models.AuditLog.action.in_(("improvement.refresh_reconciled",
-                                            "improvement.refresh_reconcile_refused")))
-                .order_by(models.AuditLog.id.desc()).limit(1))
-            if consumed:
+                                            "improvement.refresh_reconcile_refused"))))
+            if any(isinstance(r, dict) and r.get("request_audit_id") == request.id for r in results):
                 request = None
         mode = os.environ.get("STAGE_C_REFRESH_RECONCILE", "dry-run")
-        evidence_failed = False
         if request:
             requested_at = (request.occurred_at.replace(tzinfo=timezone.utc)
                             if request.occurred_at.tzinfo is None else request.occurred_at)
@@ -1011,7 +1020,6 @@ def reconcile(db):
                 outcomes.append({"task": task.key, **out})
                 # reconcile_refreshed RETURNS EVIDENCE_UNAVAILABLE (no refusal recorded) when the fingerprint cannot
                 # be rendered: the same pending request as a raised failure, so the same merge recovery follows.
-                evidence_failed = mode == "apply" and "EVIDENCE_UNAVAILABLE" in out.get("reasons", [])
             except stage_c_runner.RefreshRefused as exc:
                 if mode == "apply":
                     audit.record(db, actor="stage-c-ci", action="improvement.refresh_reconcile_refused",
@@ -1033,10 +1041,8 @@ def reconcile(db):
                 outcomes.append({"task": task.key, "outcome": "BLOCKED", "reasons": ["EVIDENCE_UNAVAILABLE"]})
                 # Missing evidence is not a refusal: the request stays pending for a later tick (bounded by its 24h
                 # life), but it must not suppress this tick's normal merge recovery.
-                evidence_failed = mode == "apply"
-            # A dry run is a diagnostic only: this tick's normal merge recovery follows it, whatever it found.
-            if mode == "apply" and not evidence_failed:
-                continue
+            # Neither a dry run nor an applied or refused request suppresses this tick's normal merge recovery: the
+            # checks below decide as always (a task the refresh just re-labelled is no merge block any more).
             # The commit or rollback above released the row lock: take it again, or leave the task to the next tick.
             task = db.scalar(select(models.Task).where(models.Task.id == task_id,
                              models.Task.status.in_((enums.TaskStatus.REVIEW, enums.TaskStatus.BLOCKED)))

@@ -448,3 +448,11 @@ def test_concurrent_records_never_cut_each_other(k, tmp_path, monkeypatch):
     assert results == {"a": 502, "b": 200}
     lines = log.read_text().splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["nonce"] == "cd" * 16   # whole, and not cut by the failure
+
+
+def test_reviewer_is_the_policy_enrolled_one():
+    """The identity the signer signs is the reviewer the repository's release policy enrolls, and never a coder."""
+    import json
+    from pathlib import Path
+    policy = json.loads((Path(__file__).resolve().parents[1] / "agents/release_policy.json").read_text())
+    assert list(policy["reviewer_keys"]) == [rs.REVIEWER_ID] and rs.REVIEWER_ID not in policy["coders"]
