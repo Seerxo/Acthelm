@@ -1,5 +1,4 @@
 from datetime import datetime
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -307,22 +306,19 @@ class StageCAuthorize(BaseModel):
 
 
 class HandoffRelease(BaseModel):
-    """POST /tasks/{key}/handoff: names the task only. Any content field is refused (the packet is built server-side
-    from the stored task)."""
+    """POST /tasks/{key}/handoff: names the task and the digest of what the founder was shown (stage_c_handoff.
+    view_digest); any content field is refused (the packet is built server-side from the stored task)."""
     model_config = ConfigDict(extra="forbid")
+    source_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class HandoffActivate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     sent_at: datetime                 # production's decision time: starts the confirmation lease
-    signature: str = Field(pattern=r"^[0-9a-f]{128}$")   # production's release key over id, digest and sent_at
-
-
-class HandoffCancel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    reason: Literal["PRODUCTION_CANCELLED"]
+    renew: bool = False               # a renewal of an activated import, never a first activation
+    end: bool = False                 # the founder closed the production task: the lease ends now, for good
+    signature: str = Field(pattern=r"^[0-9a-f]{128}$")   # production's release key over the op, id, digest, sent_at
 
 
 class StageCRefreshReconcile(BaseModel):
@@ -340,7 +336,7 @@ class StageCStanding(BaseModel):
 
 
 class StageCTask(BaseModel):
-    """A founder's code task from the Desk. Write paths are re-checked against the allowed Stage C files."""
+    """A Stage C code task's text and scope. Write paths are re-checked against the allowed Stage C files."""
     title: str = Field(min_length=3, max_length=200)
     objective: str = Field(min_length=3, max_length=2000)
     success_criteria: str = Field(min_length=3, max_length=2000)

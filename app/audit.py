@@ -20,8 +20,8 @@ def snapshot(obj: Any) -> dict:
         out[k] = v.isoformat() if hasattr(v, "isoformat") else (v.value if hasattr(v, "value") else v)
     ctx = out.get("context")
     if isinstance(ctx, dict) and "remote_stage_c" in ctx:
-        # B5: the released transfer text is bound by its digest; audit rows never copy it, at any depth (a renewal
-        # keeps the superseded record nested under it) (app/stage_c_handoff.py).
+        # B5: the released transfer text is bound by its digest; audit rows never copy it, at any depth
+        # (app/stage_c_handoff.py).
         out["context"] = {**ctx, "remote_stage_c": _without_packets(ctx["remote_stage_c"])}
     return out
 

@@ -742,7 +742,7 @@ def get_task(key: str, db: Session = Depends(get_db)) -> dict:
 
 @app.post("/tasks/{key}/status", response_model=schemas.TaskOut)
 def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = Depends(get_db),
-                       request: Request = None, response: Response = None):
+                       request: Request = None):
     """Move a task through §32's states.
 
     Terminal states and REVIEW require the verified founder; DONE also needs evidence.
@@ -779,28 +779,11 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     if body.status == enums.TaskStatus.DONE:
         if not (body.evidence or body.result):
             raise HTTPException(422, "DONE requires evidence or a result (§35, §130)")
-    # B5: a task handed to Stage C never runs here, and DONE needs a fresh verified-merge report for its handoff.
+    # B5: a task handed to Stage C never runs here; the founder closes it by hand (DONE or CANCELLED), which ends
+    # production's confirmations, so Stage C refuses new grants and claims for it within the confirmation lease.
     if refusal := stage_c_handoff.status_refusal(task, body.status):
         db.rollback()
         raise HTTPException(409, f"{task.key}: {refusal}")
-    if body.status == enums.TaskStatus.CANCELLED:
-        stage_c_handoff.request_cancel(db, task, actor=who.id)
-        if stage_c_handoff.cancel_unconfirmed(task):
-            # B5: the validated cancel is durable first (pending: from here every other status change is refused),
-            # then Stage C withdraws the import with no lock or transaction held across the request, then what it
-            # acknowledged is recorded under the lock again. The task is CANCELLED only once Stage C acknowledged.
-            db.commit()
-            withdrawn = stage_c_handoff.withdraw(db, task)
-            db.refresh(task, with_for_update=True)
-            stage_c_handoff.request_cancel(db, task, actor=who.id, withdrawn=withdrawn)
-        if stage_c_handoff.cancel_unconfirmed(task):
-            # Stage C has not acknowledged the withdrawal: never shown as cancelled. 202, the task stays
-            # WAITING_EXTERNAL with its handoff cancellation PENDING; the worker retries and closes it on acknowledgement.
-            db.commit()
-            db.refresh(task)
-            if response is not None:
-                response.status_code = 202
-            return task
 
     before = redact_data(audit.snapshot(task))
     previous = task.status
@@ -1132,6 +1115,8 @@ def stage_c_authorize(body: schemas.StageCAuthorize, request: Request, db: Sessi
     worker_sha = ((worker.worker_state(db).get("runtime") or {}).get("git_sha")) or ""
     if not api_sha or api_sha != worker_sha:
         raise HTTPException(409, "the API and the worker do not report the same deployed source SHA")
+    if body.handoff_id is not None and body.expected_source_sha is None:
+        raise HTTPException(422, "an imported task's authorization must name the source SHA the founder was shown")
     if body.expected_source_sha is not None and body.expected_source_sha != api_sha:
         raise HTTPException(409, "the deployed source SHA changed since it was shown; review it again")
     try:
@@ -1229,13 +1214,19 @@ def stage_c_revoke(body: schemas.StageCRevoke, request: Request, db: Session = D
 def release_task_to_stage_c(key: str, request: Request, body: schemas.HandoffRelease | None = None,
                             db: Session = Depends(get_db)) -> dict:
     """Production: the verified founder releases the STORED task to Stage C. The request names the task only (an
-    empty body); the packet is built server-side from the task after its eligibility checks. Idempotent per task."""
+    empty body); the packet is built server-side from the task, under its row lock, after its eligibility checks,
+    and the release audit row records the packet digest and the task's source digest. Known limit of this release:
+    the founder's click is not yet bound to the exact task version the Desk showed (an edit between viewing and
+    clicking is released as stored); that binding comes with the Desk release (R4b). Idempotent per task."""
     who = approval_identity.require_founder(request)
-    if ((worker.worker_state(db).get("autonomy") or {}).get("code_write_flag")) is True:
+    autonomy = worker.worker_state(db).get("autonomy") or {}
+    if autonomy.get("code_write_flag") is not False:
         raise HTTPException(409, "this worker writes code itself; the handoff sender runs only where code write is off")
+    if autonomy.get("handoff_signing_key") is not True:   # the worker's heartbeat: it can sign, so it can send
+        raise HTTPException(503, "HANDOFF_DISABLED")
     task = _by_key(db, models.Task, key)
     try:
-        return stage_c_handoff.release(db, task, founder=who.id)
+        return stage_c_handoff.release(db, task, founder=who.id, shown_sha256=body.source_sha256 if body else None)
     except stage_c_handoff.HandoffError as e:
         db.rollback()
         raise HTTPException(e.status, e.code)
@@ -1248,10 +1239,10 @@ def desk_handoffs(request: Request, db: Session = Depends(get_db)) -> dict:
     return {"enabled": stage_c_handoff.sender_enabled(), "handoffs": stage_c_handoff.desk_list(db)}
 
 
-def _handoff_reply(method: str, path: str, status: int, data: dict) -> Response:
+def _handoff_reply(method: str, path: str, status: int, request: bytes | None, data: dict) -> Response:
     body = stage_c_handoff.canonical(data)
     return Response(content=body, status_code=status, media_type="application/json",
-                    headers={stage_c_handoff.MAC_HEADER: stage_c_handoff.mac(method, path, body),
+                    headers={stage_c_handoff.MAC_HEADER: stage_c_handoff.mac(method, path, status, request, body),
                              "cache-control": "no-store"})
 
 
@@ -1266,69 +1257,67 @@ def _handoff_service(request: Request, hid: str):
         raise HTTPException(422, "MALFORMED")
 
 
-async def _handoff_json(request: Request):
+async def _handoff_body(request: Request) -> bytes:
     body = b""
-    async for chunk in request.stream():   # bounded read: never buffer more than the cap
-        body += chunk
-        if len(body) > stage_c_handoff.MAX_REQUEST_BYTES:
+    async for chunk in request.stream():   # bounded read: a chunk past the cap is refused before it is kept
+        if len(body) + len(chunk) > stage_c_handoff.MAX_REQUEST_BYTES:
             raise HTTPException(413, "request too large")
+        body += chunk
+    return body
+
+
+def _json(body: bytes):
     try:
         return json.loads(body)
     except ValueError:
         raise HTTPException(422, "MALFORMED")
 
 
-def _handoff_call(method: str, path: str, fn, db: Session) -> Response:
+def _handoff_call(method: str, path: str, request: bytes | None, fn, db: Session) -> Response:
     try:
         status, data = fn()
     except stage_c_handoff.HandoffError as e:
         db.rollback()
         status, data = e.status, {"error": e.code}
-    return _handoff_reply(method, path, status, data)
+    return _handoff_reply(method, path, status, request, data)
 
 
-async def _handoff_call_off_loop(method: str, path: str, fn, db: Session) -> Response:
+async def _handoff_call_off_loop(method: str, path: str, request: bytes | None, fn, db: Session) -> Response:
     """The async receiver routes read their bounded body on the event loop, then run the blocking database work
     (queries, row locks, commits) in the threadpool, so a lock wait never stalls other requests on this worker."""
-    return await run_in_threadpool(_handoff_call, method, path, fn, db)
+    return await run_in_threadpool(_handoff_call, method, path, request, fn, db)
 
 
 @app.put("/stage-c/handoff-api/{hid}")
 async def handoff_import(hid: str, request: Request, db: Session = Depends(get_db)) -> Response:
+    """Stage C: import one packet signed by production's release key (stage_c_handoff.import_packet)."""
     _handoff_service(request, hid)
-    raw = await _handoff_json(request)
-    return await _handoff_call_off_loop("PUT", get_route_path(request.scope),
-                                        lambda: stage_c_handoff.import_packet(db, hid, raw), db)
+    raw = await _handoff_body(request)
+    packet = _json(raw)
+    return await _handoff_call_off_loop("PUT", get_route_path(request.scope), raw,
+                                        lambda: stage_c_handoff.import_packet(db, hid, packet), db)
 
 
 @app.get("/stage-c/handoff-api/{hid}")
 def handoff_snapshot(hid: str, request: Request, db: Session = Depends(get_db)) -> Response:
+    """Stage C: the read-only report production shows on its Desk."""
     _handoff_service(request, hid)
-    return _handoff_call("GET", get_route_path(request.scope), lambda: (200, stage_c_handoff.snapshot(db, hid)), db)
+    return _handoff_call("GET", get_route_path(request.scope), None,
+                         lambda: (200, stage_c_handoff.snapshot(db, hid)), db)
 
 
 @app.post("/stage-c/handoff-api/{hid}/activate")
 async def handoff_activate(hid: str, request: Request, db: Session = Depends(get_db)) -> Response:
-    """Phase 2: production re-verified the founder release; only now may the import be authorized and run."""
+    """Stage C: production's signed activation or renewal; only it makes an import authorizable."""
     _handoff_service(request, hid)
+    raw = await _handoff_body(request)
     try:
-        body = schemas.HandoffActivate.model_validate(await _handoff_json(request))
+        body = schemas.HandoffActivate.model_validate(_json(raw))
     except ValueError:
         raise HTTPException(422, "MALFORMED")
-    return await _handoff_call_off_loop("POST", get_route_path(request.scope), lambda: (
+    return await _handoff_call_off_loop("POST", get_route_path(request.scope), raw, lambda: (
         200, stage_c_handoff.activate_import(db, hid, body.payload_sha256, sent_at=body.sent_at,
-                                             signature=body.signature)), db)
-
-
-@app.post("/stage-c/handoff-api/{hid}/cancel")
-async def handoff_cancel(hid: str, request: Request, db: Session = Depends(get_db)) -> Response:
-    _handoff_service(request, hid)
-    try:
-        body = schemas.HandoffCancel.model_validate(await _handoff_json(request))
-    except ValueError:
-        raise HTTPException(422, "MALFORMED")
-    return await _handoff_call_off_loop("POST", get_route_path(request.scope),
-                                        lambda: (200, stage_c_handoff.cancel_import(db, hid, body.payload_sha256)), db)
+                                             signature=body.signature, renew=body.renew, end=body.end)), db)
 
 
 @app.post("/control/agents")
