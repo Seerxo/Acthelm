@@ -229,6 +229,12 @@ def _capacity_only(run: models.AgentRun) -> bool:
             and all(a.get("health") in FALLBACK_HEALTH for a in attempts))
 
 
+def underspecified_text(objective, success_criteria) -> list[str]:
+    """The §10 text rule (shared with the B5 release, which never parks a task this gate would hold)."""
+    return [name for name, ok in (("objective", bool((objective or "").strip())),
+                                  ("success_criteria", len((success_criteria or "").strip()) >= 10)) if not ok]
+
+
 def _admission_gate(db: Session, task: models.Task, specs: dict, *,
                     require_ready: bool = True, allowed_statuses: tuple | None = None
                     ) -> tuple[str | None, registry.AgentSpec | None]:
@@ -270,9 +276,7 @@ def _admission_gate(db: Session, task: models.Task, specs: dict, *,
     if unit_id is not None and unit is None:
         return "business_unit_missing", None
     # §10 quality gate: a vague task is held, not handed to a model to guess at.
-    missing = [name for name, ok in (
-        ("objective", bool((task.objective or "").strip())),
-        ("success_criteria", len((task.success_criteria or "").strip()) >= 10),
+    missing = underspecified_text(task.objective, task.success_criteria) + [name for name, ok in (
         ("owner", task.assigned_agent_id is not None),
         ("scope", bool(task.business_unit_id or task.project_id or ctx.get("scope"))),
     ) if not ok]
@@ -1327,8 +1331,10 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
         if not claim(db, task):
             skipped[task.key] = {"task": task.key, "reason": "claimed_elsewhere"}
             continue
-        outcome = (stage_c_worker.execute(db, task, spec, usable)
-                   if (task.context or {}).get("write") is True else execute(db, task, spec, usable))
+        # B5: a model call can outlast Stage C's OPEN_WINDOW; the handoff lease is renewed meanwhile (no-op if off).
+        with stage_c_handoff.renewing(db.get_bind()):
+            outcome = (stage_c_worker.execute(db, task, spec, usable)
+                       if (task.context or {}).get("write") is True else execute(db, task, spec, usable))
         _heartbeat(db, last=outcome["verdict"], last_task=task.key)
         return {"paused": False, "model_calls": 1, "recovered": recovered,
                 "skipped": list(skipped.values()), **outcome}
