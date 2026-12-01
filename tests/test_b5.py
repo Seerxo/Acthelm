@@ -1299,11 +1299,11 @@ def test_forged_withdraw(w):
         s.add(models.Task(key="TASK-0301", title="x", success_criteria="s", status=enums.TaskStatus.WAITING_EXTERNAL,
                           context={"remote_stage_c": {**forged, "id": "../stage-c/state"}}))
         s.commit()
-        assert not h.released(s.scalar(select(models.Task).where(models.Task.key == "TASK-0301")))
+        assert not h.released(s, s.scalar(select(models.Task).where(models.Task.key == "TASK-0301")))
         s.add(models.Task(key="TASK-0302", title="x", success_criteria="s", status=enums.TaskStatus.BACKLOG,
                           context={"remote_stage_c": {"id": str(uuid.uuid4())}}))   # legacy: a UUID alone
         s.commit()
-        assert not h.released(s.scalar(select(models.Task).where(models.Task.key == "TASK-0302")))
+        assert not h.released(s, s.scalar(select(models.Task).where(models.Task.key == "TASK-0302")))
     before = len(w.calls)
     outcomes = [x["outcome"] for x in w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=61))["requests"]]
     assert "RELEASE_NOT_AUTHORIZED" in outcomes and ("PUT", h.API_PREFIX + old["id"]) not in w.calls[before:]
@@ -1561,3 +1561,46 @@ def test_stale_worker(w, monkeypatch):
             "status": st, "autonomy": {"code_write_flag": False, "handoff_signing_key": True}})
         assert w.release().status_code == 503
     assert w.prod_task().status == enums.TaskStatus.BACKLOG and "remote_stage_c" not in w.prod_task().context
+
+
+def test_revoke_in_flight(w):
+    """Revoking a grant whose run is still STARTED keeps its consumed run binding (the in-flight guard reads it) and
+    marks it revoked: the running import stops at its next step, and no replacement grant is issued meanwhile."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None                                          # a run STARTED, the grant consumed
+    with w.on("sc"), Session(w.sc) as s:
+        assert control.revoke_pilot_authorization(s, actor=FID)
+        value = s.get(models.ControlState, control.PILOT_AUTHORIZATION).value
+        assert value["revoked_at"] and value["consumed_by_run_id"]
+        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_authorization_revoked"
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 422
+
+
+def test_released_needs_audit(w):
+    """A record of the release's exact shape without the founder's release audit is not a release: it holds no task
+    (scheduling or status), even with the handoff off."""
+    w.mp.delenv(h.SENDER_FLAG)
+    hid = str(uuid.uuid4())
+    with Session(w.prod) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        task.context = {**task.context, "remote_stage_c": {"id": hid, "packet": {"id": hid}, "released_by": FID,
+                                                           "delivery": "DELIVERED", "withdrawal": "NONE"}}
+        s.commit()
+        assert h._remote(task) is not None and not h.released(s, task)
+        assert h.status_refusal(s, task, enums.TaskStatus.READY) is None
+
+
+def test_renew_clears_expiry_withdrawal(w):
+    """The renewal clears expiry_withdrawal: a replacement import whose receipt is lost is recovered at its own
+    expiry (probe by id), never withdrawn unprobed."""
+    old = w.release().json()
+    t0 = datetime.now(timezone.utc)
+    w.sync(lambda m, p, b, hd=None: (0, b"", None), now=t0)
+    assert w.sync(now=t0 + timedelta(hours=25))["requests"][0]["outcome"] == "RELEASE_EXPIRED"
+    new = w.release().json()
+    assert new["id"] != old["id"] and not w.prod_task().context["remote_stage_c"].get("expiry_withdrawal")
+    lost = lambda m, p, b, hd=None: (w.transport(m, p, b, hd), (0, b"", None))[1]  # noqa: E731
+    assert w.sync(lost)["requests"][0]["outcome"] == "UNREACHABLE"            # imported, receipt lost
+    out = w.sync(now=datetime.now(timezone.utc) + timedelta(hours=25))["requests"][0]
+    assert out["outcome"] == "IMPORTED" and not _hv(w, new["id"]).get("withdrawn_at")

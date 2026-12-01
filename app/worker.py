@@ -258,7 +258,7 @@ def _admission_gate(db: Session, task: models.Task, specs: dict, *,
                     ) -> tuple[str | None, registry.AgentSpec | None]:
     """Shared safety/dependency gate, independent of execution capacity."""
     ctx = task.context if isinstance(task.context, dict) else {}
-    if stage_c_handoff.released(task):   # B5: Stage C runs it; production never claims or releases it
+    if stage_c_handoff.released(db, task):   # B5: Stage C runs it; production never claims or releases it
         return "handed_off_to_stage_c", None
     # B5 on Stage C: an import is stored without `autonomous` (a previous worker never claims it); this one admits it
     # only while its durable record allows it (stage_c_handoff.runnable_import), and never as an ordinary opt-in.
@@ -470,7 +470,7 @@ def release_dependency_waits(db: Session) -> list[str]:
             .execution_options(populate_existing=True)).all()
         for task in parked:
             ctx = task.context if isinstance(task.context, dict) else {}
-            if ctx.get("release_on_dependencies") is not True or stage_c_handoff.released(task):
+            if ctx.get("release_on_dependencies") is not True or stage_c_handoff.released(db, task):
                 continue
             project = db.get(models.Project, task.project_id) if task.project_id else None
             if project and project.status != enums.ProjectStatus.ACTIVE:
