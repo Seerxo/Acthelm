@@ -1,5 +1,4 @@
 from datetime import datetime
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -316,13 +315,8 @@ class HandoffActivate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     sent_at: datetime                 # production's decision time: starts the confirmation lease
-    signature: str = Field(pattern=r"^[0-9a-f]{128}$")   # production's release key over id, digest and sent_at
-
-
-class HandoffCancel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    reason: Literal["PRODUCTION_CANCELLED"]
+    renew: bool = False               # a renewal of an activated import, never a first activation
+    signature: str = Field(pattern=r"^[0-9a-f]{128}$")   # production's release key over the op, id, digest, sent_at
 
 
 class StageCRefreshReconcile(BaseModel):
@@ -340,7 +334,7 @@ class StageCStanding(BaseModel):
 
 
 class StageCTask(BaseModel):
-    """A founder's code task from the Desk. Write paths are re-checked against the allowed Stage C files."""
+    """A Stage C code task's text and scope. Write paths are re-checked against the allowed Stage C files."""
     title: str = Field(min_length=3, max_length=200)
     objective: str = Field(min_length=3, max_length=2000)
     success_criteria: str = Field(min_length=3, max_length=2000)

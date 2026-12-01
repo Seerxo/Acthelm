@@ -15,8 +15,9 @@ from pathlib import Path
 from sqlalchemy import func, select
 
 from app import (audit, control, coder_source, enums, models, project_profiles, providers, repo_guardian,
-                 repo_guardian_github, stage_c, stage_c_ci, stage_c_credential_boundary, stage_c_merge_gate, stage_c_runner,
-                 stage_c_verify)
+                 repo_guardian_github, stage_c, stage_c_ci, stage_c_credential_boundary, stage_c_handoff,
+                 stage_c_merge_gate, stage_c_runner, stage_c_verify)
+from app.redact import redact
 
 REPOSITORY = "seerxo/acthelm"
 POLICY = Path(__file__).resolve().parents[1] / "agents/repository_guardian.yaml"
@@ -104,25 +105,33 @@ def admission(db, task):
     return "stage_c_scope_refused" if scope_refused(ctx.get("stage_c"), profile_paths) else None
 
 
+_SCOPE_PATH = re.compile(r"(app|tests)(/[a-z0-9_]+)+\.py")
+
+
+def _scope_path(p) -> bool:
+    """A repository path as a plain identifier path (app/... or tests/..., lowercase words, .py) that a secret
+    scanner leaves unchanged: never free text, a credential or a value hidden in a path-shaped string."""
+    return isinstance(p, str) and _SCOPE_PATH.fullmatch(p) is not None and coder_source._safe_path(p) \
+        and redact(p) == p
+
+
 def scope_refused(scope, profile_paths) -> bool:
     """A task's `context.stage_c` is refused: write paths outside the profile, or read-only context that is not."""
     paths = scope.get("paths") if isinstance(scope, dict) else None
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 20
-            or not all(isinstance(p, str) and coder_source._safe_path(p) and p in profile_paths
-                       for p in paths) or len(set(paths)) != len(paths)
+            or not all(_scope_path(p) and p in profile_paths for p in paths) or len(set(paths)) != len(paths)
             or not {"paths"} <= set(scope) <= {"paths", "context"}):
         return True
     # Read-only context: any safe repository file the coder may read; never write scope (run() refuses edits).
     context = scope.get("context", [])
     return (not isinstance(context, list) or len(context) > stage_c_runner.MAX_CONTEXT_FILES
             or len(paths) + len(context) > 20     # coder_source exports at most 20 files in all
-            or not all(isinstance(p, str) and coder_source._safe_path(p) and p not in paths
-                       and p.startswith(("app/", "tests/")) and p.endswith(".py") for p in context)
+            or not all(_scope_path(p) and p not in paths for p in context)
             or len(set(context)) != len(context))
 
 
 def task_paths() -> list[str]:
-    """The files a founder may name as a new code task's write scope: the current executor profile ∩ SAFE_FILES."""
+    """The files a Stage C code task may name as its write scope: the current executor profile ∩ SAFE_FILES."""
     try:
         executor = project_profiles.current_executor(project_profiles.load(), REPOSITORY, "sez-company")
     except Exception:
@@ -296,9 +305,12 @@ def execute(db, task, spec, usable):
     before = audit.snapshot(task)
     def owns():
         """Under the task row lock: same owner state as at the start, and still this run's claim (ABA: a task
-        cancelled and claimed again can return to the same status, agent and owner version)."""
+        cancelled and claimed again can return to the same status, agent and owner version). An import (B5) also
+        stops when the receiver is turned off or its content drifted from the released packet; the confirmation
+        lease is checked at grant and claim (stage_c_handoff._import_denial), not here."""
         row, current = owner_state(db, task.id, lock=True)
-        return row is not None and current == attempt_base and worker.holds_attempt(db, row, run)
+        return (row is not None and current == attempt_base and worker.holds_attempt(db, row, run)
+                and stage_c_handoff.run_denial(db, row) is None)
     def wait(seconds):
         db.get(models.Agent, run.agent_id).last_heartbeat_at = worker._now()
         worker._heartbeat(db, last="stage_c_running", last_task=task.key)

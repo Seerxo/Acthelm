@@ -254,7 +254,12 @@ def _admission_gate(db: Session, task: models.Task, specs: dict, *,
     ctx = task.context if isinstance(task.context, dict) else {}
     if stage_c_handoff.released(task):   # B5: Stage C runs it; production never claims or releases it
         return "handed_off_to_stage_c", None
-    if ctx.get("autonomous") is not True:
+    # B5 on Stage C: an import is stored without `autonomous` (a previous worker never claims it); this one admits it
+    # only while its durable record allows it (stage_c_handoff.runnable_import), and never as an ordinary opt-in.
+    if stage_c_handoff.imported(db, task):
+        if not stage_c_handoff.runnable_import(db, task):
+            return "stage_c_handoff_not_runnable", None
+    elif ctx.get("autonomous") is not True:
         return "not_opted_in", None
     if task.risk_level != enums.RiskLevel.LOW or task.approval_required:
         return "needs_human_gate", None
@@ -1278,14 +1283,14 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
                          "external_release": ENABLE_AUTOMATIC_EXTERNAL_RELEASE},
                runtime=RUNTIME)
     paused = control.agents_paused(db)
-    # B5 handoff sender (off by default, a no-op then): cancellations and status reads continue while paused,
-    # new deliveries do not. Deterministic, model-free, bounded per tick; never fails the tick.
+    # B5 handoff sender (off by default, a no-op then): status reads continue while paused; deliveries, activations
+    # and renewals do not (each also re-reads the pause under its own row lock). Bounded per tick; never fails it.
     try:
         stage_c_handoff.sync(db, paused=paused)
     except Exception:  # noqa: BLE001
         db.rollback()
         log.exception("stage c handoff sync failed")
-    if paused:
+    if paused or control.agents_paused(db):   # re-read: a pause committed during the handoff's network work counts
         _heartbeat(db, last="paused")
         return {"paused": True, "model_calls": 0}
     release_external_waits(db, specs)
