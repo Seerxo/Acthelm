@@ -93,6 +93,7 @@ class World:
             "checks_command": ["true"], "identity_report": str(tmp / "identity.json")})
         self.check_calls, self.review_calls = [], []
         self.checks_pass, self.verdict, self.review_key, self.review_error = True, "APPROVE", "reviewer", None
+        self.osv_calls, self.osv_error, self.packets = [], None, []
 
     def report(self, last_sha, ok=True, pending=False, at=None, problem=None):
         """The host's identity verdict as root writes it; the gateway only reads it."""
@@ -134,8 +135,16 @@ class World:
         self.check_calls.append(sha)
         return {"passed": self.checks_pass, "summary": "fixture"}
 
+    def osv(self, facts, now):
+        self.osv_calls.append(facts["sha"])
+        if self.osv_error:
+            raise self.osv_error
+        return {"source": "api.osv.dev", "queried_at": now.isoformat(), "response_sha256": "ab" * 32,
+                "vulnerable": {"a==0.9": ["GHSA-x"]}, "fixed": {"GHSA-x": {"a": ["1.0"]}}}
+
     def review(self, packet):
         self.review_calls.append(packet["nonce"])
+        self.packets.append(packet)
         if self.review_error:
             raise self.review_error
         out = {"verdict": self.verdict, "fingerprint": packet["fingerprint"], "findings": []}
@@ -143,7 +152,8 @@ class World:
         return {"attestation": att, "signature": rg.sign(rg.canonical(att), self.keys[self.review_key][0], rg.NS_REVIEW)}
 
     def tick(self, clock=None):
-        return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=self.checks, review=self.review)
+        return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=self.checks, review=self.review,
+                        osv=self.osv)
 
     def host_verify(self, name):
         """What the production host does with the outbox entry, from its own clone (here: the work tree)."""
@@ -176,6 +186,7 @@ def test_a_low_risk_commit_becomes_a_manifest_the_host_accepts(w):
     assert out["outcome"] == "SIGNED" and out["sha"] == sha
     assert w.host_verify(out["detail"])["sha"] == sha
     assert len(w.check_calls) == 1 and len(w.review_calls) == 1
+    assert w.packets[0]["dependencies"] is None and w.osv_calls == []        # unchanged recipe: no evidence, no OSV
     assert not w.cfg.founder_queue.exists()
 
 
@@ -466,3 +477,108 @@ def test_gateway_state_is_fsynced_with_its_directory(w, monkeypatch):
     w.tick()
     import stat as st
     assert any(st.S_ISREG(m) for m in synced) and any(st.S_ISDIR(m) for m in synced)
+
+
+# --------------------------------------------------------------------------- dependency evidence (R-ev)
+
+DOCKERFILE = f"FROM python AS api\n{rg.INSTALL_LINE}\n"
+
+
+def running_lock(w):
+    """Production runs a commit with a real lock and the evidenced install line (the fixture base has neither)."""
+    sha = w.commit("lock", **{"requirements.txt": "a==0.9\n", "Dockerfile": DOCKERFILE})
+    w.push()
+    inputs = w.inputs_of(sha)
+    w.cfg.ledger.write_text(json.dumps(json.loads(w.cfg.ledger.read_text()) | {
+        "last_sha": sha, "bound_inputs": inputs, "bound_images": bound(inputs)}))
+    w.report(sha)
+    return sha
+
+
+def bump(w, lock="a==1.0\n", dockerfile=DOCKERFILE, packages=(("a", "1.0"), ("pip", "25.0.1"))):
+    """A candidate that changes the lock; root measured `packages` in its api image (None: an old-bundle record)."""
+    sha = w.commit("bump", **{"requirements.txt": lock, "Dockerfile": dockerfile})
+    w.push()
+    digest = w.inputs_of(sha)
+    path = w.builds / f"{digest}.json"
+    record = json.loads(path.read_text()) | {"recipe": "founder"}     # what a founder prepare writes
+    if packages is not None:
+        record["installed"] = {"image": record["images"]["api"], "packages": sorted(map(list, packages))}
+    path.write_text(json.dumps(record))
+    return sha
+
+
+def test_deps_tick_ok(w):
+    running = running_lock(w)
+    sha = bump(w)
+    out = w.tick()
+    assert out["outcome"] == "FOUNDER_REQUIRED" and w.osv_calls == [sha]
+    draft = json.loads(next(w.cfg.founder_queue.iterdir()).read_text())
+    d = draft["evidence"]["dependencies"]
+    assert w.packets[0]["dependencies"] == d and rg.valid_packet(w.packets[0])
+    assert d["pins_changed"] == [["a", "0.9", "1.0"]] and d["installed"]["image"] == draft["images"]["api"]
+    assert d["install"]["command"] == rg.INSTALL_LINE and d["install"]["status"] == "ready"
+    raw = rg.canonical(draft)                       # the founder signs the queued draft; the host verifies it
+    w.cfg.outbox.mkdir()
+    (w.cfg.outbox / "x.json").write_bytes(raw)
+    (w.cfg.outbox / "x.sig").write_text(rg.sign(raw, w.keys["founder"][0], rg.NS_RELEASE))
+    assert w.host_verify("x")["sha"] == sha and running != sha
+
+
+def test_deps_wait(w):
+    """A record without an inventory (built under the old host bundle) waits before any attempt is counted."""
+    running_lock(w)
+    sha = bump(w, packages=None)
+    out = w.tick()
+    assert out["outcome"] == "WAITING" and "inventory" in out["reason"]
+    assert w.check_calls == [] and w.osv_calls == []
+    assert sha not in json.loads(w.cfg.state.read_text()).get("attempts", {})
+
+
+def test_deps_refused(tmp_path):
+    """No install line, a non-pin lock line, an extra package, or the base image's pip missing: refused, unchecked."""
+    for i, (kw, why) in enumerate([
+            ({"dockerfile": "FROM python AS api\nRUN pip install -r requirements.txt\n"}, "does not install the lock"),
+            ({"dockerfile": f"FROM python AS api\nFROM api AS x\n{rg.INSTALL_LINE}\n"}, "does not install the lock"),
+            ({"lock": "a>=1.0\n"}, "not an exact == pin"),
+            ({"packages": (("a", "1.0"), ("pip", "25.0.1"), ("evil", "1"))}, "not exactly the lock"),
+            ({"packages": (("a", "1.0"),)}, "not exactly the lock")]):
+        (tmp_path / str(i)).mkdir()
+        w = World(tmp_path / str(i))
+        running_lock(w)
+        bump(w, **kw)
+        out = w.tick()
+        assert out["outcome"] == "REFUSED" and why in out["detail"], out
+        assert w.check_calls == [] and w.review_calls == []
+
+
+def test_deps_osv_infra(w):
+    """An OSV failure is counted, bounded infrastructure, and the reviewer is never asked."""
+    running_lock(w)
+    bump(w)
+    w.osv_error = OSError("osv down")
+    outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 1)]
+    assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"]
+    assert w.review_calls == [] and len(w.osv_calls) == svc.MAX_ATTEMPTS
+
+
+def test_deps_osv():
+    calls = []
+    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+             "pins_changed": [["a", "0.9", "1.0"]]}
+
+    def fetch(path, body=None):
+        calls.append(path)
+        if path == "querybatch":
+            assert [q["version"] for q in body["queries"]] == ["0.9", "1.0", "25.0.1"]
+            return json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]}).encode()
+        return json.dumps({"affected": [{"package": {"name": "A", "ecosystem": "PyPI"},
+                                         "ranges": [{"events": [{"introduced": "0"}, {"fixed": "1.0"}]}]},
+                                        {"package": {"name": "a", "ecosystem": "npm"}}]}).encode()
+    out = svc.osv_evidence(facts, NOW, fetch)
+    assert out["vulnerable"] == {"a==0.9": ["GHSA-x"]} and out["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
+    assert calls == ["querybatch", "vulns/GHSA-x"] and rg.digest_ok(out["response_sha256"])
+    for answer in ({"results": []}, {"results": [{"next_page_token": "t"}] * 3},      # short, paginated, strange
+                   {"results": [{"vulns": [{"id": "../x"}]}] * 3}):
+        with pytest.raises(ValueError):
+            svc.osv_evidence(facts, NOW, lambda path, body=None, a=answer: json.dumps(a).encode())

@@ -75,6 +75,21 @@ path or a migration, because the host re-classifies the change from its own diff
    binding reviewer, packet digest (diff, commits, nonce), instruction digest, verdict and fingerprint. A caller can
    send no verdict, no prompt and no extra field. The gateway builds the manifest and calls `gateway_approve`.
    Low risk → signs with namespace `seerxo-release`. High risk → queues for the founder.
+   Dependency evidence (a release that changes `Dockerfile` or `requirements.txt`; the packet field `dependencies`,
+   null otherwise, also copied to `manifest.evidence.dependencies`): before any attempt is counted the gateway
+   requires the candidate `Dockerfile` to contain `INSTALL_LINE` (`pip install --no-deps -r requirements.txt && pip
+   check`: exactly the lock, mutually compatible), every lock line to be one exact `==` pin, and the root-written
+   build record for the candidate's `inputs_digest` to be `ready` with an `installed` inventory of its bound api
+   image (`release_host.api_inventory`: `docker create` / `cp` / `rm`, never started; only `*.dist-info/METADATA`
+   headers are parsed) that is exactly the lock plus `BASE_PACKAGES` (pip 25.0.1 of the pinned `python:3.12-slim`
+   digest; a pin whose marker is false on the host may be absent). A record without `installed` waits (founder
+   `prepare --retry` under the new host bundle); any mismatch is refused. After the checks pass the gateway asks
+   OSV (`api.osv.dev`, stdlib, bounded) about every installed and pinned version and each changed pin's old
+   version; an OSV error is a counted infrastructure retry and the reviewer is not asked. The evidence is inside
+   the packet, so the attestation's `packet_sha256` binds it to the candidate SHA, nonce and diff fingerprint.
+   Compatibility: an old signer answers 400 to the new packet (unknown field); a new signer answers 400 to an old
+   packet (missing field); a new host refuses an old-format review (packet digest differs). Host bundle, gateway
+   bundle and signer image must therefore switch together, from one source SHA (same `REVIEW_PROMPT_SHA256`).
 5. `release_transaction` on the host, under one exclusive lock: refuse unless bootstrapped and production runs
    exactly the ledger's release (BLOCKED, nothing written); load the founder-signed policy (no older than the
    newest applied), `verify_release` against the host's own fetch (`git_changed_paths`: `--no-renames -z`, so a
@@ -97,6 +112,7 @@ path or a migration, because the host re-classifies the change from its own diff
 | Shadowing module, import-reachable file, test or skill change, odd or quoted path, rename hiding a file | allow-list + normalisation + host diff with both sides of a rename |
 | Forged or replayed review: agent/founder key, reviewer not enrolled or a coder identity, another diff/commit/base/nonce, REJECT, wrong fingerprint, other instructions, stale or future attestation, extra fields, signature swapped between attestations | `verify_review`: enrolled reviewer key in the founder-signed policy, packet rebuilt from the verifier's own diff, fixed instruction digest |
 | Founder-signed release without a review | the signed independent review is required for every approver |
+| Recipe change without dependency evidence, evidence on a release that changes no recipe, evidence for another commit or image inputs, an inventory other than the host's own build record or of another api image, an installed set other than the lock plus the base packages, evidence changed or stripped after review | `_check_dependencies` against the host's own changed paths, `inputs_digest` and build record; `packet_sha256` |
 | Ill-typed policy (`"false"`, `"40"`, `[]`, `null`) or ill-typed manifest (`True` as 1, numbers as timestamps) | strict types; refused, never coerced |
 | Reorder / roll back / fork | `parent_sha` must equal the applied release and the commit must descend from it |
 | Edit the manifest after signing | signature over canonical bytes fails; non-canonical encodings refused |

@@ -23,7 +23,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# The lock is the whole set: --no-deps installs exactly its `==` pins and nothing the resolver would add, and pip check
+# proves they are mutually compatible. The release gateway requires this exact line for dependency evidence
+# (app/release_gateway.py INSTALL_LINE) and the host measures the result (release_host.api_inventory).
+RUN pip install --no-cache-dir --no-deps -r requirements.txt && pip check
 
 COPY alembic.ini .
 COPY migrations ./migrations

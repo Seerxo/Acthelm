@@ -44,9 +44,9 @@ def _keys(keys):
 
 
 def signed_review(*, reviewer="codex", key="reviewer", diff=DIFF, nonce=NONCE, sha=SHA, base=PARENT,
-                  output=None, issued=NOW, att_over=None):
+                  output=None, issued=NOW, att_over=None, deps=None):
     """What company-reasoner returns for one release review: an attestation signed with its reviewer key."""
-    packet = rg.review_packet("seerxo/os", base, sha, diff, nonce)
+    packet = rg.review_packet("seerxo/os", base, sha, diff, nonce, deps)
     out = output or {"verdict": "APPROVE", "fingerprint": packet["fingerprint"], "findings": []}
     att = rg.attestation(reviewer, packet, out, issued.isoformat()) | (att_over or {})
     return {"nonce": nonce, "attestation": att, "signature": rg.sign(rg.canonical(att), KEYS[key][0], rg.NS_REVIEW)}
@@ -832,7 +832,9 @@ def test_the_reviewer_is_told_to_judge_the_diff_not_its_category_or_its_approval
     assert "signature" in prompt and "never a reason to approve" in prompt
     assert rg.REVIEW_PROMPT_SHA256 == __import__("hashlib").sha256(rg.RELEASE_REVIEW_PROMPT.encode()).hexdigest()
     # The packet carries no approval or risk state the reviewer could lean on.
-    assert rg.PACKET_FIELDS == {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff"}
+    assert rg.PACKET_FIELDS == {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff", "dependencies"}
+    # Additive: the dependency evidence is named as gateway/host-produced; the diff's own text stays a claim.
+    assert '"dependencies" field' in rg.RELEASE_REVIEW_PROMPT and "remain claims" in rg.RELEASE_REVIEW_PROMPT
 
 
 def test_high_risk_with_founder_signature_and_reviewer_approve_is_accepted(keys, policy):
@@ -1494,3 +1496,97 @@ def test_a_reconcile_statement_already_in_history_is_refused_even_if_the_ledger_
     rg.reconcile(ledger, raw, sig, **args)
     ledger.write_text(json.dumps(pending))                                # the ledger write "was lost"
     refused("already in the release history", rg.reconcile, ledger, raw, sig, **args)
+
+
+# --------------------------------------------------------------------------- dependency evidence (R-ev)
+
+LOCK = "# lock\na==1.0\nb_x==2.0 ; sys_platform == 'win32'  # win only\n"
+PINS = rg.parse_pins(LOCK)
+RECIPE = ["requirements.txt"]
+
+
+def deps(**over):
+    return {"sha": SHA, "inputs_digest": INPUTS,
+            "install": {"status": "ready", "recipe": "founder", "attempt": 1, "built_at": NOW.isoformat(),
+                        "built_from_sha": SHA, "command": rg.INSTALL_LINE},
+            "installed": {"image": bound(PARENT)["api"], "packages": [["a", "1.0"], ["pip", "25.0.1"]]},
+            "pins": PINS, "pins_changed": [["a", "0.9", "1.0"]],
+            "osv": {"source": "api.osv.dev", "queried_at": NOW.isoformat(), "response_sha256": "ab" * 32,
+                    "vulnerable": {"a==0.9": ["GHSA-x"]}, "fixed": {"GHSA-x": {"a": ["1.0"]}}}} | over
+
+
+def dep_release(keys, policy, d, *, reviewed="same", paths=RECIPE, record=None, **host):
+    """A founder-signed release whose review saw `reviewed` (default: `d`) and whose manifest carries `d`."""
+    seen = d if reviewed == "same" else reviewed
+    m = manifest(changed_paths=paths, approver="founder")
+    m["evidence"] |= {"review": signed_review(deps=seen), "dependencies": d}
+    installed = (d or deps())["installed"]
+    rec = {"inputs_digest": INPUTS, "status": "ready", "installed": installed} if record is None else record
+    return release(keys, policy, m, "founder", host=facts(changed_paths=paths, build_record=rec) | host)
+
+
+def test_deps_pins():
+    assert PINS == [["a", "1.0", ""], ["b-x", "2.0", "sys_platform == 'win32'"]]
+    for text in ("a>=1\n", "a==1\n-r x.txt\n", "-e .\n", "a[x]==1\n", "a==1\nA==2\n", "# c\n", "a==1 junk\n",
+                 "a==1 \\\n"):
+        refused("not an exact == pin|pins a name twice", rg.parse_pins, text)
+
+
+def test_deps_inventory():
+    """Exactly the lock plus the base image's own packages; a pin whose marker is false may be absent."""
+    for packages, ok in [([["a", "1.0"], ["pip", "25.0.1"]], True),
+                         ([["a", "1.0"], ["b-x", "2.0"], ["pip", "25.0.1"]], True),
+                         ([["a", "1.0"], ["pip", "25.0.1"], ["evil", "1"]], False),
+                         ([["a", "1.1"], ["pip", "25.0.1"]], False), ([["pip", "25.0.1"]], False),
+                         ([["a", "1.0"]], False), ([["a", "1.0"], ["pip", "24.0"]], False)]:
+        assert (rg.inventory_problem(packages, PINS) is None) is ok, packages
+
+
+def _big():
+    return deps(osv=deps()["osv"] | {"vulnerable": {"x": ["y" * (rg.MAX_DEPENDENCIES + 1)]}})
+
+
+def test_deps_packet():
+    for d in [deps(sha=OTHER), deps() | {"extra": 1}, {k: v for k, v in deps().items() if k != "osv"},
+              deps(pins="a==1"), deps(pins=[]), deps(pins_changed=[["a", 1, "2"]]),
+              deps(install=deps()["install"] | {"command": "RUN pip install -r requirements.txt"}),
+              deps(install=deps()["install"] | {"status": "building"}),
+              deps(installed={"image": "latest", "packages": []}), deps(inputs_digest="x"),
+              deps(osv=deps()["osv"] | {"source": "elsewhere"}), deps(osv={}), _big()]:
+        assert not rg.valid_packet(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, d)), d
+    assert rg.valid_packet(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, deps()))
+    old = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)
+    assert rg.valid_packet(old) and not rg.valid_packet({k: v for k, v in old.items() if k != "dependencies"})
+
+
+def test_deps_signer_400(keys, tmp_path):
+    from app import review_signer
+    key = tmp_path / "key"
+    key.write_bytes(keys["reviewer"][0].read_bytes())
+    key.chmod(0o600)
+    signer = review_signer.Signer(str(key), keys["gateway"][1], ask=lambda body: pytest.fail("reviewer asked"))
+    old = {k: v for k, v in rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE).items() if k != "dependencies"}
+    assert signer.handle({"packet": old, "issued_at": NOW.isoformat(), "request_signature": "x"})[0] == 400
+
+
+def test_deps_host_ok(keys, policy):
+    assert dep_release(keys, policy, deps())["sha"] == SHA
+
+
+def test_deps_host_refusals(keys, policy):
+    for kw, why in [
+        ({"d": None}, "no dependency evidence"),
+        ({"d": deps(), "paths": HIGH}, "does not change the image recipe"),
+        ({"d": deps(sha=OTHER)}, "malformed or about another commit"),
+        ({"d": deps(inputs_digest="ee" * 32), "record": {"inputs_digest": "ee" * 32, "installed": deps()["installed"]}},
+         "other image inputs"),
+        ({"d": deps(), "record": {"inputs_digest": INPUTS, "installed": None}}, "build record inventory"),
+        ({"d": deps(), "build_record": None}, "build record inventory"),
+        ({"d": deps(installed={"image": bound(SHA)["api"], "packages": [["a", "1.0"], ["pip", "25.0.1"]]})},
+         "another api image"),
+        ({"d": deps(installed=deps()["installed"] | {"packages": [["a", "1.0"], ["evil", "1"], ["pip", "25.0.1"]]})},
+         "not exactly the lock"),
+        ({"d": deps(pins_changed=[]), "reviewed": deps()}, "another diff, commit or nonce"),   # changed after review
+        ({"d": None, "reviewed": deps()}, "another diff, commit or nonce"),                    # stripped after review
+    ]:
+        refused(why, dep_release, keys, policy, **kw)

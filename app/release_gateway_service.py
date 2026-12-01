@@ -13,14 +13,17 @@ reason. Attempts per commit are bounded (MAX_ATTEMPTS); a commit that was checke
 retried, so a model call is never repeated for the same content. The host verifier re-checks everything.
 """
 import fcntl
+import hashlib
 import http.client
 import json
+import re
 import socket
 import os
 import secrets
 import stat
 import subprocess
 import sys
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -31,6 +34,10 @@ IDENTITY_MAX_AGE = timedelta(minutes=15)
 MANIFEST_LIFETIME = timedelta(hours=2)
 REVIEW_TIMEOUT_S = 900
 MAX_BUILD_RECORD = 1 << 20           # a build record is a few KiB; the gateway reads nothing bigger
+OSV_URL = "https://api.osv.dev/v1"
+OSV_TIMEOUT_S = 30
+MAX_OSV_RESPONSE = 4 << 20
+MAX_OSV_VULNS = 64                   # advisories looked up per release; more is an infrastructure failure
 
 
 class Config:
@@ -141,6 +148,84 @@ def release_images(cfg: Config, ledger: dict, digest: str) -> tuple[dict | None,
     return record["images"], None
 
 
+def _blob(cfg: Config, sha: str, path: str) -> str:
+    return subprocess.run(["git", "-C", str(cfg.clone), "cat-file", "blob", f"{sha}:{path}"], check=True,
+                          capture_output=True).stdout.decode("utf-8", "surrogateescape")
+
+
+def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[dict | None, str | None]:
+    """For a release that changes the image recipe, before the attempt is counted: everything of the dependency
+    evidence except OSV (rg.valid_dependencies), or a reason to WAIT. Raises Refused when this commit can never be
+    evidenced: the Dockerfile lacks rg.INSTALL_LINE, the lock is not all `==` pins, or the host-measured image
+    inventory is not exactly the lock plus the base image's own packages."""
+    stage, installs = None, False
+    for line in _blob(cfg, sha, "Dockerfile").splitlines():       # only the api stage counts (worker is FROM api)
+        if line.startswith("FROM "):
+            stage = line.split()[-1] if len(line.split()) == 4 and line.split()[2] == "AS" else None
+        installs = installs or (stage == "api" and line == rg.INSTALL_LINE)
+    if not installs:
+        raise rg.Refused(f"the Dockerfile does not install the lock with `{rg.INSTALL_LINE}`: no dependency evidence")
+    pins = rg.parse_pins(_blob(cfg, sha, "requirements.txt"))
+    old = {n: v for n, v, _ in rg.parse_pins(_blob(cfg, running, "requirements.txt"))}
+    new = {n: v for n, v, _ in pins}
+    record, problem = read_build_record(cfg.builds, inputs)
+    if problem or not isinstance(record, dict) or record.get("status") != "ready":
+        return None, f"no ready build record for the dependency evidence: {problem or 'the founder must run prepare'}"
+    installed = record.get("installed")
+    if not rg.inventory_ok(installed) or not rg.images_ok(record.get("images")) \
+            or installed["image"] != record["images"]["api"]:
+        return None, "the build record has no api image inventory: the founder must run prepare --retry"
+    problem = rg.inventory_problem(installed["packages"], pins)
+    if problem:
+        raise rg.Refused(f"the built api image is not exactly the lock: {problem}")
+    install = {k: record.get(k) for k in ("status", "recipe", "attempt", "built_at", "built_from_sha")}
+    return {"sha": sha, "inputs_digest": inputs, "install": {**install, "command": rg.INSTALL_LINE},
+            "installed": installed, "pins": pins,
+            "pins_changed": [[n, old.get(n), new.get(n)] for n in sorted(old.keys() | new.keys())
+                             if old.get(n) != new.get(n)]}, None
+
+
+def _osv_fetch(path: str, body: dict | None = None) -> bytes:
+    request = urllib.request.Request(f"{OSV_URL}/{path}", data=None if body is None else json.dumps(body).encode(),
+                                     headers={"content-type": "application/json"})
+    with urllib.request.urlopen(request, timeout=OSV_TIMEOUT_S) as response:
+        raw = response.read(MAX_OSV_RESPONSE + 1)
+        if response.status != 200 or len(raw) > MAX_OSV_RESPONSE:
+            raise RuntimeError(f"OSV answered HTTP {response.status} with {len(raw)} bytes")
+    return raw
+
+
+def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch) -> dict:
+    """The gateway's own OSV answer for every installed and pinned version and each changed pin's old version:
+    which advisories affect which name==version, and each advisory's fixed versions. Any error raises (the caller
+    counts it as infrastructure and never asks the reviewer). response_sha256 covers every raw answer in order."""
+    queries = sorted({(n, v) for n, v in facts["installed"]["packages"]} | {(n, v) for n, v, _ in facts["pins"]}
+                     | {(n, o) for n, o, _ in facts["pins_changed"] if o})
+    raws = [fetch("querybatch", {"queries": [{"package": {"name": n, "ecosystem": "PyPI"}, "version": v}
+                                             for n, v in queries]})]
+    results = json.loads(raws[0])["results"]
+    if len(results) != len(queries) or any(r.get("next_page_token") for r in results):
+        raise ValueError("OSV answered a different or paginated batch")
+    vulnerable = {f"{n}=={v}": sorted({x["id"] for x in r["vulns"]}) for (n, v), r in zip(queries, results)
+                  if r.get("vulns")}
+    ids = sorted({i for found in vulnerable.values() for i in found})
+    if len(ids) > MAX_OSV_VULNS or not all(re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", i) for i in ids):
+        raise ValueError("OSV named too many or malformed advisories")
+    fixed = {}
+    for vid in ids:
+        raws.append(fetch(f"vulns/{vid}"))
+        by_name = fixed.setdefault(vid, {})
+        for affected in json.loads(raws[-1]).get("affected") or []:
+            if (affected.get("package") or {}).get("ecosystem") == "PyPI":
+                versions = by_name.setdefault(rg.pep503(affected["package"]["name"]), [])
+                versions += [e["fixed"] for r in affected.get("ranges") or [] for e in r.get("events") or []
+                             if isinstance(e.get("fixed"), str)]
+        fixed[vid] = {n: sorted(set(v)) for n, v in by_name.items()}
+    digest = hashlib.sha256(rg.canonical([hashlib.sha256(r).hexdigest() for r in raws])).hexdigest()
+    return {"source": rg.OSV_SOURCE, "queried_at": now.isoformat(), "response_sha256": digest,
+            "vulnerable": vulnerable, "fixed": fixed}
+
+
 def default_checks(cfg: Config, sha: str) -> dict:
     """The gateway's own checks: the commit's tree exported by git, run by the founder-approved checks command
     (an offline, read-only container, H5). Exit 0 is the only pass. Output is summarised, never stored raw."""
@@ -200,23 +285,25 @@ def default_review(cfg: Config, packet: dict) -> dict:
     return json.loads(data)
 
 
-def tick(cfg: Config, *, now: datetime | None = None, clock=None, checks=None, review=None, fetch=True) -> dict:
+def tick(cfg: Config, *, now: datetime | None = None, clock=None, checks=None, review=None, fetch=True,
+         osv=None) -> dict:
     """One gateway step under an exclusive lock (two overlapping ticks would lose each other's decisions).
     Returns {"outcome": ..., ...}; every outcome is also kept in the gateway state file."""
     cfg.state.parent.mkdir(parents=True, exist_ok=True)
     with open(cfg.state.with_name(cfg.state.name + ".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            return _tick(cfg, now=now, clock=clock, checks=checks, review=review, fetch=fetch)
+            return _tick(cfg, now=now, clock=clock, checks=checks, review=review, fetch=fetch, osv=osv)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
+def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv) -> dict:
     clock = clock or (lambda: datetime.now(timezone.utc))
     now = now or clock()
     checks = checks or (lambda sha: default_checks(cfg, sha))
     review = review or (lambda packet: default_review(cfg, packet))
+    osv = osv or osv_evidence
     founder_key = cfg.founder_key.read_text().strip()
     ledger = rg.read_ledger(cfg.ledger)
     policy = rg.load_policy(cfg.policy.read_bytes(), cfg.policy_sig.read_text(), founder_key,
@@ -291,6 +378,16 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
         images, wait = release_images(cfg, ledger, inputs)
         if images is None:
             return record("WAITING", sha=sha, reason=wait)
+    facts = None                                # dependency evidence: only for a release that changes the recipe
+    if any(p in rg.RECIPE_PATHS for p in paths):
+        try:
+            facts, wait = dependency_facts(cfg, running, sha, inputs)
+        except rg.Refused as refused:
+            return _decide(cfg, state, sha, "REFUSED", str(refused), now)
+        except subprocess.CalledProcessError:
+            return _infra(cfg, state, sha, attempts, "could not read the recipe files", now)
+        if facts is None:
+            return record("WAITING", sha=sha, reason=wait)
 
     # The attempt is recorded durably BEFORE the checks and the reviewer run: whatever fails afterwards (the
     # founder-queue or outbox write, signing, a crash) has already been counted, so the model is asked at most
@@ -304,8 +401,16 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
     passed = isinstance(result, dict) and result.get("passed") is True
     if not passed:
         return _decide(cfg, state, sha, "CHECKS_FAILED", str((result or {}).get("summary", ""))[:200], now)
+    dependencies = None
+    if facts is not None:
+        try:
+            dependencies = {**facts, "osv": osv(facts, clock())}
+        except Exception as error:   # OSV unreachable or malformed: infrastructure; the reviewer is never asked
+            return _infra(cfg, state, sha, attempts, f"OSV query failed: {type(error).__name__}", now)
+        if not rg.valid_dependencies(dependencies, sha):
+            return _decide(cfg, state, sha, "REFUSED", "the dependency evidence is malformed or too large", now)
     nonce = secrets.token_hex(16)
-    packet = rg.review_packet(cfg.repository, running, sha, diff, nonce)   # the diff's own base: what runs
+    packet = rg.review_packet(cfg.repository, running, sha, diff, nonce, dependencies)   # base: what runs
     try:
         answer = review(packet)
     except ReviewNotAsked as error:
@@ -320,7 +425,8 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
         return _decide(cfg, state, sha, "REVIEW_UNKNOWN", unknown, now)
     now = clock()   # the review may take many minutes: freshness and the manifest's lifetime start now
     evidence = {"trusted_checks": {"runner": "gateway", "sha": sha, "payload_digest": digest, "passed": True},
-                "review": {"nonce": nonce, "attestation": answer["attestation"], "signature": answer.get("signature")}}
+                "review": {"nonce": nonce, "attestation": answer["attestation"], "signature": answer.get("signature")},
+                "dependencies": dependencies}
     try:
         rg.verify_review(evidence["review"], packet, policy, now)
     except rg.Refused as refused:

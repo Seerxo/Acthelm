@@ -1723,3 +1723,64 @@ def test_anchor_reads_compare_full_image_ids_and_gc_keeps_the_bound_set(tmp_path
     assert host.images_anchored(bound, docker)
     host.gc_anchors(SimpleNamespace(ledger=tmp_path / "ledger.json"), {"bound_images": bound}, now=NOW, docker=docker)
     assert removed == ["company-os-bound-old-api"]   # only the unkept anchor; never one holding the bound set
+
+
+# --------------------------------------------------------------------------- api image inventory (R-ev)
+
+CTR = "c" * 64
+API = "sha256:" + "a" * 64
+
+
+def site_tar(dists, extra=()):
+    """`docker cp <ctr>:<site-packages> -` output: a site-packages/ tree with these dist-infos and `extra` files."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        def add(name, data):
+            info = tarfile.TarInfo(f"site-packages/{name}")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        for dist, meta in dists.items():
+            add(f"{dist}/METADATA", meta if isinstance(meta, bytes) else meta.encode())
+            add(f"{dist}/RECORD", b"")
+        for name, data in extra:
+            add(name, data)
+    return buf.getvalue()
+
+
+def inventory(tar, create=0):
+    calls = []
+
+    def docker(argv, **kw):
+        calls.append(argv[1])
+        out = {"create": (create, CTR + "\n"), "cp": (0, tar), "rm": (0, "")}[argv[1]]
+        return subprocess.CompletedProcess(argv, out[0], stdout=out[1], stderr="")
+    try:
+        return host.api_inventory(API, docker)
+    finally:
+        assert calls[-1] == "rm" or create, calls        # the stopped container is always removed
+        assert not {"start", "run", "exec"} & set(calls)  # the candidate image is never started
+
+
+def test_inventory_ok():
+    tar = site_tar({"Typing_Extensions-4.16.0.dist-info": "Name: Typing_Extensions\nVersion: 4.16.0\n\nbody",
+                    "pip-25.0.1.dist-info": "Metadata-Version: 2.1\nName: pip\nVersion: 25.0.1\n"},
+                   extra=[("pkg/x.pth", b"import os\n"), ("pkg/setup.py", b"raise SystemExit\n")])
+    assert inventory(tar) == {"image": API, "packages": [["pip", "25.0.1"], ["typing-extensions", "4.16.0"]]}
+    assert rg.inventory_ok(inventory(tar))
+
+
+def test_inventory_refused():
+    """Unreadable or unexpected metadata, an egg, or an image that cannot be created: refused, never guessed."""
+    for tar in [site_tar({"a-1.dist-info": "Name: a\n"}),                         # no version
+                site_tar({"a-1.dist-info": "Name: a b\nVersion: 1\n"}),
+                site_tar({"a-1.dist-info": "Name: a\nVersion: 1\n", "A-2.dist-info": "Name: A\nVersion: 2\n"}),
+                site_tar({}, extra=[("a-1.dist-info/RECORD", b"")]),             # a dist-info without METADATA
+                site_tar({"a-1.dist-info": "Name: a\nVersion: 1\n"}, extra=[("b-1.egg-info/PKG-INFO", b"")]),
+                site_tar({"a-1.dist-info": "Name: a\nVersion: 1\n" + "x" * host.MAX_METADATA}),
+                site_tar({"a-1.dist-info": b"Name: \xff\nVersion: 1\n"}),         # not UTF-8
+                site_tar({"a-1.dist-info": "Name: a\nVersion: 1\n"}, extra=[("x.pth", b"/opt/elsewhere\n")]),
+                b"not a tar"]:
+        with pytest.raises(rg.Refused):
+            inventory(tar)
+    with pytest.raises(rg.Refused, match="stopped container"):
+        inventory(b"", create=1)

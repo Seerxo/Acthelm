@@ -33,6 +33,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from email.parser import HeaderParser
 from pathlib import Path
 
 from app import release_gateway as rg
@@ -297,10 +298,10 @@ def read_build_record(digest: str) -> tuple[dict | None, str | None]:
     return record, None
 
 
-def _bounded_call(docker, args: list[str]) -> subprocess.CompletedProcess:
+def _bounded_call(docker, args: list[str], text: bool = True, timeout: int = 30) -> subprocess.CompletedProcess:
     """Run a Docker read as root. A transport error is infrastructure (retry), never a verdict."""
     try:
-        return docker(["docker", *args], capture_output=True, text=True, timeout=30)
+        return docker(["docker", *args], capture_output=True, text=text, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as error:
         raise RetryLater(f"docker {args[0]} failed: {type(error).__name__}") from None
 
@@ -338,6 +339,50 @@ def observe_bound(docker=subprocess.run) -> dict | None:
             return None
         observed[name] = result.stdout.strip()
     return observed if rg.images_ok(observed) else None
+
+
+SITE_PACKAGES = "/usr/local/lib/python3.12/site-packages"    # python:3.12-slim's; a Python bump must change it
+MAX_SITE_PACKAGES, MAX_METADATA = 1 << 30, 1 << 20
+_DIST_NAME, _DIST_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*"), re.compile(r"[A-Za-z0-9.!+-]+")
+
+
+def api_inventory(image_id: str, docker=subprocess.run) -> dict:
+    """Every Python distribution in a built api image, read statically (rg.inventory_ok shape): the image is only
+    created, never started, its site-packages copied out as a tar and only *.dist-info/METADATA headers parsed, so no
+    candidate code runs as root. Refused on anything unexpected: an egg, a .pth (it could put unmeasured directories
+    on sys.path), a dist-info without one regular, bounded, well-formed METADATA, or a duplicate name.
+    ponytail: the whole tar is held in memory (bounded by MAX_SITE_PACKAGES); stream it if site-packages grows."""
+    made = _bounded_call(docker, ["create", "--network", "none", image_id])
+    ctr = made.stdout.strip()
+    if made.returncode != 0 or not re.fullmatch(r"[0-9a-f]{64}", ctr):
+        raise rg.Refused("could not create a stopped container from the api image")
+    try:
+        copied = _bounded_call(docker, ["cp", f"{ctr}:{SITE_PACKAGES}", "-"], text=False, timeout=300)
+    finally:
+        _bounded_call(docker, ["rm", ctr])
+    if copied.returncode != 0 or len(copied.stdout) > MAX_SITE_PACKAGES:
+        raise rg.Refused("could not copy the api image's site-packages")
+    found, dists = {}, set()
+    try:
+        with tarfile.open(fileobj=io.BytesIO(copied.stdout)) as tar:
+            for member in tar:
+                parts = member.name.split("/")
+                if len(parts) > 1 and parts[1].endswith((".egg-info", ".egg", ".egg-link", ".pth")):
+                    raise rg.Refused(f"unexpected egg or .pth in the api image: {parts[1][:80]}")
+                if len(parts) > 1 and parts[1].endswith(".dist-info"):
+                    dists.add(parts[1])
+                    if parts[2:] == ["METADATA"]:
+                        if not member.isfile() or member.size > MAX_METADATA:
+                            raise rg.Refused(f"{parts[1][:80]}/METADATA is not a bounded regular file")
+                        head = HeaderParser().parsestr(tar.extractfile(member).read().decode("utf-8"))
+                        found[parts[1]] = [str(head.get("Name") or "").strip(), str(head.get("Version") or "").strip()]
+    except (tarfile.TarError, UnicodeError, ValueError) as error:
+        raise rg.Refused(f"the api image's site-packages is unreadable ({type(error).__name__})") from None
+    rows = sorted([rg.pep503(n), v] for n, v in found.values())
+    if set(found) != dists or not rows or len({r[0] for r in rows}) != len(rows) \
+            or not all(_DIST_NAME.fullmatch(n) and _DIST_VERSION.fullmatch(v) for n, v in rows):
+        raise rg.Refused("the api image's package metadata is missing, malformed or duplicated")
+    return {"image": image_id, "packages": rows}
 
 
 def images_present(ids: dict, docker=subprocess.run) -> bool:
@@ -694,7 +739,12 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
     if not images_present(images, docker):
         rg._write_atomic(path, {**base, "status": "failed"})
         raise rg.Refused("a built image is not present locally")
-    ready = {**base, "status": "ready", "images": images}
+    try:                                              # the measured inventory the dependency evidence relies on
+        installed = api_inventory(images["api"], docker)
+    except rg.Refused as error:
+        rg._write_atomic(path, {**base, "status": "failed"})
+        raise rg.Refused(f"the api image inventory failed: {error}") from None
+    ready = {**base, "status": "ready", "images": images, "installed": installed}
     rg._write_atomic(path, ready)
     return {"outcome": "PREPARED", "inputs_digest": digest, "images": images, "attempt": attempt}
 
