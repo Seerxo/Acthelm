@@ -337,13 +337,13 @@ export function loadError(e: unknown): LoadError {
 
 /** POST /stage-c/authorization body. An imported task (B5 handoff) names its exact handoff id and payload digest and
  *  the deployed source SHA the founder was shown, as the API requires; a native task sends the plain body. Nothing is
- *  sent for an import not activated by production, or without a 40-hex SHA to bind (null): the API would refuse it. */
+ *  sent without the binding or a 40-hex SHA to bind (null): the API would refuse it. */
 export function authorizeBody(taskKey: string, minutes: number,
-                              handoff?: { id: string | null; payload_sha256: string | null; activation: string | null } | null,
+                              handoff?: { id: string | null; payload_sha256: string | null } | null,
                               sha?: string | null):
   { task_key: string; minutes: number; handoff_id?: string; payload_sha256?: string; expected_source_sha?: string } | null {
   if (!handoff) return { task_key: taskKey, minutes }
-  if (handoff.activation !== "ACTIVATED" || !handoff.id || !handoff.payload_sha256 || !sha || !/^[0-9a-f]{40}$/.test(sha))
+  if (!handoff.id || !handoff.payload_sha256 || !sha || !/^[0-9a-f]{40}$/.test(sha))
     return null
   return { task_key: taskKey, minutes, handoff_id: handoff.id, payload_sha256: handoff.payload_sha256, expected_source_sha: sha }
 }

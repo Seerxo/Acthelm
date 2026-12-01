@@ -65,3 +65,17 @@ export const liveView = (h: HandoffView, now: number): HandoffView =>
  *  status, the release check and the POST all name the same task. */
 export const shownTask = <T extends { key: string }>(key: string | null, task: T | null): T | null =>
   key !== null && task !== null && task.key === key ? task : null
+
+/** The digest of what the founder sees before releasing, exactly as the API re-derives it under the task lock
+ *  (app/stage_c_handoff.py view_digest): SHA-256 of the sorted-key compact JSON of the task's title, objective,
+ *  success criteria, write paths, project, repository and branch. The release names it; a stale view is refused. */
+export async function viewDigest(t: { title: string; objective: string | null; success_criteria: string | null
+  project: string | null; context: unknown }): Promise<string> {
+  const ctx = (t.context && typeof t.context === "object" ? t.context : {}) as Record<string, unknown>
+  const scope = (ctx.stage_c && typeof ctx.stage_c === "object" ? ctx.stage_c : {}) as Record<string, unknown>
+  const view: Record<string, unknown> = { title: t.title, objective: t.objective, success_criteria: t.success_criteria,
+    paths: scope.paths ?? null, project: t.project, repository: ctx.repository ?? null, branch: ctx.branch ?? null }
+  const sorted = JSON.stringify(Object.fromEntries(Object.keys(view).sort().map(k => [k, view[k]])))
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(sorted))
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("")
+}

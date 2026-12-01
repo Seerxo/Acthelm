@@ -31,7 +31,6 @@ export interface Handoff {
   /** The Stage C task as reported (lib/stage-c.ts Task); null = not reported yet. */
   task: Task | null
   authorization: string | null
-  write_enabled: boolean | null
 }
 
 type Obj = Record<string, unknown>
@@ -59,7 +58,6 @@ export function parseHandoff(view: unknown, row: unknown = null): Handoff | null
     freshness: h.freshness === "FRESH" ? "FRESH" : "UNKNOWN",
     generated_at: ts(snap.generated_at), task,
     authorization: code(obj(snap.authorization).status),
-    write_enabled: typeof obj(snap.runtime).write_enabled === "boolean" ? obj(snap.runtime).write_enabled as boolean : null,
   }
 }
 
@@ -118,7 +116,6 @@ export function waitingReason(h: Handoff): string | null {
     case "IDEA": case "BACKLOG": return "In the Stage C backlog; not scheduled"
     case "READY": case "QUEUED":
       if (h.authorization !== "ACTIVE") return `Waiting for a Stage C authorization (grant ${h.authorization ? words(h.authorization) : "not reported"})`
-      if (h.write_enabled === false) return "Waiting: Stage C code write is off"
       return "Queued on Stage C; not started yet"
     case "REVIEW": {
       const ci = ciView(t)

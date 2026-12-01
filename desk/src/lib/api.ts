@@ -145,7 +145,6 @@ export interface Run {
 /** Stage C only: a task imported by the production handoff (app/stage_c_handoff.py import_view). */
 export interface StageCHandoff {
   id: string | null; payload_sha256: string | null; origin_task_key: string | null
-  activation: "IMPORTED" | "ACTIVATED" | null
 }
 export interface TaskDetail {
   key: string; title: string; description: string | null; objective: string | null; status: string

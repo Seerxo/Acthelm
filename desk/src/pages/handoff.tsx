@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState, type ComponentProps } from "r
 import { toast } from "sonner"
 import { api, type TaskDetail } from "@/lib/api"
 import { codeTaskBody } from "@/lib/founder-forms"
-import { approvalState, liveView, releaseBlock, shownTask, type HandoffList, type HandoffView } from "@/lib/handoff"
+import { approvalState, liveView, releaseBlock, shownTask, viewDigest, type HandoffList, type HandoffView } from "@/lib/handoff"
 import { useNow } from "@/lib/use-now"
 import { parseStageC } from "@/lib/stage-c"
 import { when } from "@/lib/format"
@@ -91,7 +91,9 @@ export function HandoffPage() {
     if (!task || block || busy) return
     const k = task.key   // the task whose state is shown and checked above
     setBusy(true)
-    await act(`/tasks/${encodeURIComponent(k)}/handoff`, {}, r => `${k} released to Stage C · ${(r as { id?: string }).id ?? ""}`)
+    // Names the digest of exactly the task shown here; the API refuses (409) if the stored task changed since.
+    await act(`/tasks/${encodeURIComponent(k)}/handoff`, { source_sha256: await viewDigest(task) },
+      r => `${k} released to Stage C · ${(r as { id?: string }).id ?? ""}`)
     await Promise.all([readTask(k).catch(() => undefined), readList()])
     setBusy(false)
   }

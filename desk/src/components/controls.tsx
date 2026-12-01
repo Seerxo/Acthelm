@@ -153,7 +153,7 @@ export function AuthorizeStageC({ taskKey, handoff, sha }: { taskKey: string; ha
                 <p>Handoff <span className="font-mono text-foreground">{handoff.id}</span></p>
                 <p>Digest <span className="font-mono text-foreground">{handoff.payload_sha256}</span></p>
                 <p>Deployed source <span className="font-mono text-foreground">{sha ?? "not reported"}</span></p>
-                {body === null && <p className="text-warning">{handoff.activation !== "ACTIVATED" ? "Production has not activated this handoff yet." : "The deployed source SHA is not reported."} It cannot be authorized.</p>}
+                {body === null && <p className="text-warning">The handoff binding or the deployed source SHA is not reported. It cannot be authorized.</p>}
               </div>}
               <label className="grid gap-1.5 text-muted-foreground"><span>Minutes (1–60)</span>
                 <Input type="number" min={1} max={60} value={minutes} onChange={e => setMinutes(Math.max(1, Math.min(60, Number(e.target.value) || 30)))} aria-label="Minutes" /></label>

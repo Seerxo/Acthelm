@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { approvalState, liveView, releaseBlock, shownTask, type HandoffView } from "./handoff.ts"
+import { approvalState, liveView, releaseBlock, shownTask, viewDigest, type HandoffView } from "./handoff.ts"
 
 const H: HandoffView = { id: "00000000-0000-4000-8000-000000000001", payload_sha256: "a".repeat(64), delivery: "PENDING",
   remote_task_key: null, released_at: "2026-11-17T10:00:00+00:00", expires_at: "2026-11-18T10:00:00+00:00",
@@ -56,4 +56,11 @@ test("LOW only for a retry too, and an unreported risk is never LOW (R4b review 
   for (const delivery of ["SUSPENDED", "REFUSED"]) for (const risk of ["HIGH", "MEDIUM", undefined])
     assert.ok(releaseBlock({ ...ok, risk, status: "WAITING_EXTERNAL", handoff: { ...H, delivery } }), `${delivery} ${risk}`)
   assert.match(releaseBlock({ ...ok, risk: undefined })!, /not reported/)
+})
+
+test("the release names the same digest the API derives from the stored task (app/stage_c_handoff.py view_digest)", async () => {
+  const t = { title: 'Fix goal rounding — ü "q"', objective: "Round progress once\nok", success_criteria: "Tests pass",
+    project: "company-os", context: { write: true, stage_c: { paths: ["app/goals.py", "tests/test_goals.py"] } } }
+  assert.equal(await viewDigest(t), "a6ee1d4d6f4353b42ffcec645bdb80391760dba0cdbed249ac9410b70f59152b")   // from Python
+  assert.notEqual(await viewDigest({ ...t, objective: "edited" }), await viewDigest(t))
 })

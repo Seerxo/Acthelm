@@ -16,8 +16,7 @@ const view = (over: Record<string, unknown> = {}, task: unknown = remote()) => (
   id: "00000000-0000-4000-8000-000000000001", payload_sha256: FP, delivery: "DELIVERED", remote_task_key: "TASK-9001",
   released_at: NOW, expires_at: NOW, last_error_code: null, last_success_at: NOW,
   freshness: "FRESH", source: "Stage C reported", observed_at: NOW,
-  snapshot: { version: 1, task_key: "TASK-9001", generated_at: NOW, runtime: { write_enabled: true },
-    authorization: { status: "ACTIVE" }, task, activation: "ACTIVATED" },
+  snapshot: { version: 1, task_key: "TASK-9001", generated_at: NOW, authorization: { status: "ACTIVE" }, task },
   ...over,
 })
 
