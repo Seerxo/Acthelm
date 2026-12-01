@@ -306,10 +306,11 @@ class StageCAuthorize(BaseModel):
 
 
 class HandoffRelease(BaseModel):
-    """POST /tasks/{key}/handoff: names the task and the digest of what the founder was shown (stage_c_handoff.
-    view_digest); any content field is refused (the packet is built server-side from the stored task)."""
+    """POST /tasks/{key}/handoff: names the task and, required, the digest of what the founder was shown
+    (stage_c_handoff.view_digest); any content field is refused (the packet is built server-side from the stored
+    task). The Desk screen that sends it ships with the Desk release (R4b, #110)."""
     model_config = ConfigDict(extra="forbid")
-    source_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 

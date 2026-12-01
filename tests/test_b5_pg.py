@@ -129,7 +129,8 @@ def test_pg_wait(engine):
         _, receipt = h.import_packet(s, p["id"], p)
         key = receipt["task_key"]
         row = h._row(s, p["id"])   # the release expires 1.5 s from now
-        row.value = {**row.value, "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=1.5)).isoformat()}
+        row.value = {**row.value, "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=1.5)).isoformat(),
+                     "last_open_at": datetime.now(timezone.utc).isoformat()}   # production's "open" is current
         s.commit()
     errors = []
 

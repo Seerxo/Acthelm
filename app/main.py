@@ -779,11 +779,11 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     if body.status == enums.TaskStatus.DONE:
         if not (body.evidence or body.result):
             raise HTTPException(422, "DONE requires evidence or a result (§35, §130)")
-    # B5: a task handed to Stage C never runs here; the founder closes it by hand (DONE or CANCELLED), which stops
-    # its polling. A run on Stage C is stopped there (revoke, pause).
+    # B5: a task handed to Stage C never runs here; the founder closes it by hand (DONE or CANCELLED).
     if refusal := stage_c_handoff.status_refusal(task, body.status):
         db.rollback()
         raise HTTPException(409, f"{task.key}: {refusal}")
+    stage_c_handoff.closed(task, body.status)   # DONE/CANCELLED: its import is withdrawn on Stage C (signed, retried)
 
     before = redact_data(audit.snapshot(task))
     previous = task.status
@@ -1211,13 +1211,14 @@ def stage_c_revoke(body: schemas.StageCRevoke, request: Request, db: Session = D
 # --------------------------------------------------------------------------- B5 Desk -> Stage C handoff
 # app/stage_c_handoff.py; artifacts/handoff-design-2026-11-09/HANDOFF_DESIGN.md. Off by default on both sides.
 @app.post("/tasks/{key}/handoff", status_code=201)
-def release_task_to_stage_c(key: str, request: Request, body: schemas.HandoffRelease | None = None,
+def release_task_to_stage_c(key: str, body: schemas.HandoffRelease, request: Request,
                             db: Session = Depends(get_db)) -> dict:
-    """Production: the verified founder releases the STORED task to Stage C. The request names the task only (an
-    empty body); the packet is built server-side from the task, under its row lock, after its eligibility checks,
-    and the release audit row records the packet digest and the task's source digest. Known limit of this release:
-    the founder's click is not yet bound to the exact task version the Desk showed (an edit between viewing and
-    clicking is released as stored); that binding comes with the Desk release (R4b). Idempotent per task."""
+    """Production: the verified founder releases the STORED task to Stage C. The request names the task and
+    `source_sha256`, the digest of the task as the founder was shown it (required; stage_c_handoff.view_digest): the
+    packet is built server-side from the stored task, under its row lock, after its eligibility checks, and only if
+    the stored task still has that digest (409 otherwise). No content is ever taken from the request. The Desk
+    screen that computes and sends the digest ships with the Desk release (R4b, #110); until then only a caller that
+    computes it can release. Idempotent per task."""
     who = approval_identity.require_founder(request)
     autonomy = worker.worker_state(db).get("autonomy") or {}
     if autonomy.get("code_write_flag") is not False:
@@ -1226,7 +1227,7 @@ def release_task_to_stage_c(key: str, request: Request, body: schemas.HandoffRel
         raise HTTPException(503, "HANDOFF_DISABLED")
     task = _by_key(db, models.Task, key)
     try:
-        return stage_c_handoff.release(db, task, founder=who.id, shown_sha256=body.source_sha256 if body else None)
+        return stage_c_handoff.release(db, task, founder=who.id, shown_sha256=body.source_sha256)
     except stage_c_handoff.HandoffError as e:
         db.rollback()
         raise HTTPException(e.status, e.code)
@@ -1294,14 +1295,20 @@ async def handoff_import(hid: str, request: Request, db: Session = Depends(get_d
     _handoff_service(request, hid)
     raw = await _handoff_body(request)
     packet = _json(raw)
-    return await _handoff_call_off_loop("PUT", get_route_path(request.scope), raw,
-                                        lambda: stage_c_handoff.import_packet(db, hid, packet), db)
+    # The same route takes production's signed withdrawal of this import id (a body with "withdrawn": true).
+    fn = (stage_c_handoff.withdraw_import if isinstance(packet, dict) and "withdrawn" in packet
+          else stage_c_handoff.import_packet)
+    return await _handoff_call_off_loop("PUT", get_route_path(request.scope), raw, lambda: fn(db, hid, packet), db)
 
 
 @app.get("/stage-c/handoff-api/{hid}")
 def handoff_snapshot(hid: str, request: Request, db: Session = Depends(get_db)) -> Response:
-    """Stage C: the read-only report production shows on its Desk."""
+    """Stage C: the report production shows on its Desk. A poll may carry production's signed "open" statement in
+    two headers; it is verified and recorded first (stage_c_handoff.confirm_open), and never changes the reply."""
     _handoff_service(request, hid)
+    sent_at = request.headers.get(stage_c_handoff.OPEN_AT_HEADER)
+    if sent_at is not None:
+        stage_c_handoff.confirm_open(db, hid, sent_at, request.headers.get(stage_c_handoff.OPEN_SIG_HEADER))
     return _handoff_call("GET", get_route_path(request.scope), None,
                          lambda: (200, stage_c_handoff.snapshot(db, hid)), db)
 
