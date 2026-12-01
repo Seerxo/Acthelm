@@ -318,7 +318,7 @@ def test_e2e(w):
     assert row["handoff"]["freshness"] == "FRESH" and detail["snapshot"] == snap
     assert set(snap) == {"version", "id", "payload_sha256", "task_key", "generated_at", "authorization", "task",
                          "production_open"} and snap["production_open"] == "CURRENT"
-    assert snap["authorization"] == {"status": "CONSUMED"}                  # a status code, no internals
+    assert snap["authorization"] == {"status": "CONSUMED", "expires_at": None}   # a status code, no internals
     assert snap["task"]["stage"] == "MERGED" and snap["task"]["pr"] == {"number": 7, "head_sha": HEAD}
     assert snap["task_key"] == imp.key
     assert w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL       # a report never closes production work
@@ -1128,6 +1128,9 @@ def test_open(w):
     get = ("GET", h.API_PREFIX + hid)
     assert w.sent[get] is None
     assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha).status_code == 201       # open is current
+    with w.on("sc"), Session(w.sc) as s:   # an ACTIVE grant is reported with its end time, never without
+        grant = h.snapshot(s, hid)["authorization"]
+        assert grant["status"] == "ACTIVE" and h._utc(grant["expires_at"]) > datetime.now(timezone.utc)
     sign = lambda at, key=KEY: key.sign(h._statement("open", id=hid, payload_sha256=sha,   # noqa: E731
                                                      sent_at=at.isoformat())).hex()
     with w.on("sc"), Session(w.sc) as s:
