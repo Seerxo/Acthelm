@@ -927,3 +927,102 @@ def test_service_assertion(w, assertion):
     out = w.sync()["requests"][0]["outcome"]
     assert out == ("IMPORTED" if assertion == "valid" else "HTTP_401"), out
     assert len(w.sc_tasks()) == (1 if assertion == "valid" else 0)
+
+
+@pytest.mark.parametrize("assertion", ["none", "valid", "invalid"])
+def test_service_required(w, assertion):
+    """With the handoff's Access client id configured, the machine routes require its valid service assertion; the
+    bearer alone (no assertion) is refused there."""
+    async def service(token, common_name, **kw):
+        return token == "good" and common_name == "client-id"
+    w.mp.setattr(cloudflare_access, "verify_service", service)
+    w.mp.setenv("STAGE_C_HANDOFF_ACCESS_CLIENT_ID", "client-id")
+    w.headers = {} if assertion == "none" else {"cf-access-jwt-assertion": "good" if assertion == "valid" else "x"}
+    w.release()
+    out = w.sync()["requests"][0]["outcome"]
+    assert out == ("IMPORTED" if assertion == "valid" else "HTTP_401"), out
+
+
+@pytest.mark.parametrize("change", ["closed", "paused"])
+def test_close_in_put(w, change):
+    """A founder close (or pause) that commits while the PUT is on the wire never discards the import Stage C made:
+    production records it, visible and marked; nothing more is sent for a closed task."""
+    w.release()
+
+    def put(method, path, body):
+        out = w.transport(method, path, body)
+        with Session(w.prod) as s:
+            if change == "closed":
+                s.scalar(select(models.Task).where(models.Task.key == "TASK-0001")).status = enums.TaskStatus.CANCELLED
+            else:
+                s.add(models.ControlState(key=control._PAUSE_KEY, value={"paused": True}, updated_by="founder"))
+            s.commit()
+        return out
+    assert w.sync(put)["requests"][0]["outcome"] == "IMPORTED"
+    remote = w.prod_task().context["remote_stage_c"]
+    assert remote["delivery"] == "DELIVERED" and remote["remote_task_key"] == w.sc_tasks()[0].key
+    assert remote["last_error_code"] == ("CLOSED_DURING_DELIVERY" if change == "closed" else None)
+
+
+def test_no_send_after_change(w):
+    """The state is re-checked under the lock right before the reservation: a task paused meanwhile is not sent."""
+    w.release()
+    with Session(w.prod) as s:
+        s.add(models.ControlState(key=control._PAUSE_KEY, value={"paused": True}, updated_by="founder"))
+        s.commit()
+    with w.on("prod"), Session(w.prod) as s:
+        assert h._deliver(s, w.prod_task().id, w.transport, None)["outcome"] == "PAUSED"
+    assert w.calls == [] and w.sc_tasks() == []
+
+
+def test_slots(w):
+    """Deliveries go before polls: a pending release is sent in the first tick even with REQUESTS_PER_TICK polls due."""
+    with Session(w.prod) as s:
+        dev = s.scalar(select(models.Agent))
+        for n in range(h.REQUESTS_PER_TICK):
+            s.add(models.Task(key=f"TASK-02{n:02d}", title="t", success_criteria="s", assigned_agent_id=dev.id,
+                              status=enums.TaskStatus.WAITING_EXTERNAL, context={"remote_stage_c": {
+                                  "id": str(uuid.uuid4()), "payload_sha256": "0" * 64, "delivery": "DELIVERED"}}))
+        s.commit()
+    w.release()
+    out = w.sync(lambda m, p, b: w.transport(m, p, b) if m == "PUT" else (0, b"", None))["requests"]
+    assert out[0]["outcome"] == "IMPORTED"
+
+
+def test_desk_fresh(w):
+    """The Desk's FRESH only for a valid report about exactly this record; a release clears any old report; CI is
+    success only for a PR's own head."""
+    old, imp = _live(w)
+    with Session(w.prod) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        assert h.desk_view(task)["freshness"] == "FRESH"
+        stored = task.artifacts["remote_stage_c"]
+        for bad in ({**stored["snapshot"], "id": str(uuid.uuid4())}, {**stored["snapshot"], "payload_sha256": "0" * 64},
+                    {**stored["snapshot"], "extra": 1}):
+            task.artifacts = {**task.artifacts, "remote_stage_c": {**stored, "snapshot": bad}}
+            view = h.desk_view(task)
+            assert view["freshness"] == "UNKNOWN" and view["snapshot"] is None, bad
+    with Session(w.prod) as s:   # a released task never shows a report from before its release
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        task.context = {k: v for k, v in task.context.items() if k != "remote_stage_c"}
+        task.status = enums.TaskStatus.BACKLOG
+        s.commit()
+    assert w.release().status_code == 201
+    assert "remote_stage_c" not in (w.prod_task().artifacts or {})
+
+
+@pytest.mark.parametrize("pr", ["none", "no_number", "no_head"])
+def test_ci_success(w, pr):
+    """CI SUCCESS is accepted only with a PR number and equal, non-null head SHAs; otherwise the report is refused."""
+    old, imp = _live(w)
+    _pipeline(w, imp.key, upto="CI")
+    stored = w.prod_task().artifacts["remote_stage_c"]["snapshot"]
+    snap = {**stored, "generated_at": (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat(),
+            "task": {**stored["task"], "ci": {"state": "SUCCESS", "sha": HEAD if pr != "no_head" else None},
+                     "pr": {"none": None, "no_number": {"number": None, "head_sha": HEAD},
+                            "no_head": {"number": 7, "head_sha": None}}[pr]}}
+    raw = h.canonical(snap)
+    path = h.API_PREFIX + old["id"]
+    out = w.sync(lambda m, p, b: (200, raw, h.mac("GET", path, 200, None, raw)),
+                 now=datetime.now(timezone.utc) + timedelta(minutes=2))
+    assert out["requests"][0]["outcome"] == "BINDING_MISMATCH"
