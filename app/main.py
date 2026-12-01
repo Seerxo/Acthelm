@@ -783,7 +783,7 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
         if not (body.evidence or body.result):
             raise HTTPException(422, "DONE requires evidence or a result (§35, §130)")
     # B5: a task handed to Stage C never runs here; the founder closes it by hand (DONE or CANCELLED).
-    if refusal := stage_c_handoff.status_refusal(task, body.status):
+    if refusal := stage_c_handoff.status_refusal(db, task, body.status):
         db.rollback()
         raise HTTPException(409, f"{task.key}: {refusal}")
     stage_c_handoff.closed(task, body.status)   # DONE/CANCELLED: its import is withdrawn on Stage C (signed, retried)
@@ -876,7 +876,7 @@ def report_run(key: str, body: schemas.RunReport, db: Session = Depends(get_db),
     # outcome, and for any change to REVIEW or a founder-closed task. Check under the row lock before writing;
     # `body.reported_by` is untrusted metadata, never the audit actor.
     db.refresh(task, with_for_update=True)
-    if stage_c_handoff.released(task):   # B5: a task handed to Stage C has no local runs on production
+    if stage_c_handoff.released(db, task):   # B5: a task handed to Stage C has no local runs on production
         db.rollback()
         raise HTTPException(409, f"{task.key} was handed to Stage C; production records no local run for it")
     st = body.herdr_state

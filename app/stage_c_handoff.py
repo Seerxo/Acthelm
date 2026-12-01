@@ -371,9 +371,12 @@ def _valid_remote(remote) -> dict | None:
             and approval_identity.is_founder_id(remote.get("released_by")) else None)
 
 
-def released(task: models.Task) -> bool:
-    """A production task released to Stage C: production never runs, claims or auto-releases it."""
-    return _remote(task) is not None
+def released(db: Session, task: models.Task) -> bool:
+    """A production task released to Stage C: production never runs, claims or auto-releases it. The record's shape is
+    not enough: the founder's audited release of exactly this record must exist (_release_entry), so a caller-written
+    legacy record never holds a task, even with the handoff off."""
+    remote = _remote(task)
+    return remote is not None and _release_entry(db, task, remote) is not None
 
 
 def _set_remote(task: models.Task, **changes) -> dict:
@@ -491,7 +494,8 @@ def release(db: Session, task: models.Task, *, founder: str, shown_sha256: str |
                          source_sha256=source_digest(db, task), packet=packet, released_by=founder,
                          released_at=now.isoformat(), expires_at=packet["expires_at"], delivery="PENDING",
                          attempts=0, attempt=None, next_attempt_at=None, last_attempt_at=None, last_success_at=None,
-                         last_error_code=None, remote_task_key=None, poll_failures=0, withdrawal="NONE")
+                         last_error_code=None, remote_task_key=None, poll_failures=0, withdrawal="NONE",
+                         expiry_withdrawal=None)   # the replacement id is probed for a lost receipt like any other
     task.status = enums.TaskStatus.WAITING_EXTERNAL
     if isinstance(task.artifacts, dict) and "remote_stage_c" in task.artifacts:   # no stale report survives a release
         task.artifacts = {k: v for k, v in task.artifacts.items() if k != "remote_stage_c"}
@@ -555,10 +559,10 @@ def delivery_denial(db: Session, task: models.Task, now: datetime) -> str | None
     return "RELEASE_EXPIRED" if expires is None or now >= expires else None
 
 
-def status_refusal(task: models.Task, status: enums.TaskStatus) -> str | None:
+def status_refusal(db: Session, task: models.Task, status: enums.TaskStatus) -> str | None:
     """What the founder's status route may not do to a handed-off task: production never runs it. The founder closes
     it by hand (DONE or CANCELLED): closed() then withdraws the import on Stage C."""
-    remote = _remote(task)
+    remote = _remote(task) if released(db, task) else None
     if remote is not None and status == enums.TaskStatus.WAITING_EXTERNAL and remote.get("withdrawal", "NONE") != "NONE":
         # Reopening would end the withdrawal's retries (sync reads only closed tasks for it) and restart "open".
         return "a closed task handed to Stage C stays closed: its import is withdrawn there for good"
@@ -1454,9 +1458,15 @@ def _import_denial(db: Session, task, hv: dict, now: datetime) -> str | None:
 def run_denial(db: Session, task) -> str | None:
     """For a run already going (stage_c_worker owns(), under the task lock): the same checks as a grant or claim
     (_import_denial), production's "open" lease included, so a run stops at its next step once production paused,
-    closed or went silent for OPEN_WINDOW. None for a native task."""
+    closed or went silent for OPEN_WINDOW, or the founder revoked its consumed grant. None for a native task."""
     rec = import_record(db, task)
-    return None if rec is None else _import_denial(db, task, rec[1], _now(None))
+    if rec is None:
+        return None
+    grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
+    gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
+    if gv.get("task_key") == task.key and gv.get("revoked_at"):
+        return "stage_c_authorization_revoked"   # control.revoke_pilot_authorization kept the in-flight binding
+    return _import_denial(db, task, rec[1], _now(None))
 
 
 def runnable_import(db: Session, task, now: datetime | None = None) -> bool:
