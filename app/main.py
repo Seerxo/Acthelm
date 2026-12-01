@@ -669,6 +669,9 @@ def list_tasks(status: enums.TaskStatus | None = None, db: Session = Depends(get
 
 @app.post("/tasks", response_model=schemas.TaskOut, status_code=201)
 def create_task(body: schemas.TaskCreate, db: Session = Depends(get_db), request: Request = None):
+    # B5 trust boundary: handoff state in context is server-written only (release / import), never by a caller.
+    if refusal := stage_c_handoff.caller_context_refusal(body.context):
+        raise HTTPException(422, refusal)
     # §150 duplicate protection — an equivalent OPEN task blocks a new one.
     if body.dedupe_key:
         dup = db.execute(

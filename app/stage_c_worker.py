@@ -305,24 +305,28 @@ def execute(db, task, spec, usable):
     before = audit.snapshot(task)
     def owns():
         """Under the task row lock: same owner state as at the start, and still this run's claim (ABA: a task
-        cancelled and claimed again can return to the same status, agent and owner version). An import (B5) also
-        stops on every grant/claim check (stage_c_handoff.run_denial): receiver off, withdrawn, content drifted, or
-        production's signed "open" lease stale."""
+        cancelled and claimed again can return to the same status, agent and owner version)."""
         row, current = owner_state(db, task.id, lock=True)
-        return (row is not None and current == attempt_base and worker.holds_attempt(db, row, run)
-                and stage_c_handoff.run_denial(db, row) is None)
+        return row is not None and current == attempt_base and worker.holds_attempt(db, row, run)
+    def step_refusal():
+        """Why this attempt may not take its next step (None: it may). B5: an import also stops on every grant/claim
+        check (stage_c_handoff.run_denial: receiver off, withdrawn, content drifted, production's "open" lease
+        stale). That denial is NOT an ownership loss: owns() stays true, so the run ends PUBLISHED_PR_REFUSED and
+        the task goes back to READY (admission holds it until the lease is current again; the consumed grant is not
+        refunded, the founder re-authorizes). Folding it into owns() left the task IN_PROGRESS, "superseded"."""
+        return "task_changed" if not owns() else stage_c_handoff.run_denial(db, task)
     def wait(seconds):
         db.get(models.Agent, run.agent_id).last_heartbeat_at = worker._now()
         worker._heartbeat(db, last="stage_c_running", last_task=task.key)
         time.sleep(seconds)
     def before_coder_enqueue():
-        if not owns():
+        if reason := step_refusal():
             db.commit()  # release the row lock; the founder's change wins
-            raise stage_c_runner.CoderLaunchRefused("task_changed")
+            raise stage_c_runner.CoderLaunchRefused(reason)
     def before_task_write():
-        if not owns():
+        if reason := step_refusal():
             db.commit()
-            raise PublishedPRRefused("task_changed")
+            raise PublishedPRRefused(reason)
     def after_coder_start(started):
         nonlocal calls
         calls += int(started)
@@ -387,9 +391,9 @@ def execute(db, task, spec, usable):
                     and not stage_c_runner.approved_review(db, task, out["diff"])):
                 out = {"outcome": "WAITING_FOR_INDEPENDENT_PROVIDER"}  # diff kept; review resumes later
             if out["outcome"] == "READY_FOR_REVIEW":
-                if not owns():
+                if reason := step_refusal():
                     db.commit()
-                    out = {"outcome": "PUBLISHED_PR_REFUSED", "reason": "task_changed"}
+                    out = {"outcome": "PUBLISHED_PR_REFUSED", "reason": reason}
                 else:
                     db.commit()
                     diff, worktree = out["diff"], Path(out["worktree"])
@@ -430,10 +434,17 @@ def execute(db, task, spec, usable):
                             if role != "PASS":
                                 db.commit()
                                 raise PublishedPRRefused("upstream_role_not_read_only")
+                            before_push()
+                        def before_push():
+                            """B5: re-read right before each external write (push, PR creation), after the slow
+                            steps (role lookup, privacy scans): a lease that lapsed meanwhile publishes nothing."""
+                            if reason := step_refusal():
+                                db.commit()
+                                raise PublishedPRRefused(reason)
                         out = stage_c_runner.publish(db, task, job, diff, worktree,
                                 f"https://github.com/{head_repository}.git",
                                 stage_c_runner.gh_pr_opener(REPOSITORY, "main", head_repository),
-                                before_publish=before_publish,
+                                before_publish=before_publish, before_push=before_push,
                                 find_pr=stage_c_runner.gh_pr_lookup(REPOSITORY, "main", head_repository),
                                 pr_absent=stage_c_runner.gh_pr_absent(REPOSITORY, "main", head_repository))
     except PublishedPRRefused as refused:

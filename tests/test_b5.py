@@ -263,10 +263,13 @@ def test_auth(w):
                 assert r.status_code == code, (headers, peer, host, method, r.text)
         bearer = {"authorization": f"Bearer {TOKEN}"}
         assert w.client().get("/stage-c/state", headers=bearer).status_code == 401
-        assert w.client(host="api.example.invalid").get("/stage-c/state", headers=bearer).status_code == 403
+        assert w.client(host="api.example.invalid").get("/stage-c/state", headers=bearer).status_code == 401
         assert w.client().post(path + "/cancel", content=b"{}", headers=bearer).status_code in (401, 404, 405)
         w.mp.setenv("API_AUTH_MODE", "log")    # rollout mode never opens the machine routes
         assert w.client(host="api.example.invalid").get(path).status_code == 401
+        # Off its routes the handoff bearer is anonymous: it never skips verifying an Access assertion sent with it.
+        assert w.client(host="api.example.invalid").get("/tasks", headers={
+            **bearer, "cf-access-jwt-assertion": "forged"}).status_code == 401
     with w.on("prod"):
         for headers in ({}, {"authorization": f"Bearer {ADMIN}"}, {"authorization": f"Bearer {TOKEN}"}):
             assert w.client(host="api.example.invalid").post(
@@ -1283,11 +1286,18 @@ def test_forged_withdraw(w):
     old, imp = _live(w)
     forged = {"id": old["id"], "payload_sha256": old["payload_sha256"], "withdrawal": "PENDING",
               "released_by": FID, "delivery": "DELIVERED"}
-    with w.on("prod"):
+    with w.on("prod"):   # the trust boundary: callers never write handoff state (an admin bearer, not the founder)
         r = w.client(host="api.example.invalid").post("/tasks", headers={"authorization": f"Bearer {ADMIN}"}, json={
             "title": "x", "success_criteria": "not founder's", "status": "CANCELLED",
-            "context": {"remote_stage_c": forged}})   # an admin bearer, not the founder
-    assert r.status_code == 201, r.text
+            "context": {"remote_stage_c": forged}})
+    assert r.status_code == 422, r.text
+    with Session(w.prod) as s:   # a row from before the boundary is still never signed for; a non-UUID id is ignored
+        s.add(models.Task(key="TASK-0300", title="x", success_criteria="s", status=enums.TaskStatus.CANCELLED,
+                          context={"remote_stage_c": forged}))
+        s.add(models.Task(key="TASK-0301", title="x", success_criteria="s", status=enums.TaskStatus.WAITING_EXTERNAL,
+                          context={"remote_stage_c": {**forged, "id": "../stage-c/state"}}))
+        s.commit()
+        assert not h.released(s.scalar(select(models.Task).where(models.Task.key == "TASK-0301")))
     before = len(w.calls)
     outcomes = [x["outcome"] for x in w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=61))["requests"]]
     assert "RELEASE_NOT_AUTHORIZED" in outcomes and ("PUT", h.API_PREFIX + old["id"]) not in w.calls[before:]
@@ -1322,3 +1332,61 @@ def test_run_lease(w):
     _hv(w, old["id"], last_open_at=stale.isoformat())
     with w.on("sc"), Session(w.sc) as s:
         assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_open_stale"
+
+
+def test_withdraw_race(w, monkeypatch):
+    """An import that commits between withdraw_import's peek and its row lock: the withdrawal starts over and takes
+    the task lock first (the lock a claim holds), instead of updating the import with its task unlocked."""
+    old, imp = _live(w)
+    real, peeks = h._row, []
+
+    def row(db, hid, lock=False):
+        if not lock and not peeks:   # the first peek misses the import that is committing
+            peeks.append(hid)
+            return None
+        return real(db, hid, lock)
+    monkeypatch.setattr(h, "_row", row)
+    body = {"version": 1, "id": old["id"], "withdrawn": True, "payload_sha256": old["payload_sha256"],
+            "signature": KEY.sign(h._statement("withdraw", id=old["id"], payload_sha256=old["payload_sha256"])).hex()}
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.withdraw_import(s, old["id"], body) == (200, {"id": old["id"], "withdrawn": True})
+        entry = s.scalars(select(models.AuditLog).where(models.AuditLog.action == "handoff.withdraw")).one()
+        assert entry.task_id == imp.id and entry.after["task_key"] == imp.key   # retried with the task locked
+
+
+def test_errored_late(w, monkeypatch):
+    """An exception after an item's reply was applied never rewrites the newer result (attempt token + phase)."""
+    w.release()
+    real = h._deliver
+
+    def deliver_then_raise(*a, **k):
+        real(*a, **k)
+        raise RuntimeError("late bug")
+    monkeypatch.setattr(h, "_deliver", deliver_then_raise)
+    assert w.sync()["requests"][0]["outcome"] == "ERROR"
+    remote = w.prod_task().context["remote_stage_c"]
+    assert remote["delivery"] == "DELIVERED" and remote["attempts"] == 0 and remote["remote_task_key"]
+
+
+def test_poll_slot(w):
+    """Due withdrawals never starve the lease renewal: one slot per tick is kept for the oldest due poll."""
+    _live(w)
+    with Session(w.prod) as s:
+        for n in range(h.REQUESTS_PER_TICK):
+            s.add(models.Task(key=f"TASK-03{n:02d}", title="t", success_criteria="s",
+                              status=enums.TaskStatus.CANCELLED, context={"remote_stage_c": {
+                                  "id": str(uuid.uuid4()), "payload_sha256": "0" * 64, "withdrawal": "PENDING"}}))
+        s.commit()
+    out = w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=61))["requests"]
+    assert [x["kind"] for x in out].count("poll") == 1 and len(out) == h.REQUESTS_PER_TICK
+
+
+def test_expired_unauthorized(w):
+    """An import never authorized before it expired can never be: Stage C reports it EXPIRED (not NONE), so the
+    production Desk shows why; the founder closes that task and releases a new one."""
+    old, imp = _live(w)
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.snapshot(s, old["id"])["authorization"]["status"] == "NONE"
+    _hv(w, old["id"], expires_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat())
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.snapshot(s, old["id"])["authorization"] == {"status": "EXPIRED", "expires_at": None}
