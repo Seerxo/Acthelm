@@ -68,11 +68,14 @@ def mirror_path():
     return jobs_root() / ".control/sez-company.git"
 
 
-def admission(db, task):
+def admission(db, task, read_only=False):
     ctx = task.context if isinstance(task.context, dict) else {}
     # B5: an import is stored without `autonomous` (its content digest excludes it, and a previous worker must never
-    # claim it); its opt-in is its durable, founder-released import record, checked fresh (runnable_import).
-    opted_in = ctx.get("autonomous") is True or stage_c_handoff.runnable_import(db, task)
+    # claim it); its opt-in is its durable, founder-released import record, checked fresh (runnable_import). The
+    # execution lease gates writes only: read-only tracking of published work (reconcile) needs just the record.
+    record = stage_c_handoff.import_record(db, task) if read_only else None
+    opted_in = ctx.get("autonomous") is True or (bool(record and record[1]) if read_only   # an intact record only
+                                                  else stage_c_handoff.runnable_import(db, task))
     if not opted_in or task.risk_level != enums.RiskLevel.LOW or task.approval_required:
         return "needs_human_gate"
     if ctx.get("write") is not True:
@@ -1068,7 +1071,8 @@ def reconcile(db):
                 and stage_c_ci.merge_recovery_block(db, task) is None):
             db.commit()
             continue
-        if stage not in ("PR_OPEN", "CI", "READY_TO_MERGE", "MERGED", "VERIFYING") or admission(db, task):
+        if stage not in ("PR_OPEN", "CI", "READY_TO_MERGE", "MERGED", "VERIFYING") or admission(db, task,
+                                                                                                read_only=True):
             db.commit()
             continue
         try:

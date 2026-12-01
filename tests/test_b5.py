@@ -71,7 +71,7 @@ class World:
                        models.Agent(key="developer", role="dev")])
             s.commit()
         with Session(self.prod) as s:   # a production developer code task, as the materializer or Desk stores it
-            dev = models.Agent(key="developer", role="dev")
+            dev = models.Agent(key="developer", role="dev", enabled=True)   # production's gate: enabled
             s.add(dev)
             s.flush()
             s.add(models.Task(key="TASK-0001", title=BODY["title"], objective=BODY["objective"],
@@ -1418,16 +1418,21 @@ def test_renewal(w, monkeypatch):
     def denial():
         with w.on("sc"), Session(w.sc) as s:
             return h.run_denial(s, s.get(models.Task, imp.id))
+    # While the renewer runs, the main thread only reads Stage C rows directly (no app or environment switch: the
+    # renewer's transport switches them).
+    renewed = lambda: _hv(w, old["id"]).get("last_open_at") != stale   # noqa: E731
     _hv(w, old["id"], last_open_at=stale)            # the call has run past the lease
     with w.on("prod"), h.renewing(w.prod, transport=w.transport):
-        assert _wait(lambda: denial() is None)       # renewed during the call: no re-authorization needed
+        assert _wait(renewed)                        # renewed during the call: no re-authorization needed
+    assert denial() is None
     _hv(w, old["id"], last_open_at=stale)
     with w.on("prod"), h.renewing(w.prod, transport=lambda m, p, b, hd=None: (0, b"", None)):
         _wait(lambda: False, 0.3)                    # renewal attempts fail: nothing renewed, the run stops
     assert denial() == "stage_c_handoff_open_stale"
+    _close(w)                                        # the founder closes during the call: the renewer withdraws
     with w.on("prod"), h.renewing(w.prod, transport=w.transport):
-        _close(w)                                    # a close meanwhile: the renewer sends the withdrawal
-        assert _wait(lambda: denial() == "stage_c_handoff_withdrawn")
+        assert _wait(lambda: bool(_hv(w, old["id"]).get("withdrawn_at")))
+    assert denial() == "stage_c_handoff_withdrawn"
 
 
 def test_repo(w):
@@ -1479,3 +1484,80 @@ def test_renew_race(w):
     new = w.release().json()
     assert new["id"] != old["id"] and w.sync()["requests"][0]["outcome"] == "IMPORTED"
     assert sorted(t.context["remote_stage_c"]["id"] for t in w.sc_tasks()) == sorted([old["id"], new["id"]])
+
+
+@pytest.mark.parametrize("held", ["agent", "unit"])
+def test_gate(w, held):
+    """Production's own admission gate (dispatch.skip_reason) holds the handoff too: a disabled developer or a
+    paused business unit is refused at release, and a release whose gate closes later is neither sent nor renewed."""
+    def hold(on):
+        with Session(w.prod) as s:
+            task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+            if held == "agent":
+                s.get(models.Agent, task.assigned_agent_id).enabled = not on
+            else:
+                if task.business_unit_id is None:
+                    unit = models.BusinessUnit(key="bu", name="bu", status=enums.BusinessUnitStatus.ACTIVE)
+                    s.add(unit)
+                    s.flush()
+                    task.business_unit_id = unit.id
+                s.get(models.BusinessUnit, task.business_unit_id).status = (
+                    enums.BusinessUnitStatus.PAUSED if on else enums.BusinessUnitStatus.ACTIVE)
+            s.commit()
+    hold(True)
+    assert w.release().status_code == 409
+    hold(False)
+    assert w.release().status_code == 201
+    hold(True)
+    assert w.sync()["requests"][0]["outcome"] == "GATE_HELD" and w.sc_tasks() == []
+
+
+def test_lost_withdraw_ack(w):
+    """The expiry withdrawal committed on Stage C but its acknowledgement was lost: production never probes that id
+    again (a withdrawn import is never recorded DELIVERED); it resends the idempotent withdrawal, reaches REFUSED
+    and the renewal imports."""
+    old = w.release().json()
+    t0 = datetime.now(timezone.utc)
+    w.sync(lambda m, p, b, hd=None: (0, b"", None), now=t0)
+    lose = lambda m, p, b, hd=None: (w.transport(m, p, b, hd), (0, b"", None) if m == "PUT" else w.last)[1]  # noqa: E731
+    assert w.sync(lose, now=t0 + timedelta(hours=25))["requests"][0]["outcome"] == "UNREACHABLE"
+    assert _hv(w, old["id"]).get("withdrawn_at") and w.prod_task().context["remote_stage_c"]["delivery"] == "PENDING"
+    before = len(w.calls)
+    assert w.sync(now=t0 + timedelta(hours=26))["requests"][0]["outcome"] == "RELEASE_EXPIRED"
+    assert [m for m, _ in w.calls[before:]] == ["PUT"]                    # no GET of the withdrawn id
+    assert w.release().json()["id"] != old["id"] and w.sync()["requests"][0]["outcome"] == "IMPORTED"
+
+
+def test_read_only_reconcile(w):
+    """The execution lease gates writes only: with it stale, an import is refused for execution but its published
+    work is still tracked read-only (reconcile's admission)."""
+    from app import stage_c_worker
+    old, imp = _live(w)
+    _hv(w, old["id"], last_open_at=(datetime.now(timezone.utc) - h.OPEN_WINDOW - timedelta(seconds=1)).isoformat())
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        assert stage_c_worker.admission(s, task) == "needs_human_gate"
+        assert stage_c_worker.admission(s, task, read_only=True) != "needs_human_gate"
+
+
+def test_invalid_rows_no_slot(w):
+    """Invalid legacy rows (a UUID alone) take no slot: a genuine due renewal is still polled."""
+    old, imp = _live(w)
+    with Session(w.prod) as s:
+        for n in range(h.REQUESTS_PER_TICK + 1):
+            s.add(models.Task(key=f"TASK-04{n:02d}", title="t", success_criteria="s",
+                              status=enums.TaskStatus.WAITING_EXTERNAL, context={"remote_stage_c": {
+                                  "id": str(uuid.uuid4()), "delivery": "DELIVERED"}}))
+        s.commit()
+    out = w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=61))["requests"]
+    assert [x["kind"] for x in out] == ["poll"] and out[0]["outcome"] != "SKIPPED"
+
+
+def test_stale_worker(w, monkeypatch):
+    """A stale (or never seen) worker heartbeat is not a current signing capability: the release is refused and the
+    task is left as it was."""
+    for status in ("STALE", "NO_DATA"):
+        monkeypatch.setattr(main.worker, "worker_state", lambda db, st=status: {
+            "status": st, "autonomy": {"code_write_flag": False, "handoff_signing_key": True}})
+        assert w.release().status_code == 503
+    assert w.prod_task().status == enums.TaskStatus.BACKLOG and "remote_stage_c" not in w.prod_task().context
