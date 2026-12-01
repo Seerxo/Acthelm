@@ -213,12 +213,14 @@ async def middleware(request, call_next):
     # callers. They keep their own scopes; none can bypass founder verification on
     # the Desk hostname.
     bearer = caller(None, authorization)
-    # The one Desk-hostname exception: the handoff bearer on its own machine paths. An Access assertion there must
-    # verify as the handoff's own service token (STAGE_C_HANDOFF_ACCESS_CLIENT_ID); any other one is refused, and
-    # it never becomes a founder principal. Only an absent assertion is accepted with the bearer alone.
+    # The one Desk-hostname exception: the handoff bearer on its own machine paths. When STAGE_C_HANDOFF_ACCESS_CLIENT_ID
+    # is configured, a valid Access assertion for exactly that service token is REQUIRED (missing or invalid: 401);
+    # the bearer alone is accepted only on a host with no client id configured (no Access in front of the routes).
+    # An assertion there never becomes a founder principal.
     machine = bearer == "handoff" and _match(HANDOFF, method, path)
-    if machine and assertion is not None and not await cloudflare_access.verify_service(
-            assertion, os.environ.get("STAGE_C_HANDOFF_ACCESS_CLIENT_ID")):
+    service_id = os.environ.get("STAGE_C_HANDOFF_ACCESS_CLIENT_ID")
+    if machine and (assertion is not None or service_id) and not await cloudflare_access.verify_service(
+            assertion or "", service_id):
         return JSONResponse({"detail": "the handoff service assertion did not verify"}, status_code=401)
     api_bearer = bearer != "anonymous" and (not is_desk_host or machine)
     access_request = not machine and ((assertion is not None and not api_bearer) or is_desk_host)

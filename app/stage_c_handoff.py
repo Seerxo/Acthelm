@@ -426,6 +426,8 @@ def release(db: Session, task: models.Task, *, founder: str, shown_sha256: str |
                          attempts=0, attempt=None, next_attempt_at=None, last_attempt_at=None, last_success_at=None,
                          last_error_code=None, remote_task_key=None, poll_failures=0)
     task.status = enums.TaskStatus.WAITING_EXTERNAL
+    if isinstance(task.artifacts, dict) and "remote_stage_c" in task.artifacts:   # no stale report survives a release
+        task.artifacts = {k: v for k, v in task.artifacts.items() if k != "remote_stage_c"}
     audit.record(db, actor=founder, action="handoff.release", entity_type="task", entity_key=task.key,
                  task_id=task.id, before={"status": previous.value},
                  after={"status": task.status.value, **_release_fields(remote)})
@@ -566,7 +568,7 @@ def _backoff(failures: int) -> timedelta:
 
 def sync(db: Session, transport: Transport | None = None, *, paused: bool = False,
          now: datetime | None = None) -> dict:
-    """Deterministic, model-free, bounded: at most REQUESTS_PER_TICK work items, status reads first (then deliveries).
+    """Deterministic, model-free, bounded: at most REQUESTS_PER_TICK work items, deliveries first, then status reads.
     Only tasks still waiting on Stage C are read; a task the founder closed is neither delivered nor polled. Each item
     re-checks its release under its own row lock; no lock or transaction is held across a request."""
     if not sender_enabled():
@@ -588,7 +590,8 @@ def sync(db: Session, transport: Transport | None = None, *, paused: bool = Fals
             polls.append((remote.get("last_attempt_at") or "", task_id))
         elif remote.get("delivery") == "PENDING" and not paused:
             deliveries.append(task_id)
-    work = [("poll", i) for _, i in sorted(polls)] + [("deliver", i) for i in deliveries]
+    # Deliveries first: pending releases are never starved by polls (each tick sends at least one when any is due).
+    work = [("deliver", i) for i in deliveries] + [("poll", i) for _, i in sorted(polls)]
     done = []
     for kind, task_id in work[:REQUESTS_PER_TICK]:
         try:
@@ -658,12 +661,16 @@ def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | No
     entry, hid, sha, by = _release_entry(db, task, remote), remote["id"], remote["payload_sha256"], remote["released_by"]
     body = canonical({**remote["packet"], "release": {"released_by": by, "audit_id": entry.id, "signature": sign(
         "import", id=hid, payload_sha256=sha, released_by=by, audit_id=entry.id)}})
-    token = _reserve(task, at)
+    token = _reserve(task, at)   # status, pause, dependencies and release were re-checked just above, under this lock
     db.commit()   # release the row lock before the network call
     path = API_PREFIX + hid
     status, reply, sig = transport("PUT", path, body)
-    task, remote = _reclaim(db, task_id, token, "PENDING")
-    if task is None:
+    # The reply is applied to this attempt even if the founder closed (or paused) meanwhile: an import Stage C made
+    # is never discarded on production; it stays visible on the Desk, marked.
+    task = _locked(db, task_id)
+    remote = _remote(task) if task is not None else None
+    if remote is None or remote.get("attempt") != token or remote.get("delivery") != "PENDING":
+        db.commit()
         return {"task_id": task_id, "kind": "deliver", "outcome": "SKIPPED"}
     at = _now(now)
     data = _verified("PUT", path, status, body, reply, sig) if status in (200, 201) else None
@@ -677,9 +684,10 @@ def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | No
                            else _transport_code(status))
         return _fail(db, task, remote, code, hard=refused is not None, now=at, delivery=True)
     # Imported: Stage C runs it only under its founder's own per-task authorization, bound to this id and digest.
+    closed = task.status != enums.TaskStatus.WAITING_EXTERNAL
     _set_remote(task, delivery="DELIVERED", remote_task_key=receipt.task_key, attempts=0, attempt=None,
-                last_error_code=None, last_attempt_at=at.isoformat(), last_success_at=at.isoformat(),
-                next_attempt_at=None)
+                last_error_code="CLOSED_DURING_DELIVERY" if closed else None, last_attempt_at=at.isoformat(),
+                last_success_at=at.isoformat(), next_attempt_at=None)
     audit.record(db, actor="company-worker", action="handoff.delivery", entity_type="task", entity_key=task.key,
                  task_id=task.id, after={"id": hid, "payload_sha256": sha, "remote_task_key": receipt.task_key,
                                          "http": status})
@@ -719,8 +727,9 @@ def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None)
     except ValidationError:
         return _fail(db, task, remote, "BAD_RESPONSE", hard=False, now=at, delivery=False)
     if (snap.id != hid or snap.payload_sha256 != sha or snap.task_key != remote.get("remote_task_key")
-            or (snap.task is not None and snap.task.pr is not None and snap.task.ci is not None
-                and snap.task.ci.state == "SUCCESS" and snap.task.ci.sha != snap.task.pr.head_sha)):
+            or (snap.task is not None and snap.task.ci is not None and snap.task.ci.state == "SUCCESS"
+                and (snap.task.pr is None or snap.task.pr.number is None or snap.task.ci.sha is None
+                     or snap.task.ci.sha != snap.task.pr.head_sha))):   # CI success only for a PR's own head
         return _fail(db, task, remote, "BINDING_MISMATCH", hard=False, now=at, delivery=False)
     return _observe(db, task, snap, at)
 
@@ -764,8 +773,15 @@ def desk_view(task: models.Task, now: datetime | None = None) -> dict | None:
     stored = (task.artifacts or {}).get("remote_stage_c") if isinstance(task.artifacts, dict) else None
     stored = stored if isinstance(stored, dict) else {}
     generated = _utc(stored.get("generated_at"))
-    fresh = (stored.get("snapshot") is not None and generated is not None
-             and timedelta(seconds=-60) <= now - generated <= STALE_AFTER)
+    snap = stored.get("snapshot")
+    try:   # fresh only for a valid report about exactly this record's handoff and digest
+        ok = (isinstance(snap, dict) and Snapshot.model_validate(snap).id == remote.get("id")
+              and snap.get("payload_sha256") == remote.get("payload_sha256"))
+    except ValidationError:
+        ok = False
+    fresh = ok and generated is not None and timedelta(seconds=-60) <= now - generated <= STALE_AFTER
+    if not ok:   # an invalid report, or one about another handoff, is never shown at all
+        stored = {}
     return {"id": remote.get("id"), "payload_sha256": remote.get("payload_sha256"),
             "delivery": remote.get("delivery"), "remote_task_key": remote.get("remote_task_key"),
             "released_at": remote.get("released_at"), "expires_at": remote.get("expires_at"),

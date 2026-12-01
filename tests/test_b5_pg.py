@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy import create_engine, select
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session
 
 from app import control, enums, models, stage_c_handoff as h
@@ -40,13 +40,41 @@ def _packet(issued):
     return _signed(p)
 
 
+def disposable_url(url: str):
+    """The URL the fixture may drop tables in, rebuilt only from checked parts (driver, user, password, a localhost
+    host, port, the disposable database); anything else is refused (None): query parameters, and any libpq PG*
+    environment variable (PGHOST, PGSERVICE, PGSERVICEFILE, PGOPTIONS, ...) that could redirect or reshape the
+    connection."""
+    parsed = make_url(url)
+    if any(k.startswith("PG") for k in os.environ) or (parsed.database != "company_external_release_test" or parsed.host not in ("localhost", "127.0.0.1")
+            or parsed.query or parsed.drivername not in ("postgresql", "postgresql+psycopg")):
+        return None
+    return URL.create(parsed.drivername, username=parsed.username, password=parsed.password, host=parsed.host,
+                      port=parsed.port, database=parsed.database)
+
+
+def test_pg_guard():
+    """Only a localhost disposable database, rebuilt from its checked parts; query parameters are refused."""
+    ok = "postgresql+psycopg://u:p@127.0.0.1:5432/company_external_release_test"
+    assert disposable_url(ok).render_as_string(hide_password=False) == ok
+    for bad in (ok + "?host=prod.example.invalid", ok + "?options=-csearch_path%3Dpublic",
+                ok.replace("127.0.0.1", "db.example.invalid"), ok.replace("company_external_release_test", "prod")):
+        assert disposable_url(bad) is None, bad
+    for env in ("PGHOST", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS"):
+        os.environ[env] = "x"
+        try:
+            assert disposable_url(ok) is None, env
+        finally:
+            del os.environ[env]
+
+
 @pytest.fixture
 def engine(monkeypatch):
     url = os.environ.get("EXTERNAL_RELEASE_TEST_DATABASE_URL")
     if not url or os.environ.get("B5_PG_TEST_DROP") != "1":
         pytest.skip("drops tables: needs the disposable PostgreSQL URL and B5_PG_TEST_DROP=1")
-    parsed = make_url(url)
-    if parsed.database != "company_external_release_test" or parsed.host not in ("localhost", "127.0.0.1"):
+    target = disposable_url(url)
+    if target is None:
         pytest.skip("only the local disposable external-release test database is ever dropped")
     from app import worker
     monkeypatch.setattr(worker, "worker_state", lambda db: {})
@@ -55,7 +83,7 @@ def engine(monkeypatch):
         monkeypatch.setenv(k, v)
     for k in (h.SENDER_FLAG, h.RELEASE_KEY_ENV):
         monkeypatch.delenv(k, raising=False)
-    engine = create_engine(url)
+    engine = create_engine(target)
     models.Base.metadata.drop_all(engine)
     models.Base.metadata.create_all(engine)
     with Session(engine) as s:
