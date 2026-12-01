@@ -1,0 +1,155 @@
+"""B5 handoff on real PostgreSQL: concurrent first imports of one production task leave exactly one import, and a
+decision that waited on a row lock is made with the time read after the wait (class B). Breaks caught: two imports
+for one production task both commit, or an authorization or claim that waited past the confirmation lease is still
+granted.
+
+The fixture drops and recreates every table, so it runs only on a local disposable database the caller opted into:
+the disposable database name, a localhost host, and B5_PG_TEST_DROP=1; otherwise it skips (CI sets all three)."""
+import os
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from sqlalchemy import create_engine, select
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.orm import Session
+
+from app import control, enums, models, stage_c_handoff as h
+
+BODY = {"title": "Fix goal rounding", "objective": "Round progress once", "success_criteria": "Tests pass",
+        "paths": ["app/goals.py", "tests/test_goals.py"]}
+FID = "founder:access:founder@example.invalid"
+KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))   # production's release key (Stage C: its public key)
+
+
+def _signed(p):
+    rel = {"released_by": FID, "audit_id": 1}
+    sig = KEY.sign(h._statement("import", id=p["id"], payload_sha256=p["payload_sha256"], **rel)).hex()
+    return {**p, "release": {**rel, "signature": sig}}
+
+
+def _packet(issued):
+    p = {"version": 1, "id": str(uuid.uuid4()), "origin": "production", "origin_task_key": "TASK-0001",
+         "repository": "seerxo/acthelm", "issued_at": issued.isoformat(),
+         "expires_at": (issued + timedelta(hours=1)).isoformat(), "risk": "LOW", "kind": "code_change",
+         "task": dict(BODY)}
+    p["payload_sha256"] = h.digest(p)
+    return _signed(p)
+
+
+def disposable_url(url: str):
+    """The URL the fixture may drop tables in, rebuilt only from checked parts (driver, user, password, a localhost
+    host, port, the disposable database); anything else is refused (None): query parameters, and any libpq PG*
+    environment variable (PGHOST, PGSERVICE, PGSERVICEFILE, PGOPTIONS, ...) that could redirect or reshape the
+    connection."""
+    parsed = make_url(url)
+    if any(k.startswith("PG") for k in os.environ) or (parsed.database != "company_external_release_test" or parsed.host not in ("localhost", "127.0.0.1")
+            or parsed.query or parsed.drivername not in ("postgresql", "postgresql+psycopg")):
+        return None
+    return URL.create(parsed.drivername, username=parsed.username, password=parsed.password, host=parsed.host,
+                      port=parsed.port, database=parsed.database)
+
+
+def test_pg_guard():
+    """Only a localhost disposable database, rebuilt from its checked parts; query parameters are refused."""
+    ok = "postgresql+psycopg://u:p@127.0.0.1:5432/company_external_release_test"
+    assert disposable_url(ok).render_as_string(hide_password=False) == ok
+    for bad in (ok + "?host=prod.example.invalid", ok + "?options=-csearch_path%3Dpublic",
+                ok.replace("127.0.0.1", "db.example.invalid"), ok.replace("company_external_release_test", "prod")):
+        assert disposable_url(bad) is None, bad
+    for env in ("PGHOST", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS"):
+        os.environ[env] = "x"
+        try:
+            assert disposable_url(ok) is None, env
+        finally:
+            del os.environ[env]
+
+
+@pytest.fixture
+def engine(monkeypatch):
+    url = os.environ.get("EXTERNAL_RELEASE_TEST_DATABASE_URL")
+    if not url or os.environ.get("B5_PG_TEST_DROP") != "1":
+        pytest.skip("drops tables: needs the disposable PostgreSQL URL and B5_PG_TEST_DROP=1")
+    target = disposable_url(url)
+    if target is None:
+        pytest.skip("only the local disposable external-release test database is ever dropped")
+    from app import worker
+    monkeypatch.setattr(worker, "worker_state", lambda db: {})
+    for k, v in {h.RELEASE_PUBKEY_ENV: KEY.public_key().public_bytes_raw().hex(), h.RECEIVER_FLAG: "true",
+                 h.TOKEN_ENV: "h" * 40}.items():
+        monkeypatch.setenv(k, v)
+    for k in (h.SENDER_FLAG, h.RELEASE_KEY_ENV):
+        monkeypatch.delenv(k, raising=False)
+    engine = create_engine(target)
+    models.Base.metadata.drop_all(engine)
+    models.Base.metadata.create_all(engine)
+    with Session(engine) as s:
+        s.add_all([models.Project(key="company-os", name="Company OS", status=enums.ProjectStatus.ACTIVE,
+                                  repository="seerxo/acthelm"),
+                   models.Agent(key="developer", role="dev")])
+        s.commit()
+    yield engine
+    models.Base.metadata.drop_all(engine)
+    engine.dispose()
+
+
+def test_pg_or(engine, monkeypatch):
+    """Two first imports of one production task with different ids, interleaved: the origin row serializes them, so
+    exactly one is imported and the other is refused (one import per production task)."""
+    now = datetime.now(timezone.utc)
+    p1, p2 = _packet(now - timedelta(minutes=1)), _packet(now)
+    out, start = {}, threading.Barrier(2)
+
+    def run(p):
+        with Session(engine) as s:
+            start.wait()
+            try:
+                out[p["id"]] = h.import_packet(s, p["id"], p)[0]
+            except h.HandoffError as e:
+                s.rollback()
+                out[p["id"]] = e.code
+    threads = [threading.Thread(target=run, args=(p,)) for p in (p1, p2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+        assert not t.is_alive()
+    assert sorted(out.values(), key=str) == sorted([201, "ORIGIN_ALREADY_IMPORTED"], key=str)
+    with Session(engine) as s:
+        assert len(list(s.scalars(select(models.Task)))) == 1
+
+
+def test_pg_wait(engine):
+    """Class B on real locks: a first authorization that waited on the task's row lock past the release's expiry is
+    refused, because its decision time is read after the locks, not before."""
+    p = _packet(datetime.now(timezone.utc))
+    with Session(engine) as s:
+        _, receipt = h.import_packet(s, p["id"], p)
+        key = receipt["task_key"]
+        row = h._row(s, p["id"])   # the release expires 1.5 s from now
+        row.value = {**row.value, "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=1.5)).isoformat(),
+                     "last_open_at": datetime.now(timezone.utc).isoformat()}   # production's "open" is current
+        s.commit()
+    errors = []
+
+    def authorize():
+        with Session(engine) as s:
+            try:
+                control.authorize_pilot(s, key, "c" * 40, founder=FID, handoff_id=p["id"],
+                                        payload_sha256=p["payload_sha256"])
+            except ValueError as e:
+                errors.append(str(e))
+    with Session(engine) as holder:
+        holder.scalar(select(models.Task).where(models.Task.key == key).with_for_update())
+        t = threading.Thread(target=authorize)
+        t.start()
+        time.sleep(2.5)                       # the release expires while the authorization waits on the lock
+        assert t.is_alive()
+        holder.commit()
+    t.join(30)
+    assert not t.is_alive() and errors and "expired before its first authorization" in errors[0]
+    with Session(engine) as s:
+        assert s.get(models.ControlState, control.PILOT_AUTHORIZATION) is None

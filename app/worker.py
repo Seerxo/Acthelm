@@ -28,7 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, registry, stage_c,
-                 stage_c_ci, stage_c_runner, stage_c_worker, task_materializer)
+                 stage_c_ci, stage_c_handoff, stage_c_runner, stage_c_worker, task_materializer)
 from app.notify import fingerprint, notifier
 from app.providers import (FALLBACK_HEALTH, RUNNABLE_HEALTH, Health, Provider,
                           ProviderResult, default_providers)
@@ -41,6 +41,11 @@ RUN_TIMEOUT_S = int(os.environ.get("WORKER_RUN_TIMEOUT_S", "600"))
 MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "6"))
 # §37: never retry immediately. Index = attempts already made.
 BACKOFF = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=30))
+# A run with no work result (provider capacity, no independent reviewer, publication or lease wait) spends neither a
+# retry nor the daily budget, so it gets its own backoff and bound. Both are derived from the task's AgentRun rows,
+# so they survive restarts; a run marked `stalled` (the one that blocked the task) resets the count.
+NO_PROGRESS_BACKOFF = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=15), timedelta(minutes=30))
+MAX_NO_PROGRESS_RUNS = 6
 # A run still STARTED this long after it should have been killed belongs to a dead
 # worker (container restart, OOM). Saved results resume finalization; otherwise the task is requeued.
 STALE_AFTER = timedelta(seconds=RUN_TIMEOUT_S + 300)
@@ -218,6 +223,19 @@ def _zero_cost_incident(db: Session, provider: str, why: str) -> None:
 
 # --------------------------------------------------------------------------- work-check
 
+def _trailing_no_progress(db: Session, task_id: int, exclude: int | None = None) -> int:
+    """Consecutive most recent capacity-only runs of a task, up to MAX_NO_PROGRESS_RUNS, stopping at a `stalled` one."""
+    query = select(models.AgentRun).where(models.AgentRun.task_id == task_id)
+    if exclude is not None:
+        query = query.where(models.AgentRun.id != exclude)
+    count = 0
+    for run in db.scalars(query.order_by(models.AgentRun.id.desc()).limit(MAX_NO_PROGRESS_RUNS)).all():
+        if (run.tool_calls or {}).get("stalled") or not _capacity_only(run):
+            break
+        count += 1
+    return count
+
+
 def _capacity_only(run: models.AgentRun) -> bool:
     """No work result: exclude capacity probes, including pre-marker history.
 
@@ -229,12 +247,25 @@ def _capacity_only(run: models.AgentRun) -> bool:
             and all(a.get("health") in FALLBACK_HEALTH for a in attempts))
 
 
+def underspecified_text(objective, success_criteria) -> list[str]:
+    """The §10 text rule (shared with the B5 release, which never parks a task this gate would hold)."""
+    return [name for name, ok in (("objective", bool((objective or "").strip())),
+                                  ("success_criteria", len((success_criteria or "").strip()) >= 10)) if not ok]
+
+
 def _admission_gate(db: Session, task: models.Task, specs: dict, *,
                     require_ready: bool = True, allowed_statuses: tuple | None = None
                     ) -> tuple[str | None, registry.AgentSpec | None]:
     """Shared safety/dependency gate, independent of execution capacity."""
     ctx = task.context if isinstance(task.context, dict) else {}
-    if ctx.get("autonomous") is not True:
+    if stage_c_handoff.released(db, task):   # B5: Stage C runs it; production never claims or releases it
+        return "handed_off_to_stage_c", None
+    # B5 on Stage C: an import is stored without `autonomous` (a previous worker never claims it); this one admits it
+    # only while its durable record allows it (stage_c_handoff.runnable_import), and never as an ordinary opt-in.
+    if stage_c_handoff.imported(db, task):
+        if not stage_c_handoff.runnable_import(db, task):
+            return "stage_c_handoff_not_runnable", None
+    elif ctx.get("autonomous") is not True:
         return "not_opted_in", None
     if task.risk_level != enums.RiskLevel.LOW or task.approval_required:
         return "needs_human_gate", None
@@ -263,9 +294,7 @@ def _admission_gate(db: Session, task: models.Task, specs: dict, *,
     if unit_id is not None and unit is None:
         return "business_unit_missing", None
     # §10 quality gate: a vague task is held, not handed to a model to guess at.
-    missing = [name for name, ok in (
-        ("objective", bool((task.objective or "").strip())),
-        ("success_criteria", len((task.success_criteria or "").strip()) >= 10),
+    missing = underspecified_text(task.objective, task.success_criteria) + [name for name, ok in (
         ("owner", task.assigned_agent_id is not None),
         ("scope", bool(task.business_unit_id or task.project_id or ctx.get("scope"))),
     ) if not ok]
@@ -312,6 +341,12 @@ def _eligible(db: Session, task: models.Task, specs: dict) -> tuple[str | None, 
     wait = BACKOFF[min(task.retry_count, len(BACKOFF) - 1)]
     if task.retry_count and last and _aware(last) + wait > _now():
         return "backoff", None
+    idle = _trailing_no_progress(db, task.id) if (task.context or {}).get("write") else 0   # Stage C (E5) only
+    # `idle` counts the trailing no-progress runs from 1, so run 1 waits NO_PROGRESS_BACKOFF[0] (1 minute), run 2
+    # [1] (5 minutes), run 3 [2] (15 minutes), and every later one the last entry (tests: test_e5_backoff).
+    step = min(idle, len(NO_PROGRESS_BACKOFF)) - 1
+    if idle and last and _aware(last) + NO_PROGRESS_BACKOFF[step] > _now():
+        return "no_progress_backoff", None
     return None, spec
 
 
@@ -435,7 +470,7 @@ def release_dependency_waits(db: Session) -> list[str]:
             .execution_options(populate_existing=True)).all()
         for task in parked:
             ctx = task.context if isinstance(task.context, dict) else {}
-            if ctx.get("release_on_dependencies") is not True:
+            if ctx.get("release_on_dependencies") is not True or stage_c_handoff.released(db, task):
                 continue
             project = db.get(models.Project, task.project_id) if task.project_id else None
             if project and project.status != enums.ProjectStatus.ACTIVE:
@@ -1252,9 +1287,19 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
                autonomy={"stage": "C" if code_ready else "B", "code_write_flag": ENABLE_AUTONOMOUS_CODE_WRITE,
                          "code_write_implemented": True,
                          "stage_c_foundation": list(stage_c.FOUNDATION), "auto_pr": code_ready,
-                         "external_release": ENABLE_AUTOMATIC_EXTERNAL_RELEASE},
+                         "external_release": ENABLE_AUTOMATIC_EXTERNAL_RELEASE,
+                         # B5: the release route sends nothing unless this worker can sign (stage_c_handoff.sign).
+                         "handoff_signing_key": stage_c_handoff._signing_key() is not None},
                runtime=RUNTIME)
-    if control.agents_paused(db):
+    paused = control.agents_paused(db)
+    # B5 handoff sender (off by default, a no-op then): status reads continue while paused; deliveries, activations
+    # and renewals do not (each also re-reads the pause under its own row lock). Bounded per tick; never fails it.
+    try:
+        stage_c_handoff.sync(db, paused=paused)
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        log.exception("stage c handoff sync failed")
+    if paused or control.agents_paused(db):   # re-read: a pause committed during the handoff's network work counts
         _heartbeat(db, last="paused")
         return {"paused": True, "model_calls": 0}
     release_external_waits(db, specs)
@@ -1310,8 +1355,10 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
         if not claim(db, task):
             skipped[task.key] = {"task": task.key, "reason": "claimed_elsewhere"}
             continue
-        outcome = (stage_c_worker.execute(db, task, spec, usable)
-                   if (task.context or {}).get("write") is True else execute(db, task, spec, usable))
+        # B5: a model call can outlast Stage C's OPEN_WINDOW; the handoff lease is renewed meanwhile (no-op if off).
+        with stage_c_handoff.renewing(db.get_bind()):
+            outcome = (stage_c_worker.execute(db, task, spec, usable)
+                       if (task.context or {}).get("write") is True else execute(db, task, spec, usable))
         _heartbeat(db, last=outcome["verdict"], last_task=task.key)
         return {"paused": False, "model_calls": 1, "recovered": recovered,
                 "skipped": list(skipped.values()), **outcome}
