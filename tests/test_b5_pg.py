@@ -87,7 +87,8 @@ def engine(monkeypatch):
     models.Base.metadata.drop_all(engine)
     models.Base.metadata.create_all(engine)
     with Session(engine) as s:
-        s.add_all([models.Project(key="company-os", name="Company OS", status=enums.ProjectStatus.ACTIVE),
+        s.add_all([models.Project(key="company-os", name="Company OS", status=enums.ProjectStatus.ACTIVE,
+                                  repository="seerxo/acthelm"),
                    models.Agent(key="developer", role="dev")])
         s.commit()
     yield engine

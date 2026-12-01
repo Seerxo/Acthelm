@@ -361,7 +361,7 @@ def test_reverify(w, change):
             task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
             pkt = _packet(datetime.now(timezone.utc))
             task.context = {"remote_stage_c": {"id": pkt["id"], "payload_sha256": pkt["payload_sha256"], "packet": pkt,
-                                               "released_by": FID, "delivery": "PENDING", "source_sha256": h.source_digest(task),
+                                               "released_by": FID, "delivery": "PENDING", "source_sha256": h.source_digest(s, task),
                                                "expires_at": pkt["expires_at"]}}
             task.status = enums.TaskStatus.WAITING_EXTERNAL
             s.commit()
@@ -380,9 +380,10 @@ def test_reverify(w, change):
     now = datetime.now(timezone.utc) + (timedelta(hours=25) if change == "expired" else timedelta(0))
     out = w.sync(now=now)["requests"]
     # An expired release is probed first (a read-only GET by id): Stage C may hold an import whose receipt was lost.
+    # Not found: that id is withdrawn (signed PUT) before the release is refused for renewal (test_renew_race).
     assert out[0]["outcome"] == code and w.sc_tasks() == []
-    assert w.calls == ([("GET", h.API_PREFIX + w.prod_task().context["remote_stage_c"]["id"])]
-                       if change == "expired" else [])
+    path = h.API_PREFIX + w.prod_task().context["remote_stage_c"]["id"]
+    assert w.calls == ([("GET", path), ("PUT", path)] if change == "expired" else [])
     assert w.prod_task().context["remote_stage_c"]["delivery"] == "REFUSED"
     assert w.sync(now=now)["requests"] == []                                 # a refusal is not retried
 
@@ -731,7 +732,8 @@ def test_shown(w):
 def test_project_pause(w):
     """Fix 2: a project paused after the release stops delivery, activation and renewal."""
     with Session(w.prod) as s:
-        project = models.Project(key="company-os", name="Company OS", status=enums.ProjectStatus.ACTIVE)
+        project = models.Project(key="company-os", name="Company OS", status=enums.ProjectStatus.ACTIVE,
+                                 repository="seerxo/acthelm")
         s.add(project)
         s.flush()
         s.scalar(select(models.Task).where(models.Task.key == "TASK-0001")).project_id = project.id
@@ -976,7 +978,7 @@ def test_view_repo():
         def get(self, *a):
             return None
     assert h.view_digest(Db(), base) != h.view_digest(Db(), other)
-    assert h.source_digest(base) != h.source_digest(other)
+    assert h.source_digest(Db(), base) != h.source_digest(Db(), other)
 
 
 @pytest.mark.parametrize("assertion", ["valid", "invalid"])
@@ -1395,3 +1397,85 @@ def test_expired_unauthorized(w):
     _hv(w, old["id"], expires_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat())
     with w.on("sc"), Session(w.sc) as s:
         assert h.snapshot(s, old["id"])["authorization"] == {"status": "EXPIRED", "expires_at": None}
+
+
+def _wait(cond, limit=10.0):
+    end = datetime.now(timezone.utc) + timedelta(seconds=limit)
+    while not cond() and datetime.now(timezone.utc) < end:
+        import time
+        time.sleep(0.02)
+    return cond()
+
+
+def test_renewal(w, monkeypatch):
+    """A production worker call longer than the lease: renewing() keeps Stage C's lease current meanwhile, so the
+    run goes on without a new founder grant. A failed renewal, or the founder's close, still stops it."""
+    monkeypatch.setattr(h, "RENEW_EVERY", timedelta(seconds=0.05))
+    monkeypatch.setattr(h, "POLL_EVERY", timedelta(0))   # every renewal tick polls (production: 60 s, lease 5 min)
+    old, imp = _live(w)
+    stale = (datetime.now(timezone.utc) - h.OPEN_WINDOW - timedelta(seconds=1)).isoformat()
+
+    def denial():
+        with w.on("sc"), Session(w.sc) as s:
+            return h.run_denial(s, s.get(models.Task, imp.id))
+    _hv(w, old["id"], last_open_at=stale)            # the call has run past the lease
+    with w.on("prod"), h.renewing(w.prod, transport=w.transport):
+        assert _wait(lambda: denial() is None)       # renewed during the call: no re-authorization needed
+    _hv(w, old["id"], last_open_at=stale)
+    with w.on("prod"), h.renewing(w.prod, transport=lambda m, p, b, hd=None: (0, b"", None)):
+        _wait(lambda: False, 0.3)                    # renewal attempts fail: nothing renewed, the run stops
+    assert denial() == "stage_c_handoff_open_stale"
+    with w.on("prod"), h.renewing(w.prod, transport=w.transport):
+        _close(w)                                    # a close meanwhile: the renewer sends the withdrawal
+        assert _wait(lambda: denial() == "stage_c_handoff_withdrawn")
+
+
+def test_repo(w):
+    """Only a task whose project is configured for Stage C's repository is released, and the release binds that
+    repository: changing it afterwards voids the release."""
+    with Session(w.prod) as s:
+        project = models.Project(key="company-os", name="c", status=enums.ProjectStatus.ACTIVE, repository="x/other")
+        s.add(project)
+        s.flush()
+        s.scalar(select(models.Task).where(models.Task.key == "TASK-0001")).project_id = project.id
+        s.commit()
+    assert w.release().status_code == 409
+    with Session(w.prod) as s:
+        s.scalar(select(models.Project)).repository = "https://github.com/Seerxo/Acthelm.git"
+        s.commit()
+    assert w.release().status_code == 201
+    with Session(w.prod) as s:
+        s.scalar(select(models.Project)).repository = "x/other"
+        s.commit()
+    assert w.sync()["requests"][0]["outcome"] == "TASK_CHANGED" and w.sc_tasks() == []
+
+
+@pytest.mark.parametrize("field,value", [("objective", "   "), ("success_criteria", "  short   ")])
+def test_text(w, field, value):
+    """Text Stage C's own quality gate would hold (empty objective, success criteria under 10 characters after
+    trimming) is refused at release, never parked in WAITING_EXTERNAL."""
+    with Session(w.prod) as s:
+        setattr(s.scalar(select(models.Task).where(models.Task.key == "TASK-0001")), field, value)
+        s.commit()
+    assert w.release().status_code == 422
+    assert w.prod_task().status == enums.TaskStatus.BACKLOG and "remote_stage_c" not in w.prod_task().context
+
+
+def test_renew_race(w):
+    """An import that commits after Stage C answered NOT_FOUND for the expired release: production withdraws that
+    id before renewing, so the late import is withdrawn (never runs), and the renewal still imports."""
+    old = w.release().json()
+    sent = {}
+    w.sync(lambda m, p, b, hd=None: (sent.setdefault("body", b), (0, b"", None))[1])   # the PUT is in flight
+
+    def late(m, p, b, hd=None):
+        out = w.transport(m, p, b, hd)
+        if m == "GET":   # Stage C said NOT_FOUND; the in-flight import (decided before expiry) commits now
+            with w.on("sc"), Session(w.sc) as s:
+                h.import_packet(s, old["id"], json.loads(sent["body"]), now=datetime.now(timezone.utc))
+        return out
+    out = w.sync(late, now=datetime.now(timezone.utc) + timedelta(hours=25))["requests"][0]
+    assert out["outcome"] == "RELEASE_EXPIRED" and _hv(w, old["id"]).get("withdrawn_at")
+    new = w.release().json()
+    assert new["id"] != old["id"] and w.sync()["requests"][0]["outcome"] == "IMPORTED"
+    assert sorted(t.context["remote_stage_c"]["id"] for t in w.sc_tasks()) == sorted([old["id"], new["id"]])
