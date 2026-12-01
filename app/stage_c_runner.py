@@ -977,7 +977,14 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
                 pass
             return _stop(db, PRIVACY_ERROR, "the scanned commit changed before the push; not published")
         if before_push is not None:
-            before_push()   # last look before the push (B5 lease): the scans above can take minutes
+            try:
+                before_push()   # last look before the push (B5 lease): the scans above can take minutes
+            except BaseException:
+                try:   # back to base + the approved change uncommitted, so the retry pushes normally (no recovery)
+                    _git(worktree, "reset", "-q", "--soft", job.base)
+                except Exception:
+                    pass
+                raise
         try:
             # The lease is checked atomically by the remote. First publish: an empty expected
             # value, so task/<KEY> is created only if it does not exist (even a fast-forward of

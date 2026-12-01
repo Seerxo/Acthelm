@@ -1285,7 +1285,7 @@ def test_forged_withdraw(w):
     worker sign a withdrawal: only the founder's audited release and close of that very task do."""
     old, imp = _live(w)
     forged = {"id": old["id"], "payload_sha256": old["payload_sha256"], "withdrawal": "PENDING",
-              "released_by": FID, "delivery": "DELIVERED"}
+              "released_by": FID, "delivery": "DELIVERED", "packet": {"id": old["id"]}}
     with w.on("prod"):   # the trust boundary: callers never write handoff state (an admin bearer, not the founder)
         r = w.client(host="api.example.invalid").post("/tasks", headers={"authorization": f"Bearer {ADMIN}"}, json={
             "title": "x", "success_criteria": "not founder's", "status": "CANCELLED",
@@ -1298,6 +1298,10 @@ def test_forged_withdraw(w):
                           context={"remote_stage_c": {**forged, "id": "../stage-c/state"}}))
         s.commit()
         assert not h.released(s.scalar(select(models.Task).where(models.Task.key == "TASK-0301")))
+        s.add(models.Task(key="TASK-0302", title="x", success_criteria="s", status=enums.TaskStatus.BACKLOG,
+                          context={"remote_stage_c": {"id": str(uuid.uuid4())}}))   # legacy: a UUID alone
+        s.commit()
+        assert not h.released(s.scalar(select(models.Task).where(models.Task.key == "TASK-0302")))
     before = len(w.calls)
     outcomes = [x["outcome"] for x in w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=61))["requests"]]
     assert "RELEASE_NOT_AUTHORIZED" in outcomes and ("PUT", h.API_PREFIX + old["id"]) not in w.calls[before:]
@@ -1375,7 +1379,8 @@ def test_poll_slot(w):
         for n in range(h.REQUESTS_PER_TICK):
             s.add(models.Task(key=f"TASK-03{n:02d}", title="t", success_criteria="s",
                               status=enums.TaskStatus.CANCELLED, context={"remote_stage_c": {
-                                  "id": str(uuid.uuid4()), "payload_sha256": "0" * 64, "withdrawal": "PENDING"}}))
+                                  "id": (i := str(uuid.uuid4())), "payload_sha256": "0" * 64, "withdrawal": "PENDING",
+                                  "packet": {"id": i}, "released_by": FID}}))
         s.commit()
     out = w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=61))["requests"]
     assert [x["kind"] for x in out].count("poll") == 1 and len(out) == h.REQUESTS_PER_TICK
