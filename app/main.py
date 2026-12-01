@@ -19,6 +19,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from sqlalchemy import func, select
 from starlette._utils import get_route_path
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
@@ -1286,11 +1287,18 @@ def _handoff_call(method: str, path: str, fn, db: Session) -> Response:
     return _handoff_reply(method, path, status, data)
 
 
+async def _handoff_call_off_loop(method: str, path: str, fn, db: Session) -> Response:
+    """The async receiver routes read their bounded body on the event loop, then run the blocking database work
+    (queries, row locks, commits) in the threadpool, so a lock wait never stalls other requests on this worker."""
+    return await run_in_threadpool(_handoff_call, method, path, fn, db)
+
+
 @app.put("/stage-c/handoff-api/{hid}")
 async def handoff_import(hid: str, request: Request, db: Session = Depends(get_db)) -> Response:
     _handoff_service(request, hid)
     raw = await _handoff_json(request)
-    return _handoff_call("PUT", get_route_path(request.scope), lambda: stage_c_handoff.import_packet(db, hid, raw), db)
+    return await _handoff_call_off_loop("PUT", get_route_path(request.scope),
+                                        lambda: stage_c_handoff.import_packet(db, hid, raw), db)
 
 
 @app.get("/stage-c/handoff-api/{hid}")
@@ -1307,9 +1315,9 @@ async def handoff_activate(hid: str, request: Request, db: Session = Depends(get
         body = schemas.HandoffActivate.model_validate(await _handoff_json(request))
     except ValueError:
         raise HTTPException(422, "MALFORMED")
-    return _handoff_call("POST", get_route_path(request.scope),
-                         lambda: (200, stage_c_handoff.activate_import(db, hid, body.payload_sha256,
-                                                                       sent_at=body.sent_at)), db)
+    return await _handoff_call_off_loop("POST", get_route_path(request.scope), lambda: (
+        200, stage_c_handoff.activate_import(db, hid, body.payload_sha256, sent_at=body.sent_at,
+                                             signature=body.signature)), db)
 
 
 @app.post("/stage-c/handoff-api/{hid}/cancel")
@@ -1319,8 +1327,8 @@ async def handoff_cancel(hid: str, request: Request, db: Session = Depends(get_d
         body = schemas.HandoffCancel.model_validate(await _handoff_json(request))
     except ValueError:
         raise HTTPException(422, "MALFORMED")
-    return _handoff_call("POST", get_route_path(request.scope),
-                         lambda: (200, stage_c_handoff.cancel_import(db, hid, body.payload_sha256)), db)
+    return await _handoff_call_off_loop("POST", get_route_path(request.scope),
+                                        lambda: (200, stage_c_handoff.cancel_import(db, hid, body.payload_sha256)), db)
 
 
 @app.post("/control/agents")
