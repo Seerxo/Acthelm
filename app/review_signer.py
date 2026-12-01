@@ -20,12 +20,12 @@ findings are appended to FINDINGS_LOG (0600, the signer's own volume), never the
 if that record cannot be written, nothing is signed. Standard library only.
 
 Read-only checkout (REVIEW_CHECKOUT_ROOT, set by docker-compose.yml): the gateway exports the candidate under
-<root>/<nonce>/ as `commit` (the raw commit object) and `tree/` (git archive). Before the reviewer is asked, the
+<root>/<nonce>/ as `commit` (the raw commit object) and `tree/` (its verified git blobs). Before the reviewer is asked, the
 signer proves that the WHOLE checkout is that commit: sha1 of the commit object is packet.sha, and the git tree id
 recomputed from tree/ is the commit's tree. Any extra, missing or changed file, mode or symlink changes the tree id,
 so nothing unverified reaches the reviewer. Only then is the full content of every file the diff adds or modifies
-read from that verified tree and appended after the packet as VERIFIED CONTEXT (verified_context): data, never
-instructions. The reviewer itself stays in company-reasoner with no tools (providers.NO_TOOLS): it never gets a
+taken from the very bytes hashed during that verification and appended after the packet as VERIFIED CONTEXT
+(verified_context): data, never instructions. The reviewer itself stays in company-reasoner with no tools (providers.NO_TOOLS): it never gets a
 shell, so its login never sits within reach of a command it runs.
 
 Usage (container): python -m app.review_signer
@@ -70,9 +70,10 @@ MAX_CHECKOUT_FILES, MAX_CHECKOUT_BYTES, CHUNK = 20_000, 256 << 20, 1 << 20
 MAX_COMMIT_BYTES = 1 << 20   # a raw commit object (headers + message); real ones are a few KiB
 
 
-def _blob_id(path: str, size: int) -> bytes | None:
-    """git blob id of a file, hashed in CHUNK-sized reads (never the whole file in memory); None when the bytes read
-    differ from the size the header was built from (the file changed while being hashed)."""
+def _blob_id(path: str, size: int, sink: list | None = None) -> bytes | None:
+    """git blob id of a file, hashed in CHUNK-sized reads; None when the bytes read differ from the size the header
+    was built from (the file changed while being hashed). `sink` collects exactly the chunks that were hashed: the
+    VERIFIED CONTEXT is built from these bytes and the file is never opened again (no check-then-reopen race)."""
     h, seen = hashlib.sha1(b"blob %d\0" % size), 0
     with open(path, "rb") as f:
         while chunk := f.read(CHUNK):
@@ -80,19 +81,25 @@ def _blob_id(path: str, size: int) -> bytes | None:
             if seen > size:
                 return None
             h.update(chunk)
+            if sink is not None:
+                sink.append(chunk)
     return h.digest() if seen == size else None
 
 
-def git_tree_id(path, budget=None) -> str | None:
+def git_tree_id(path, budget=None, kept: dict | None = None, prefix: str = "") -> str | None:
     """The git tree id of a directory, recomputed as git writes tree objects: entries "<mode> <name>\0<20-byte id>"
     sorted by name, a directory compared as name + "/"; modes 100644, 100755 (owner-executable), 120000 (symlink:
     blob of its target, never followed) and 40000 (directory). None for anything git cannot hold (fifo, device) and
-    for a tree over MAX_CHECKOUT_FILES entries or MAX_CHECKOUT_BYTES of file content (budget: [files, bytes] left)."""
+    for a tree over MAX_CHECKOUT_FILES entries or MAX_CHECKOUT_BYTES of file content (budget: [files, bytes] left).
+    kept: {relative path: UNSEEN} of the files to keep; each one met becomes the exact bytes hashed (a regular file
+    of at most REASONER_MAX_BODY bytes while kept[KEPT_LEFT] allows) or None (symlink, directory, too big)."""
     budget = [MAX_CHECKOUT_FILES, MAX_CHECKOUT_BYTES] if budget is None else budget
     entries = []
     with os.scandir(path) as it:
         for e in it:
-            st, name = e.stat(follow_symlinks=False), os.fsencode(e.name)
+            st, name, rel = e.stat(follow_symlinks=False), os.fsencode(e.name), prefix + e.name
+            if kept is not None and kept.get(rel, None) is UNSEEN:
+                kept[rel] = None                           # present in the verified tree; bytes set below if kept
             budget[0] -= 1
             budget[1] -= st.st_size if stat.S_ISREG(st.st_mode) else 0
             if budget[0] < 0 or budget[1] < 0:
@@ -101,11 +108,15 @@ def git_tree_id(path, budget=None) -> str | None:
                 mode, oid = b"120000", _git_object(b"blob", os.fsencode(os.readlink(e.path)))
             elif stat.S_ISREG(st.st_mode):
                 mode = b"100755" if st.st_mode & stat.S_IXUSR else b"100644"
-                oid = _blob_id(e.path, st.st_size)
+                keep = kept is not None and rel in kept and st.st_size <= min(REASONER_MAX_BODY, kept[KEPT_LEFT])
+                sink = [] if keep else None
+                oid = _blob_id(e.path, st.st_size, sink)
                 if oid is None:
                     return None
+                if keep:
+                    kept[rel], kept[KEPT_LEFT] = b"".join(sink), kept[KEPT_LEFT] - st.st_size
             elif stat.S_ISDIR(st.st_mode):
-                sub = git_tree_id(e.path, budget)
+                sub = git_tree_id(e.path, budget, kept, prefix + e.name + "/")
                 if sub is None:
                     return None
                 mode, oid = b"40000", bytes.fromhex(sub)
@@ -115,9 +126,9 @@ def git_tree_id(path, budget=None) -> str | None:
     return _git_object(b"tree", b"".join(entry for _, entry in sorted(entries))).hex()
 
 
-def checkout_problem(checkout: Path, sha: str) -> str | None:
+def checkout_problem(checkout: Path, sha: str, kept: dict | None = None) -> str | None:
     """Why `checkout` is not exactly commit `sha`, or None: its `commit` file hashes to sha, and tree/ is that
-    commit's whole tree."""
+    commit's whole tree. `kept` (git_tree_id) receives the verified bytes of the files asked for."""
     try:
         with open(checkout / "commit", "rb") as f:
             raw = f.read(MAX_COMMIT_BYTES + 1)
@@ -126,7 +137,7 @@ def checkout_problem(checkout: Path, sha: str) -> str | None:
         if _git_object(b"commit", raw).hex() != sha:
             return "the checkout's commit object is not the candidate commit"
         tree = re.match(rb"tree ([0-9a-f]{40})\n", raw)
-        if tree is None or git_tree_id(checkout / "tree") != tree.group(1).decode():
+        if tree is None or git_tree_id(checkout / "tree", kept=kept) != tree.group(1).decode():
             return "the checkout is not exactly the candidate commit's tree"
     except (OSError, RecursionError):   # RecursionError: a tree nested deeper than Python's stack, refused
         return "the candidate checkout is missing or unreadable"
@@ -159,32 +170,41 @@ def changed_paths(diff: str) -> list[str]:
     return out
 
 
-def verified_context(tree: Path, diff: str, budget: int) -> tuple[dict, list]:
-    """({path: content}, omitted) for the files the diff adds or modifies, read from the VERIFIED tree. A path the
-    tree lacks was deleted and is skipped. Binary or non-UTF-8 content, a symlink, a path leaving the tree, or a file
-    past `budget` (bytes of the doubly JSON-encoded request it adds) is listed in `omitted`, never cut: a reviewer is
-    never shown part of a file as if it were all of it."""
-    files, omitted, root = {}, [], os.path.realpath(tree)
+KEPT_LEFT = ""      # kept[""]: bytes still allowed to be kept in memory (no real path is empty)
+UNSEEN = object()   # a wanted path git_tree_id never met: not in the verified tree, so deleted by the diff
+
+
+def _plain(rel: str) -> bool:
+    return not rel.startswith(("/", 'diff --git "')) and all(p not in ("", ".", "..") for p in rel.split("/"))
+
+
+def wanted(diff: str) -> dict:
+    """The `kept` request for git_tree_id: every plain path the diff touches, plus the in-memory allowance."""
+    return {**{rel: UNSEEN for rel in changed_paths(diff) if _plain(rel)}, KEPT_LEFT: REASONER_MAX_BODY}
+
+
+def verified_context(kept: dict, diff: str, budget: int) -> tuple[dict, list]:
+    """({path: content}, omitted) for the files the diff adds or modifies, from the bytes git_tree_id hashed while
+    verifying the tree (never re-read from disk). A plain path the verified tree lacks was deleted and is skipped.
+    Binary or non-UTF-8 content, a symlink, an unusual or escaping path, or a file past `budget` (bytes of the doubly
+    JSON-encoded request it adds) is listed in `omitted`, never cut: a reviewer is never shown part of a file as if it
+    were all of it."""
+    files, omitted = {}, []
     for rel in sorted(set(changed_paths(diff))):
-        path = os.path.normpath(os.path.join(root, rel))
-        if not path.startswith(root + os.sep):             # `..` or an absolute name: never outside the tree
+        if _plain(rel) and kept.get(rel, UNSEEN) is UNSEEN:
+            continue                                       # deleted by this diff (never seen in the verified tree)
+        raw = kept.get(rel) if _plain(rel) else None
+        if not isinstance(raw, bytes):                     # symlink, directory, too big, or not a plain path
             omitted.append(rel)
             continue
-        if not os.path.lexists(path) and not rel.startswith("diff --git"):
-            continue                                       # deleted by this diff
         try:
-            st = os.lstat(path)
-            # realpath differs when the file or a directory above it is a symlink: never followed.
-            if os.path.realpath(path) != path or not stat.S_ISREG(st.st_mode) or st.st_size > budget:
-                raise ValueError
-            with open(path, "rb") as f:
-                text = f.read(st.st_size + 1).decode()
-            if "\0" in text or len(text.encode()) != st.st_size:
+            text = raw.decode()
+            if "\0" in text:
                 raise ValueError
             cost = len(json.dumps(json.dumps({rel: text})))
             if cost > budget:
                 raise ValueError
-        except (OSError, ValueError):                      # UnicodeDecodeError is a ValueError
+        except ValueError:                                 # UnicodeDecodeError is a ValueError
             omitted.append(rel)
             continue
         files[rel], budget = text, budget - cost
@@ -273,17 +293,16 @@ class Signer:
         ask = {"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
                "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1}
         if self.checkout_root is not None:   # the nonce is valid_packet's hex: it cannot leave checkout_root
-            problem = checkout_problem(self.checkout_root / packet["nonce"], packet["sha"])
+            kept = wanted(packet["diff"])
+            problem = checkout_problem(self.checkout_root / packet["nonce"], packet["sha"], kept)
             if problem:                      # 400: the reviewer was not asked; nothing signed
                 return 400, {"error": problem}
             # Appended after the packet: prompt_sha256 still covers the constant RELEASE_REVIEW_PROMPT only, as with
             # the packet. The omitted list is always present (empty or not): nothing is dropped silently.
             room = REASONER_MAX_BODY - len(json.dumps(ask)) - len(json.dumps(CONTEXT_HEADER + OMITTED_HEADER)) - 4096
-            try:
-                files, omitted = verified_context(self.checkout_root / packet["nonce"] / "tree", packet["diff"],
-                                                  room - 4 * len(json.dumps(changed_paths(packet["diff"]))))
-            except OSError:
-                return 400, {"error": "the candidate checkout is missing or unreadable"}
+            # From the bytes hashed above, never re-read: what is labelled verified is exactly what was verified.
+            files, omitted = verified_context(kept, packet["diff"],
+                                              room - 4 * len(json.dumps(changed_paths(packet["diff"]))))
             ask["prompt"] += CONTEXT_HEADER + json.dumps(files) + OMITTED_HEADER + json.dumps(omitted)
             if len(json.dumps(ask)) > REASONER_MAX_BODY:   # the estimate above is an upper bound; checked anyway
                 return 400, {"error": "the review request would exceed the reasoner's body limit"}

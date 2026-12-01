@@ -510,13 +510,31 @@ def test_context_lists_binary_oversized_and_escaping_paths_as_omitted_never_cut(
     (tmp_path / "d").mkdir()
     os.symlink("..", tmp_path / "d" / "up")
     diff = "".join(f"diff --git a/{n} b/{n}\n+x\n" for n in
-                   ("ok.py", "bin.dat", "nul.txt", "big.txt", "gone.py", "../etc/passwd", "d/up/ok.py", "a b.py"))
+                   ("ok.py", "bin.dat", "nul.txt", "big.txt", "gone.py", "../etc/passwd", "d/up", "d", "a b.py"))
     diff += 'diff --git "a/q\\"x" "b/q\\"x"\n'
-    files, omitted = rs.verified_context(tmp_path, diff, 200)
+    kept = rs.wanted(diff)
+    assert rs.git_tree_id(tmp_path, kept=kept) is not None
+    files, omitted = rs.verified_context(kept, diff, 200)
     assert files == {"ok.py": "x = 1\n", "a b.py": "y = 2\n"}            # gone.py: deleted, not listed
-    assert omitted == sorted(["bin.dat", "nul.txt", "big.txt", "../etc/passwd", "d/up/ok.py",
+    assert omitted == sorted(["bin.dat", "nul.txt", "big.txt", "../etc/passwd", "d/up", "d",
                               'diff --git "a/q\\"x" "b/q\\"x"'])
     assert rs.changed_paths("diff --git a/a b.py b/a b.py\n+diff --git a/x b/x\n") == ["a b.py"]   # hunk: no header
+
+
+def test_context_is_the_bytes_that_were_hashed_never_a_reopened_file(k, tmp_path, monkeypatch):
+    """r114c finding: a same-length edit between hashing and reopening would have been labelled VERIFIED. Now the
+    context is built from the hashed chunks; an edit right after verification never reaches the prompt."""
+    root, tree, req = _checkout_request(k, tmp_path)
+    verify = rs.checkout_problem
+
+    def verify_then_edit(*a, **kw):
+        problem = verify(*a, **kw)
+        (tree / "README.md").write_text("HELLO\n")                     # same length, after the hash
+        return problem
+    monkeypatch.setattr(rs, "checkout_problem", verify_then_edit)
+    reasoner = Reasoner()
+    assert signer(k, reasoner, checkout_root=str(root)).handle(req)[0] == 200
+    assert _context(reasoner.calls[0]["prompt"])[0]["README.md"] == "hello\n"
 
 
 def test_context_over_the_reasoner_body_limit_is_omitted_and_the_request_still_fits(k, tmp_path, monkeypatch):
@@ -617,7 +635,7 @@ def test_an_oversized_commit_object_is_refused_without_reading_it_whole(k, tmp_p
 def test_a_tree_too_deep_to_hash_is_refused_not_raised(tmp_path, monkeypatch):
     repo, sha = _repo(tmp_path)
     svc.export_checkout(repo, sha, tmp_path / "x")
-    monkeypatch.setattr(rs, "git_tree_id", lambda *a: (_ for _ in ()).throw(RecursionError()))
+    monkeypatch.setattr(rs, "git_tree_id", lambda *a, **kw: (_ for _ in ()).throw(RecursionError()))
     assert rs.checkout_problem(tmp_path / "x", sha) == "the candidate checkout is missing or unreadable"
 
 
@@ -650,3 +668,63 @@ def test_an_export_that_times_out_is_infrastructure_not_a_review(tmp_path, monke
     monkeypatch.setattr(svc, "export_checkout", slow)
     with pytest.raises(svc.ReviewNotAsked, match="TimeoutExpired"):
         svc.default_review(type("Cfg", (), {"clone": tmp_path})(), {"nonce": "cd" * 16, "sha": "1" * 40})
+
+
+def _commit_all(repo) -> str:
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "c2"], check=True)
+    return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_the_export_writes_raw_blobs_so_attributes_cannot_expand_them(tmp_path):
+    """r114c finding: git archive applied export-subst, so a candidate could grow its export past the checked
+    budget. `git cat-file --batch` writes the raw blob: the export is exactly the commit and the signer verifies it."""
+    repo, _ = _repo(tmp_path)
+    (repo / ".gitattributes").write_text("README.md export-subst\n")
+    (repo / "README.md").write_text("$Format:%H%n%H%n%H%n%H$\n")
+    sha = _commit_all(repo)
+    svc.export_checkout(repo, sha, tmp_path / "x")
+    assert (tmp_path / "x" / "tree" / "README.md").read_text() == "$Format:%H%n%H%n%H%n%H$\n"
+    assert os.readlink(tmp_path / "x" / "tree" / "link") == "app/sub/x.py"
+    assert rs.checkout_problem(tmp_path / "x", sha) is None
+
+
+def test_a_submodule_is_refused_before_anything_is_written(tmp_path):
+    repo, sha = _repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"160000,{sha},sub"], check=True)
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "commit", "-qm", "sub"], check=True)
+    head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    with pytest.raises(svc.CheckoutTooLarge, match="submodule"):
+        svc.export_checkout(repo, head, tmp_path / "x")
+    assert not (tmp_path / "x").exists()
+
+
+def test_a_stalled_git_child_is_killed_at_the_deadline_not_waited_on(monkeypatch):
+    """r114c finding: a blocking read could hold the gateway forever. select() against one deadline, then kill."""
+    import time
+    started = time.monotonic()
+    child = svc._Child(["sleep", "30"], time.monotonic() + 0.3)
+    with pytest.raises(subprocess.TimeoutExpired):
+        child.until(b"\0", 100)
+    with pytest.raises(subprocess.TimeoutExpired):
+        child.close()
+    assert child.proc.poll() is not None and time.monotonic() - started < 5
+
+
+def test_the_gateway_keeps_the_signers_refusal_reason(monkeypatch):
+    """The host canary must tell a tree mismatch from any other refusal: the signer's fixed reason is kept."""
+    class Conn:
+        def __init__(self, *a): pass
+        def connect(self): pass
+        def request(self, *a, **kw): pass
+        def close(self): pass
+        def getresponse(self):
+            return type("R", (), {"status": 400, "read": lambda self: json.dumps(
+                {"error": "the checkout is not exactly the candidate commit's tree"}).encode()})()
+    monkeypatch.setattr(svc, "_UnixConnection", Conn)
+    monkeypatch.setattr(svc.rg, "sign", lambda *a: "sig")
+    cfg = type("Cfg", (), {"review_signer_socket": "/x", "gateway_key": "/k"})()
+    with pytest.raises(svc.ReviewNotAsked, match="HTTP 400: the checkout is not exactly the candidate commit's tree"):
+        svc._ask_signer(cfg, packet())
