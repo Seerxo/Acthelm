@@ -118,7 +118,8 @@ def test_the_reasoner_image_carries_only_stdlib_modules_it_copies():
     out = subprocess.run([sys.executable, "-c", probe], cwd=root, capture_output=True, text=True)
     assert out.stdout.strip() == "[]", out.stdout + out.stderr
     docker = (root / "Dockerfile").read_text()
-    stage = docker[docker.index("AS reasoner"):docker.index("AS egress")]
+    # The reasoner stage only: the review-signer stage after it now carries git (review_signer stage 2).
+    stage = docker[docker.index("AS reasoner"):docker.index("AS review-signer")]
     assert "COPY app/__init__.py app/liveness.py app/providers.py app/reasoner.py app/redact.py ./app/" in stage
     assert "pip install" not in stage and " gh" not in stage and " git" not in stage
     worker = docker[docker.index("AS worker"):docker.index("AS coder")]

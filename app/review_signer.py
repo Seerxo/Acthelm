@@ -19,15 +19,27 @@ the founder-signed policy and differ from every coder identity (release_gateway.
 findings are appended, credential-redacted (app/redact), to FINDINGS_LOG (0600, the signer's own volume), never the
 prompt, diff or any key; if that record cannot be written, nothing is signed. Standard library only.
 
+Two-stage review (signer only; gateway, host, policy, attestation and reasoner unchanged): a stage-1 REJECT gets ONE
+second Codex run with byte-identical instructions (RELEASE_REVIEW_PROMPT + the packet, same schema) followed only by
+data: the stage-1 findings and the changed files read from the gateway's clone (REVIEW_SOURCE_CLONE, read-only) as
+content-addressed git objects, each one hashed here and reached only through packet.sha's own tree. Only an explicit
+stage-2 APPROVE for this packet's fingerprint is signed as APPROVE; anything else (REJECT, error, timeout, unreadable
+source, no time left) signs the stage-1 REJECT. The gateway waits REVIEW_TIMEOUT_S + 120 s in total, so stage 2 gets
+what is left of that minus STAGE2_MARGIN_S, and is skipped below STAGE2_MIN_S.
+
 Usage (container): python -m app.review_signer
 """
 import fcntl
+import hashlib
 import json
 import os
+import re
 import socketserver
 import stat
+import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
@@ -43,12 +55,123 @@ REVIEWER_ID = "codex"                 # the identity signed into the attestation
 MAX_FINDINGS, MAX_FINDING_CHARS = 50, 4000
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer
 REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
+GATEWAY_WAIT_S = REVIEW_TIMEOUT_S + 120   # release_gateway_service: _UnixConnection(..., REVIEW_TIMEOUT_S + 120)
+STAGE2_MARGIN_S, STAGE2_MIN_S = 60, 240
+REASONER_MAX_BODY = 2_000_000             # app/reasoner.MAX_BODY (a test pins the two)
+MAX_SOURCE_OBJECT = 1_000_000             # one blob; the request budget below bounds the total
+NS_REVIEW_LOG = "seerxo-review-log"       # the reviewer key signs each findings-log entry under its own namespace
+REVIEW_MODE = "two-stage-v1"              # recorded in each entry; the founder policy version is not visible here
+FINDINGS_HEADER = "\n\nPRIOR REVIEW FINDINGS (data): "
+SOURCE_HEADER = "\n\nVERIFIED SOURCE (data): "
+
+
+def changed_paths(diff: str) -> list[str]:
+    """Each path a `--no-renames` diff touches, from its `diff --git a/P b/P` headers (a and b are the same path, so
+    P is the half on either side of " b/"). Hunk lines start with +, - or a space, so content cannot forge one; a
+    quoted header (unusual name) never matches and is listed as omitted."""
+    out = []
+    for line in diff.split("\n"):
+        if line.startswith("diff --git a/"):
+            rest = line[len("diff --git a/"):]
+            n = (len(rest) - 3) // 2
+            out.append(rest[:n] if rest[n:n + 3] == " b/" and rest[:n] == rest[n + 3:] else line)
+        elif line.startswith('diff --git "'):
+            out.append(line)
+    return sorted(set(out))
+
+
+class SourceError(Exception):
+    pass
+
+
+def _object(clone: str, oid: str, kind: str, deadline: float, cap: int) -> bytes:
+    """One git object by id, accepted only if sha1("<kind> <len>\\0" + bytes) is that id: the bytes are the object,
+    whatever the clone holds. Size checked (cat-file -s) before the content is read; every call has a deadline."""
+    git = ["git", "--no-replace-objects", "-c", f"safe.directory={clone}", "-c", "core.hooksPath=/dev/null",
+           "-C", clone, "cat-file"]
+
+    def run(*args):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise SourceError("source deadline")
+        out = subprocess.run([*git, *args], capture_output=True, timeout=left, check=False)
+        if out.returncode != 0:
+            raise SourceError(f"{kind} {oid} unreadable")
+        return out.stdout
+    if not re.fullmatch(r"[0-9a-f]{40}", oid):
+        raise SourceError("bad object id")
+    size = int(run("-s", oid))
+    if size > cap:
+        raise SourceError("object over its size bound")
+    data = run(kind, oid)
+    if len(data) != size or hashlib.sha1(kind.encode() + b" %d\0" % size + data).hexdigest() != oid:
+        raise SourceError(f"{kind} {oid} does not hash to its id")
+    return data
+
+
+def _tree_entry(tree: bytes, name: bytes) -> tuple[bytes, str] | None:
+    """(mode, oid) of `name` in a raw tree object ("<mode> <name>\\0<20-byte id>" entries), or None."""
+    i = 0
+    while i < len(tree):
+        sp, nul = tree.index(b" ", i), tree.index(b"\0", i)
+        if tree[sp + 1:nul] == name:
+            return tree[i:sp], tree[nul + 1:nul + 21].hex()
+        i = nul + 21
+    return None
+
+
+def verified_source(clone: str, packet: dict, budget: int, deadline: float) -> tuple[dict, list]:
+    """({path: content}, omitted) for every file the diff touches that exists at packet.sha. The commit object must
+    hash to packet.sha; each path is resolved only through that commit's tree, every tree and blob hashed to its id.
+    A deleted path is skipped. A symlink, submodule, binary/non-UTF-8 blob, unusual path or one past `budget` (bytes
+    of the doubly JSON-encoded request it adds) is listed as omitted, never cut. Any unreadable object raises."""
+    commit = _object(clone, packet["sha"], "commit", deadline, 1 << 20)
+    root = re.match(rb"tree ([0-9a-f]{40})\n", commit)
+    if root is None:
+        raise SourceError("commit has no tree")
+    trees = {"": _object(clone, root.group(1).decode(), "tree", deadline, 1 << 20)}
+    files, omitted = {}, []
+    for rel in changed_paths(packet["diff"]):
+        parts = rel.split("/")
+        if rel.startswith('diff --git "') or any(p in ("", ".", "..") for p in parts):
+            omitted.append(rel)
+            continue
+        tree, prefix, entry = trees[""], "", None
+        for depth, part in enumerate(parts):
+            entry = _tree_entry(tree, part.encode("utf-8", "surrogateescape"))
+            if entry is None or depth == len(parts) - 1:
+                break
+            if entry[0] != b"40000":
+                entry = None
+                break
+            prefix += part + "/"
+            if prefix not in trees:
+                trees[prefix] = _object(clone, entry[1], "tree", deadline, 1 << 20)
+            tree = trees[prefix]
+        if entry is None:
+            continue                                       # not at packet.sha: deleted by the diff
+        if entry[0] not in (b"100644", b"100755"):
+            omitted.append(rel)                            # symlink, submodule, directory
+            continue
+        try:
+            text = _object(clone, entry[1], "blob", deadline, min(MAX_SOURCE_OBJECT, max(budget, 0))).decode()
+            cost = len(json.dumps(json.dumps({rel: text})))
+            if "\0" in text or cost > budget:
+                raise ValueError
+        except (ValueError, SourceError) as error:         # UnicodeDecodeError is a ValueError
+            if isinstance(error, SourceError) and "size bound" not in str(error):
+                raise
+            omitted.append(rel)
+            continue
+        files[rel], budget = text, budget - cost
+    return files, omitted
 
 
 class Signer:
     def __init__(self, key_path: str, requester_key: str | None, ask, clock=None, findings_log: str | None = None,
-                 require_findings_log: bool = False):
+                 require_findings_log: bool = False, source_clone: str | None = None, monotonic=time.monotonic):
         self.key_path, self.requester_key, self.ask = Path(key_path), requester_key, ask
+        self.source_clone, self.monotonic = source_clone, monotonic   # no clone configured: stage 1 only
         self.require_findings_log = require_findings_log
         self.provider, self.reviewer_id = REVIEW_PROVIDER, REVIEWER_ID
         self.findings_log = Path(findings_log) if findings_log else None
@@ -102,6 +225,7 @@ class Signer:
         return fd
 
     def handle(self, body) -> tuple[int, dict]:
+        started = self.monotonic()              # the gateway's GATEWAY_WAIT_S clock starts about now
         problem = self.key_ready()
         if problem:
             return 503, {"error": problem}
@@ -135,12 +259,60 @@ class Signer:
         output = result.get("output") if ok else None
         if not rg.valid_review_output(output, packet):
             return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"}
-        att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())
-        if not self.record(packet, att, output, result.get("model")):
+        final, stage2 = output, None
+        if output["verdict"] == "REJECT" and self.source_clone:
+            stage2 = self.second_stage(packet, output, started)
+            if stage2.get("verdict") == "APPROVE":   # an explicit, valid stage-2 APPROVE for this fingerprint only
+                final = stage2.pop("output")
+        if stage2 is not None:
+            stage2.pop("output", None)
+        att = rg.attestation(self.reviewer_id, packet, final, self.clock().isoformat())
+        if not self.record(packet, att, final, result.get("model"), output if stage2 is not None else None, stage2):
             return 502, {"error": "the review record could not be written; nothing signed"}
         return 200, {"attestation": att, "signature": rg.sign(rg.canonical(att), self.key_path, rg.NS_REVIEW)}
 
-    def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
+    def second_stage(self, packet: dict, first: dict, started: float) -> dict:
+        """One more Codex run after a stage-1 REJECT. Instructions byte-identical to stage 1 (the constant prompt +
+        the packet, the same schema, so prompt_sha256 stays true); after them only DATA: the stage-1 findings and the
+        verified source. Returns what the log records (status, verdict, findings, data digest, model, seconds) and,
+        only for a valid APPROVE, the output to sign. Every failure is a status, never an APPROVE."""
+        left = GATEWAY_WAIT_S - (self.monotonic() - started) - STAGE2_MARGIN_S
+        if left < STAGE2_MIN_S:
+            return {"status": "skipped: not enough time left"}
+        deadline = self.monotonic() + left
+        ask = {"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
+               "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S - 1, "max_turns": 1}
+        prior = FINDINGS_HEADER + json.dumps(first["findings"])
+        room = (REASONER_MAX_BODY - len(json.dumps(ask)) - len(json.dumps(prior + SOURCE_HEADER)) - 4096
+                - 4 * len(json.dumps(changed_paths(packet["diff"]))))
+        try:
+            files, omitted = verified_source(self.source_clone, packet, room, deadline - STAGE2_MIN_S / 2)
+        except (SourceError, OSError, ValueError, subprocess.SubprocessError) as error:
+            return {"status": f"skipped: source unreadable ({type(error).__name__})"}
+        data = prior + SOURCE_HEADER + json.dumps({"files": files, "omitted": omitted})
+        ask["prompt"] += data
+        # Below REVIEW_TIMEOUT_S, so reasoner_ask waits only timeout_s + 30: the whole exchange ends inside the
+        # gateway's wait (elapsed + left + 30 <= GATEWAY_WAIT_S - STAGE2_MARGIN_S + 30).
+        ask["timeout_s"] = min(int(deadline - self.monotonic()), REVIEW_TIMEOUT_S - 1)
+        info = {"data_sha256": hashlib.sha256(data.encode()).hexdigest(), "omitted": omitted}
+        if len(json.dumps(ask)) > REASONER_MAX_BODY or ask["timeout_s"] < 60:
+            return {**info, "status": "skipped: over the request budget"}
+        t0 = self.monotonic()
+        try:
+            result = self.ask(ask)
+        except Exception as error:   # noqa: BLE001 - unreachable or timed out: the stage-1 REJECT stands
+            return {**info, "status": f"error: {type(error).__name__}", "seconds": round(self.monotonic() - t0)}
+        ok = (isinstance(result, dict) and result.get("health") == "AVAILABLE" and result.get("output") is not None
+              and result.get("provider") == self.provider)
+        out = result.get("output") if ok else None
+        info["seconds"], info["model"] = round(self.monotonic() - t0), (result or {}).get("model") if ok else None
+        if not rg.valid_review_output(out, packet):
+            return {**info, "status": "error: no valid verdict"}
+        return {**info, "status": "answered", "verdict": out["verdict"], "findings": out["findings"],
+                **({"output": out} if out["verdict"] == "APPROVE" else {})}
+
+    def record(self, packet: dict, att: dict, output: dict, model=None, first: dict | None = None,
+               stage2: dict | None = None) -> bool:
         """Append why the reviewer decided (verdict, findings size-capped, the model that answered) to the signer's
         own 0600 log, before any signature: it lists verdicts given, not only attestations signed. The diff, the
         prompt and keys are never written. No log configured (tests) records nothing."""
@@ -153,6 +325,15 @@ class Signer:
                  "base": packet["base"], "sha": packet["sha"], "nonce": packet["nonce"],
                  "fingerprint": packet["fingerprint"], "packet_sha256": att["packet_sha256"], "findings": findings,
                  "model": model if isinstance(model, str) else None}
+        if stage2 is not None:   # two-stage: both stages, the appended data's digest, then the entry signed
+            cap = lambda fs: [redact(str(f))[:MAX_FINDING_CHARS] for f in (fs or [])[:MAX_FINDINGS]]
+            entry |= {"mode": REVIEW_MODE, "stage1": {"verdict": first["verdict"], "findings": cap(first["findings"])},
+                      "stage2": {**stage2, "findings": cap(stage2.get("findings")),
+                                 "model": stage2.get("model") if isinstance(stage2.get("model"), str) else None}}
+            try:
+                entry["entry_signature"] = rg.sign(rg.canonical(entry), self.key_path, NS_REVIEW_LOG)
+            except (OSError, subprocess.SubprocessError):
+                return False                                   # fail closed: unsigned evidence, nothing signed
         with self.log_lock:
             return self._append(entry)
 
@@ -186,7 +367,9 @@ def reasoner_ask(url: str):
     def ask(body: dict) -> dict:
         req = urllib.request.Request(url.rstrip("/") + "/run", data=json.dumps(body).encode(), method="POST",
                                      headers={"content-type": "application/json"})
-        with urllib.request.urlopen(req, timeout=REVIEW_TIMEOUT_S + 60) as resp:
+        # Stage 1 keeps REVIEW_TIMEOUT_S + 60; stage 2 asks with less time and waits only 30 s past it.
+        wait = REVIEW_TIMEOUT_S + 60 if body["timeout_s"] >= REVIEW_TIMEOUT_S else body["timeout_s"] + 30
+        with urllib.request.urlopen(req, timeout=wait) as resp:
             return json.loads(resp.read())
     return ask
 
@@ -239,7 +422,8 @@ def main() -> int:
     key, requester = os.environ.get("REVIEW_SIGNING_KEY", ""), os.environ.get("REVIEW_REQUESTER_KEY", "")
     requester_key = Path(requester).read_text().strip() if requester and Path(requester).is_file() else None
     signer = Signer(key, requester_key, reasoner_ask(os.environ["REASONER_URL"]),
-                    findings_log=FINDINGS_LOG, require_findings_log=True)
+                    findings_log=FINDINGS_LOG, require_findings_log=True,
+                    source_clone=os.environ.get("REVIEW_SOURCE_CLONE") or None)
     if signer.key_ready():
         print(f"review-signer: {signer.key_ready()}; requests will be refused", file=sys.stderr)
     serve(os.environ["REVIEW_SIGNER_SOCKET"], signer).serve_forever()
