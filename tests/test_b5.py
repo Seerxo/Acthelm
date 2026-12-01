@@ -64,7 +64,7 @@ def _engine():
 class World:
     def __init__(self, monkeypatch):
         self.mp, self.prod, self.sc, self.calls, self.sent = monkeypatch, _engine(), _engine(), [], {}
-        self.headers = {}   # e.g. the Access service assertion Cloudflare adds in front of Stage C
+        self.headers = {"cf-access-jwt-assertion": "service-assertion"}   # what Cloudflare Access adds for the token
         with Session(self.sc) as s:
             s.add_all([models.Project(key="company-os", name="Company OS", status=enums.ProjectStatus.ACTIVE),
                        models.Agent(key="developer", role="dev")])
@@ -105,13 +105,14 @@ class World:
         host = host or (PROD_HOST if self.side == "prod" else SC_HOST)
         return TestClient(main.app, base_url=f"https://{host}", client=(peer, 50000))
 
-    def transport(self, method, path, body):
+    def transport(self, method, path, body, headers=None):
         """Production's HTTP call, served by the Stage C app with the bearer and a Cloudflare service assertion."""
         self.calls.append((method, path))
         self.sent[(method, path)] = body
         with self.on("sc"):
             r = self.client().request(method, path, content=body, headers={
-                "authorization": f"Bearer {TOKEN}", "content-type": "application/json", **self.headers})
+                "authorization": f"Bearer {TOKEN}", "content-type": "application/json", **self.headers,
+                **(headers or {})})
         self.last = (r.status_code, r.content, r.headers.get(h.MAC_HEADER))
         return self.last
 
@@ -145,11 +146,16 @@ def w(monkeypatch):
                  h.RELEASE_PUBKEY_ENV: PUB_HEX}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.delenv("ENABLE_AUTONOMOUS_CODE_WRITE", raising=False)
-    monkeypatch.setattr(h, "http_transport", lambda method, path, body: (0, b"", None))
+    monkeypatch.setattr(h, "http_transport", lambda method, path, body, headers=None: (0, b"", None))
 
     async def identity(token, **kw):   # a Cloudflare service-token assertion is never a founder
         return {"founder-assertion": FOUNDER}.get(token)
     monkeypatch.setattr(cloudflare_access, "verify_founder_identity", identity)
+
+    async def service(token, common_name, **kw):   # the handoff's own Access service token
+        return token == "service-assertion" and common_name == "client-id"
+    monkeypatch.setattr(cloudflare_access, "verify_service", service)
+    monkeypatch.setenv("STAGE_C_HANDOFF_ACCESS_CLIENT_ID", "client-id")
     monkeypatch.setattr(main.worker, "worker_state",
                         lambda db: {"runtime": {"git_sha": SHA}, "autonomy": {"code_write_flag": False,
                                                                               "handoff_signing_key": True}})
@@ -218,13 +224,14 @@ def test_off(w, monkeypatch):
         monkeypatch.delenv(k, raising=False)
     w.side = "prod"
     with w.on("prod", **{h.SENDER_FLAG: None}):
-        assert w.client().post("/tasks/TASK-0001/handoff", headers=ASSERT).status_code == 403
+        assert w.client().post("/tasks/TASK-0001/handoff", json={"source_sha256": "0" * 64},
+                               headers=ASSERT).status_code == 403
         assert w.client().get("/desk/handoffs", headers=ASSERT).json()["enabled"] is False
     with w.on("prod", **{h.SENDER_FLAG: None}), Session(w.prod) as s:
         assert h.sync(s, w.transport) == {"handoff": "disabled"} and w.calls == []
     with w.on("sc", **{h.RECEIVER_FLAG: None}):
         r = w.client().put(f"{h.API_PREFIX}{'0' * 8}-0000-4000-8000-{'0' * 12}", content=b"{}",
-                           headers={"authorization": f"Bearer {TOKEN}"})
+                           headers={"authorization": f"Bearer {TOKEN}", **w.headers})
         assert r.status_code == 403 and w.sc_tasks() == []
     for extra in ({h.RECEIVER_FLAG: "true"}, {h.TOKEN_ENV: "short"}, {h.URL_ENV: f"http://{SC_HOST}"},
                   {"ENABLE_AUTONOMOUS_CODE_WRITE": "true"}):
@@ -261,8 +268,8 @@ def test_auth(w):
         assert w.client(host="api.example.invalid").get(path).status_code == 401
     with w.on("prod"):
         for headers in ({}, {"authorization": f"Bearer {ADMIN}"}, {"authorization": f"Bearer {TOKEN}"}):
-            assert w.client(host="api.example.invalid").post("/tasks/TASK-0001/handoff",
-                                                              headers=headers).status_code in (401, 403)
+            assert w.client(host="api.example.invalid").post(
+                "/tasks/TASK-0001/handoff", json={"source_sha256": "0" * 64}, headers=headers).status_code in (401, 403)
             assert w.client(host="api.example.invalid").get("/desk/handoffs", headers=headers).status_code in (401, 403)
     assert len(w.sc_tasks()) == 1
 
@@ -282,6 +289,9 @@ def test_e2e(w):
     assert imp.status == enums.TaskStatus.BACKLOG and imp.created_by == h.SERVICE
     assert imp.context["remote_stage_c"] == {"id": hid, "origin": "production", "origin_task_key": "TASK-0001",
                                              "payload_sha256": sha}
+    # No grant before production's first signed "open" statement (it rides on the first status poll).
+    assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha).status_code == 422
+    assert w.sync()["requests"][0]["outcome"] == "OBSERVED"
     # Founder authorization on Stage C must name this handoff and the SHA it was shown; then one claim spends it.
     assert _authorize(w, imp.key).status_code == 422
     assert _authorize(w, imp.key, handoff_id=hid, payload_sha256="0" * 64).status_code == 422
@@ -300,28 +310,30 @@ def test_e2e(w):
             assert s.scalar(select(func.count()).select_from(models.AuditLog)
                             .where(models.AuditLog.action == action)) == 1
     _pipeline(w, imp.key)
-    assert w.sync()["requests"][0]["outcome"] == "OBSERVED"
+    assert w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=61))["requests"][0]["outcome"] == "OBSERVED"
     with w.on("prod"):
         [row] = w.client().get("/desk/handoffs", headers=ASSERT).json()["handoffs"]
         detail = w.client().get("/tasks/TASK-0001", headers=ASSERT).json()["remote_stage_c"]
     snap = row["handoff"]["snapshot"]
     assert row["handoff"]["freshness"] == "FRESH" and detail["snapshot"] == snap
-    assert set(snap) == {"version", "id", "payload_sha256", "task_key", "generated_at", "authorization", "task"}
-    assert snap["authorization"] == {"status": "CONSUMED"}                  # a status code, no internals
+    assert set(snap) == {"version", "id", "payload_sha256", "task_key", "generated_at", "authorization", "task",
+                         "production_open"} and snap["production_open"] == "CURRENT"
+    assert snap["authorization"] == {"status": "CONSUMED", "expires_at": None}   # a status code, no internals
     assert snap["task"]["stage"] == "MERGED" and snap["task"]["pr"] == {"number": 7, "head_sha": HEAD}
     assert snap["task_key"] == imp.key
     assert w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL       # a report never closes production work
     with Session(w.prod) as s:
         actions = [a for (a,) in s.execute(select(models.AuditLog.action).order_by(models.AuditLog.id))]
-        assert actions == ["handoff.release", "handoff.delivery", "handoff.observed"]
+        assert actions == ["handoff.release", "handoff.delivery", "handoff.observed", "handoff.observed"]
     with w.on("prod"):   # production never runs it; the founder closes it by hand, with evidence
         assert w.client().post("/tasks/TASK-0001/status", json={"status": "READY", "actor": "x"},
                                headers=ASSERT).status_code == 409
         r = w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
             "status": "DONE", "actor": "founder", "evidence": f"merged {MERGE}"})
         assert r.status_code == 200, r.text
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"               # closed: its import is withdrawn (signed)
     before = len(w.calls)
-    assert w.sync()["requests"] == [] and len(w.calls) == before            # closed: nothing more is read or sent
+    assert w.sync()["requests"] == [] and len(w.calls) == before            # then nothing more is read or sent
 
 
 # ------------------------------------------------------------------------------------------------ release checks
@@ -351,7 +363,10 @@ def test_reverify(w, change):
         code = {"edited": "TASK_CHANGED", "expired": "RELEASE_EXPIRED", "retitled_audit": "RELEASE_NOT_AUTHORIZED"}[change]
     now = datetime.now(timezone.utc) + (timedelta(hours=25) if change == "expired" else timedelta(0))
     out = w.sync(now=now)["requests"]
-    assert out[0]["outcome"] == code and w.calls == [] and w.sc_tasks() == []
+    # An expired release is probed first (a read-only GET by id): Stage C may hold an import whose receipt was lost.
+    assert out[0]["outcome"] == code and w.sc_tasks() == []
+    assert w.calls == ([("GET", h.API_PREFIX + w.prod_task().context["remote_stage_c"]["id"])]
+                       if change == "expired" else [])
     assert w.prod_task().context["remote_stage_c"]["delivery"] == "REFUSED"
     assert w.sync(now=now)["requests"] == []                                 # a refusal is not retried
 
@@ -493,7 +508,7 @@ def test_replies(w, reply):
     w.release()
     body = h.canonical({"error": "SCOPE_REFUSED"})
 
-    def answer(method, p, request):
+    def answer(method, p, request, headers=None):
         sig = {"bare": None, "forged": "0" * 64,
                "verified": h.mac(method, p, 409, request, body)}[reply]
         return 409, body, sig
@@ -521,20 +536,20 @@ def test_reports(w):
     for resp, code in (((status, body.replace(b'"MERGED"', b'"CI"'), sig), "BAD_MAC"), ((status, body, None), "BAD_MAC"),
                        ((status, body, h.mac("GET", h.API_PREFIX + hid, 201, None, body)), "BAD_MAC"),
                        (old, "STALE"), ((500, b"", None), "HTTP_500"), ((0, b"", None), "UNREACHABLE")):
-        out = w.sync(lambda m, p, b, r=resp: r if m == "GET" else (0, b"", None), now=later)["requests"][0]
+        out = w.sync(lambda m, p, b, hd=None, r=resp: r if m == "GET" else (0, b"", None), now=later)["requests"][0]
         later += timedelta(hours=1)
         assert out["outcome"] == code, (code, out)
         assert w.prod_task().artifacts["remote_stage_c"] == stored
     other = json.loads(body)
     other["payload_sha256"] = "0" * 64
     raw = h.canonical(other)
-    out = w.sync(lambda m, p, b: (200, raw, h.mac("GET", h.API_PREFIX + hid, 200, None, raw)), now=later)
+    out = w.sync(lambda m, p, b, hd=None: (200, raw, h.mac("GET", h.API_PREFIX + hid, 200, None, raw)), now=later)
     assert out["requests"][0]["outcome"] == "BINDING_MISMATCH"
     later += timedelta(hours=1)
     same = h.canonical({**json.loads(body), "generated_at": later.isoformat()})
-    out = w.sync(lambda m, p, b: (200, same, h.mac("GET", h.API_PREFIX + hid, 200, None, same)), now=later)
+    out = w.sync(lambda m, p, b, hd=None: (200, same, h.mac("GET", h.API_PREFIX + hid, 200, None, same)), now=later)
     assert out["requests"][0]["outcome"] == "UNCHANGED"
-    out = w.sync(lambda m, p, b: (200, same, h.mac("GET", h.API_PREFIX + hid, 200, None, same)),
+    out = w.sync(lambda m, p, b, hd=None: (200, same, h.mac("GET", h.API_PREFIX + hid, 200, None, same)),
                  now=later + timedelta(minutes=2))
     assert out["requests"][0]["outcome"] == "STALE"                          # an exact replay is not fresh evidence
     with Session(w.prod) as s:
@@ -546,7 +561,7 @@ def test_backoff(w):
     w.release()
     t0 = datetime.now(timezone.utc)
     for i in range(h.MAX_DELIVERY_FAILURES):
-        out = w.sync(lambda m, p, b: (0, b"", None), now=t0 + timedelta(hours=i))["requests"]
+        out = w.sync(lambda m, p, b, hd=None: (0, b"", None), now=t0 + timedelta(hours=i))["requests"]
         assert out[0]["outcome"] == "UNREACHABLE"
     assert w.prod_task().context["remote_stage_c"]["delivery"] == "SUSPENDED"
     assert w.sync(now=t0 + timedelta(hours=9))["requests"] == []
@@ -594,8 +609,8 @@ def test_late_reply(w):
     """A delivery reply that returns after another tick already moved the handoff on never moves it backwards."""
     w.release()
 
-    def slow(method, path, body):
-        out = w.transport(method, path, body)
+    def slow(method, path, body, headers=None):
+        out = w.transport(method, path, body, headers)
         if method == "PUT":   # meanwhile another tick (this one's reservation lapsed) reserved its own attempt
             with Session(w.prod) as s:
                 task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
@@ -613,9 +628,9 @@ def test_no_lock(w):
     w.release()
     seen = []
     with w.on("prod"), Session(w.prod) as s:
-        def probe(method, path, body):
+        def probe(method, path, body, headers=None):
             seen.append(s.in_transaction())
-            return w.transport(method, path, body)
+            return w.transport(method, path, body, headers)
         assert [h.sync(s, probe)["requests"][0]["outcome"] for _ in range(2)] == ["IMPORTED", "OBSERVED"]
     assert seen == [False] * 2
 
@@ -687,7 +702,7 @@ def test_drift(w, drift):
 def test_shown(w):
     """Fix 1: the release names the digest of what the founder was shown; missing or stale is refused (409)."""
     with w.on("prod"):
-        assert w.client().post("/tasks/TASK-0001/handoff", json={}, headers=ASSERT).status_code == 409
+        assert w.client().post("/tasks/TASK-0001/handoff", json={}, headers=ASSERT).status_code == 422   # required
     seen = w.shown()
     with Session(w.prod) as s:
         s.scalar(select(models.Task).where(models.Task.key == "TASK-0001")).objective = "edited after it was shown"
@@ -741,8 +756,8 @@ def test_no_key(w):
 
 
 def test_lock_order(w):
-    """authorize_pilot reads its time after the handoff row lock (the last lock), not after the grant lock: a wait
-    there past the release's expiry refuses the first authorization."""
+    """authorize_pilot reads its time after the handoff row lock (the last lock), not after the grant lock: after a
+    wait there, production's "open" statement is judged at the time read then (stale), not at a time read before."""
     old, imp = _live(w)
     late = h._utc(_hv(w, old["id"])["expires_at"]) + timedelta(seconds=1)
 
@@ -762,7 +777,7 @@ def test_lock_order(w):
         return out
     w.mp.setattr(h, "_row", row)
     with w.on("sc"), Session(w.sc) as s:
-        with pytest.raises(ValueError, match="expired before its first authorization"):
+        with pytest.raises(ValueError, match="stage_c_handoff_open_stale"):
             control.authorize_pilot(s, imp.key, SHA, founder=FID, handoff_id=old["id"],
                                     payload_sha256=old["payload_sha256"])
 
@@ -819,6 +834,9 @@ def test_rollback(w):
     w.sync()
     [imp] = w.sc_tasks()
     assert "autonomous" not in imp.context                                   # previous admission: not_opted_in
+    with w.on("sc"), Session(w.sc) as s:   # no signed "open" from production yet: not admitted
+        assert worker._admission_gate(s, s.get(models.Task, imp.id), {})[0] == "stage_c_handoff_not_runnable"
+    w.sync()
     with w.on("sc"), Session(w.sc) as s:
         assert worker._admission_gate(s, s.get(models.Task, imp.id), {})[0] not in (
             "stage_c_handoff_not_runnable", "not_opted_in")
@@ -867,6 +885,8 @@ def test_dl(monkeypatch):
     t0 = time.monotonic()
     status, body, _ = h.http_transport("GET", h.API_PREFIX + "x", None)
     assert status == 0 and body == b"" and time.monotonic() - t0 < 2.5
+    import threading
+    assert [t for t in threading.enumerate() if t.name.startswith("ThreadPoolExecutor")] == []   # joined, none left
 
 
 @pytest.mark.parametrize("reply", ["big", "gzip"])
@@ -949,8 +969,8 @@ def test_close_in_put(w, change):
     production records it, visible and marked; nothing more is sent for a closed task."""
     w.release()
 
-    def put(method, path, body):
-        out = w.transport(method, path, body)
+    def put(method, path, body, headers=None):
+        out = w.transport(method, path, body, headers)
         with Session(w.prod) as s:
             if change == "closed":
                 s.scalar(select(models.Task).where(models.Task.key == "TASK-0001")).status = enums.TaskStatus.CANCELLED
@@ -985,7 +1005,7 @@ def test_slots(w):
                                   "id": str(uuid.uuid4()), "payload_sha256": "0" * 64, "delivery": "DELIVERED"}}))
         s.commit()
     w.release()
-    out = w.sync(lambda m, p, b: w.transport(m, p, b) if m == "PUT" else (0, b"", None))["requests"]
+    out = w.sync(lambda m, p, b, hd=None: w.transport(m, p, b, hd) if m == "PUT" else (0, b"", None))["requests"]
     assert out[0]["outcome"] == "IMPORTED"
 
 
@@ -1023,6 +1043,193 @@ def test_ci_success(w, pr):
                             "no_head": {"number": 7, "head_sha": None}}[pr]}}
     raw = h.canonical(snap)
     path = h.API_PREFIX + old["id"]
-    out = w.sync(lambda m, p, b: (200, raw, h.mac("GET", path, 200, None, raw)),
+    out = w.sync(lambda m, p, b, hd=None: (200, raw, h.mac("GET", path, 200, None, raw)),
                  now=datetime.now(timezone.utc) + timedelta(minutes=2))
     assert out["requests"][0]["outcome"] == "BINDING_MISMATCH"
+
+
+def _close(w, status="CANCELLED"):
+    with w.on("prod"):
+        r = w.client().post("/tasks/TASK-0001/status", headers=ASSERT,
+                            json={"status": status, "actor": "founder", "evidence": "x"})
+    assert r.status_code == 200, r.text
+
+
+def test_withdraw(w):
+    """A task the founder closed in production can never be approved or run on Stage C afterwards: production sends
+    a signed withdrawal of the import, retries until Stage C answers (the Desk says not confirmed until then), and
+    Stage C refuses grant, claim and a running step for good; a later "open" statement or import never undoes it."""
+    with Session(w.prod) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        task.context = {**task.context, "autonomous": True}
+        s.commit()
+    old, imp = _live(w)
+    auth = lambda: _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"])  # noqa: E731
+    assert auth().status_code == 201
+    _close(w)
+    t0 = datetime.now(timezone.utc)
+    assert w.sync(lambda m, p, b, hd=None: (0, b"", None), now=t0)["requests"][0]["outcome"] == "UNREACHABLE"
+    with Session(w.prod) as s:   # not confirmed by Stage C: never shown as cancelled/safe
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        assert h.desk_view(task)["withdrawal"] == "PENDING" and "autonomous" not in task.context
+    assert w.sync(now=t0)["requests"] == []                                    # backs off
+    assert _try_claim(w, imp.key) is None                                      # Stage C has not heard yet
+    assert w.sync(now=t0 + timedelta(hours=1))["requests"][0]["outcome"] == "WITHDRAWN"
+    with Session(w.prod) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        assert h.desk_view(task)["withdrawal"] == "CONFIRMED" and task.context["autonomous"] is True
+    assert _try_claim(w, imp.key) == "stage_c_handoff_withdrawn" and auth().status_code == 422
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_withdrawn"
+        at = datetime.now(timezone.utc)   # a later (even validly signed) "open" statement changes nothing
+        sig = KEY.sign(h._statement("open", id=old["id"], payload_sha256=old["payload_sha256"],
+                                    sent_at=at.isoformat())).hex()
+        assert h.confirm_open(s, old["id"], at.isoformat(), sig) is False
+    assert _try_claim(w, imp.key) == "stage_c_handoff_withdrawn"
+    assert w.sync(now=t0 + timedelta(hours=2))["requests"] == []               # confirmed once, then nothing
+
+
+def test_withdraw_signed(w):
+    """Only production's release key withdraws; a withdrawn id is never imported, even one Stage C never saw."""
+    hid = w.release().json()["id"]
+    packet = w.prod_task().context["remote_stage_c"]["packet"]
+    sha, path = packet["payload_sha256"], h.API_PREFIX + hid
+    other = Ed25519PrivateKey.from_private_bytes(b"\x07" * 32)
+
+    def body(key):
+        return h.canonical({"version": 1, "id": hid, "withdrawn": True, "payload_sha256": sha,
+                            "signature": key.sign(h._statement("withdraw", id=hid, payload_sha256=sha)).hex()})
+    assert w.transport("PUT", path, body(other))[0] == 403
+    assert w.transport("PUT", path, h.canonical({"version": 1, "id": hid, "withdrawn": True,
+                                                  "payload_sha256": sha}))[0] == 422
+    assert w.transport("PUT", path, h.canonical(_signed(packet)))[0] == 201     # not withdrawn by either
+    [imp] = w.sc_tasks()
+    assert [w.transport("PUT", path, body(KEY))[0] for _ in range(2)] == [200, 200]   # idempotent
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        assert h._import_denial(s, task, h.import_record(s, task)[1], datetime.now(timezone.utc)) \
+            == "stage_c_handoff_withdrawn"
+    late = _packet(datetime.now(timezone.utc), origin="TASK-0050")              # withdrawn before it ever arrived
+    wbody = h.canonical({"version": 1, "id": late["id"], "withdrawn": True, "payload_sha256": late["payload_sha256"],
+                         "signature": KEY.sign(h._statement("withdraw", id=late["id"],
+                                                            payload_sha256=late["payload_sha256"])).hex()})
+    assert w.transport("PUT", h.API_PREFIX + late["id"], wbody)[0] == 200
+    assert w.transport("PUT", h.API_PREFIX + late["id"], h.canonical(_signed(late)))[0] == 410
+    assert len(w.sc_tasks()) == 1
+
+
+def test_open(w):
+    """Stage C grants and claims only within OPEN_WINDOW of production's newest signed "open" statement: a replay or
+    an older one never advances it, a forged or future-dated one changes nothing, and production sends none while
+    paused, so the window runs out (the report then says production_open STALE)."""
+    old, imp = _live(w)
+    hid, sha = old["id"], old["payload_sha256"]
+    first = h._utc(_hv(w, hid)["last_open_at"])
+    get = ("GET", h.API_PREFIX + hid)
+    assert w.sent[get] is None
+    assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha).status_code == 201       # open is current
+    with w.on("sc"), Session(w.sc) as s:   # an ACTIVE grant is reported with its end time, never without
+        grant = h.snapshot(s, hid)["authorization"]
+        assert grant["status"] == "ACTIVE" and h._utc(grant["expires_at"]) > datetime.now(timezone.utc)
+    sign = lambda at, key=KEY: key.sign(h._statement("open", id=hid, payload_sha256=sha,   # noqa: E731
+                                                     sent_at=at.isoformat())).hex()
+    with w.on("sc"), Session(w.sc) as s:
+        for at, sig in ((first - timedelta(minutes=3), None), (first + timedelta(hours=1), None),
+                        (first + timedelta(seconds=5), "0" * 128),
+                        (first + timedelta(seconds=5), sign(first + timedelta(seconds=5),
+                                                            Ed25519PrivateKey.from_private_bytes(b"\x07" * 32)))):
+            h.confirm_open(s, hid, at.isoformat(), sig or sign(at))
+            assert h._utc(h._row(s, hid).value["last_open_at"]) == first, at   # older, future, forged: unchanged
+    late = first + h.OPEN_WINDOW + timedelta(seconds=1)
+    assert _try_claim(w, imp.key, at=late) == "stage_c_handoff_open_stale"
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.snapshot(s, hid, now=late)["production_open"] == "STALE"
+        assert h.import_view(s, s.get(models.Task, imp.id))["denial"] is None
+    with Session(w.prod) as s:   # production paused: the poll carries no "open" statement
+        s.add(models.ControlState(key=control._PAUSE_KEY, value={"paused": True}, updated_by="founder"))
+        s.commit()
+    seen = []
+    w.sync(lambda m, p, b, hd=None: (seen.append(hd), w.transport(m, p, b, hd))[1],
+           now=datetime.now(timezone.utc) + timedelta(seconds=61))
+    assert seen == [None] and h._utc(_hv(w, hid)["last_open_at"]) == first
+
+
+def test_damaged_mark(w):
+    """A durable import mark with a missing id is a damaged import (denied), never a native task with a standing grant."""
+    old, imp = _live(w)
+    with w.on("sc"), Session(w.sc) as s:
+        s.get(models.ControlState, h.TASK_PREFIX + imp.key).value = {"id": None}
+        task = s.get(models.Task, imp.id)
+        task.context = {**{k: v for k, v in task.context.items() if k != "remote_stage_c"}, "autonomous": True}
+        control.issue_standing(s, BODY["paths"], SHA, founder=FID)
+        s.commit()
+        assert h.imported(s, task) and h.import_record(s, task) == ("", {})
+    assert _try_claim(w, imp.key) is not None
+
+
+@pytest.mark.parametrize("imported", [True, False])
+def test_expired(w, imported):
+    """A release that expired before production recorded a receipt: production asks Stage C by id first. A lost
+    receipt is recovered (the import is tracked). Never imported: REFUSED, and the founder's retry is a NEW release
+    (new id, expiry, audit row) of the task as shown now, which is then delivered."""
+    old = w.release().json()
+    lost = lambda m, p, b, hd=None: (w.transport(m, p, b, hd), (0, b"", None))[1] if imported else (0, b"", None)  # noqa: E731
+    t0 = datetime.now(timezone.utc)
+    assert w.sync(lost, now=t0)["requests"][0]["outcome"] == "UNREACHABLE"
+    out = w.sync(now=t0 + timedelta(hours=25))["requests"][0]
+    remote = w.prod_task().context["remote_stage_c"]
+    if imported:
+        assert out["outcome"] == "IMPORTED" and remote["delivery"] == "DELIVERED"
+        assert remote["remote_task_key"] == w.sc_tasks()[0].key
+        return
+    assert out["outcome"] == "RELEASE_EXPIRED" and remote["delivery"] == "REFUSED" and w.sc_tasks() == []
+    new = w.release().json()
+    assert new["id"] != old["id"] and new["payload_sha256"] != old["payload_sha256"] and new["delivery"] == "PENDING"
+    with Session(w.prod) as s:
+        rows = s.scalars(select(models.AuditLog).where(models.AuditLog.action == "handoff.release")
+                         .order_by(models.AuditLog.id)).all()
+        assert len(rows) == 2 and rows[1].before["replaces"] == old["id"] and rows[1].after["id"] == new["id"]
+    assert w.sync()["requests"][0]["outcome"] == "IMPORTED"
+    assert [t.context["remote_stage_c"]["id"] for t in w.sc_tasks()] == [new["id"]]
+
+
+def test_bad_mac_header(w):
+    """A non-ASCII (or otherwise malformed) MAC header is a mismatch, never an exception; and any exception in a
+    delivery still advances its failure counter, so it is SUSPENDED at the limit like any other failure."""
+    w.release()
+    t0 = datetime.now(timezone.utc)
+    out = w.sync(lambda m, p, b, hd=None: (201, b"{}", "\u00e9" * 64), now=t0)["requests"][0]
+    assert out["outcome"] == "BAD_MAC" and w.prod_task().context["remote_stage_c"]["attempts"] == 1
+
+    def boom(m, p, b, hd=None):
+        raise RuntimeError("transport bug")
+    for i in range(1, h.MAX_DELIVERY_FAILURES):
+        assert w.sync(boom, now=t0 + timedelta(hours=i))["requests"][0]["outcome"] == "ERROR"
+    remote = w.prod_task().context["remote_stage_c"]
+    assert remote["attempts"] == h.MAX_DELIVERY_FAILURES and remote["delivery"] == "SUSPENDED"
+
+
+def test_desk_host_needs_client_id(w):
+    """Fail closed: on the Desk hostname the machine routes are off unless the handoff's Access client id is
+    configured; the bearer alone is accepted only off the Desk hostname (and an assertion sent there must verify)."""
+    hid = w.release().json()["id"]
+    path, bearer = h.API_PREFIX + hid, {"authorization": f"Bearer {TOKEN}"}
+    with w.on("sc"):
+        w.mp.delenv("STAGE_C_HANDOFF_ACCESS_CLIENT_ID")
+        for headers in (bearer, {**bearer, **w.headers}):
+            assert w.client().get(path, headers=headers).status_code == 401          # Desk host: off
+        internal = w.client(host="api.example.invalid")
+        assert internal.get(path, headers=bearer).status_code == 404                 # internal host: bearer alone
+        assert internal.get(path, headers={**bearer, **w.headers}).status_code == 401   # unverifiable assertion
+
+
+def test_changed_before_put(w):
+    """A close that commits between the reservation and the send is seen by the last look before the PUT."""
+    w.release()
+    real_paused, n = control.agents_paused, []
+
+    def paused(db):   # the second look (after the reservation commit) finds the pause the founder just set
+        n.append(1)
+        return len(n) > 1 or real_paused(db)
+    w.mp.setattr(control, "agents_paused", paused)
+    assert w.sync()["requests"][0]["outcome"] == "CHANGED" and w.calls == []

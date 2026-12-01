@@ -655,13 +655,19 @@ def test_req_stale(scene, who):
     assert_refused(scene, "REQUEST_MISMATCH")
 
 
-@pytest.mark.parametrize("limit", ["files", "bytes"])
+@pytest.mark.parametrize("limit", ["files", "bytes", "modified"])
 def test_range_limits(scene, monkeypatch, limit):
     """R4a-3 review finding 3: render_range read and wrote every changed blob before its file-count and total-byte
     limits refused the range. Both refuse before any blob is read."""
     *_, fork = scene
     base = git(fork, "rev-parse", "HEAD~1")
-    if limit == "files":
+    if limit == "modified":   # a MODIFIED file: its base blob must not be read before the head size is checked
+        (fork / "app" / "b.py").write_text("b = 2  # grown\n")
+        git(fork, "add", ".")
+        git(fork, "commit", "-qm", "modify")
+        base = git(fork, "rev-parse", "HEAD~1")
+        monkeypatch.setattr(coder_diff, "MAX_TOTAL_BYTES", 3)
+    elif limit == "files":
         for n in range(coder_diff.MAX_FILES + 1):
             (fork / "app" / f"f{n}.py").write_text("x = 1\n")
         git(fork, "add", ".")
@@ -674,3 +680,44 @@ def test_range_limits(scene, monkeypatch, limit):
     with pytest.raises(coder_diff.RejectedChange):
         coder_diff.render_range(fork, base, git(fork, "rev-parse", "HEAD"))
     assert shown == []
+
+
+def test_apply_refusal_keeps_rec(blocked_scene, monkeypatch):
+    """R4a-3 review: an apply-mode refusal skipped this tick's normal merge recovery. The refusal is recorded and the
+    normal recovery of a merge block still runs in the same tick."""
+    db, task, request, *_ = blocked_scene
+    worker_facts(monkeypatch, blocked_scene, mode="apply",
+                 chain=lambda *args, **kwargs: (_ for _ in ()).throw(stage_c_runner.RefreshRefused("EXTRA_COMMIT")))
+    monkeypatch.setattr(stage_c_worker, "admission", lambda *args: None)
+    calls = []
+    monkeypatch.setattr(stage_c_ci, "ingest", lambda *args, **kwargs: calls.append(1) or {"outcome": "WAITING"})
+    out = stage_c_worker.reconcile(db)
+    assert out[0] == {"task": task.key, "outcome": "BLOCKED", "reasons": ["EXTRA_COMMIT"]}
+    row = db.scalar(select(models.AuditLog).where(models.AuditLog.action == "improvement.refresh_reconcile_refused"))
+    assert row.after == {"request_audit_id": request.id, "reasons": ["EXTRA_COMMIT"]}
+    if task.error.startswith(stage_c_ci.MERGE_NOT_RECORDED):   # [merge]: recovered in the same tick
+        assert calls == [1] and out[1:] == [{"task": task.key, "outcome": "WAITING"}]
+    else:                                                      # [head]: a moved head is never merge-recovered
+        assert calls == [] and out[1:] == []
+
+
+def test_request_consumed_by_its_own_result(scene, monkeypatch):
+    """R4a-3 review: a request counted as consumed by ANY later result for the task. A result that names an older
+    request (written after a newer request was recorded) does not consume the newer one; and an answered or expired
+    request is not scanned again."""
+    db, task, request, *_ = scene
+    newer = audit.record(db, actor=request.actor, action="stage-c.refresh_reconcile.requested", entity_type="task",
+                         entity_key=task.key, task_id=task.id, after=dict(request.after))
+    db.flush()
+    audit.record(db, actor=stage_c_ci.ACTOR, action="improvement.refresh_reconcile_refused", entity_type="task",
+                 entity_key=task.key, task_id=task.id, after={"request_audit_id": request.id, "reasons": ["X"]})
+    db.commit()
+    calls = []
+    worker_facts(monkeypatch, scene, mode="apply", chain=lambda *a, **k: calls.append(1) or scene[5])
+    out = stage_c_worker.reconcile(db)
+    assert calls == [1] and out[0]["task"] == task.key                       # the newer request is still judged
+    row = db.scalars(select(models.AuditLog).where(models.AuditLog.action.in_(
+        ("improvement.refresh_reconciled", "improvement.refresh_reconcile_refused")))
+        .order_by(models.AuditLog.id.desc())).first()
+    assert row.after["request_audit_id"] == newer.id
+    assert stage_c_worker.reconcile(db) == [] and calls == [1]                # answered: not scanned again
