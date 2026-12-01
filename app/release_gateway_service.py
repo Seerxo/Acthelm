@@ -18,6 +18,7 @@ import json
 import socket
 import os
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -31,6 +32,10 @@ IDENTITY_MAX_AGE = timedelta(minutes=15)
 MANIFEST_LIFETIME = timedelta(hours=2)
 REVIEW_TIMEOUT_S = 900
 MAX_BUILD_RECORD = 1 << 20           # a build record is a few KiB; the gateway reads nothing bigger
+# The candidate's read-only checkout for the reviewer (docker-compose.yml mounts it :ro into company-review-signer
+# and company-review-reasoner). Fixed like the signer's paths; absent, no checkout is exported and the review is
+# diff-only, unless the signer is configured to require one, which then refuses (fail closed).
+REVIEW_CHECKOUT_ROOT = Path("/var/lib/review-checkout")
 
 
 class Config:
@@ -175,7 +180,41 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.socket_path)
 
 
+def export_checkout(clone: Path, sha: str, dest: Path) -> None:
+    """dest/commit = the raw commit object, dest/tree = `git archive` of it, from the gateway's own verified clone,
+    world-readable (0644/0755, `tar -p`) and owned by the gateway: the reviewer containers mount it read-only.
+    The signer re-derives the tree id from these files (review_signer.checkout_problem). ponytail: git archive
+    honours the commit's .gitattributes (export-ignore/export-subst); that can only make the tree differ, which the
+    signer refuses (no review, never a wrong one). The repository has no .gitattributes today."""
+    git = ["git", "-C", str(clone), "-c", "core.hooksPath=/dev/null"]
+    dest.mkdir(mode=0o755)
+    os.chmod(dest, 0o755)
+    (dest / "commit").write_bytes(subprocess.run([*git, "cat-file", "commit", sha], check=True,
+                                                 capture_output=True).stdout)
+    os.chmod(dest / "commit", 0o644)
+    (dest / "tree").mkdir()
+    os.chmod(dest / "tree", 0o755)
+    tar = subprocess.run([*git, "-c", "tar.umask=0022", "archive", "--format=tar", sha], check=True,
+                         capture_output=True).stdout
+    subprocess.run(["tar", "-x", "-p", "-C", str(dest / "tree")], input=tar, check=True, capture_output=True)
+
+
 def default_review(cfg: Config, packet: dict) -> dict:
+    """Export the candidate's checkout (when REVIEW_CHECKOUT_ROOT exists), ask the signer, and always remove the
+    checkout afterwards. A failed export is infrastructure: the reviewer was not asked."""
+    checkout = REVIEW_CHECKOUT_ROOT / packet["nonce"]
+    try:
+        if REVIEW_CHECKOUT_ROOT.is_dir():
+            try:
+                export_checkout(cfg.clone, packet["sha"], checkout)
+            except (OSError, subprocess.CalledProcessError) as error:
+                raise ReviewNotAsked(f"candidate checkout could not be exported: {type(error).__name__}") from None
+        return _ask_signer(cfg, packet)
+    finally:
+        shutil.rmtree(checkout, ignore_errors=True)
+
+
+def _ask_signer(cfg: Config, packet: dict) -> dict:
     """POST /review to company-review-signer over its Unix socket, signed with the gateway key so no one else can
     obtain a signed verdict. The signer asks the reviewer itself. Any transport or HTTP error is an infrastructure
     failure (raise); a 200 answer is still verified by the caller."""

@@ -19,11 +19,19 @@ the founder-signed policy and differ from every coder identity (release_gateway.
 findings are appended to FINDINGS_LOG (0600, the signer's own volume), never the prompt, diff or any key;
 if that record cannot be written, nothing is signed. Standard library only.
 
+Read-only checkout (REVIEW_CHECKOUT_ROOT, set by docker-compose.yml): the gateway exports the candidate under
+<root>/<nonce>/ as `commit` (the raw commit object) and `tree/` (git archive). Before the reviewer is asked, the
+signer proves that the WHOLE checkout is that commit: sha1 of the commit object is packet.sha, and the git tree id
+recomputed from tree/ is the commit's tree. Any extra, missing or changed file, mode or symlink changes the tree id,
+so nothing unverified reaches the reviewer. Only then is company-review-reasoner asked with `checkout: <nonce>`.
+
 Usage (container): python -m app.review_signer
 """
 import fcntl
+import hashlib
 import json
 import os
+import re
 import socketserver
 import stat
 import sys
@@ -37,17 +45,66 @@ from app import release_gateway as rg
 
 MAX_BODY = 4_000_000
 REVIEW_TIMEOUT_S = 900
-REVIEW_PROVIDER = "claude"            # the model CLI company-reasoner runs for the review
-REVIEWER_ID = "claude-reviewer"       # the identity signed into the attestation; never a coder identity
+# The reviewer is the one the release policy enrolls: agents/release_policy.json (the template the founder signs)
+# lists "codex" under reviewer_keys and "claude" as the only coder, and the gateway accepts an attestation only from
+# an enrolled reviewer that is not a coder (release_gateway.verify_review). tests/test_review_signer.py pins this
+# constant to that file, so the signer and the policy cannot drift apart unnoticed. A host whose signed policy
+# enrolled another reviewer would refuse these attestations (fail closed) until its policy is re-signed.
+REVIEW_PROVIDER = "codex"             # the model CLI company-reasoner runs for the review
+REVIEWER_ID = "codex"                 # the identity signed into the attestation; never a coder identity
 MAX_FINDINGS, MAX_FINDING_CHARS = 50, 4000
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer
 REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
 
 
+def _git_object(kind: bytes, data: bytes) -> bytes:
+    return hashlib.sha1(kind + b" %d\0" % len(data) + data).digest()
+
+
+def git_tree_id(path) -> str | None:
+    """The git tree id of a directory, recomputed as git writes tree objects: entries "<mode> <name>\0<20-byte id>"
+    sorted by name, a directory compared as name + "/"; modes 100644, 100755 (owner-executable), 120000 (symlink:
+    blob of its target, never followed) and 40000 (directory). None for anything git cannot hold (fifo, device)."""
+    entries = []
+    with os.scandir(path) as it:
+        for e in it:
+            st, name = e.stat(follow_symlinks=False), os.fsencode(e.name)
+            if stat.S_ISLNK(st.st_mode):
+                mode, oid = b"120000", _git_object(b"blob", os.fsencode(os.readlink(e.path)))
+            elif stat.S_ISREG(st.st_mode):
+                mode = b"100755" if st.st_mode & stat.S_IXUSR else b"100644"
+                oid = _git_object(b"blob", Path(e.path).read_bytes())
+            elif stat.S_ISDIR(st.st_mode):
+                sub = git_tree_id(e.path)
+                if sub is None:
+                    return None
+                mode, oid = b"40000", bytes.fromhex(sub)
+            else:
+                return None
+            entries.append((name + b"/" if mode == b"40000" else name, mode + b" " + name + b"\0" + oid))
+    return _git_object(b"tree", b"".join(entry for _, entry in sorted(entries))).hex()
+
+
+def checkout_problem(checkout: Path, sha: str) -> str | None:
+    """Why `checkout` is not exactly commit `sha`, or None: its `commit` file hashes to sha, and tree/ is that
+    commit's whole tree."""
+    try:
+        raw = (checkout / "commit").read_bytes()
+        if _git_object(b"commit", raw).hex() != sha:
+            return "the checkout's commit object is not the candidate commit"
+        tree = re.match(rb"tree ([0-9a-f]{40})\n", raw)
+        if tree is None or git_tree_id(checkout / "tree") != tree.group(1).decode():
+            return "the checkout is not exactly the candidate commit's tree"
+    except OSError:
+        return "the candidate checkout is missing or unreadable"
+    return None
+
+
 class Signer:
     def __init__(self, key_path: str, requester_key: str | None, ask, clock=None, findings_log: str | None = None,
-                 require_findings_log: bool = False):
+                 require_findings_log: bool = False, checkout_root: str | None = None):
         self.key_path, self.requester_key, self.ask = Path(key_path), requester_key, ask
+        self.checkout_root = Path(checkout_root) if checkout_root else None
         self.require_findings_log = require_findings_log
         self.provider, self.reviewer_id = REVIEW_PROVIDER, REVIEWER_ID
         self.findings_log = Path(findings_log) if findings_log else None
@@ -122,9 +179,15 @@ class Signer:
             if packet["nonce"] in self.nonces:
                 return 409, {"error": "nonce already used"}
             self.nonces[packet["nonce"]] = stamp
+        ask = {"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
+               "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1}
+        if self.checkout_root is not None:   # the nonce is valid_packet's hex: it cannot leave checkout_root
+            problem = checkout_problem(self.checkout_root / packet["nonce"], packet["sha"])
+            if problem:                      # 400: the reviewer was not asked; nothing signed
+                return 400, {"error": problem}
+            ask["checkout"] = packet["nonce"]
         try:
-            result = self.ask({"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
-                               "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1})
+            result = self.ask(ask)
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
@@ -236,7 +299,8 @@ def main() -> int:
     key, requester = os.environ.get("REVIEW_SIGNING_KEY", ""), os.environ.get("REVIEW_REQUESTER_KEY", "")
     requester_key = Path(requester).read_text().strip() if requester and Path(requester).is_file() else None
     signer = Signer(key, requester_key, reasoner_ask(os.environ["REASONER_URL"]),
-                    findings_log=FINDINGS_LOG, require_findings_log=True)
+                    findings_log=FINDINGS_LOG, require_findings_log=True,
+                    checkout_root=os.environ.get("REVIEW_CHECKOUT_ROOT") or None)
     if signer.key_ready():
         print(f"review-signer: {signer.key_ready()}; requests will be refused", file=sys.stderr)
     serve(os.environ["REVIEW_SIGNER_SOCKET"], signer).serve_forever()

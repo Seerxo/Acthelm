@@ -209,13 +209,50 @@ services:
     # No swap (memory.swap.max = 0): the Codex reviewer's run files sit on the /tmp tmpfs, whose pages would
     # otherwise swap to the host's unencrypted swap file (app/providers.swap_off refuses a run without this).
     memswap_limit: 2g
-    networks: [reasoner-net, review-net]
+    networks: [reasoner-net]
+    logging: *logging
+
+  # The release reviewer that may read the candidate's checkout (app/reasoner.py reader mode,
+  # docs/security/RELEASE_GATEWAY.md "Read-only checkout reviewer"). Same reviewed image as company-reasoner, but its
+  # own uid and exactly two mounts: the gateway's checkout (read-only, verified by the signer before each review) and
+  # its own Codex login. No Claude token, no .env, no other agent's credentials, no production secret; out only
+  # through the allowlist proxy, on a network no other agent joins. Started with the release profile.
+  company-review-reasoner:
+    profiles: [release]
+    image: ${COMPANY_OS_IMAGE_REASONER:?bound image ID required}
+    container_name: company-review-reasoner
+    restart: unless-stopped
+    user: "10003:10003"
+    environment:
+      REASONER_CHECKOUT_ROOT: /checkout
+      HTTPS_PROXY: http://company-reasoner-egress:8888
+      HTTP_PROXY: http://company-reasoner-egress:8888
+      NO_PROXY: ""
+      TZ: UTC
+    depends_on: [company-reasoner-egress]
+    volumes:
+      - /var/lib/review-checkout:/checkout:ro
+      - company-review-codex:/home/worker/.codex
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+      - /home/worker:size=64m,uid=10003,gid=10003,mode=0700
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    cpus: 1.0
+    mem_limit: 2g
+    memswap_limit: 2g
+    networks: [review-net, review-reasoner-net]
     logging: *logging
 
   # Release review signer (docs/security/RELEASE_GATEWAY.md, F1). The only holder of the reviewer key: no model CLI,
-  # no Docker socket, no control-plane secret, no route out. It reaches company-reasoner on review-net (the worker is
-  # not on it); the host gateway reaches it through a Unix socket in /run/review-signer-socket, which no agent
-  # container mounts. Inert until the founder installs the key and the gateway public key and starts the profile.
+  # no Docker socket, no control-plane secret, no route out. It reaches company-review-reasoner on review-net (the
+  # worker is not on it); the host gateway reaches it through a Unix socket in /run/review-signer-socket, which no
+  # agent container mounts. Inert until the founder installs the key and the gateway public key and starts the
+  # profile.
   company-review-signer:
     profiles: [release]
     build:
@@ -226,7 +263,9 @@ services:
     restart: unless-stopped
     user: "10002:10002"
     environment:
-      REASONER_URL: http://company-reasoner:8100
+      REASONER_URL: http://company-review-reasoner:8100
+      # app/review_signer.checkout_problem: every review's checkout is proved to be the candidate commit first.
+      REVIEW_CHECKOUT_ROOT: /checkout
       REVIEW_SIGNING_KEY: /run/review-signer/key
       REVIEW_REQUESTER_KEY: /run/review-signer/gateway.pub
       REVIEW_SIGNER_SOCKET: /run/review-signer-socket/signer.sock
@@ -237,6 +276,7 @@ services:
       # app/review_signer.FINDINGS_LOG (why each verdict was given; never the diff or a key). Root creates it owned by
       # 10002, mode 0700; without it the signer answers 503 and signs nothing.
       - /var/lib/review-signer:/var/lib/review-signer
+      - /var/lib/review-checkout:/checkout:ro
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
@@ -260,7 +300,7 @@ services:
     image: ${COMPANY_OS_IMAGE_EGRESS:?bound image ID required}
     container_name: company-reasoner-egress
     restart: unless-stopped
-    networks: [reasoner-net, reasoner-egress]
+    networks: [reasoner-net, reasoner-egress, review-reasoner-net]
     read_only: true
     tmpfs:
       - /run:size=1m,uid=65534,gid=65534
@@ -318,6 +358,9 @@ volumes:
     name: company-worker-codex
   company-worker-claude:
     name: company-worker-claude
+  # company-review-reasoner's own Codex login (separate device login, same subscription).
+  company-review-codex:
+    name: company-review-codex
   # Legacy, unattached volume. Stage C coding is Claude-only; the Codex reviewer uses
   # company-worker-codex in company-reasoner and must never be logged in here.
   company-coder-codex:
@@ -342,7 +385,11 @@ networks:
     internal: true
   coder-egress:
     name: company-coder-egress
-  # company-review-signer <-> company-reasoner only. No route out, no worker.
+  # company-review-signer <-> company-review-reasoner only. No route out, no worker.
   review-net:
     name: company-review-net
+    internal: true
+  # company-review-reasoner <-> company-reasoner-egress only: no worker, no company-reasoner.
+  review-reasoner-net:
+    name: company-review-reasoner-net
     internal: true

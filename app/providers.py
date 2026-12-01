@@ -281,9 +281,18 @@ class ClaudeCodeProvider(Provider):
 # config-defined node_repl MCP server both printed a canary file). --ignore-user-config drops config.toml MCP servers,
 # plugins and hooks (auth still comes from CODEX_HOME); the --disable names are `codex features list` flags. With
 # these, the same probe answered NO_TOOL. The Claude equivalent is `--tools ""`.
-NO_TOOLS = ("--ignore-user-config", "--ignore-rules",
-            *(a for f in ("shell_tool", "unified_exec", "code_mode_host", "multi_agent", "view_image",
-                          "browser_use", "computer_use", "plugins", "apps", "memories") for a in ("--disable", f)))
+# project_doc_max_bytes=0: no AGENTS.md (or other project doc) from the working directory joins the instructions, so
+# files in a checkout can never change what the reviewer is told; with --ignore-user-config and a fresh CODEX_HOME no
+# project .codex/ config is loaded either.
+_TOOLS_OFF = ("shell_tool", "unified_exec", "code_mode_host", "multi_agent", "view_image",
+              "browser_use", "computer_use", "plugins", "apps", "memories")
+NO_TOOLS = ("--ignore-user-config", "--ignore-rules", "-c", "project_doc_max_bytes=0",
+            *(a for f in _TOOLS_OFF for a in ("--disable", f)))
+# Reader mode (company-review-reasoner only: no Claude token, its own Codex login, docker-compose.yml): the shell
+# alone is enabled, inside `--sandbox read-only`, so the reviewer can read the candidate's checkout. Its own login
+# copy is then readable too: the leak check below and that container's isolation are the barrier
+# (docs/security/RELEASE_GATEWAY.md, "Read-only checkout reviewer").
+READER_TOOLS = (*NO_TOOLS[:4], *(a for f in _TOOLS_OFF if f != "shell_tool" for a in ("--disable", f)))
 CREDENTIAL_WINDOW = 24
 CODEX_UNGUARDED = "codex run refused: its login could not be snapshotted or its output could not be checked"
 CODEX_LEAK = "codex output held its own login credentials; withheld"
@@ -482,8 +491,9 @@ def _subscription_login(auth) -> bool:
 class CodexProvider(Provider):
     """`codex exec` in the read-only sandbox, ephemeral, with an output schema."""
 
-    def __init__(self, model: str | None = None, **kw):
+    def __init__(self, model: str | None = None, reader: bool = False, **kw):
         super().__init__(name="codex", binary="codex", model=model, **kw)
+        self.reader = reader   # set only by app/reasoner.main in reader mode
 
     def run(self, prompt, schema, *, cwd, timeout_s, max_turns) -> ProviderResult:
         # The refusal boundary covers the whole call (health check included): any failure leaves as the fixed
@@ -590,8 +600,9 @@ class CodexProvider(Provider):
                 f.write(login)
             schema_path = run_dir / "schema.json"
             schema_path.write_text(json.dumps(schema))
+            tools = READER_TOOLS if self.reader else NO_TOOLS
             argv = [self.binary, "exec", "--sandbox", "read-only", "--ephemeral",
-                    "--skip-git-repo-check", "--json", *NO_TOOLS, "-C", cwd, "--output-schema", str(schema_path)]
+                    "--skip-git-repo-check", "--json", *tools, "-C", cwd, "--output-schema", str(schema_path)]
             if self.model:
                 argv += ["-m", self.model]
             # "-": the prompt is read from stdin. One argv string is capped at 128 KiB on Linux and a release

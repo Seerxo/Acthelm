@@ -572,11 +572,31 @@ def test_codex_runs_with_no_tool_that_can_read_its_auth_file(tmp_path):
     argv = seen["argv"]
     schema = argv[argv.index("--output-schema") + 1]
     assert argv == ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--json",
-                    "--ignore-user-config", "--ignore-rules",
+                    "--ignore-user-config", "--ignore-rules", "-c", "project_doc_max_bytes=0",
                     "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "code_mode_host",
                     "--disable", "multi_agent", "--disable", "view_image", "--disable", "browser_use",
                     "--disable", "computer_use", "--disable", "plugins", "--disable", "apps", "--disable", "memories",
                     "-C", "/tmp", "--output-schema", schema, "-"]
+
+
+def test_only_reader_mode_enables_the_shell_and_no_mode_loads_project_docs(tmp_path):
+    """Reader mode (company-review-reasoner) needs a read-only shell to read the checkout; nothing else changes.
+    project_doc_max_bytes=0 in both modes: an AGENTS.md in the working directory never becomes instructions."""
+    from app import providers
+    argvs = []
+    for reader in (False, True):
+        p, _ = _codex(tmp_path, lambda argv, *a, **kw: argvs.append(argv) or (0, "", ""))
+        p.reader = reader
+        p.run("review", {}, cwd="/tmp", timeout_s=5, max_turns=1)
+    plain, reader = argvs
+    for argv in argvs:
+        assert argv[argv.index("project_doc_max_bytes=0") - 1] == "-c"
+        assert {"--ignore-user-config", "--ignore-rules"} <= set(argv) and argv[2:4] == ["--sandbox", "read-only"]
+    assert "shell_tool" in plain and "shell_tool" not in reader
+    i = plain.index("shell_tool")
+    head = plain[:i - 1] + plain[i + 1:]                       # plain argv without "--disable shell_tool"
+    assert reader[:reader.index("--output-schema")] == head[:head.index("--output-schema")]
+    assert not providers.CodexProvider(environ={}).reader
 
 
 def test_codex_final_message_comes_from_the_event_stream(tmp_path):
