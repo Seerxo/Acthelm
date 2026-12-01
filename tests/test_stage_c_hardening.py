@@ -592,11 +592,34 @@ def test_only_reader_mode_enables_the_shell_and_no_mode_loads_project_docs(tmp_p
     for argv in argvs:
         assert argv[argv.index("project_doc_max_bytes=0") - 1] == "-c"
         assert {"--ignore-user-config", "--ignore-rules"} <= set(argv) and argv[2:4] == ["--sandbox", "read-only"]
-    assert "shell_tool" in plain and "shell_tool" not in reader
-    i = plain.index("shell_tool")
-    head = plain[:i - 1] + plain[i + 1:]                       # plain argv without "--disable shell_tool"
+    # Both stay on in reader mode: measured on codex 0.159.2 and 0.172, the shell fails without code_mode_host.
+    head = list(plain)
+    for f in ("shell_tool", "code_mode_host"):
+        assert f in plain and f not in reader
+        i = head.index(f)
+        del head[i - 1:i + 1]                                   # plain argv without "--disable <f>"
     assert reader[:reader.index("--output-schema")] == head[:head.index("--output-schema")]
     assert not providers.CodexProvider(environ={}).reader
+
+
+_EXEC = json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "command_execution",
+                                                       "command": "cat app/x.py", "exit_code": 0}})
+_SHELL_OFF = json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "error",
+                                                            "message": "code-mode host is disabled"}})
+
+
+def test_a_reader_run_that_executed_no_command_is_refused_not_answered_diff_only(tmp_path):
+    """Break caught 2026-12-01: with the shell unavailable codex still answered from the diff alone, so a broken
+    reader would have looked like a normal review. No completed command_execution event -> no output at all."""
+    from app import providers
+    for events, ok in ((_EXEC, True), (_SHELL_OFF, False), ("", False)):
+        p, _ = _codex(tmp_path, _answers(_review_json([]), events=events))
+        p.reader = True
+        r = p.run("review", {}, cwd="/tmp", timeout_s=5, max_turns=1)
+        assert r.ok == ok and (r.output is not None) == ok
+        assert ok or r.error == providers.READER_REFUSED
+    p, _ = _codex(tmp_path, _answers(_review_json([])))            # outside reader mode nothing changes
+    assert p.run("review", {}, cwd="/tmp", timeout_s=5, max_turns=1).ok
 
 
 def test_codex_final_message_comes_from_the_event_stream(tmp_path):

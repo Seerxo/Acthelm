@@ -292,7 +292,12 @@ NO_TOOLS = ("--ignore-user-config", "--ignore-rules", "-c", "project_doc_max_byt
 # alone is enabled, inside `--sandbox read-only`, so the reviewer can read the candidate's checkout. Its own login
 # copy is then readable too: the leak check below and that container's isolation are the barrier
 # (docs/security/RELEASE_GATEWAY.md, "Read-only checkout reviewer").
-READER_TOOLS = (*NO_TOOLS[:4], *(a for f in _TOOLS_OFF if f != "shell_tool" for a in ("--disable", f)))
+# Measured 2026-12-01 on codex 0.159.2 (the Dockerfile pin) and 0.172: with code_mode_host disabled the shell fails
+# ("code-mode host is disabled") and the model answers anyway, diff-only. So both stay on, and READER_REFUSED below
+# fails the run closed when no command actually executed.
+_READER_ON = ("shell_tool", "code_mode_host")
+READER_TOOLS = (*NO_TOOLS[:4], *(a for f in _TOOLS_OFF if f not in _READER_ON for a in ("--disable", f)))
+READER_REFUSED = "reader run executed no command: the checkout was not read, so the review is refused"
 CREDENTIAL_WINDOW = 24
 CODEX_UNGUARDED = "codex run refused: its login could not be snapshotted or its output could not be checked"
 CODEX_LEAK = "codex output held its own login credentials; withheld"
@@ -643,6 +648,7 @@ class CodexProvider(Provider):
         if code is None:
             return ProviderResult(self.name, Health.AVAILABLE, error=f"timeout after {timeout_s}s")
         res, final = ProviderResult(self.name, Health.AVAILABLE, exit_code=code, model=self.model), None
+        executed = False
         for line in out.splitlines():
             try:
                 ev = json.loads(line)
@@ -653,6 +659,8 @@ class CodexProvider(Provider):
             item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
             if ev.get("type") == "item.completed" and item.get("type") == "agent_message":
                 final = item.get("text")
+            if ev.get("type") == "item.completed" and item.get("type") == "command_execution":
+                executed = True
             if ev.get("type") in ("error", "turn.failed"):
                 res.error = str(ev.get("message") or (ev.get("error") or {}).get("message"))   # bounded below
             if ev.get("type") == "turn.completed":
@@ -674,6 +682,9 @@ class CodexProvider(Provider):
             res.output = output
         else:
             res.error = "codex returned no parseable final message"
+        if self.reader and not executed:
+            # ponytail: proves a command ran in the checkout, not that the reviewer read the right files.
+            res.output, res.error = None, READER_REFUSED
         return res
 
 

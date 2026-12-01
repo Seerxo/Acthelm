@@ -288,7 +288,10 @@ The reviewer may read the candidate's whole checkout, not only the diff:
   nothing signed). `.gitattributes` export rules could only make the tree differ, which is refused, never trusted.
 - `company-review-reasoner` (uid 10003, release profile) runs the review: the reasoner image in reader mode
   (`REASONER_CHECKOUT_ROOT`, set only in compose), Codex only, `--sandbox read-only` with the shell enabled, cwd =
-  the checkout. Exactly two mounts: the checkout (read-only) and its own Codex login volume `company-review-codex`.
+  the checkout. `shell_tool` and `code_mode_host` stay enabled: measured on codex 0.159.2 (the image pin) and
+  0.172, the shell fails without code_mode_host and the model then answers from the diff alone. A reader run
+  with no completed `command_execution` event is refused (`providers.READER_REFUSED`): no silent diff-only
+  fallback. Exactly two mounts: the checkout (read-only) and its own Codex login volume `company-review-codex`.
   No Claude token, no `.env`, no other credential; out only through `company-reasoner-egress` on its own internal
   network. company-reasoner leaves review-net, so the worker can no longer obtain the reviewer's unsigned verdict
   (H6 residual narrowed).
