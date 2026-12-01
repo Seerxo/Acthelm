@@ -405,7 +405,7 @@ def test_pending_to_merge_rec(blocked_scene, monkeypatch, mode):
         request.occurred_at = datetime.now(timezone.utc) - timedelta(hours=25)
     worker_facts(monkeypatch, blocked_scene, mode="off" if mode == "off" else "dry-run",
                  chain=lambda *args, **kwargs: pytest.fail("refresh must not run"))
-    monkeypatch.setattr(stage_c_worker, "admission", lambda *args: None)
+    monkeypatch.setattr(stage_c_worker, "admission", lambda *args, **kwargs: None)
     calls = []
     monkeypatch.setattr(stage_c_ci, "ingest", lambda *args, **kwargs: calls.append(1) or {"outcome": "WAITING"})
     out = stage_c_worker.reconcile(db)
@@ -423,7 +423,7 @@ def test_dry_run_keeps_rec(blocked_scene, monkeypatch, found):
     db, task, *_ = blocked_scene
     worker_facts(monkeypatch, blocked_scene, mode="dry-run", chain=None if found == "pass" else (
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("git failed"))))
-    monkeypatch.setattr(stage_c_worker, "admission", lambda *args: None)
+    monkeypatch.setattr(stage_c_worker, "admission", lambda *args, **kwargs: None)
     calls = []
     monkeypatch.setattr(stage_c_ci, "ingest", lambda *args, **kwargs: calls.append(1) or {"outcome": "WAITING"})
     out = stage_c_worker.reconcile(db)
@@ -439,7 +439,7 @@ def test_dry_run_audited_once(blocked_scene, monkeypatch):
     calls = []
     worker_facts(monkeypatch, blocked_scene, mode="dry-run",
                  chain=lambda *args, **kwargs: calls.append(1) or blocked_scene[5])
-    monkeypatch.setattr(stage_c_worker, "admission", lambda *args: None)
+    monkeypatch.setattr(stage_c_worker, "admission", lambda *args, **kwargs: None)
     normal = []
     monkeypatch.setattr(stage_c_ci, "ingest", lambda *args, **kwargs: normal.append(1) or {"outcome": "WAITING"})
     first = stage_c_worker.reconcile(db)
@@ -628,7 +628,7 @@ def test_apply_err_keeps_rec(blocked_scene, monkeypatch, how):
     else:
         worker_facts(monkeypatch, blocked_scene, mode="apply")
         monkeypatch.setattr(coder_diff, "render_range", lambda *a, **k: (_ for _ in ()).throw(OSError("git failed")))
-    monkeypatch.setattr(stage_c_worker, "admission", lambda *args: None)
+    monkeypatch.setattr(stage_c_worker, "admission", lambda *args, **kwargs: None)
     calls = []
     monkeypatch.setattr(stage_c_ci, "ingest", lambda *args, **kwargs: calls.append(1) or {"outcome": "WAITING"})
     out = stage_c_worker.reconcile(db)
@@ -688,7 +688,7 @@ def test_apply_refusal_keeps_rec(blocked_scene, monkeypatch):
     db, task, request, *_ = blocked_scene
     worker_facts(monkeypatch, blocked_scene, mode="apply",
                  chain=lambda *args, **kwargs: (_ for _ in ()).throw(stage_c_runner.RefreshRefused("EXTRA_COMMIT")))
-    monkeypatch.setattr(stage_c_worker, "admission", lambda *args: None)
+    monkeypatch.setattr(stage_c_worker, "admission", lambda *args, **kwargs: None)
     calls = []
     monkeypatch.setattr(stage_c_ci, "ingest", lambda *args, **kwargs: calls.append(1) or {"outcome": "WAITING"})
     out = stage_c_worker.reconcile(db)
