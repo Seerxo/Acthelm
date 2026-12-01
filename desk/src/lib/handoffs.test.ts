@@ -3,7 +3,7 @@
 // Synthetic data only. `npm test`.
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { board, laneOf, liveFreshness, parseHandoff, parseHandoffs, waitingReason } from "./handoffs.ts"
+import { board, laneOf, live, liveFreshness, parseHandoff, parseHandoffs, waitingReason } from "./handoffs.ts"
 
 const NOW = "2026-11-17T10:00:00+00:00", HEAD = "1".repeat(40), OTHER = "2".repeat(40), FP = "a".repeat(64)
 const remote = (over: Record<string, unknown> = {}) => ({
@@ -16,7 +16,8 @@ const view = (over: Record<string, unknown> = {}, task: unknown = remote()) => (
   id: "00000000-0000-4000-8000-000000000001", payload_sha256: FP, delivery: "DELIVERED", remote_task_key: "TASK-9001",
   released_at: NOW, expires_at: NOW, last_error_code: null, last_success_at: NOW,
   freshness: "FRESH", source: "Stage C reported", observed_at: NOW,
-  snapshot: { version: 1, task_key: "TASK-9001", generated_at: NOW, authorization: { status: "ACTIVE" }, task },
+  snapshot: { version: 1, task_key: "TASK-9001", generated_at: NOW, production_open: "CURRENT",
+    authorization: { status: "ACTIVE", expires_at: "2026-11-17T10:20:00+00:00" }, task },
   ...over,
 })
 
@@ -99,4 +100,19 @@ test("green checks alone are never ready to merge: only the READY_TO_MERGE stage
   for (const stage of ["CI", "PR_OPEN", null])
     assert.doesNotMatch(waitingReason(parseHandoff(view({}, remote({ stage })))!)!, /Ready to merge/, String(stage))
   assert.equal(waitingReason(parseHandoff(view({}, remote()))!), "Checks passed at ci; not ready to merge yet")
+})
+
+test("a grant past its end is never queued; a stale production confirmation and a pending withdrawal say so", () => {
+  const t0 = Date.parse(NOW), queued = () => parseHandoff(view({}, remote({ status: "READY" })))!
+  assert.equal(waitingReason(live(queued(), t0 + 60_000)), "Queued on Stage C; not started yet")
+  assert.equal(waitingReason(live(queued(), t0 + 21 * 60_000 - 1_139_000)), "Queued on Stage C; not started yet")
+  const late = live(queued(), t0 + 20 * 60_000 + 1)                      // one millisecond past expires_at
+  assert.equal(late.authorization, "EXPIRED")
+  const stale = view({}, remote({ status: "READY" }))
+  stale.snapshot.production_open = "STALE"
+  assert.equal(waitingReason(parseHandoff(stale)!), "Production confirmation stale; Stage C will not start it")
+  const closed = parseHandoff(view({ withdrawal: "PENDING" }))!
+  assert.equal(laneOf(closed), "UNKNOWN")
+  assert.equal(waitingReason(closed), "Closed in production; withdrawal not confirmed by Stage C")
+  assert.equal(waitingReason(parseHandoff(view({ withdrawal: "CONFIRMED" }))!), "Closed in production; withdrawn on Stage C")
 })

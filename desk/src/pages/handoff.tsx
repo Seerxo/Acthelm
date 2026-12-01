@@ -6,7 +6,8 @@ import { useCallback, useEffect, useRef, useState, type ComponentProps } from "r
 import { toast } from "sonner"
 import { api, type TaskDetail } from "@/lib/api"
 import { codeTaskBody } from "@/lib/founder-forms"
-import { approvalState, liveView, releaseBlock, shownTask, viewDigest, type HandoffList, type HandoffView } from "@/lib/handoff"
+import { approvalState, liveView, releaseBlock, shownTask, taskView, viewChanged, viewDigest,
+  type HandoffList, type HandoffView, type ShownView } from "@/lib/handoff"
 import { useNow } from "@/lib/use-now"
 import { parseStageC } from "@/lib/stage-c"
 import { when } from "@/lib/format"
@@ -33,12 +34,23 @@ export function HandoffPage() {
   const task = shownTask(key, stored)   // never another task's late answer: status, release check and POST agree
   const [lookup, setLookup] = useState("")
   const [busy, setBusy] = useState(false)
+  // What the founder is shown, frozen when the task is opened or recorded: the form renders it and the release
+  // digest is computed from it. A poll never replaces it; a poll that differs only raises "changed, reload".
+  const [shown, setShown] = useState<ShownView | null>(null)
+  const show = (t: Task) => {
+    const v = taskView(t)
+    setShown(v)
+    setF({ ...BLANK, title: v.title, objective: v.objective ?? "", success: v.success_criteria ?? "",
+           paths: Array.isArray(v.paths) ? v.paths.map(String) : [] })
+  }
 
+  // Any failed read (403 included) clears what it would have refreshed: nothing founder-only stays on screen.
   const readList = useCallback(() => api<HandoffList>("/desk/handoffs")
     .then(r => { setList(r); setFounder(true) })
-    .catch(e => setFounder((e as { status?: number }).status === 403 ? false : null)), [])
+    .catch(e => { setList(null); setFounder((e as { status?: number }).status === 403 ? false : null) }), [])
   const readTask = useCallback((k: string) => api<Task>(`/tasks/${encodeURIComponent(k)}`)
-    .then(t => { if (keyRef.current === k) setTask(t) }), [])   // the key changed meanwhile: drop the answer
+    .then(t => { if (keyRef.current === k) setTask(t); return t },   // the key changed meanwhile: drop the answer
+      e => { if (keyRef.current === k) setTask(null); throw e }), [])
   useEffect(() => {
     void readList()
     api<unknown>("/stage-c/state").then(r => setAllowed(parseStageC(r).code_task_paths ?? [])).catch(() => setAllowed([]))
@@ -49,15 +61,15 @@ export function HandoffPage() {
   const served = task?.remote_stage_c ?? null
   // Freshness re-derived in the browser from the report's own time: a stalled page never keeps "approved".
   const handoff = served && liveView(served, now)
-  const block = releaseBlock({ founder, enabled: list?.enabled === true, status: task?.status ?? null, risk: task?.risk, handoff, bodyError: null })   // the API builds the packet from the stored task
-  const state = approvalState(handoff)
+  const changed = viewChanged(shown, task)   // the stored task no longer is what is shown here
+  const block = releaseBlock({ founder, enabled: list?.enabled === true, status: task?.status ?? null, risk: task?.risk, handoff, bodyError: null, changed })   // the API builds the packet from the stored task
+  const state = approvalState(handoff, now)
   const retryable = handoff?.delivery === "SUSPENDED" || handoff?.delivery === "REFUSED"
   const set = (k: "title" | "objective" | "success" | "context") => (v: string) => setF(x => ({ ...x, [k]: v }))
   const toggle = (p: string) => setF(x => ({ ...x, paths: x.paths.includes(p) ? x.paths.filter(y => y !== p) : [...x.paths, p] }))
   // Once a task exists (recorded here or opened by key) the screen shows it read-only: the release sends the STORED
   // task, so nothing edited here could ever reach Stage C.
   const textLocked = key !== null
-  const [opened, setOpened] = useState(false)   // opened by key: its read-only context files are not shown
   useEffect(() => {   // keep the approval state current while a task is open (same 30s pattern as the Handoffs page)
     if (!key) return
     const t = setInterval(() => { if (!document.hidden) void readTask(key).catch(() => undefined) }, 30_000)
@@ -70,7 +82,8 @@ export function HandoffPage() {
     setBusy(true)
     let made: string | null = null
     await act("/stage-c/tasks", built.body, r => { made = (r as { key?: string }).key ?? null; return `${made ?? "Task"} recorded as BACKLOG: not sent anywhere yet` })
-    if (made) { setKey(made); await readTask(made).catch(() => setTask(null)) }
+    // The screen now shows the task as STORED (the server normalizes it), and that is what a release names.
+    if (made) { setKey(made); await readTask(made).then(show).catch(() => { setKey(null); setShown(null) }) }
     setBusy(false)
   }
   const load = async () => {
@@ -79,25 +92,29 @@ export function HandoffPage() {
     setBusy(true)
     try {
       const t = await api<Task>(`/tasks/${encodeURIComponent(k)}`)
-      const scope = (t as { context?: { stage_c?: { paths?: string[] } } }).context?.stage_c
-      setF({ ...BLANK, title: t.title, objective: t.objective ?? "", success: t.success_criteria ?? "",
-             paths: scope?.paths ?? [], context: "" })
-      setOpened(true)
+      show(t)
       setKey(t.key); setTask(t)
-    } catch (err) { setTask(null); setKey(null); setLookup(""); toast.error((err as Error).message) }
+    } catch (err) { setTask(null); setKey(null); setShown(null); setF(BLANK); setLookup(""); toast.error((err as Error).message) }
     setBusy(false)
   }
   const release = async () => {
-    if (!task || block || busy) return
+    if (!task || !shown || block || busy) return
     const k = task.key   // the task whose state is shown and checked above
     setBusy(true)
-    // Names the digest of exactly the task shown here; the API refuses (409) if the stored task changed since.
-    await act(`/tasks/${encodeURIComponent(k)}/handoff`, { source_sha256: await viewDigest(task) },
+    // Names the digest of exactly the values displayed (`shown`, never a newer read); the API refuses (409) if the
+    // stored task is not that any more.
+    await act(`/tasks/${encodeURIComponent(k)}/handoff`, { source_sha256: await viewDigest(shown) },
       r => `${k} released to Stage C · ${(r as { id?: string }).id ?? ""}`)
     await Promise.all([readTask(k).catch(() => undefined), readList()])
     setBusy(false)
   }
-  const reset = () => { setF(BLANK); setKey(null); setTask(null); setLookup(""); setOpened(false) }
+  const reset = () => { setF(BLANK); setKey(null); setTask(null); setShown(null); setLookup("") }
+  const reload = async () => {   // show the task as stored now; the founder reviews it again before releasing
+    if (!key || busy) return
+    setBusy(true)
+    await readTask(key).then(show).catch(err => toast.error((err as Error).message))
+    setBusy(false)
+  }
 
   return <>
     <PageHeader title="Send to Stage C" description="Record a code task, check its approvals, then release it to the isolated Stage C host. Nothing runs here." />
@@ -126,10 +143,19 @@ export function HandoffPage() {
                     <input type="checkbox" checked={f.paths.includes(p)} onChange={() => toggle(p)} disabled={textLocked} className="size-4" />{p}</label>)
                 : <span className="text-warning">No allowed Stage C files are reported, so no code task can be sent.</span>}
             </fieldset>
-            <label className="grid gap-1.5 text-[13px] font-medium">Read-only context files (optional, one per line)
-              {opened ? <Muted>Not shown for security reasons; the release uses the files stored with the task.</Muted>
-                : <Textarea value={f.context} onChange={e => set("context")(e.target.value)} readOnly={textLocked} rows={2} placeholder="app/models.py" className="font-mono text-xs" />}</label>
+            {!key && <label className="grid gap-1.5 text-[13px] font-medium">Read-only context files (optional, one per line)
+              <Textarea value={f.context} onChange={e => set("context")(e.target.value)} rows={2} placeholder="app/models.py" className="font-mono text-xs" /></label>}
           </fieldset>
+          {shown && <Facts items={[
+            ["Project", shown.project ?? "none"],
+            ["Repository", shown.repository === null ? "Stage C's own (a task that names one is refused)" : String(shown.repository)],
+            ["Branch", shown.branch === null ? "Stage C's own (a task that names one is refused)" : String(shown.branch)],
+            ["Read-only context", "never sent to Stage C; only the files above are released"],
+          ]} />}
+          {changed && <div role="alert" className="grid gap-2 text-[13px] text-warning">
+            <p>The task changed since it was shown here. Release is off until you reload and review the new values.</p>
+            <div><Button type="button" size="sm" variant="outline" onClick={() => void reload()} disabled={busy}>Reload task</Button></div>
+          </div>}
           {built.error && (f.title || f.paths.length) ? <p role="status" className="text-xs text-muted-foreground">{built.error}</p> : null}
           {!key && <div><Button type="submit" disabled={busy || !built.body || founder === false} className="h-10 px-4">{busy ? "Recording…" : "Record task"}</Button></div>}
         </form>
@@ -171,7 +197,7 @@ export function HandoffPage() {
       {list === null ? <PanelEmpty title={founder === false ? "Founder only" : "Not reported"} />
         : !list.handoffs.length ? <PanelEmpty title="Nothing released to Stage C yet" />
         : list.handoffs.map(h => {
-          const s = approvalState(liveView(h.handoff, now))
+          const s = approvalState(liveView(h.handoff, now), now)
           return <PanelRow key={h.key} onClick={() => open({ kind: "task", key: h.key })} title={h.title}
             meta={<><TaskKey k={h.key} /> · {s.release[0]}</>} trail={<Status value={s.coding[0]} tone={s.coding[1]} label={s.coding[0]} />} />
         })}

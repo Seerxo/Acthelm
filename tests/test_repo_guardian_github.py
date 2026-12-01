@@ -154,17 +154,28 @@ def test_frontend_tests_run_in_exactly_one_place():
     for step in ("npm ci --prefix desk", "npm run build --prefix desk", "Verify the built Desk bundle",
                  "npm test --prefix desk", "npm run lint --prefix desk"):
         assert step in frontend
-    # R4b review finding 1: the bundle check is byte for byte, and the served bytes are proven by a required gate.
+    # The bundle check: exactly the expected entries, regular non-empty files only, and byte for byte reproducible.
     verify = frontend.split("- name: Verify the built Desk bundle", 1)[1].split("- name:", 1)[0]
-    for line in ('test "$(find app/static -type f | wc -l)" -eq 6', 'mv app/static "$RUNNER_TEMP/desk-first"',
-                 "npm run build --prefix desk", 'diff -r "$RUNNER_TEMP/desk-first" app/static'):
+    for line in ('find . -mindepth 1 | LC_ALL=C sort', 'test -z "$(find app/static -mindepth 1 ! -type f ! -type d)"',
+                 '! test -L "app/static/$f"', 'mv app/static "$RUNNER_TEMP/desk-first"', "npm run build --prefix desk",
+                 'diff -r --no-dereference "$RUNNER_TEMP/desk-first" app/static'):
         assert line in verify, line
-    python = (root / ".github/workflows/python-tests.yml").read_text()
-    image = python.split("- name: Real Desk image build serves the desk stage, not the git copy", 1)[1]
-    image = image.split("- name:", 1)[0]
-    assert 'SEERXO_REAL_DESK_IMAGE: "1"' in image and "tests/test_desk_image_bundle.py" in image
+    # The served-bytes test is a REQUIRED gate, read from the parsed workflows (not from their text): the merge
+    # policy requires python-tests.yml; it runs on every pull request; and the step that runs
+    # tests/test_desk_image_bundle.py with SEERXO_REAL_DESK_IMAGE=1 is unconditional (no `if`, no continue-on-error)
+    # in a job that is itself unconditional.
+    import yaml
     required = github.load_policy(root / "agents/repository_guardian.yaml")["workflows"]
     assert {".github/workflows/frontend.yml", ".github/workflows/python-tests.yml"} <= set(required)
+    workflow = yaml.safe_load((root / ".github/workflows/python-tests.yml").read_text())
+    assert "pull_request" in workflow[True]            # YAML reads the key `on` as True
+    gates = [(job, step) for job in workflow["jobs"].values() for step in job["steps"]
+             if "tests/test_desk_image_bundle.py" in str(step.get("run", ""))
+             and (step.get("env") or {}).get("SEERXO_REAL_DESK_IMAGE") == "1"]
+    assert len(gates) == 1
+    job, step = gates[0]
+    for part in (job, step):
+        assert "if" not in part and not part.get("continue-on-error"), part
 
 
 CIRCLE = {"login": "circleci-app[bot]", "id": 127350680}

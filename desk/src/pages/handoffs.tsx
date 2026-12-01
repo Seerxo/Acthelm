@@ -18,13 +18,18 @@ import { Skeleton } from "@/components/ui/skeleton"
 const POLL_MS = 30_000
 const NOT_YET = <Muted>Not reported yet</Muted>
 
-/** The Stage C page's read pattern (pages/stage-c.tsx): re-read with the Desk read model and every 30s while visible;
- *  a newer request wins, a failed refresh keeps the last read. */
+/** Re-read with the Desk read model and every 30s while visible; a newer request wins. Nothing read earlier outlives
+ *  its validity: the value is cleared when the path (the task key) changes, and on any failed read (403 included),
+ *  so one task's result is never shown under another key and founder-only data never stays after a refusal. */
 function useRead<T>(path: string, parse: (raw: unknown) => T) {
   const { lastOk, reload } = useDesk()
-  const [value, setValue] = useState<T | null>(null)
+  // Held with the path it was read for: a value is only ever returned for the path now asked (another task key
+  // shows nothing of the previous one, not even for one render).
+  const [held, setHeld] = useState<{ path: string; value: T } | null>(null)
+  const value = held !== null && held.path === path ? held.value : null
   const [fetchedAt, setFetchedAt] = useState(0)
-  const [failure, setFailure] = useState<{ kind: LoadError; message: string } | null>(null)
+  const [failed, setFailed] = useState<{ path: string; kind: LoadError; message: string } | null>(null)
+  const failure = failed !== null && failed.path === path ? failed : null
   const [loading, setLoading] = useState(false)
   const request = useRef(0)
   const read = useCallback(async () => {
@@ -33,12 +38,13 @@ function useRead<T>(path: string, parse: (raw: unknown) => T) {
     try {
       const raw = await api<unknown>(path)
       if (id !== request.current) return
-      setValue(parse(raw)); setFetchedAt(Date.now()); setFailure(null)
+      setHeld({ path, value: parse(raw) }); setFetchedAt(Date.now()); setFailed(null)
     } catch (e) {
       if (id !== request.current) return
       const kind = loadError(e)
-      setFailure({ kind, message: (e as Error).message })
-      if (kind === "signed_out") { setValue(null); void reload() }   // the shell's read ends the session (state.tsx)
+      setHeld(null)
+      setFailed({ path, kind, message: (e as Error).message })
+      if (kind === "signed_out") void reload()   // the shell's read ends the session (state.tsx)
     } finally { if (id === request.current) setLoading(false) }
   }, [path, parse, reload])
   useEffect(() => { void read() }, [read, lastOk])
@@ -93,7 +99,6 @@ function HandoffBoard() {
     : <div className="grid gap-3" aria-busy="true" aria-label="Loading handoffs"><Skeleton className="h-28" /><Skeleton className="h-48" /></div>}</>
   return <>
     {header}
-    {failure && <p role="alert" className="text-[13px] text-warning">Refresh failed ({failure.message}); showing the last read.</p>}
     {!value.handoffs.length ? <EmptyState title="No task handed to Stage C">Released tasks appear here with what Stage C reports for them.</EmptyState>
       : board(value.handoffs.map(h => live(h, now))).filter(l => l.items.length || l.lane !== "UNKNOWN").map(({ lane, items }) => (
         <Panel key={lane} title={LANE_LABEL[lane]} count={items.length}>
@@ -134,7 +139,6 @@ function HandoffResult({ taskKey }: { taskKey: string }) {
   const events = (data?.activity ?? []).filter(e => e.task === taskKey)
   return <>
     {header}
-    {failure && <p role="alert" className="text-[13px] text-warning">Refresh failed ({failure.message}); showing the last read.</p>}
     {!h && <p className="text-[13px] text-muted-foreground">This task was not handed off to Stage C; only the production record is shown.</p>}
 
     {h && <Section title="Where it stands" action={<LaneStatus h={h} />}>

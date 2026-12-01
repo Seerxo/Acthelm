@@ -30,7 +30,13 @@ export interface Handoff {
   generated_at: string | null
   /** The Stage C task as reported (lib/stage-c.ts Task); null = not reported yet. */
   task: Task | null
+  /** The grant status Stage C reported; an ACTIVE one past `authorization_expires_at` reads EXPIRED (live()). */
   authorization: string | null
+  authorization_expires_at: string | null
+  /** Stage C holds a recent signed "still open" statement from production (it grants and claims only then). */
+  production_open: "CURRENT" | "STALE" | "UNKNOWN"
+  /** NONE; PENDING: closed in production, Stage C has not confirmed the withdrawal; CONFIRMED. */
+  withdrawal: "NONE" | "PENDING" | "CONFIRMED"
 }
 
 type Obj = Record<string, unknown>
@@ -58,6 +64,9 @@ export function parseHandoff(view: unknown, row: unknown = null): Handoff | null
     freshness: h.freshness === "FRESH" ? "FRESH" : "UNKNOWN",
     generated_at: ts(snap.generated_at), task,
     authorization: code(obj(snap.authorization).status),
+    authorization_expires_at: ts(obj(snap.authorization).expires_at),
+    production_open: oneOf(snap.production_open, ["CURRENT", "STALE"] as const),
+    withdrawal: h.withdrawal === "PENDING" || h.withdrawal === "CONFIRMED" ? h.withdrawal : "NONE",
   }
 }
 
@@ -85,9 +94,16 @@ export function liveFreshness(server: string | null | undefined, generatedAt: st
   const at = generatedAt ? Date.parse(generatedAt) : NaN
   return server === "FRESH" && Number.isFinite(at) && now - at <= FRESH_MS ? "FRESH" : "UNKNOWN"
 }
-export const live = (h: Handoff, now: number): Handoff => ({ ...h, freshness: liveFreshness(h.freshness, h.generated_at, now) })
+/** Also: an ACTIVE grant past its reported end time (or with none reported) is EXPIRED, never still "queued". */
+export const live = (h: Handoff, now: number): Handoff => {
+  const end = h.authorization_expires_at ? Date.parse(h.authorization_expires_at) : NaN
+  return { ...h, freshness: liveFreshness(h.freshness, h.generated_at, now),
+    authorization: h.authorization === "ACTIVE" && !(Number.isFinite(end) && now < end) ? "EXPIRED" : h.authorization }
+}
 
 export function laneOf(h: Handoff): Lane {
+  if (h.withdrawal === "PENDING") return "UNKNOWN"      // closed here, not confirmed by Stage C: never filed as safe
+  if (h.withdrawal === "CONFIRMED") return "BLOCKED"
   if (h.delivery === "SUSPENDED" || h.delivery === "REFUSED") return "BLOCKED"
   if (!h.task) return h.delivery === "PENDING" ? "BACKLOG" : "UNKNOWN"
   if (h.freshness !== "FRESH") return "UNKNOWN"
@@ -98,6 +114,8 @@ const words = (c: string) => c.toLowerCase().replaceAll("_", " ")
 
 /** Why the handoff is not moving, from recorded fields only; null while it is running or done. */
 export function waitingReason(h: Handoff): string | null {
+  if (h.withdrawal === "PENDING") return "Closed in production; withdrawal not confirmed by Stage C"
+  if (h.withdrawal === "CONFIRMED") return "Closed in production; withdrawn on Stage C"
   if (h.delivery === "SUSPENDED" || h.delivery === "REFUSED")
     return `Delivery ${words(h.delivery)} (${h.last_error_code ?? "no error code recorded"}); waits for your retry`
   if (h.delivery === "PENDING")
@@ -116,6 +134,7 @@ export function waitingReason(h: Handoff): string | null {
     case "IDEA": case "BACKLOG": return "In the Stage C backlog; not scheduled"
     case "READY": case "QUEUED":
       if (h.authorization !== "ACTIVE") return `Waiting for a Stage C authorization (grant ${h.authorization ? words(h.authorization) : "not reported"})`
+      if (h.production_open !== "CURRENT") return "Production confirmation stale; Stage C will not start it"
       return "Queued on Stage C; not started yet"
     case "REVIEW": {
       const ci = ciView(t)

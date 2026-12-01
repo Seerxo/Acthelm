@@ -6,7 +6,8 @@ package verified against the integrity hashes in `desk/package-lock.json`) and `
 `desk/node_modules`, `desk/dist`) out of the build context, so those bytes are never built into an image or served.
 
 `app/static` in git stays at the bytes of release caab3d3. It is generated code (one minified ~1.3 MB
-`desk.html`), and keeping it frozen means a release diff never contains it.
+`desk.html`), and keeping it frozen means a release diff never contains it. `tests/test_desk_image_bundle.py`
+pins the six committed blobs, so a change to that directory fails CI instead of passing unnoticed.
 
 ## What the release gateway reviews
 
