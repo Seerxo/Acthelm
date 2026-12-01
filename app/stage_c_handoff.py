@@ -41,9 +41,11 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Literal
 from urllib.parse import urlsplit
@@ -198,16 +200,27 @@ def signed_by_production(signature, op: str, **fields) -> bool:
     return True
 
 
-def source_digest(task: models.Task) -> str:
-    """The production task's own text and gates at release: an edit afterwards voids the release."""
+def source_digest(db, task: models.Task) -> str:
+    """The production task's own text and gates at release, and its project's configured repository: an edit
+    afterwards (the repository included) voids the release."""
     ctx = task.context if isinstance(task.context, dict) else {}
     risk = task.risk_level.value if hasattr(task.risk_level, "value") else task.risk_level
+    project = db.get(models.Project, task.project_id) if task.project_id is not None else None
     return hashlib.sha256(canonical({"title": task.title, "description": task.description,
                                      "objective": task.objective, "success_criteria": task.success_criteria,
                                      "stage_c": ctx.get("stage_c"), "write": ctx.get("write"), "risk": risk,
                                      "repository": ctx.get("repository"), "branch": ctx.get("branch"),
                                      "approval_required": task.approval_required, "project": task.project_id,
+                                     "project_repository": project.repository if project is not None else None,
                                      "agent": task.assigned_agent_id})).hexdigest()
+
+
+def _project_refused(project: models.Project | None) -> bool:
+    """A source project must be active and configured for the one repository Stage C works on (no project: the
+    default company project). Another repository's task with overlapping paths is never sent."""
+    from app import repo_guardian
+    return project is not None and (project.status != enums.ProjectStatus.ACTIVE
+                                    or repo_guardian.repository_name(project.repository) != control.AUTH_REPOSITORY)
 
 
 def mac(method: str, path: str, status: int, request: bytes | None, body: bytes, token: str | None = None) -> str:
@@ -368,7 +381,7 @@ def _eligible_text(db: Session, task: models.Task) -> dict:
     if (agent is None or agent.key != "developer" or ctx.get("write") is not True or scope is None
             or task.risk_level != enums.RiskLevel.LOW or task.approval_required or "external_wait" in ctx
             or "repository" in ctx or "branch" in ctx   # Stage C works only on its own repository and branch
-            or (task.project_id is not None and (project is None or project.status != enums.ProjectStatus.ACTIVE))):
+            or (task.project_id is not None and (project is None or _project_refused(project)))):
         raise HandoffError(409, "NOT_ELIGIBLE")
     if db.scalar(select(func.count()).select_from(models.AgentRun).where(
             models.AgentRun.task_id == task.id, models.AgentRun.status == enums.AgentRunStatus.STARTED)):
@@ -378,6 +391,9 @@ def _eligible_text(db: Session, task: models.Task) -> dict:
     if _open_dependencies(db, task):
         raise HandoffError(409, "DEPENDENCIES_OPEN")
     title, objective, criteria = " ".join((task.title or "").split()), task.objective or "", task.success_criteria or ""
+    from app import worker   # late: worker imports this module
+    if worker.underspecified_text(objective, criteria):   # Stage C's own gate: never parked for work it would hold
+        raise HandoffError(422, "TASK_INCOMPLETE")
     if any(redact(text) != text for text in (title, objective, criteria)):
         raise HandoffError(422, "PRIVATE_CONTENT")
     try:
@@ -456,7 +472,7 @@ def release(db: Session, task: models.Task, *, founder: str, shown_sha256: str |
              **{k: ctx.pop(k) for k in ("autonomous", "release_on_dependencies") if k in ctx}}
     task.context = ctx
     remote = _set_remote(task, local_opt_ins=local, id=packet["id"], payload_sha256=packet["payload_sha256"],
-                         source_sha256=source_digest(task), packet=packet, released_by=founder,
+                         source_sha256=source_digest(db, task), packet=packet, released_by=founder,
                          released_at=now.isoformat(), expires_at=packet["expires_at"], delivery="PENDING",
                          attempts=0, attempt=None, next_attempt_at=None, last_attempt_at=None, last_success_at=None,
                          last_error_code=None, remote_task_key=None, poll_failures=0, withdrawal="NONE")
@@ -500,12 +516,12 @@ def _release_denial(db: Session, task: models.Task, remote: dict) -> str | None:
         return "RELEASE_NOT_AUTHORIZED"
     if task.status != enums.TaskStatus.WAITING_EXTERNAL or remote.get("withdrawal", "NONE") != "NONE":
         return "RELEASE_WITHDRAWN"   # a closed task's withdrawal outranks any later status: never "open" again
-    if source_digest(task) != remote.get("source_sha256"):
+    if source_digest(db, task) != remote.get("source_sha256"):
         return "TASK_CHANGED"
     if _open_dependencies(db, task):
         return "DEPENDENCIES_OPEN"
     project = db.get(models.Project, task.project_id) if task.project_id is not None else None
-    if task.project_id is not None and (project is None or project.status != enums.ProjectStatus.ACTIVE):
+    if task.project_id is not None and (project is None or _project_refused(project)):
         return "PROJECT_NOT_ACTIVE"
     if control.agents_paused(db):
         return "PAUSED"
@@ -679,6 +695,37 @@ _PHASE = {"deliver": ("delivery", "PENDING", "attempt"), "poll": ("delivery", "D
           "withdraw": ("withdrawal", "PENDING", "withdraw_attempt")}
 
 
+RENEW_EVERY = POLL_EVERY
+
+
+@contextmanager
+def renewing(bind, transport: Transport | None = None):
+    """Production's lease renewal during one long piece of worker work (a provider call can outlast OPEN_WINDOW):
+    a bounded background thread runs the existing sync() every RENEW_EVERY on its own session (its polls carry the
+    signed "open" statement only while every release check passes under the task lock; a pause, close or change
+    still stops it, and a close sends the withdrawal). Stopped and joined (bounded) when the work ends. No-op unless
+    this process is the enabled sender."""
+    if not sender_enabled() or _signing_key() is None:
+        yield
+        return
+    stop = threading.Event()
+
+    def loop():
+        while not stop.wait(RENEW_EVERY.total_seconds()):
+            try:
+                with Session(bind) as s:
+                    sync(s, transport, paused=control.agents_paused(s))
+            except Exception:  # noqa: BLE001 - a failed renewal only lets the lease run out (Stage C stops, safely)
+                log.exception("stage c handoff renewal failed")
+    thread = threading.Thread(target=loop, name="stage-c-handoff-renew", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=DEADLINE_S * (REQUESTS_PER_TICK + 1))
+
+
 def _errored(db: Session, task_id: int, kind: str, now: datetime | None, token: str | None = None) -> dict:
     """An item raised: its failure counter advances and it backs off like any other failure (a delivery is SUSPENDED
     at MAX_DELIVERY_FAILURES), so a reply that makes the code raise can never retry without bound. Only for the same
@@ -836,6 +883,24 @@ def _probe_expired(db: Session, task: models.Task, remote: dict, transport: Tran
         db.commit()
         return {"task": task.key, "kind": "deliver", "outcome": "IMPORTED"}
     if _refusal("GET", path, status, None, reply, sig) == "NOT_FOUND":
+        # NOT_FOUND only says nothing was committed yet: a PUT decided before expiry can still commit. Stage C's
+        # signed withdrawal of this id closes that race for good (stored for an id never imported; applied to a
+        # late import, which then never runs and frees the origin for the renewal). Only once Stage C confirms it is
+        # the release REFUSED for renewal; until then a retryable failure, this id still tracked.
+        db.commit()
+        wbody = canonical({"version": VERSION, "id": hid, "withdrawn": True, "payload_sha256": sha,
+                           "signature": sign("withdraw", id=hid, payload_sha256=sha)})
+        wstatus, wreply, wsig = transport("PUT", path, wbody, None)
+        task = _locked(db, task.id)
+        remote = _remote(task) if task is not None else None
+        if remote is None or remote.get("attempt") != token or remote.get("delivery") != "PENDING":
+            db.commit()
+            return {"task_id": task.id if task else None, "kind": "deliver", "outcome": "SKIPPED"}
+        at = _now(now)
+        wdata = _verified("PUT", path, wstatus, wbody, wreply, wsig) if wstatus == 200 else None
+        if wdata != {"id": hid, "withdrawn": True}:
+            return _fail(db, task, remote, _transport_code(wstatus) if wstatus != 200 else "BAD_MAC", hard=False,
+                         now=at, delivery=True)
         return _fail(db, task, remote, "RELEASE_EXPIRED", hard=True, now=at, delivery=True)
     return _fail(db, task, remote, _transport_code(status) if status != 200 else "BAD_MAC", hard=False, now=at,
                  delivery=True)
@@ -1060,7 +1125,11 @@ def import_packet(db: Session, hid: str, raw, now: datetime | None = None, _retr
     origin = _locked_state(db, ORIGIN_PREFIX + packet.origin_task_key)
     taken = (origin.value or {}).get("id") if isinstance(origin.value, dict) else None
     if taken not in (None, hid):
-        raise HandoffError(409, "ORIGIN_ALREADY_IMPORTED")
+        # Still one live import per production task: only an import production withdrew (an expired release it
+        # renews, _probe_expired) yields its origin. It never runs again (withdrawal is terminal).
+        held = _row(db, taken)
+        if not (held is not None and isinstance(held.value, dict) and held.value.get("withdrawn_at")):
+            raise HandoffError(409, "ORIGIN_ALREADY_IMPORTED")
     row = _row(db, hid, lock=True)
     if row is not None:
         value = row.value if isinstance(row.value, dict) else {}
@@ -1080,7 +1149,9 @@ def import_packet(db: Session, hid: str, raw, now: datetime | None = None, _retr
         raise HandoffError(422, "SCOPE_REFUSED")
     project = db.scalar(select(models.Project).where(models.Project.key == "company-os"))
     agent = db.scalar(select(models.Agent).where(models.Agent.key == "developer"))
-    if project is None or agent is None:
+    from app import repo_guardian
+    if (project is None or agent is None
+            or repo_guardian.repository_name(project.repository) != packet.repository):   # target repository
         raise HandoffError(409, "RECEIVER_NOT_CONFIGURED")
     # The envelope is every digested field but the task text, exactly as sent: with the imported task's own text it
     # re-derives payload_sha256 (_content_denial), so a grant never covers text the founder did not release.
