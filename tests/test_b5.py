@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
@@ -25,11 +26,32 @@ TOKEN, ADMIN, DESK = "h" * 40, "a" * 40, "d" * 40
 SHA, HEAD, MERGE = "c" * 40, "e" * 40, "f" * 40
 BODY = {"title": "Fix goal rounding", "objective": "Round progress once", "success_criteria": "Tests pass",
         "paths": ["app/goals.py", "tests/test_goals.py"], "context": ["app/models.py"]}
+# Production's release key (worker only) and Stage C's copy of its public key (every side: verifying is harmless).
+KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+KEY_HEX, PUB_HEX = bytes(range(32)).hex(), KEY.public_key().public_bytes_raw().hex()
 SIDES = {
     "prod": {"CF_ACCESS_DESK_HOST": PROD_HOST, h.SENDER_FLAG: "true", h.URL_ENV: f"https://{SC_HOST}",
-             h.RECEIVER_FLAG: None},
-    "sc": {"CF_ACCESS_DESK_HOST": SC_HOST, h.RECEIVER_FLAG: "true", h.SENDER_FLAG: None, h.URL_ENV: None},
+             h.RECEIVER_FLAG: None, h.RELEASE_KEY_ENV: KEY_HEX},
+    "sc": {"CF_ACCESS_DESK_HOST": SC_HOST, h.RECEIVER_FLAG: "true", h.SENDER_FLAG: None, h.URL_ENV: None,
+           h.RELEASE_KEY_ENV: None},
 }
+
+
+def _signed(p, by=FID, audit_id=1, key=KEY):
+    """A packet as production's worker sends it: with the founder release evidence its release key signed."""
+    rel = {"released_by": by, "audit_id": audit_id}
+    sig = key.sign(h._statement("import", id=p["id"], payload_sha256=p["payload_sha256"], **rel)).hex()
+    return {**p, "release": {**rel, "signature": sig}}
+
+
+def _asig(hid, sha, at, key=KEY):
+    return key.sign(h._statement("activate", id=hid, payload_sha256=sha, sent_at=at.isoformat())).hex()
+
+
+def _act(hid, sha, at=None, key=KEY):
+    """A signed (re)activation body, decided at `at` (now)."""
+    at = at or datetime.now(timezone.utc)
+    return h.canonical({"payload_sha256": sha, "sent_at": at.isoformat(), "signature": _asig(hid, sha, at, key)})
 
 
 def _engine():
@@ -40,7 +62,7 @@ def _engine():
 
 class World:
     def __init__(self, monkeypatch):
-        self.mp, self.prod, self.sc, self.calls = monkeypatch, _engine(), _engine(), []
+        self.mp, self.prod, self.sc, self.calls, self.sent = monkeypatch, _engine(), _engine(), [], {}
         with Session(self.sc) as s:
             s.add_all([models.Project(key="company-os", name="Company OS", status=enums.ProjectStatus.ACTIVE),
                        models.Agent(key="developer", role="dev")])
@@ -84,6 +106,7 @@ class World:
     def transport(self, method, path, body):
         """Production's HTTP call, served by the Stage C app with the bearer and a Cloudflare service assertion."""
         self.calls.append((method, path))
+        self.sent[(method, path)] = body
         with self.on("sc"):
             r = self.client().request(method, path, content=body, headers={
                 "authorization": f"Bearer {TOKEN}", "cf-access-jwt-assertion": "service-assertion",
@@ -111,7 +134,8 @@ class World:
 @pytest.fixture
 def w(monkeypatch):
     for k, v in {"COMPANY_API_TOKEN_ADMIN": ADMIN, "COMPANY_API_TOKEN_DESK": DESK, h.TOKEN_ENV: TOKEN,
-                 "API_AUTH_MODE": "enforce", "COMPANY_OS_GIT_SHA": SHA, "API_HOST_IPS": "10.0.6.1"}.items():
+                 "API_AUTH_MODE": "enforce", "COMPANY_OS_GIT_SHA": SHA, "API_HOST_IPS": "10.0.6.1",
+                 h.RELEASE_PUBKEY_ENV: PUB_HEX}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.delenv("ENABLE_AUTONOMOUS_CODE_WRITE", raising=False)
     # The founder's cancel route cannot reach Stage C unless a test says so (_reach): the worker path withdraws.
@@ -145,17 +169,30 @@ def _claim(w, key):
         return denial
 
 
-def _pipeline(w, key, upto="MERGED"):
-    """Fake coder/reviewer/CI/founder merge: the recorded lifecycle the real pipeline writes."""
-    evidence = {"TESTING": {"checks_passed": True}, "PR_OPEN": {"pr": "https://github.com/seerxo/acthelm/pull/7",
-                                                                "commit": HEAD},
+FP = "9" * 64
+
+
+def _pipeline(w, key, upto="MERGED", merged_by=None, merged_head=HEAD):
+    """Fake coder/reviewer/CI/founder merge: the recorded lifecycle the real pipeline writes, with the reviewer's
+    audited approval of the published head (stage_c_ci._approval_recorded) and GitHub's merger login."""
+    from app import audit, stage_c_merge_gate
+    login = merged_by or stage_c_merge_gate.FOUNDER
+    evidence = {"TESTING": {"checks_passed": True}, "INDEPENDENT_REVIEW": {"fingerprint": FP},
+                "PR_OPEN": {"pr": "https://github.com/seerxo/acthelm/pull/7", "commit": HEAD, "fingerprint": FP},
                 "CI": {"ci_state": "passed", "commit": HEAD},
-                "MERGED": {"merged_by": "founder-login", "merge_commit": MERGE}}
+                "MERGED": {"merged_by": login, "merge_commit": MERGE, "commit": merged_head}}
     with Session(w.sc) as s:
         task = s.scalar(select(models.Task).where(models.Task.key == key))
         for stage in stage_c.STAGES[:stage_c.STAGES.index(upto) + 1]:
-            actor = "founder (github:founder-login)" if stage == "MERGED" else "company-worker"
+            actor = f"founder (github:{login})" if stage == "MERGED" else "company-worker"
             stage_c.advance(s, task, stage, actor, evidence.get(stage))
+            if stage == "INDEPENDENT_REVIEW":
+                approval = {"fingerprint": FP, "reviewer": "codex", "coder": "claude", "review_stage_at": "t"}
+                ev = audit.record(s, actor="codex", action="improvement.review_approved", entity_type="task",
+                                  entity_key=task.key, after=approval, task_id=task.id)
+                s.flush()
+                imp = task.context["improvement"]
+                task.context = {**task.context, "improvement": {**imp, "approval": {**approval, "audit_id": ev.id}}}
         s.commit()
 
 
@@ -180,6 +217,13 @@ def test_off(w, monkeypatch):
             assert not h.sender_enabled(), extra
     with w.on("sc", **{h.SENDER_FLAG: "true"}):
         assert not h.receiver_enabled()
+    # Release keys: Stage C needs the public key and must not hold the private one; only a process holding the
+    # private key (production's worker) delivers or activates.
+    for extra in ({h.RELEASE_PUBKEY_ENV: None}, {h.RELEASE_PUBKEY_ENV: "0" * 63}, {h.RELEASE_KEY_ENV: KEY_HEX}):
+        with w.on("sc", **extra):
+            assert not h.receiver_enabled(), extra
+    with w.on("prod", **{h.RELEASE_KEY_ENV: None}), Session(w.prod) as s:
+        assert h.sync(s, w.transport) == {"handoff": "disabled"} and w.calls == []
     assert w.prod_task().status == enums.TaskStatus.BACKLOG
 
 
@@ -236,7 +280,6 @@ def test_e2e(w):
         assert worker._admission_gate(s, s.get(models.Task, imp.id), {})[0] != "handed_off_to_stage_c"
     assert imp.context["remote_stage_c"] == {"id": hid, "origin": "production", "origin_task_key": "TASK-0001",
                                              "payload_sha256": sha}
-    packet = w.prod_task().context["remote_stage_c"]["packet"]
 
     # Founder authorization on Stage C must name this handoff; then one claim spends it.
     assert _authorize(w, imp.key).status_code == 422
@@ -247,11 +290,11 @@ def test_e2e(w):
     assert _claim(w, imp.key) == "stage_c_authorization_consumed"
 
     # A resubmitted packet (lost reply, retry, replay) after the run started: same receipt, nothing new.
-    status, body, _ = w.transport("PUT", h.API_PREFIX + hid, h.canonical(packet))
+    status, body, _ = w.transport("PUT", h.API_PREFIX + hid, w.sent[("PUT", h.API_PREFIX + hid)])
     assert status == 200 and json.loads(body)["task_key"] == imp.key
     # ...and a repeated activation is idempotent: no new task, grant, run or activation.
     for _ in range(2):
-        assert w.transport("POST", f"{h.API_PREFIX}{hid}/activate", h.canonical({"payload_sha256": sha}))[0] == 200
+        assert w.transport("POST", f"{h.API_PREFIX}{hid}/activate", _act(hid, sha))[0] == 200
     with Session(w.sc) as s:
         assert s.scalar(select(func.count()).select_from(models.Task)) == 1
         assert s.scalar(select(func.count()).select_from(models.AgentRun)) == 1
@@ -268,7 +311,7 @@ def test_e2e(w):
         detail = w.client().get("/tasks/TASK-0001", headers=ASSERT).json()["remote_stage_c"]
     snap = row["handoff"]["snapshot"]
     assert row["handoff"]["freshness"] == "FRESH" and detail["snapshot"] == snap
-    assert snap["merge"] == {"state": "VERIFIED", "commit": MERGE, "at": snap["merge"]["at"]}
+    assert snap["merge"] == {"state": "VERIFIED", "commit": MERGE, "head_sha": HEAD, "at": snap["merge"]["at"]}
     assert snap["task"]["pr"] == {"number": 7, "head_sha": HEAD} and snap["task"]["ci"]["state"] == "SUCCESS"
     assert snap["authorization"]["status"] == "CONSUMED" and snap["task_key"] == imp.key
     assert w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL       # a report never closes production work
@@ -417,8 +460,9 @@ def _open_sc(w):
 
 
 def _sc_activate(w, hid, sha):
+    at = datetime.now(timezone.utc)
     with w.on("sc"), Session(w.sc) as s:
-        return h.activate_import(s, hid, sha, sent_at=datetime.now(timezone.utc))
+        return h.activate_import(s, hid, sha, sent_at=at, signature=_asig(hid, sha, at))
 
 
 def _refused_after_import(w, change):
@@ -590,7 +634,7 @@ def test_cancel_first(w):
         assert w.client().post("/tasks/TASK-0001/status", headers=ASSERT,
                                json={"status": "CANCELLED", "actor": "founder"}).status_code == 202
     assert w.sync()["requests"][0]["outcome"] == "ACKNOWLEDGED" and w.calls[0][0] == "POST"
-    status, _, _ = w.transport("PUT", h.API_PREFIX + hid, h.canonical(packet))
+    status, _, _ = w.transport("PUT", h.API_PREFIX + hid, h.canonical(_signed(packet)))
     assert status == 410 and w.sc_tasks() == []
     assert w.sync()["requests"] == []
 
@@ -620,24 +664,34 @@ def test_receiver(w):
     path = h.API_PREFIX + hid
     for bad in ({**packet, "extra": 1}, {**packet, "id": "22222222-2222-4222-8222-222222222222"},
                 {**packet, "task": {**packet["task"], "paths": ["app/main.py"]}}):
-        assert w.transport("PUT", path, h.canonical(bad))[0] == 422
-    assert w.transport("PUT", path, h.canonical({**packet, "task": {**packet["task"], "paths": ["app/main.py"]},
-                                                  "payload_sha256": h.digest({**packet, "task": {
-                                                      **packet["task"], "paths": ["app/main.py"]}})}))[0] == 422
-    assert w.transport("PUT", path, h.canonical(packet))[0] == 201
+        assert w.transport("PUT", path, h.canonical(_signed(bad)))[0] == 422
+    assert w.transport("PUT", path, h.canonical(_signed({**packet, "task": {**packet["task"], "paths": ["app/main.py"]},
+                                                         "payload_sha256": h.digest({**packet, "task": {
+                                                             **packet["task"], "paths": ["app/main.py"]}})})))[0] == 422
+    # Review finding 1: the bearer alone is not a founder release. Unsigned, signed by another key, for another
+    # founder release row, by a non-founder, or with a retitled audit row: refused, nothing imported.
+    other = Ed25519PrivateKey.from_private_bytes(b"\x07" * 32)
+    forged = [_signed(packet, key=other), _signed(packet, by="operator:host"),
+              {**_signed(packet), "release": {**_signed(packet)["release"], "audit_id": 2}}]
+    assert w.transport("PUT", path, h.canonical(packet))[0] == 422
+    assert [w.transport("PUT", path, h.canonical(f))[0] for f in forged] == [403] * 3 and w.sc_tasks() == []
+    assert w.transport("PUT", path, h.canonical(_signed(packet)))[0] == 201
+    with Session(w.sc) as s:
+        row = s.scalar(select(models.AuditLog).where(models.AuditLog.action == "handoff.import"))
+        assert (row.after["released_by"], row.after["release_audit_id"]) == (FID, 1)
     changed = {**packet, "task": {**packet["task"], "objective": "changed"}}
     changed["payload_sha256"] = h.digest(changed)
-    assert w.transport("PUT", path, h.canonical(changed))[0] == 409          # same id, other text
+    assert w.transport("PUT", path, h.canonical(_signed(changed)))[0] == 409          # same id, other text
     old = {**packet, "id": "33333333-3333-4333-8333-333333333333",
            "issued_at": (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat(),
            "expires_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()}
     old["payload_sha256"] = h.digest(old)
-    assert w.transport("PUT", h.API_PREFIX + old["id"], h.canonical(old))[0] == 410
+    assert w.transport("PUT", h.API_PREFIX + old["id"], h.canonical(_signed(old)))[0] == 410
     # A correctly digested packet that declares anything but LOW-risk code work is refused, never down-graded.
     for change in ({"risk": "HIGH"}, {"kind": "operations"}):
         bad = {**packet, "id": str(uuid.uuid4()), **change}
         bad["payload_sha256"] = h.digest(bad)
-        assert w.transport("PUT", h.API_PREFIX + bad["id"], h.canonical(bad))[0] == 422, change
+        assert w.transport("PUT", h.API_PREFIX + bad["id"], h.canonical(_signed(bad)))[0] == 422, change
     assert len(w.sc_tasks()) == 1
 
 
@@ -888,10 +942,11 @@ def test_race(w, when):
     if when != "expired":
         assert imp.status == enums.TaskStatus.CANCELLED
     if when == "expired":   # Stage C refuses a late activation on its own clock too
-        with Session(w.sc) as s, pytest.raises(h.HandoffError):
-            h.activate_import(s, hid, sha, now=later)
+        with Session(w.sc) as s, pytest.raises(h.HandoffError) as e:
+            h.activate_import(s, hid, sha, now=later, sent_at=later, signature=_asig(hid, sha, later))
+        assert e.value.code == "EXPIRED"
     else:
-        assert w.transport("POST", f"{h.API_PREFIX}{hid}/activate", h.canonical({"payload_sha256": sha}))[0] == 410
+        assert w.transport("POST", f"{h.API_PREFIX}{hid}/activate", _act(hid, sha))[0] == 410
     assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha).status_code == 422
     assert _claim(w, imp.key) is not None and _activated(w, hid) == 0
 
@@ -901,15 +956,22 @@ def test_act_auth(w):
     hid = w.release().json()["id"]
     sha = w.prod_task().context["remote_stage_c"]["payload_sha256"]
     w.sync()
-    path, body = f"{h.API_PREFIX}{hid}/activate", h.canonical({"payload_sha256": sha})
+    path, body = f"{h.API_PREFIX}{hid}/activate", _act(hid, sha)
     with w.on("sc"):
         for headers, peer, host, code in (({}, "172.18.0.5", SC_HOST, 401), (ASSERT, "172.18.0.5", SC_HOST, 403),
                                           ({"authorization": f"Bearer {ADMIN}"}, "172.18.0.5", "api.example.invalid", 403),
                                           ({}, "127.0.0.1", "api.example.invalid", 403)):
             r = w.client(host=host, peer=peer).post(path, content=body, headers=headers)
             assert r.status_code == code, (headers, peer, r.text)
-    assert w.transport("POST", path, h.canonical({"payload_sha256": "0" * 64}))[0] == 409
-    assert w.transport("POST", f"{h.API_PREFIX}{'9' * 8}-0000-4000-8000-{'0' * 12}/activate", body)[0] == 404
+    assert w.transport("POST", path, _act(hid, "0" * 64))[0] == 409
+    unknown = f"{'9' * 8}-0000-4000-8000-{'0' * 12}"
+    assert w.transport("POST", f"{h.API_PREFIX}{unknown}/activate", _act(unknown, sha))[0] == 404
+    # Review finding 1: the bearer alone never activates. Unsigned, signed for another id, or by another key.
+    other = Ed25519PrivateKey.from_private_bytes(b"\x07" * 32)
+    assert w.transport("POST", path, h.canonical({"payload_sha256": sha}))[0] == 422
+    assert w.transport("POST", path, body.replace(sha.encode(), b"0" * 64))[0] == 403
+    assert w.transport("POST", path, _act(unknown, sha))[0] == 403
+    assert w.transport("POST", path, _act(hid, sha, key=other))[0] == 403
     assert _activated(w, hid) == 0
 
 
@@ -1156,6 +1218,7 @@ def test_strip():
 def test_lost(w):
     """State audit: Stage C applies an import, an activation and a cancellation but each reply is lost (production
     sees UNREACHABLE). Each retry is answered from Stage C's stored state: one task, one activation, one tombstone."""
+    w.mp.setattr(h, "CLOCK_SKEW", timedelta(days=1))   # production's clock runs hours ahead here; Stage C's is real
     hid = w.release().json()["id"]
     lost = lambda m, p, b: (w.transport(m, p, b), (0, b"", None))[1]   # noqa: E731
     t0 = datetime.now(timezone.utc)
@@ -1270,7 +1333,7 @@ def test_f3(w):
         row.value = {**row.value, "confirmed_until": datetime.now(timezone.utc).isoformat()}
         s.commit()
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 422
-    w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=61))
+    w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=60))   # the next poll, within Stage C's CLOCK_SKEW
     assert w.calls[-2:] == [("POST", f"{h.API_PREFIX}{old['id']}/activate"), ("GET", h.API_PREFIX + old["id"])]
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
     with Session(w.sc) as s:
@@ -1294,6 +1357,7 @@ def test_f4(w):
     orphan. Stage C keeps the newest issue time per production task and refuses anything older."""
     t0 = datetime.now(timezone.utc) - timedelta(minutes=10)
     p1, p2 = _packet(t0), _packet(t0 + timedelta(minutes=1))
+    p1, p2 = _signed(p1), _signed(p2)
     with Session(w.sc) as s:
         assert h.import_packet(s, p2["id"], p2)[0] == 201
         for cancel in (False, True):
@@ -1442,43 +1506,123 @@ def test_g2(w):
 
 
 def test_lease(w):
-    """Founder conditions on Stage C: the confirmation lease runs from production's sent_at, capped at Stage C's clock.
-    A future-dated, replayed (older) or delayed (re)activation never extends it past sent_at + ACTIVATION_LEASE, a
-    missing or invalid sent_at grants none (the import activates unconfirmed: no grant), and an acknowledged cancel
-    refuses every later activation."""
+    """Review finding 2: the lease ran from min(sent_at, now), so replaying one future-dated activation extended it on
+    every arrival. It is ACTIVATION_LEASE from production's signed decision time, never shorter than one already
+    granted: the same signed body replayed never extends it, a decision time beyond CLOCK_SKEW ahead of Stage C's clock
+    or a re-dated body is refused before anything is written, and an acknowledged cancel refuses every activation."""
     t0, lease = datetime.now(timezone.utc), h.ACTIVATION_LEASE
-    p = _packet(t0)
+    p = _signed(_packet(t0))
+    hid, sha = p["id"], p["payload_sha256"]
     with Session(w.sc) as s:
-        assert h.import_packet(s, p["id"], p)[0] == 201
+        assert h.import_packet(s, hid, p)[0] == 201
 
-        def act(at, sent_at):
-            h.activate_import(s, p["id"], p["payload_sha256"], now=at, sent_at=sent_at)
-            value = h._row(s, p["id"]).value
+        def act(at, sent_at, sig=None):
+            h.activate_import(s, hid, sha, now=at, sent_at=sent_at, signature=sig or _asig(hid, sha, sent_at))
+            value = h._row(s, hid).value
             return h._utc(value.get("confirmed_until")), value
-        for bad in (None, "not-a-time"):
-            until, value = act(t0, bad)
-            assert until is None and value["state"] == "ACTIVATED" and not h.confirmed(value, t0)
-        assert act(t0, t0 + timedelta(days=1))[0] == t0 + lease                                   # future: capped
-        assert act(t0 + timedelta(minutes=2), t0 - timedelta(hours=1))[0] == t0 + lease          # replayed: no gain
-        until, value = act(t0 + timedelta(minutes=20), t0 + timedelta(minutes=1))                # delayed
+
+        def refused(at, sent_at, sig=None):
+            before = dict(h._row(s, hid).value)
+            with pytest.raises(h.HandoffError) as e:
+                act(at, sent_at, sig)
+            s.rollback()
+            assert h._row(s, hid).value == before
+            return e.value.code
+        assert refused(t0, t0 + h.CLOCK_SKEW + timedelta(seconds=1)) == "CLOCK_SKEW"
+        assert refused(t0, t0, sig=_asig(hid, sha, t0 + timedelta(minutes=1))) == "ACTIVATION_UNVERIFIED"
+        sent = t0 + timedelta(seconds=30)                                           # ahead, within the skew
+        assert act(t0, sent)[0] == sent + lease
+        for later in (timedelta(seconds=10), timedelta(minutes=2), timedelta(minutes=4)):   # the same body, replayed
+            assert act(t0 + later, sent)[0] == sent + lease
+        assert act(t0 + timedelta(minutes=2), t0 - timedelta(hours=1))[0] == sent + lease   # older: no gain
+        until, value = act(t0 + timedelta(minutes=20), t0 + timedelta(minutes=1))           # delayed
         assert until == t0 + timedelta(minutes=1) + lease and not h.confirmed(value, t0 + timedelta(minutes=20))
-        h.cancel_import(s, p["id"], p["payload_sha256"])
-        with pytest.raises(h.HandoffError) as e:
-            act(t0 + timedelta(minutes=21), t0 + timedelta(minutes=21))
-        assert e.value.code == "CANCELLED"
+        h.cancel_import(s, hid, sha)
+        assert refused(t0 + timedelta(minutes=21), t0 + timedelta(minutes=21)) == "CANCELLED"
+
+
+@pytest.mark.parametrize("drift", ["objective", "scope", "risk"])
+def test_drift(w, drift):
+    """Review finding 3: the grant bound only the stored handoff metadata, so an imported task whose text or scope
+    changed on Stage C stayed authorizable and claimable under the founder's release of the original packet."""
+    old, imp = _activated_and_polled(w)
+    auth = lambda: _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"])  # noqa: E731
+    assert auth().status_code == 201 and _try_claim(w, imp.key, datetime.now(timezone.utc)) is None
+    with Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        if drift == "objective":
+            task.objective = "something the founder never released"
+        elif drift == "scope":
+            task.context = {**task.context, "stage_c": {"paths": ["app/goals.py"], "context": []}}
+        else:
+            task.risk_level = enums.RiskLevel.HIGH
+        s.commit()
+    assert _try_claim(w, imp.key, datetime.now(timezone.utc)) == "stage_c_handoff_content_changed"
+    assert auth().status_code == 422
+
+
+@pytest.mark.parametrize("bad", ["login", "head"])
+def test_merge_sc(w, bad):
+    """Review finding 4, Stage C: a MERGED record counted as a verified founder merge whenever its actor began with
+    "founder". It needs GitHub's founder login (the one stage_c_ci checks) and the reviewed, published PR head."""
+    old, imp = _activated_and_polled(w)
+    _pipeline(w, imp.key, **({"merged_by": "founder-impostor"} if bad == "login" else {"merged_head": "d" * 40}))
+    with Session(w.sc) as s:
+        assert h.snapshot(s, old["id"])["merge"] == {"state": "NOT_OBSERVED", "commit": None, "head_sha": None,
+                                                    "at": None}
+    with pytest.raises(ValueError):                 # and a VERIFIED label never travels without its evidence
+        h._Merge.model_validate({"state": "VERIFIED", "commit": MERGE, "head_sha": None, "at": None})
+
+
+def test_merge_done(w):
+    """Review finding 4, production: DONE needs the merge's commit, time and head, the head the review approved."""
+    _, imp = _activated_and_polled(w)
+    _pipeline(w, imp.key)
+    assert w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=61))["requests"][0]["outcome"] == "OBSERVED"
+    with Session(w.prod) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        stored, now = task.artifacts["remote_stage_c"], datetime.now(timezone.utc)
+        snap = stored["snapshot"]
+        assert h.status_refusal(task, enums.TaskStatus.DONE, now) is None
+        for bad in ({"merge": {**snap["merge"], "head_sha": "d" * 40}}, {"merge": {**snap["merge"], "at": None}},
+                    {"task": {**snap["task"], "reviewer_verdict": "UNVERIFIED"}},
+                    {"task": {**snap["task"], "fingerprint_match": None}}):
+            task.artifacts = {**task.artifacts, "remote_stage_c": {**stored, "snapshot": {**snap, **bad}}}
+            assert h.status_refusal(task, enums.TaskStatus.DONE, now), bad
+
+
+def test_off_loop(w):
+    """Review finding 5: the async receiver routes ran their database work (queries, row locks, commits) on the event
+    loop, so one blocked row lock stalled every other request on that API worker."""
+    import asyncio
+    on_loop = []
+    for name in ("import_packet", "activate_import", "cancel_import"):
+        def spy(*a, _real=getattr(h, name), **kw):
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(True)
+            except RuntimeError:
+                on_loop.append(False)
+            return _real(*a, **kw)
+        w.mp.setattr(h, name, spy)
+    w.release()
+    assert [w.sync()["requests"][0]["outcome"] for _ in range(2)] == ["IMPORTED", "ACTIVATED"]
+    _cancel_prod(w)
+    assert w.sync()["requests"][0]["outcome"] == "ACKNOWLEDGED" and on_loop == [False] * 3
 
 
 def test_compose_handoff_env():
     """Without these the host .env never reaches the containers and the handoff can never be turned on. Defaults are
-    off; the Access service-token secret goes only to the sender worker, never to the API."""
+    off; the Access service-token secret and the release key go only to the sender worker, never to the API."""
     import yaml
     from pathlib import Path
     services = yaml.safe_load((Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text())["services"]
     api, worker = services["company-api"]["environment"], services["company-worker"]["environment"]
-    for env in (h.SENDER_FLAG, h.RECEIVER_FLAG, h.TOKEN_ENV, h.URL_ENV):
+    for env in (h.SENDER_FLAG, h.RECEIVER_FLAG, h.TOKEN_ENV, h.URL_ENV, h.RELEASE_PUBKEY_ENV):
         assert env in api, env
-    for env in (h.SENDER_FLAG, h.TOKEN_ENV, h.URL_ENV, h.ACCESS_ID_ENV, h.ACCESS_SECRET_ENV):
+    for env in (h.SENDER_FLAG, h.TOKEN_ENV, h.URL_ENV, h.ACCESS_ID_ENV, h.ACCESS_SECRET_ENV, h.RELEASE_KEY_ENV):
         assert env in worker, env
-    assert h.ACCESS_SECRET_ENV not in api and h.RECEIVER_FLAG not in worker
+    # The release key signs founder releases: only production's worker holds it, never an API (Stage C's included).
+    assert h.ACCESS_SECRET_ENV not in api and h.RELEASE_KEY_ENV not in api and h.RECEIVER_FLAG not in worker
     assert api[h.SENDER_FLAG].endswith(":-false}") and api[h.RECEIVER_FLAG].endswith(":-false}")
     assert worker[h.SENDER_FLAG].endswith(":-false}")

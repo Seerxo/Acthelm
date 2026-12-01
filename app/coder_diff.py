@@ -98,6 +98,8 @@ def render_range(repo: Path, base: str, head: str) -> bytes:
                               capture_output=True, timeout=30, check=True).stdout
 
     entries = git("diff", "--name-status", "--no-renames", "-z", base, head).split(b"\0")
+    if len(entries) // 2 > MAX_FILES:   # the limits refuse before any blob is read or written
+        raise RejectedChange("committed range has no reviewable changes")
     changed = []
     total = 0
     with tempfile.TemporaryDirectory(prefix="coder-range-") as tmp:
@@ -118,9 +120,11 @@ def render_range(repo: Path, base: str, head: str) -> bytes:
                 size = int(git("cat-file", "-s", f"{sha}:{rel}"))
                 if size > MAX_FILE_BYTES:
                     raise RejectedChange("committed range exceeds the reviewable file limit")
-                blob = git("show", f"{sha}:{rel}")
                 if side == 1:
-                    total += len(blob)
+                    total += size
+                    if total > MAX_TOTAL_BYTES:
+                        raise RejectedChange("committed range has no reviewable changes")
+                blob = git("show", f"{sha}:{rel}")
                 path = Path(tmp, str(side), rel)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(blob)

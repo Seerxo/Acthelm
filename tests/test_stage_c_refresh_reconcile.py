@@ -416,13 +416,22 @@ def test_pending_to_merge_rec(blocked_scene, monkeypatch, mode):
         assert calls == [] and out == []
 
 
-def test_dry_run_skips_normal(blocked_scene, monkeypatch):
+@pytest.mark.parametrize("found", ["pass", "git-error"])
+def test_dry_run_keeps_rec(blocked_scene, monkeypatch, found):
+    """R4a-3 review finding 1: a dry run (a diagnostic) skipped this tick's normal merge recovery, even when its
+    evidence gathering failed. The dry run is recorded and the normal recovery of a merge block still follows."""
     db, task, *_ = blocked_scene
-    worker_facts(monkeypatch, blocked_scene, mode="dry-run")
-    monkeypatch.setattr(stage_c_ci, "merge_recovery_block", lambda *args: pytest.fail("merge recovery ran"))
-    monkeypatch.setattr(stage_c_ci, "ingest", lambda *args, **kwargs: pytest.fail("ingest ran"))
+    worker_facts(monkeypatch, blocked_scene, mode="dry-run", chain=None if found == "pass" else (
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("git failed"))))
+    monkeypatch.setattr(stage_c_worker, "admission", lambda *args: None)
+    calls = []
+    monkeypatch.setattr(stage_c_ci, "ingest", lambda *args, **kwargs: calls.append(1) or {"outcome": "WAITING"})
     out = stage_c_worker.reconcile(db)
-    assert len(out) == 1 and out[0]["task"] == task.key and out[0]["outcome"] == "DRY_RUN"
+    assert out[0]["task"] == task.key and out[0]["outcome"] == ("DRY_RUN" if found == "pass" else "BLOCKED")
+    if task.error.startswith(stage_c_ci.MERGE_NOT_RECORDED):   # [merge]: recovered in the same tick
+        assert calls == [1] and out[1:] == [{"task": task.key, "outcome": "WAITING"}]
+    else:                                                      # [head]: a moved head is never merge-recovered
+        assert calls == [] and out[1:] == []
 
 
 def test_dry_run_audited_once(blocked_scene, monkeypatch):
@@ -434,8 +443,9 @@ def test_dry_run_audited_once(blocked_scene, monkeypatch):
     normal = []
     monkeypatch.setattr(stage_c_ci, "ingest", lambda *args, **kwargs: normal.append(1) or {"outcome": "WAITING"})
     first = stage_c_worker.reconcile(db)
-    assert len(first) == 1 and first[0]["task"] == task.key and first[0]["outcome"] == "DRY_RUN"
-    assert normal == []
+    assert first[0]["task"] == task.key and first[0]["outcome"] == "DRY_RUN"
+    recoverable = task.error.startswith(stage_c_ci.MERGE_NOT_RECORDED)
+    assert normal == ([1] if recoverable else [])
     second = stage_c_worker.reconcile(db)
     assert calls == [1]
     rows = db.scalars(select(models.AuditLog).where(
@@ -444,8 +454,7 @@ def test_dry_run_audited_once(blocked_scene, monkeypatch):
     assert not db.scalar(select(models.AuditLog).where(
         models.AuditLog.action.in_(("improvement.refresh_reconciled", "improvement.refresh_reconcile_refused"))))
     assert all(item["outcome"] != "DRY_RUN" for item in second)
-    if task.error.startswith(stage_c_ci.MERGE_NOT_RECORDED):
-        assert normal == [1]
+    assert normal == ([1, 1] if recoverable else [])
 
 
 @pytest.mark.parametrize("error,code", [(stage_c_runner.RefreshRefused("EXTRA_COMMIT"), "EXTRA_COMMIT"),
@@ -631,3 +640,37 @@ def test_apply_err_keeps_rec(blocked_scene, monkeypatch, how):
         assert calls == [1] and out[1:] == [{"task": task.key, "outcome": "WAITING"}]
     else:                                                      # [head]: a moved head is never merge-recovered
         assert calls == [] and out[1:] == []
+
+
+@pytest.mark.parametrize("who", ["founder", "status"])
+def test_req_stale(scene, who):
+    """R4a-3 review finding 2: the request was checked against the last block only. A task action after it (a founder
+    decision, a status change) leaves the block as that action left it: the older request is refused."""
+    db, task, request, *_ = scene
+    assert judge(scene, apply=False)["outcome"] == "DRY_RUN"
+    audit.record(db, actor="founder:access:founder@example.invalid" if who == "founder" else "company-worker",
+                 action="task.status", entity_type="task", entity_key=task.key, task_id=task.id,
+                 after={"status": "BLOCKED"})
+    db.commit()
+    assert_refused(scene, "REQUEST_MISMATCH")
+
+
+@pytest.mark.parametrize("limit", ["files", "bytes"])
+def test_range_limits(scene, monkeypatch, limit):
+    """R4a-3 review finding 3: render_range read and wrote every changed blob before its file-count and total-byte
+    limits refused the range. Both refuse before any blob is read."""
+    *_, fork = scene
+    base = git(fork, "rev-parse", "HEAD~1")
+    if limit == "files":
+        for n in range(coder_diff.MAX_FILES + 1):
+            (fork / "app" / f"f{n}.py").write_text("x = 1\n")
+        git(fork, "add", ".")
+        git(fork, "commit", "-qm", "many")
+    else:
+        monkeypatch.setattr(coder_diff, "MAX_TOTAL_BYTES", 3)
+    real, shown = coder_diff.subprocess.run, []
+    monkeypatch.setattr(coder_diff.subprocess, "run", lambda args, **kw: (
+        shown.append(args) if "show" in args else None, real(args, **kw))[1])
+    with pytest.raises(coder_diff.RejectedChange):
+        coder_diff.render_range(fork, base, git(fork, "rev-parse", "HEAD"))
+    assert shown == []

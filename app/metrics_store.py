@@ -148,21 +148,24 @@ def portfolio(db: Session, now: datetime | None = None, per_unit: int = 60) -> l
 
 
 def mrr_change(db: Session, now: datetime | None = None) -> dict | None:
-    """How Seerxo's MRR moved between the two newest polar-api readings, or None with fewer than two.
-    Readings stamped beyond the allowed clock skew are not trusted. A zero previous value
+    """How Seerxo's MRR moved between the two newest polar-api readings of one series (the newest reading's subject),
+    or None with fewer than two. Readings stamped beyond the allowed clock skew are not trusted. A zero previous value
     leaves `percent_change` as None; the absolute change is still given."""
     now = now or datetime.now(timezone.utc)
-    rows = db.execute(select(models.MetricObservation)
-                      .join(models.BusinessUnit, models.BusinessUnit.id == models.MetricObservation.business_unit_id)
-                      .where(models.BusinessUnit.key == "seerxo",
-                             models.MetricObservation.source == "polar-api",
-                             models.MetricObservation.metric == "mrr",
-                             models.MetricObservation.window == "",
-                             models.MetricObservation.observed_at <= now + FUTURE_SKEW)
-                      .order_by(models.MetricObservation.observed_at.desc()).limit(2)).scalars().all()
-    if len(rows) < 2:
+    query = (select(models.MetricObservation)
+             .join(models.BusinessUnit, models.BusinessUnit.id == models.MetricObservation.business_unit_id)
+             .where(models.BusinessUnit.key == "seerxo",
+                    models.MetricObservation.source == "polar-api",
+                    models.MetricObservation.metric == "mrr",
+                    models.MetricObservation.window == "",
+                    models.MetricObservation.observed_at <= now + FUTURE_SKEW)
+             .order_by(models.MetricObservation.observed_at.desc()))
+    current = db.execute(query.limit(1)).scalars().first()
+    previous = db.execute(query.where(models.MetricObservation.subject == current.subject,
+                                      models.MetricObservation.id != current.id).limit(1)).scalars().first() \
+        if current is not None else None
+    if previous is None:
         return None
-    current, previous = rows
     delta = Decimal(current.value) - Decimal(previous.value)
     percent = None if Decimal(previous.value) == 0 else float(delta / Decimal(previous.value) * 100)
     return {"current": float(current.value), "previous": float(previous.value),

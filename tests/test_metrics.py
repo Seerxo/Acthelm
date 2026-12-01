@@ -310,9 +310,9 @@ def test_revenue_unit_is_none_when_the_stored_reading_has_no_unit():
     assert metrics_store.revenue(db, now=NOW)["unit"] is None
 
 
-def _mrr(db, value, at, source="polar-api"):
+def _mrr(db, value, at, source="polar-api", subject="polar"):
     metrics_store.record(db, schemas.MetricsIn(business_unit="seerxo", observations=[
-        schemas.MetricIn(subject="polar", metric="mrr", value=value, source=source, observed_at=at)]), now=NOW)
+        schemas.MetricIn(subject=subject, metric="mrr", value=value, source=source, observed_at=at)]), now=NOW)
 
 
 def test_mrr_change_compares_the_two_newest_readings():
@@ -442,3 +442,14 @@ def test_series_endpoint_passes_its_parameters_to_the_reader():
     assert [p["value"] for p in out["points"]] == [7.0] and out["days"] == 1
     assert main.desk_metric_series(source="youtube-data-api", subject="youtube:abc123", metric="views",
                                    window="7d", days=1, db=db)["points"] == []
+
+
+def test_mrr_change_one_subject():
+    """R4a-3 review finding 5: two polar-api MRR series (subjects) were compared as successive readings of one."""
+    db = _db()
+    _mrr(db, 100, NOW - timedelta(days=2), subject="a")
+    _mrr(db, 500, NOW - timedelta(days=1), subject="b")
+    assert metrics_store.mrr_change(db, now=NOW) is None
+    _mrr(db, 550, NOW, subject="b")
+    out = metrics_store.mrr_change(db, now=NOW)
+    assert (out["previous"], out["current"], out["change"]) == (500.0, 550.0, 50.0)

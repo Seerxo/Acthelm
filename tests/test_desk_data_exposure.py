@@ -220,7 +220,8 @@ def test_row_id(env, later):
         s.commit()
     row = _desk().get("/desk/state", headers=ASSERT).json()["improvements"][0]
     assert row["pr_verified"] is (not later)
-    assert (row["pr_number"], row["repository"]) == (77, "seerxo/acthelm")
+    # R4a-3 review finding 4: a number is shown only while pr_verified holds; later contrary evidence hides it.
+    assert (row["pr_number"], row["repository"]) == (None if later else 77, "seerxo/acthelm")
 
 
 def test_provider_error_is_redacted_before_it_is_bounded():
