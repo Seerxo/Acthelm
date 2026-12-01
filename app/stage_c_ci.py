@@ -108,16 +108,7 @@ def merge_recovery_block(db: Session, task: models.Task):
     number = pr_number(_evidence(task, "PR_OPEN").get("pr"))
     if number is None:
         return None
-    # A refresh request, its dry run and this worker's own refusal of it change nothing about the task: they never
-    # hide the merge block. A refused refresh proves nothing either; the block below is re-checked as before and the
-    # merge is re-evaluated in full. Anything else after the block (a founder action, a status change) still wins.
-    latest = db.scalar(select(models.AuditLog).where(
-        models.AuditLog.entity_type == "task", models.AuditLog.entity_key == task.key,
-        models.AuditLog.task_id == task.id,
-        models.AuditLog.action.notin_(("stage-c.refresh_reconcile.requested",
-                                       "stage-c.refresh_reconcile.dry_run")),
-        ~and_(models.AuditLog.action == "improvement.refresh_reconcile_refused", models.AuditLog.actor == ACTOR))
-        .order_by(models.AuditLog.id.desc()).limit(1))
+    latest = _latest_task_action(db, task)
     if (not latest or latest.actor != ACTOR or latest.action != "improvement.blocked"
             or not isinstance(latest.after, dict)):
         return None
@@ -273,6 +264,20 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
     return {"outcome": "MERGED"}
 
 
+def _latest_task_action(db: Session, task: models.Task) -> models.AuditLog | None:
+    """The newest audit row that decides what the task's block means. A refresh request, its dry run and this
+    worker's own refusal of it change nothing about the task: they never hide the merge block. A refused refresh proves
+    nothing either; the block is re-checked as before and the merge is re-evaluated in full. Anything else after the
+    block (a founder action, a status change) wins, for merge recovery and for a refresh request alike."""
+    return db.scalar(select(models.AuditLog).where(
+        models.AuditLog.entity_type == "task", models.AuditLog.entity_key == task.key,
+        models.AuditLog.task_id == task.id,
+        models.AuditLog.action.notin_(("stage-c.refresh_reconcile.requested",
+                                       "stage-c.refresh_reconcile.dry_run")),
+        ~and_(models.AuditLog.action == "improvement.refresh_reconcile_refused", models.AuditLog.actor == ACTOR))
+        .order_by(models.AuditLog.id.desc()).limit(1))
+
+
 def reconcile_refreshed(db: Session, task: models.Task, request: models.AuditLog, facts: dict,
                         chain: dict, mirror, *, repository: str, head_repository: str,
                         required_statuses: tuple[str, ...], apply: bool = False) -> dict:
@@ -284,8 +289,11 @@ def reconcile_refreshed(db: Session, task: models.Task, request: models.AuditLog
     block = db.scalar(select(models.AuditLog).where(
         models.AuditLog.task_id == task.id, models.AuditLog.action == "improvement.blocked")
         .order_by(models.AuditLog.id.desc()).limit(1))
+    # The request answers the block as the founder saw it: any later task action (a founder decision, a status
+    # change) supersedes it, so an older request never replaces what that action left.
+    latest = _latest_task_action(db, task)
     reasons = []
-    if (task.status != enums.TaskStatus.BLOCKED or stage != "READY_TO_MERGE"
+    if (task.status != enums.TaskStatus.BLOCKED or stage != "READY_TO_MERGE" or not latest or latest.id > request.id
             or not (task.error or "").startswith(("PR head moved after READY_TO_MERGE", MERGE_NOT_RECORDED))
             or not block or request.id <= block.id or request.action != "stage-c.refresh_reconcile.requested"
             or request.entity_type != "task" or request.entity_key != task.key or request.task_id != task.id

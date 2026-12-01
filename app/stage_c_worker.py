@@ -1022,7 +1022,8 @@ def reconcile(db):
                 # Missing evidence is not a refusal: the request stays pending for a later tick (bounded by its 24h
                 # life), but it must not suppress this tick's normal merge recovery.
                 evidence_failed = mode == "apply"
-            if mode in ("apply", "dry-run") and not evidence_failed:
+            # A dry run is a diagnostic only: this tick's normal merge recovery follows it, whatever it found.
+            if mode == "apply" and not evidence_failed:
                 continue
             # The commit or rollback above released the row lock: take it again, or leave the task to the next tick.
             task = db.scalar(select(models.Task).where(models.Task.id == task_id,

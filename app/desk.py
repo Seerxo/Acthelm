@@ -440,7 +440,7 @@ def improvements(tasks: list) -> list[dict]:
         out.append({"task": t.key, "title": _clean(t.title), "stage": _scalar(imp["stage"]),
                     # The task detail's verified-publication rule, so a list chip never shows an unverified PR number.
                     "pr_verified": verified,
-                    "pr_number": pr.get("number") if pr else None,
+                    "pr_number": pr["number"] if verified else None,   # never a number pr_verified refuses
                     # Once a PR is published, its identity is the publication's (this deployment's upstream; later
                     # evidence naming another repository only refuses pr_verified above). Before any PR, the
                     # improvement's own target repository is shown, so unpublished rows keep where they will land.
