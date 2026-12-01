@@ -7,16 +7,26 @@ from pathlib import Path
 
 from packaging.version import Version
 
-PINS = {}
+PINS, MARKED, SEEN = {}, set(), []
 for line in (Path(__file__).resolve().parents[1] / "requirements.txt").read_text().splitlines():
-    spec = line.split("#")[0].split(";")[0].strip()
+    spec, _, marker = line.split("#")[0].partition(";")
     if "==" in spec:
         name, version = spec.split("==")
-        PINS[name.strip().lower().replace("_", "-")] = Version(version.strip())
+        name = name.strip().lower().replace("_", "-")
+        SEEN.append(name)
+        if marker.strip():   # a conditional pin may not apply in production: never let it stand in for one
+            MARKED.add(name)
+        PINS[name] = Version(version.strip())
+
+
+def test_each_package_is_pinned_once():
+    """A second pin would silently replace the first here; pip would refuse or pick per marker."""
+    assert len(SEEN) == len(set(SEEN)), sorted({n for n in SEEN if SEEN.count(n) > 1})
 
 
 def test_opentelemetry_pin():
     assert [n for n in PINS if n.startswith("opentelemetry")] == ["opentelemetry-api"]
+    assert not MARKED & {"opentelemetry-api", "fastapi", "typing-extensions"}   # unconditional, so they apply in production
     assert PINS["opentelemetry-api"] >= Version("1.45.2")            # first patched release of the advisory
     assert PINS["opentelemetry-api"] >= Version("1.44.0")            # fastapi 0.162.0's requirement
     assert PINS["fastapi"] == Version("0.162.0")                     # the requirement above is that release's
