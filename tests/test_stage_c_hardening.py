@@ -579,45 +579,80 @@ def test_codex_runs_with_no_tool_that_can_read_its_auth_file(tmp_path):
                     "-C", "/tmp", "--output-schema", schema, "-"]
 
 
-def test_only_reader_mode_enables_the_shell_and_no_mode_loads_project_docs(tmp_path):
-    """Reader mode (company-review-reasoner) needs a read-only shell to read the checkout; nothing else changes.
-    project_doc_max_bytes=0 in both modes: an AGENTS.md in the working directory never becomes instructions."""
+_PROOF = ("app/x.py", "def reviewed_function_here():")
+
+
+def test_reader_mode_denies_the_login_to_its_commands_and_never_passes_sandbox(tmp_path):
+    """Founder finding 2026-12-01: in reader mode the shell could read the run's CODEX_HOME/auth.json, and output
+    filtering is not enough. Reader argv = READER_TOOLS + reader_permissions(run dir, persistent login dir), and NO
+    `--sandbox` flag: measured on codex 0.159.2, `--sandbox read-only` overrides default_permissions and the same run
+    then read auth.json; with the profile alone it was "Operation not permitted". project_doc_max_bytes=0 in both
+    modes: an AGENTS.md in the working directory never becomes instructions."""
+    import os
     from app import providers
-    argvs = []
+    argvs, envs, prompts = [], [], []
+
+    def run(argv, cwd, timeout, env, stdin=None):
+        argvs.append(argv)
+        envs.append(env)
+        prompts.append(stdin)
+        return 0, "", ""
     for reader in (False, True):
-        p, _ = _codex(tmp_path, lambda argv, *a, **kw: argvs.append(argv) or (0, "", ""))
+        p, home = _codex(tmp_path, run)
+        p.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "x" * 40
         p.reader = reader
-        p.run("review", {}, cwd="/tmp", timeout_s=5, max_turns=1)
+        p.run("review", {}, cwd="/tmp", timeout_s=5, max_turns=1, proof=_PROOF if reader else None)
     plain, reader = argvs
     for argv in argvs:
         assert argv[argv.index("project_doc_max_bytes=0") - 1] == "-c"
-        assert {"--ignore-user-config", "--ignore-rules"} <= set(argv) and argv[2:4] == ["--sandbox", "read-only"]
+        assert {"--ignore-user-config", "--ignore-rules"} <= set(argv)
+    assert plain[2:4] == ["--sandbox", "read-only"] and "--sandbox" not in reader
+    run_dir = os.path.realpath(os.path.dirname(envs[1]["CODEX_HOME"]))
+    perm = providers.reader_permissions(run_dir, str(home))
+    assert reader[reader.index("--json") + 1:reader.index("-C")] == [*providers.READER_TOOLS, *perm]
+    assert perm[-1] == ("permissions.reviewer.filesystem={"
+                        f'"{run_dir}"="none","{os.path.realpath(home)}"="none"' "}")
+    assert perm[:6] == ["-c", 'approval_policy="never"', "-c", 'default_permissions="reviewer"',
+                        "-c", 'permissions.reviewer.extends=":read-only"']
     # Both stay on in reader mode: measured on codex 0.159.2 and 0.172, the shell fails without code_mode_host.
-    head = list(plain)
     for f in ("shell_tool", "code_mode_host"):
         assert f in plain and f not in reader
-        i = head.index(f)
-        del head[i - 1:i + 1]                                   # plain argv without "--disable <f>"
-    assert reader[:reader.index("--output-schema")] == head[:head.index("--output-schema")]
+    assert all("CLAUDE_CODE_OAUTH_TOKEN" not in e for e in envs)     # no token env var reaches any command
+    assert prompts[1].endswith("run `cat -- app/x.py` in your working directory.") and prompts[0] == "review"
     assert not providers.CodexProvider(environ={}).reader
 
 
-_EXEC = json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "command_execution",
-                                                       "command": "cat app/x.py", "exit_code": 0}})
-_SHELL_OFF = json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "error",
-                                                            "message": "code-mode host is disabled"}})
+def _cmd(exit_code, output, kind="command_execution"):
+    return json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": kind, "command": "cat app/x.py",
+                                                          "exit_code": exit_code, "aggregated_output": output}})
 
 
-def test_a_reader_run_that_executed_no_command_is_refused_not_answered_diff_only(tmp_path):
-    """Break caught 2026-12-01: with the shell unavailable codex still answered from the diff alone, so a broken
-    reader would have looked like a normal review. No completed command_execution event -> no output at all."""
+@pytest.mark.parametrize("events,ok", [
+    (_cmd(0, "def reviewed_function_here():\n    pass\n"), True),
+    (_cmd(1, "def reviewed_function_here():\n"), False),            # failed command
+    (_cmd(None, "def reviewed_function_here():\n"), False),         # unknown exit code
+    (_cmd(0, "README contents\n"), False),                          # succeeded but read something else
+    (_cmd(0, "def reviewed_function_here():", kind="error"), False),
+    ("", False),
+], ids=["read", "failed", "noexit", "other", "notcmd", "none"])
+def test_a_reader_run_without_a_successful_read_of_the_proof_file_is_refused(tmp_path, events, ok):
+    """Breaks caught 2026-12-01: with the shell unavailable codex still answered from the diff alone; and any
+    completed command (even a failed one, or one reading nothing from the checkout) used to count as a read."""
     from app import providers
-    for events, ok in ((_EXEC, True), (_SHELL_OFF, False), ("", False)):
-        p, _ = _codex(tmp_path, _answers(_review_json([]), events=events))
-        p.reader = True
-        r = p.run("review", {}, cwd="/tmp", timeout_s=5, max_turns=1)
-        assert r.ok == ok and (r.output is not None) == ok
-        assert ok or r.error == providers.READER_REFUSED
+    p, _ = _codex(tmp_path, _answers(_review_json([]), events=events))
+    p.reader = True
+    r = p.run("review", {}, cwd="/tmp", timeout_s=5, max_turns=1, proof=_PROOF)
+    assert r.ok == ok and (r.output is not None) == ok
+    assert ok or r.error == providers.READER_REFUSED
+
+
+def test_reader_mode_without_a_proof_is_refused_before_codex_runs(tmp_path):
+    from app import providers
+    calls = []
+    p, _ = _codex(tmp_path, lambda *a, **kw: calls.append(a) or (0, "", ""))
+    p.reader = True
+    assert p.run("review", {}, cwd="/tmp", timeout_s=5, max_turns=1).error == providers.READER_REFUSED
+    assert calls == []
     p, _ = _codex(tmp_path, _answers(_review_json([])))            # outside reader mode nothing changes
     assert p.run("review", {}, cwd="/tmp", timeout_s=5, max_turns=1).ok
 

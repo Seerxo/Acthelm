@@ -7,7 +7,7 @@ So the CLIs run here instead, with only the provider logins: no database network
 control-plane secrets, no Docker socket. The worker sends one bounded JSON request and
 gets a ProviderResult back (providers.RemoteProvider).
 
-    POST /run     {provider, prompt, schema, timeout_s, max_turns[, checkout]} -> ProviderResult
+    POST /run     {provider, prompt, schema, timeout_s, max_turns[, checkout, proof]} -> ProviderResult
     GET  /health  {provider: {health, why, version}}
 
 Reachable only on the reasoner network, which only company-worker joins.
@@ -56,7 +56,13 @@ def run(local: dict[str, providers.Provider], body: dict) -> tuple[int, dict]:
         tree = os.path.join(CHECKOUT_ROOT, str(checkout), "tree")
         if not (isinstance(checkout, str) and re.fullmatch(r"[0-9a-f]{32,64}", checkout) and os.path.isdir(tree)):
             return 400, {"error": "checkout must name an existing checkout by its nonce"}
-        result = prov.run(prompt, schema, cwd=tree, timeout_s=timeout_s, max_turns=max_turns)
+        # The signer's read proof (review_signer.choose_proof): path and first line of one verified file, required.
+        proof = body.get("proof")
+        if not (isinstance(proof, dict) and isinstance(proof.get("path"), str) and isinstance(proof.get("line"), str)
+                and re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", proof["path"]) and 16 <= len(proof["line"]) <= 200):
+            return 400, {"error": "a checkout review requires the signer's read proof"}
+        result = prov.run(prompt, schema, cwd=tree, timeout_s=timeout_s, max_turns=max_turns,
+                          proof=(proof["path"], proof["line"]))
         return 200, {**asdict(result), "health": result.health.value}
     # Same as the worker did before: an empty scratch directory, nothing to read in it.
     with tempfile.TemporaryDirectory(prefix="reasoner-") as scratch:

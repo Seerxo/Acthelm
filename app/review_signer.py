@@ -61,21 +61,47 @@ def _git_object(kind: bytes, data: bytes) -> bytes:
     return hashlib.sha1(kind + b" %d\0" % len(data) + data).digest()
 
 
-def git_tree_id(path) -> str | None:
+# Bounds on what the signer reads from a checkout (the gateway refuses larger exports first, with the same numbers:
+# release_gateway_service.MAX_CHECKOUT_*). This repository is ~500 files / ~7 MB; a tree over a bound is refused.
+MAX_CHECKOUT_FILES, MAX_CHECKOUT_BYTES, CHUNK = 20_000, 256 << 20, 1 << 20
+
+
+def _blob_id(path: str, size: int) -> bytes | None:
+    """git blob id of a file, hashed in CHUNK-sized reads (never the whole file in memory); None when the bytes read
+    differ from the size the header was built from (the file changed while being hashed)."""
+    h, seen = hashlib.sha1(b"blob %d\0" % size), 0
+    with open(path, "rb") as f:
+        while chunk := f.read(CHUNK):
+            seen += len(chunk)
+            if seen > size:
+                return None
+            h.update(chunk)
+    return h.digest() if seen == size else None
+
+
+def git_tree_id(path, budget=None) -> str | None:
     """The git tree id of a directory, recomputed as git writes tree objects: entries "<mode> <name>\0<20-byte id>"
     sorted by name, a directory compared as name + "/"; modes 100644, 100755 (owner-executable), 120000 (symlink:
-    blob of its target, never followed) and 40000 (directory). None for anything git cannot hold (fifo, device)."""
+    blob of its target, never followed) and 40000 (directory). None for anything git cannot hold (fifo, device) and
+    for a tree over MAX_CHECKOUT_FILES entries or MAX_CHECKOUT_BYTES of file content (budget: [files, bytes] left)."""
+    budget = [MAX_CHECKOUT_FILES, MAX_CHECKOUT_BYTES] if budget is None else budget
     entries = []
     with os.scandir(path) as it:
         for e in it:
             st, name = e.stat(follow_symlinks=False), os.fsencode(e.name)
+            budget[0] -= 1
+            budget[1] -= st.st_size if stat.S_ISREG(st.st_mode) else 0
+            if budget[0] < 0 or budget[1] < 0:
+                return None
             if stat.S_ISLNK(st.st_mode):
                 mode, oid = b"120000", _git_object(b"blob", os.fsencode(os.readlink(e.path)))
             elif stat.S_ISREG(st.st_mode):
                 mode = b"100755" if st.st_mode & stat.S_IXUSR else b"100644"
-                oid = _git_object(b"blob", Path(e.path).read_bytes())
+                oid = _blob_id(e.path, st.st_size)
+                if oid is None:
+                    return None
             elif stat.S_ISDIR(st.st_mode):
-                sub = git_tree_id(e.path)
+                sub = git_tree_id(e.path, budget)
                 if sub is None:
                     return None
                 mode, oid = b"40000", bytes.fromhex(sub)
@@ -95,9 +121,45 @@ def checkout_problem(checkout: Path, sha: str) -> str | None:
         tree = re.match(rb"tree ([0-9a-f]{40})\n", raw)
         if tree is None or git_tree_id(checkout / "tree") != tree.group(1).decode():
             return "the checkout is not exactly the candidate commit's tree"
-    except OSError:
+    except (OSError, RecursionError):   # RecursionError: a tree nested deeper than Python's stack, refused
         return "the candidate checkout is missing or unreadable"
     return None
+
+
+PROOF_PATH = re.compile(r"[A-Za-z0-9._/-]{1,200}")   # appended to the prompt: no shell or prompt syntax gets in
+
+
+def choose_proof(tree: Path, nonce: str) -> dict | None:
+    """The read proof the reviewer must produce (providers.CodexProvider reader mode): one file of the VERIFIED tree,
+    picked by the packet nonce (a different file per review), with its first non-empty line, which a successful
+    command's output must contain: only a working shell in the checkout produces it. Candidates: regular files with a plain path whose first line is 16-200
+    characters (not guessable like `import os`) and unique among the candidates (reading another file cannot pass).
+    Only the first 4 KiB of each file is read. None when no file qualifies: the signer then refuses.
+    ponytail: a file the diff adds shows its first line in the prompt too, so `echo` could pass; that still needs
+    the working shell this proves, and it proves one read, not a thorough one."""
+    lines = {}
+    for top, dirs, files in os.walk(tree):          # never follows symlinks
+        dirs.sort()
+        for f in sorted(files):
+            path = Path(top) / f
+            rel = path.relative_to(tree).as_posix()
+            if not PROOF_PATH.fullmatch(rel) or rel.startswith("-"):
+                continue
+            try:
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    continue
+                with open(path, "rb") as fh:
+                    head = fh.read(4096)
+                first = next((x.strip() for x in head.decode().splitlines() if x.strip()), "")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if 16 <= len(first) <= 200:
+                lines.setdefault(first, []).append(rel)
+    unique = sorted((paths[0], line) for line, paths in lines.items() if len(paths) == 1)
+    if not unique:
+        return None
+    path, line = unique[int(nonce, 16) % len(unique)]
+    return {"path": path, "line": line}
 
 
 class Signer:
@@ -183,9 +245,10 @@ class Signer:
                "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1}
         if self.checkout_root is not None:   # the nonce is valid_packet's hex: it cannot leave checkout_root
             problem = checkout_problem(self.checkout_root / packet["nonce"], packet["sha"])
-            if problem:                      # 400: the reviewer was not asked; nothing signed
-                return 400, {"error": problem}
-            ask["checkout"] = packet["nonce"]
+            proof = None if problem else choose_proof(self.checkout_root / packet["nonce"] / "tree", packet["nonce"])
+            if problem or proof is None:     # 400: the reviewer was not asked; nothing signed
+                return 400, {"error": problem or "the candidate checkout has no file to prove a read with"}
+            ask["checkout"], ask["proof"] = packet["nonce"], proof
         try:
             result = self.ask(ask)
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed

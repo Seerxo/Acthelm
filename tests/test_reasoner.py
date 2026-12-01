@@ -22,8 +22,8 @@ class Fake(providers.Provider):
     def version(self):
         return "2.1.286 (Claude Code)"
 
-    def _run(self, prompt, schema, *, cwd, timeout_s, max_turns):
-        self.calls.append((prompt, cwd, timeout_s, max_turns))
+    def _run(self, prompt, schema, *, cwd, timeout_s, max_turns, **kw):
+        self.calls.append((prompt, cwd, timeout_s, max_turns, *kw.values()))
         return ProviderResult("claude", Health.AVAILABLE, output={"verdict": "ok"}, model="sonnet",
                               input_tokens=10, output_tokens=2)
 
@@ -152,7 +152,14 @@ def test_a_checkout_is_refused_unless_reader_mode_is_set_and_required_when_it_is
     (tmp_path / ("ab" * 16) / "tree").mkdir(parents=True)
     monkeypatch.setattr(reasoner, "CHECKOUT_ROOT", str(tmp_path))       # company-review-reasoner
     assert reasoner.run({"claude": fake}, body)[0] == 400                # no checkout: no review
+    proof = {"path": "app/x.py", "line": "def reviewed_function_here():"}
     for bad in ("../" + "ab" * 16, "cd" * 16, 1):
-        assert reasoner.run({"claude": fake}, body | {"checkout": bad})[0] == 400
-    assert reasoner.run({"claude": fake}, body | {"checkout": "ab" * 16})[0] == 200
-    assert fake.calls[-1][1] == str(tmp_path / ("ab" * 16) / "tree")
+        assert reasoner.run({"claude": fake}, body | {"checkout": bad, "proof": proof})[0] == 400
+    # The signer's read proof is required, and its path is plain (it is appended to the prompt).
+    for bad in (None, {"path": "app/x.py"}, {"path": "a; rm -rf /", "line": proof["line"]},
+                {"path": "app/x.py", "line": "short"}):
+        assert reasoner.run({"claude": fake}, body | {"checkout": "ab" * 16, "proof": bad})[0] == 400
+    calls = len(fake.calls)
+    assert reasoner.run({"claude": fake}, body | {"checkout": "ab" * 16, "proof": proof})[0] == 200
+    assert fake.calls[-1][1] == str(tmp_path / ("ab" * 16) / "tree") and len(fake.calls) == calls + 1
+    assert fake.calls[-1][4] == ("app/x.py", "def reviewed_function_here():")

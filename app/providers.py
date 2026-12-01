@@ -186,12 +186,13 @@ class Provider:
         return self._version
 
     def run(self, prompt: str, schema: dict, *, cwd: str, timeout_s: int,
-            max_turns: int) -> ProviderResult:
+            max_turns: int, **kw) -> ProviderResult:
         health, why = self.health_check()
         if health not in RUNNABLE_HEALTH:
             return ProviderResult(self.name, health, error=why)
         started = time.monotonic()
-        result = self._run(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns)
+        # kw: provider-specific extras, only `proof` (CodexProvider reader mode) today.
+        result = self._run(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns, **kw)
         result.duration_s = round(time.monotonic() - started, 2)
         if result.error:   # every provider, the remote one too: no unredacted error leaves run()
             result.error = redact(result.error)
@@ -289,15 +290,31 @@ _TOOLS_OFF = ("shell_tool", "unified_exec", "code_mode_host", "multi_agent", "vi
 NO_TOOLS = ("--ignore-user-config", "--ignore-rules", "-c", "project_doc_max_bytes=0",
             *(a for f in _TOOLS_OFF for a in ("--disable", f)))
 # Reader mode (company-review-reasoner only: no Claude token, its own Codex login, docker-compose.yml): the shell
-# alone is enabled, inside `--sandbox read-only`, so the reviewer can read the candidate's checkout. Its own login
-# copy is then readable too: the leak check below and that container's isolation are the barrier
-# (docs/security/RELEASE_GATEWAY.md, "Read-only checkout reviewer").
+# alone is enabled so the reviewer can read the candidate's checkout, under reader_permissions() below, which puts
+# the login copies OUTSIDE what its commands can read (docs/security/RELEASE_GATEWAY.md, "Read-only checkout reviewer").
 # Measured 2026-12-01 on codex 0.159.2 (the Dockerfile pin) and 0.172: with code_mode_host disabled the shell fails
 # ("code-mode host is disabled") and the model answers anyway, diff-only. So both stay on, and READER_REFUSED below
-# fails the run closed when no command actually executed.
+# fails the run closed unless a successful command printed the proof file (CodexProvider._result).
 _READER_ON = ("shell_tool", "code_mode_host")
 READER_TOOLS = (*NO_TOOLS[:4], *(a for f in _TOOLS_OFF if f not in _READER_ON for a in ("--disable", f)))
-READER_REFUSED = "reader run executed no command: the checkout was not read, so the review is refused"
+READER_REFUSED = "reader run showed no successful read of the proof file: the checkout was not read, so the review is refused"
+# The signer picks one file of the verified tree by nonce (review_signer.choose_proof); this fixed template is appended
+# after the packet (prompt_sha256 covers only the fixed prompt, as it already does with the packet appended).
+READER_PROOF_PROMPT = "\n\nRead proof: before judging, run `cat -- {path}` in your working directory."
+
+
+def reader_permissions(*deny: str) -> list[str]:
+    """`codex exec` config for reader mode: the built-in read-only profile (no writes, no network) minus every path in
+    `deny`, which no command the reviewer runs can read. Measured 2026-12-01 on codex 0.159.2 (the Dockerfile pin,
+    macOS seatbelt) with a canary login in the run's CODEX_HOME: under this profile `cat` of auth.json, a symlink
+    to it, a `..` path, the /tmp alias, a copy in TMPDIR, `ls` of the run dir and `codex login status` all failed
+    "Operation not permitted", reads in the checkout succeeded, a write and network failed, and Codex itself still
+    authenticated. `--sandbox read-only` must NOT be passed with it: the flag overrides default_permissions, and with
+    both the same run read auth.json (measured). approval_policy="never": no command can ask to leave the sandbox.
+    Linux (landlock/bubblewrap in the container) is unproven until the host canary runs (RELEASE_GATEWAY.md)."""
+    paths = ",".join(f'{json.dumps(os.path.realpath(d))}="none"' for d in deny)
+    return ["-c", 'approval_policy="never"', "-c", 'default_permissions="reviewer"',
+            "-c", 'permissions.reviewer.extends=":read-only"', "-c", f"permissions.reviewer.filesystem={{{paths}}}"]
 CREDENTIAL_WINDOW = 24
 CODEX_UNGUARDED = "codex run refused: its login could not be snapshotted or its output could not be checked"
 CODEX_LEAK = "codex output held its own login credentials; withheld"
@@ -500,11 +517,11 @@ class CodexProvider(Provider):
         super().__init__(name="codex", binary="codex", model=model, **kw)
         self.reader = reader   # set only by app/reasoner.main in reader mode
 
-    def run(self, prompt, schema, *, cwd, timeout_s, max_turns) -> ProviderResult:
+    def run(self, prompt, schema, *, cwd, timeout_s, max_turns, proof=None) -> ProviderResult:
         # The refusal boundary covers the whole call (health check included): any failure leaves as the fixed
         # string, never as an exception whose text could carry login or run content.
         try:
-            return super().run(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns)
+            return super().run(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns, proof=proof)
         except Exception:  # noqa: BLE001
             return ProviderResult(self.name, Health.BROKEN, error=CODEX_UNGUARDED)
 
@@ -558,7 +575,7 @@ class CodexProvider(Provider):
         windows = {v[i:i + CREDENTIAL_WINDOW] for v in values for i in range(len(v) - CREDENTIAL_WINDOW + 1)}
         return windows or None
 
-    def _run(self, prompt, schema, *, cwd, timeout_s, max_turns):
+    def _run(self, prompt, schema, *, cwd, timeout_s, max_turns, proof=None):
         # max_turns: `codex exec` (0.166.0) has no turn-limit flag or config key; one exec is one user turn and the
         # runner's timeout_s kill is the bound. With NO_TOOLS there are no tool round-trips to bound.
         # Snapshot auth.json before the run (a token rotated mid-run is still caught) and after it, also when the
@@ -573,6 +590,9 @@ class CodexProvider(Provider):
         # gets a copy of auth.json, and only a login Codex refreshed during the run is written back.
         if not swap_off():   # before any read of the login
             return ProviderResult(self.name, Health.BROKEN, error=CODEX_SWAPPABLE)
+        # proof = (path, first non-empty line) of a verified checkout file: reader mode only, and required there.
+        if self.reader and not (isinstance(proof, tuple) and len(proof) == 2):
+            return ProviderResult(self.name, Health.BROKEN, error=READER_REFUSED)
         real = self._home()
         try:
             # One read: the slices are taken from exactly the bytes the run gets, so a rotation between a snapshot
@@ -605,8 +625,11 @@ class CodexProvider(Provider):
                 f.write(login)
             schema_path = run_dir / "schema.json"
             schema_path.write_text(json.dumps(schema))
-            tools = READER_TOOLS if self.reader else NO_TOOLS
-            argv = [self.binary, "exec", "--sandbox", "read-only", "--ephemeral",
+            # Reader: the run dir (auth.json copy, HOME, TMPDIR) and the persistent login dir are denied to commands,
+            # and `--sandbox` is left out on purpose (it would override the profile; see reader_permissions).
+            head = [] if self.reader else ["--sandbox", "read-only"]
+            tools = [*READER_TOOLS, *reader_permissions(str(run_dir), str(real))] if self.reader else NO_TOOLS
+            argv = [self.binary, "exec", *head, "--ephemeral",
                     "--skip-git-repo-check", "--json", *tools, "-C", cwd, "--output-schema", str(schema_path)]
             if self.model:
                 argv += ["-m", self.model]
@@ -614,6 +637,9 @@ class CodexProvider(Provider):
             # review packet is larger (B-14, 2026-10-23); see ClaudeCodeProvider.
             argv.append("-")
             env = child_env(self.environ) | {"CODEX_HOME": str(home), "HOME": str(run_dir), "TMPDIR": str(tmp)}
+            env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)   # Codex never needs it: no token env var reaches its commands
+            if self.reader:
+                prompt += READER_PROOF_PROMPT.format(path=proof[0])
             try:
                 ran = self.runner(argv, cwd, timeout_s, env, prompt)
             except Exception:  # noqa: BLE001 — its text may be run output; only the fixed refusal leaves
@@ -639,16 +665,16 @@ class CodexProvider(Provider):
             code, out, err = ran
             if _holds_slice(_leak_forms(out or "", err or ""), before | after):
                 return ProviderResult(self.name, Health.AVAILABLE, error=CODEX_LEAK)
-            return self._result(code, out or "", err or "", timeout_s)
+            return self._result(code, out or "", err or "", timeout_s, proof[1] if self.reader else None)
         except Exception:  # noqa: BLE001 — malformed output: refused without echoing it
             return ProviderResult(self.name, Health.BROKEN, error=CODEX_UNGUARDED)
 
-    def _result(self, code, out, err, timeout_s) -> ProviderResult:
+    def _result(self, code, out, err, timeout_s, proof_line=None) -> ProviderResult:
         """Only after the leak check: events and the final message (the last agent_message) to a ProviderResult."""
         if code is None:
             return ProviderResult(self.name, Health.AVAILABLE, error=f"timeout after {timeout_s}s")
         res, final = ProviderResult(self.name, Health.AVAILABLE, exit_code=code, model=self.model), None
-        executed = False
+        proved = False
         for line in out.splitlines():
             try:
                 ev = json.loads(line)
@@ -659,8 +685,12 @@ class CodexProvider(Provider):
             item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
             if ev.get("type") == "item.completed" and item.get("type") == "agent_message":
                 final = item.get("text")
-            if ev.get("type") == "item.completed" and item.get("type") == "command_execution":
-                executed = True
+            # Read proof: a command that succeeded AND printed the proof file's first line. A failed command, or one
+            # that read nothing from the checkout, proves nothing (a non-zero or missing exit code never counts).
+            if (ev.get("type") == "item.completed" and item.get("type") == "command_execution"
+                    and item.get("exit_code") == 0 and isinstance(proof_line, str)
+                    and proof_line in str(item.get("aggregated_output") or "")):
+                proved = True
             if ev.get("type") in ("error", "turn.failed"):
                 res.error = str(ev.get("message") or (ev.get("error") or {}).get("message"))   # bounded below
             if ev.get("type") == "turn.completed":
@@ -682,8 +712,8 @@ class CodexProvider(Provider):
             res.output = output
         else:
             res.error = "codex returned no parseable final message"
-        if self.reader and not executed:
-            # ponytail: proves a command ran in the checkout, not that the reviewer read the right files.
+        if self.reader and not proved:
+            # ponytail: proves one verified file was read, not that the reviewer read every relevant one.
             res.output, res.error = None, READER_REFUSED
         return res
 

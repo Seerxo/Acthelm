@@ -36,6 +36,14 @@ MAX_BUILD_RECORD = 1 << 20           # a build record is a few KiB; the gateway 
 # and company-review-reasoner). Fixed like the signer's paths; absent, no checkout is exported and the review is
 # diff-only, unless the signer is configured to require one, which then refuses (fail closed).
 REVIEW_CHECKOUT_ROOT = Path("/var/lib/review-checkout")
+# Export bounds, refused above (fail closed: the reviewer is not asked). This repository is ~500 files / ~7 MB, so
+# these leave ~40x headroom; review_signer.MAX_CHECKOUT_* holds the same numbers. EXPORT_TIMEOUT_S bounds each git/tar
+# step.
+MAX_CHECKOUT_FILES, MAX_CHECKOUT_BYTES, EXPORT_TIMEOUT_S = 20_000, 256 << 20, 120
+
+
+class CheckoutTooLarge(ValueError):
+    pass
 
 
 class Config:
@@ -187,16 +195,35 @@ def export_checkout(clone: Path, sha: str, dest: Path) -> None:
     honours the commit's .gitattributes (export-ignore/export-subst); that can only make the tree differ, which the
     signer refuses (no review, never a wrong one). The repository has no .gitattributes today."""
     git = ["git", "-C", str(clone), "-c", "core.hooksPath=/dev/null"]
+    # Size first, from the tree listing (uncompressed blob sizes, so a highly compressible blob is caught too), before
+    # anything is written. Submodule entries have size "-". ponytail: the listing itself is buffered (~100 B/entry).
+    listing = subprocess.run([*git, "ls-tree", "-r", "-l", "-z", "--full-tree", sha], check=True,
+                             capture_output=True, timeout=EXPORT_TIMEOUT_S).stdout.split(b"\0")
+    entries = [e.split(b"\t", 1)[0].split() for e in listing if e]
+    total = sum(int(e[3]) for e in entries if e[3] != b"-")
+    if len(entries) > MAX_CHECKOUT_FILES or total > MAX_CHECKOUT_BYTES:
+        raise CheckoutTooLarge(f"{len(entries)} entries, {total} bytes")
     dest.mkdir(mode=0o755)
     os.chmod(dest, 0o755)
     (dest / "commit").write_bytes(subprocess.run([*git, "cat-file", "commit", sha], check=True,
-                                                 capture_output=True).stdout)
+                                                 capture_output=True, timeout=EXPORT_TIMEOUT_S).stdout)
     os.chmod(dest / "commit", 0o644)
     (dest / "tree").mkdir()
     os.chmod(dest / "tree", 0o755)
-    tar = subprocess.run([*git, "-c", "tar.umask=0022", "archive", "--format=tar", sha], check=True,
-                         capture_output=True).stdout
-    subprocess.run(["tar", "-x", "-p", "-C", str(dest / "tree")], input=tar, check=True, capture_output=True)
+    # Streamed: git archive pipes straight into tar, never buffered whole in this process.
+    archive = subprocess.Popen([*git, "-c", "tar.umask=0022", "archive", "--format=tar", sha],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.run(["tar", "-x", "-p", "-C", str(dest / "tree")], stdin=archive.stdout, check=True,
+                       capture_output=True, timeout=EXPORT_TIMEOUT_S)
+        code = archive.wait(timeout=EXPORT_TIMEOUT_S)
+    finally:
+        archive.stdout.close()
+        if archive.poll() is None:   # tar failed or timed out: git archive is never left running
+            archive.kill()
+            archive.wait()
+    if code != 0:
+        raise subprocess.CalledProcessError(code, "git archive")
 
 
 def default_review(cfg: Config, packet: dict) -> dict:
@@ -207,7 +234,7 @@ def default_review(cfg: Config, packet: dict) -> dict:
         if REVIEW_CHECKOUT_ROOT.is_dir():
             try:
                 export_checkout(cfg.clone, packet["sha"], checkout)
-            except (OSError, subprocess.CalledProcessError) as error:
+            except (OSError, subprocess.SubprocessError, CheckoutTooLarge) as error:   # incl. TimeoutExpired
                 raise ReviewNotAsked(f"candidate checkout could not be exported: {type(error).__name__}") from None
         return _ask_signer(cfg, packet)
     finally:
