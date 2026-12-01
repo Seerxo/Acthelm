@@ -1418,16 +1418,21 @@ def test_renewal(w, monkeypatch):
     def denial():
         with w.on("sc"), Session(w.sc) as s:
             return h.run_denial(s, s.get(models.Task, imp.id))
+    # While the renewer runs, the main thread only reads Stage C rows directly (no app or environment switch: the
+    # renewer's transport switches them).
+    renewed = lambda: _hv(w, old["id"]).get("last_open_at") != stale   # noqa: E731
     _hv(w, old["id"], last_open_at=stale)            # the call has run past the lease
     with w.on("prod"), h.renewing(w.prod, transport=w.transport):
-        assert _wait(lambda: denial() is None)       # renewed during the call: no re-authorization needed
+        assert _wait(renewed)                        # renewed during the call: no re-authorization needed
+    assert denial() is None
     _hv(w, old["id"], last_open_at=stale)
     with w.on("prod"), h.renewing(w.prod, transport=lambda m, p, b, hd=None: (0, b"", None)):
         _wait(lambda: False, 0.3)                    # renewal attempts fail: nothing renewed, the run stops
     assert denial() == "stage_c_handoff_open_stale"
+    _close(w)                                        # the founder closes during the call: the renewer withdraws
     with w.on("prod"), h.renewing(w.prod, transport=w.transport):
-        _close(w)                                    # a close meanwhile: the renewer sends the withdrawal
-        assert _wait(lambda: denial() == "stage_c_handoff_withdrawn")
+        assert _wait(lambda: bool(_hv(w, old["id"]).get("withdrawn_at")))
+    assert denial() == "stage_c_handoff_withdrawn"
 
 
 def test_repo(w):
