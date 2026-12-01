@@ -25,16 +25,13 @@ export interface Handoff {
   remote_task_key: string | null
   released_at: string | null; expires_at: string | null; last_success_at: string | null; observed_at: string | null
   last_error_code: string | null
-  cancellation: "NONE" | "PENDING" | "ACKNOWLEDGED" | "UNKNOWN"
   freshness: "FRESH" | "UNKNOWN"
-  seq: number | null
   /** When Stage C produced the newest accepted report. */
   generated_at: string | null
   /** The Stage C task as reported (lib/stage-c.ts Task); null = not reported yet. */
   task: Task | null
   authorization: string | null
   write_enabled: boolean | null
-  merge: { state: "NOT_OBSERVED" | "VERIFIED" | "UNKNOWN"; commit: string | null; at: string | null }
 }
 
 type Obj = Record<string, unknown>
@@ -43,30 +40,26 @@ const str = (v: unknown, max = 200): string | null => (typeof v === "string" && 
 const ts = (v: unknown): string | null => (typeof v === "string" && v.length <= 40 && !Number.isNaN(Date.parse(v)) ? v : null)
 const code = (v: unknown): string | null => (typeof v === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(v) ? v : null)
 const key = (v: unknown): string | null => (typeof v === "string" && /^[A-Z]+-\d{1,6}$/.test(v) ? v : null)
-const sha = (v: unknown): string | null => (typeof v === "string" && /^[a-f0-9]{40}$/.test(v) ? v : null)
 const oneOf = <T extends string>(v: unknown, allowed: readonly T[]): T | "UNKNOWN" =>
   typeof v === "string" && (allowed as readonly string[]).includes(v) ? v as T : "UNKNOWN"
 
 /** One desk_view dict (`row` = the desk_list row around it). null when there is no handoff. */
 export function parseHandoff(view: unknown, row: unknown = null): Handoff | null {
   if (!view || typeof view !== "object" || Array.isArray(view)) return null
-  const h = obj(view), r = obj(row), snap = obj(h.snapshot), m = obj(snap.merge)
+  const h = obj(view), r = obj(row), snap = obj(h.snapshot)
   // ponytail: the snapshot task has the /stage-c/state task shape, so the Stage C page's own parser reads it.
   const task = snap.task && typeof snap.task === "object"
     ? parseStageC({ tasks: [{ ...obj(snap.task), key: snap.task_key }] }).tasks![0] : null
-  const seq = typeof h.seq === "number" && Number.isSafeInteger(h.seq) && h.seq >= 0 ? h.seq : null
   return {
     key: key(r.key), title: str(r.title, 500), status: code(r.status),
     id: str(h.id, 64), delivery: oneOf(h.delivery, ["PENDING", "DELIVERED", "SUSPENDED", "REFUSED"] as const),
     remote_task_key: key(h.remote_task_key),
     released_at: ts(h.released_at), expires_at: ts(h.expires_at), last_success_at: ts(h.last_success_at),
     observed_at: ts(h.observed_at), last_error_code: code(h.last_error_code),
-    cancellation: oneOf(h.cancellation, ["NONE", "PENDING", "ACKNOWLEDGED"] as const),
     freshness: h.freshness === "FRESH" ? "FRESH" : "UNKNOWN",
-    seq, generated_at: ts(snap.generated_at), task,
+    generated_at: ts(snap.generated_at), task,
     authorization: code(obj(snap.authorization).status),
     write_enabled: typeof obj(snap.runtime).write_enabled === "boolean" ? obj(snap.runtime).write_enabled as boolean : null,
-    merge: { state: h.snapshot ? oneOf(m.state, ["NOT_OBSERVED", "VERIFIED"] as const) : "UNKNOWN", commit: sha(m.commit), at: ts(m.at) },
   }
 }
 
@@ -97,7 +90,7 @@ export function liveFreshness(server: string | null | undefined, generatedAt: st
 export const live = (h: Handoff, now: number): Handoff => ({ ...h, freshness: liveFreshness(h.freshness, h.generated_at, now) })
 
 export function laneOf(h: Handoff): Lane {
-  if (h.cancellation === "ACKNOWLEDGED" || h.delivery === "SUSPENDED" || h.delivery === "REFUSED") return "BLOCKED"
+  if (h.delivery === "SUSPENDED" || h.delivery === "REFUSED") return "BLOCKED"
   if (!h.task) return h.delivery === "PENDING" ? "BACKLOG" : "UNKNOWN"
   if (h.freshness !== "FRESH") return "UNKNOWN"
   return STATUS_LANE[h.task.status] ?? "BLOCKED"
@@ -107,8 +100,6 @@ const words = (c: string) => c.toLowerCase().replaceAll("_", " ")
 
 /** Why the handoff is not moving, from recorded fields only; null while it is running or done. */
 export function waitingReason(h: Handoff): string | null {
-  if (h.cancellation === "ACKNOWLEDGED") return "Cancelled; Stage C acknowledged the stop"
-  if (h.cancellation === "PENDING") return "Cancel requested; Stage C has not acknowledged the stop yet"
   if (h.delivery === "SUSPENDED" || h.delivery === "REFUSED")
     return `Delivery ${words(h.delivery)} (${h.last_error_code ?? "no error code recorded"}); waits for your retry`
   if (h.delivery === "PENDING")
@@ -138,7 +129,6 @@ export function waitingReason(h: Handoff): string | null {
       if (reviewView(t).badge !== "READY") return `Independent review: ${reviewView(t).label}`
       if (ci.kind === "running") return "Waiting for CI on the PR"
       if (ci.kind !== "passed") return `CI: ${ci.label}`
-      if (h.merge.state === "VERIFIED") return "Merged; waiting for Stage C to close it"
       // Green checks are not a merge decision: only Stage C's READY_TO_MERGE stage is.
       return t.stage === "READY_TO_MERGE" ? "Ready to merge; waiting for the founder's merge"
         : `Checks passed at ${t.stage ? words(t.stage) : "an unreported stage"}; not ready to merge yet`

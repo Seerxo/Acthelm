@@ -4,7 +4,7 @@ import { approvalState, liveView, releaseBlock, shownTask, type HandoffView } fr
 
 const H: HandoffView = { id: "00000000-0000-4000-8000-000000000001", payload_sha256: "a".repeat(64), delivery: "PENDING",
   remote_task_key: null, released_at: "2026-11-17T10:00:00+00:00", expires_at: "2026-11-18T10:00:00+00:00",
-  last_error_code: null, cancellation: "NONE", freshness: "UNKNOWN", snapshot: null }
+  last_error_code: null, freshness: "UNKNOWN", snapshot: null }
 const ok = { founder: true, enabled: true, status: "BACKLOG", risk: "LOW", handoff: null, bodyError: null }
 
 test("only the verified founder, on an enabled sender, releases an unreleased releasable task", () => {
@@ -17,10 +17,9 @@ test("only the verified founder, on an enabled sender, releases an unreleased re
     assert.ok(releaseBlock({ ...ok, ...f }), JSON.stringify(f))
 })
 
-test("a suspended or refused delivery may be retried with valid text; a cancelled one never", () => {
+test("a suspended or refused delivery may be retried with valid text", () => {
   for (const delivery of ["SUSPENDED", "REFUSED"]) {
     assert.equal(releaseBlock({ ...ok, status: "WAITING_EXTERNAL", handoff: { ...H, delivery } }), null)
-    assert.ok(releaseBlock({ ...ok, status: "WAITING_EXTERNAL", handoff: { ...H, delivery, cancellation: "PENDING" } }))
     assert.ok(releaseBlock({ ...ok, founder: false, handoff: { ...H, delivery } }))
   }
   assert.ok(releaseBlock({ ...ok, status: "WAITING_EXTERNAL", handoff: { ...H, delivery: "DELIVERED" } }))

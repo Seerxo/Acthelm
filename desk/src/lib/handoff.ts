@@ -8,7 +8,7 @@ import { liveFreshness } from "./handoffs.ts"
 export interface HandoffView {
   id: string; payload_sha256: string; delivery: string | null; remote_task_key: string | null
   released_at: string | null; expires_at: string | null; last_error_code: string | null
-  cancellation: string; freshness: "FRESH" | "UNKNOWN"
+  freshness: "FRESH" | "UNKNOWN"
   snapshot: { generated_at?: string | null; authorization?: { status?: string; expires_at?: string | null } | null } | null
 }
 /** GET /desk/handoffs (founder only): `enabled` is the sender's fail-closed configuration. */
@@ -32,7 +32,6 @@ export function releaseBlock(o: {
   // covers the risk, is unchanged: delivery_denial TASK_CHANGED).
   if (o.risk !== "LOW") return o.risk ? `A ${o.risk}-risk task cannot be sent to Stage C (LOW only).` : "The task's risk is not reported; only a LOW-risk task can be sent to Stage C."
   if (o.handoff) {
-    if (o.handoff.cancellation !== "NONE") return "This handoff was cancelled."
     if (o.handoff.delivery === "SUSPENDED" || o.handoff.delivery === "REFUSED") return o.bodyError
     return "Already released."
   }
@@ -44,8 +43,7 @@ export function releaseBlock(o: {
  *  The coding approval is what Stage C last reported; without a fresh report it is unknown, never "authorized". */
 export function approvalState(h: HandoffView | null): { release: [string, Tone]; coding: [string, Tone] } {
   if (!h) return { release: ["Not released", "neutral"], coding: ["Not requested: release first", "neutral"] }
-  const release: [string, Tone] = h.cancellation !== "NONE" ? [`Cancelled (${h.cancellation.toLowerCase()})`, "warning"]
-    : h.delivery === "DELIVERED" ? ["Released · delivered to Stage C", "success"]
+  const release: [string, Tone] = h.delivery === "DELIVERED" ? ["Released · delivered to Stage C", "success"]
     : h.delivery === "PENDING" ? ["Released · delivery pending", "info"]
     : [`Released · delivery ${(h.delivery ?? "unknown").toLowerCase()}${h.last_error_code ? ` (${h.last_error_code})` : ""}`, "danger"]
   const grant = h.snapshot?.authorization?.status

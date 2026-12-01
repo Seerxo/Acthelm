@@ -14,10 +14,10 @@ const remote = (over: Record<string, unknown> = {}) => ({
 })
 const view = (over: Record<string, unknown> = {}, task: unknown = remote()) => ({
   id: "00000000-0000-4000-8000-000000000001", payload_sha256: FP, delivery: "DELIVERED", remote_task_key: "TASK-9001",
-  released_at: NOW, expires_at: NOW, last_error_code: null, cancellation: "NONE", last_success_at: NOW,
-  freshness: "FRESH", source: "Stage C reported", seq: 3, observed_at: NOW,
-  snapshot: { version: 1, task_key: "TASK-9001", seq: 3, generated_at: NOW, runtime: { write_enabled: true },
-    authorization: { status: "ACTIVE" }, task, merge: { state: "NOT_OBSERVED", commit: null, at: null }, cancellation: "NONE" },
+  released_at: NOW, expires_at: NOW, last_error_code: null, last_success_at: NOW,
+  freshness: "FRESH", source: "Stage C reported", observed_at: NOW,
+  snapshot: { version: 1, task_key: "TASK-9001", generated_at: NOW, runtime: { write_enabled: true },
+    authorization: { status: "ACTIVE" }, task, activation: "ACTIVATED" },
   ...over,
 })
 
@@ -41,7 +41,6 @@ test("a stale report is UNKNOWN, never its last lane, and says why", () => {
 test("without a report: delivery explains the lane; nothing is invented", () => {
   const pending = parseHandoff(view({ delivery: "PENDING", snapshot: null }))!
   assert.equal(pending.task, null)
-  assert.equal(pending.merge.state, "UNKNOWN")
   assert.equal(laneOf(pending), "BACKLOG")
   assert.equal(waitingReason(pending), "Released; waiting for delivery to Stage C")
   const refused = parseHandoff(view({ delivery: "REFUSED", last_error_code: "SCOPE_REFUSED", snapshot: null }))!
@@ -60,7 +59,6 @@ test("waiting reasons come from recorded fields", () => {
   assert.equal(waitingReason(parseHandoff(view({}, remote({ reviewer_verdict: null })))!), "Waiting for the independent review")
   assert.equal(waitingReason(parseHandoff(view({}, remote({ ci: { state: "PENDING", sha: HEAD } })))!), "Waiting for CI on the PR")
   assert.equal(waitingReason(parseHandoff(view({}, remote({ stage: "READY_TO_MERGE" })))!), "Ready to merge; waiting for the founder's merge")
-  assert.equal(waitingReason(parseHandoff(view({ cancellation: "PENDING" }))!), "Cancel requested; Stage C has not acknowledged the stop yet")
   const queued = view({}, remote({ status: "READY" }))
   queued.snapshot.authorization = { status: "EXPIRED" }
   assert.equal(waitingReason(parseHandoff(queued)!), "Waiting for a Stage C authorization (grant expired)")

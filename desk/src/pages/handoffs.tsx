@@ -8,7 +8,6 @@ import { api, type TaskDetail } from "@/lib/api"
 import { ago, humanize, when } from "@/lib/format"
 import { board, LANE_LABEL, LANE_TONE, laneOf, live, parseHandoff, parseHandoffs, waitingReason, type Handoff } from "@/lib/handoffs"
 import { BADGE_TONE, ciView, loadError, prHref, reviewView, short, testView, type LoadError, type View } from "@/lib/stage-c"
-import { prLink } from "@/lib/accept"
 import { cn } from "@/lib/utils"
 import { useDesk } from "@/state"
 import { useNow } from "@/lib/use-now"
@@ -131,7 +130,6 @@ function HandoffResult({ taskKey }: { taskKey: string }) {
   const parsed = parseHandoff(t.remote_stage_c)
   const h = parsed && live(parsed, now)
   const rt = h?.task ?? null
-  const pr = prLink(t)
   const remotePr = prHref(rt?.pr?.number)
   const events = (data?.activity ?? []).filter(e => e.task === taskKey)
   return <>
@@ -145,7 +143,7 @@ function HandoffResult({ taskKey }: { taskKey: string }) {
         ["Stage C step", stage(h) ?? NOT_YET],
         ["Stage C status", rt ? `${humanize(rt.status)}${h.freshness !== "FRESH" ? " (last report, not current)" : ""}` : NOT_YET],
         ["Report freshness", h.freshness === "FRESH" ? "Fresh" : <Status key="f" value="UNKNOWN" label="Unknown: no report in the last 3 minutes" tone="warning" />],
-        ["Last report", <span key="r">Stage C reported <At t={h.generated_at} />{h.seq !== null && <Muted> · seq {h.seq}</Muted>}</span>],
+        ["Last report", <span key="r">Stage C reported <At t={h.generated_at} /></span>],
         ["Delivery", `${humanize(h.delivery)}${h.last_error_code ? ` · last error ${h.last_error_code}` : ""}`],
         ["Production status", humanize(t.status)],
         ["Owner (production)", t.assigned_agent ?? NOT_YET],
@@ -156,7 +154,7 @@ function HandoffResult({ taskKey }: { taskKey: string }) {
 
     <Section title="Changed files">
       {/* No endpoint returns the file list; the PR is where it is. */}
-      <p className="text-[13px]">{NOT_YET}{remotePr || pr?.state === "verified" ? <Muted> · see the PR for the diff</Muted> : null}</p>
+      <p className="text-[13px]">{NOT_YET}{remotePr ? <Muted> · see the PR for the diff</Muted> : null}</p>
     </Section>
 
     <Section title="Tests, review and CI" description="Stage C reported, bound to the tested and reviewed fingerprint.">
@@ -167,16 +165,11 @@ function HandoffResult({ taskKey }: { taskKey: string }) {
           PR #{rt.pr!.number}<ExternalLink className="size-3" aria-hidden /><span className="sr-only">(opens GitHub)</span></a> : NOT_YET],
         ["PR head", <Sha key="h" s={rt.pr?.head_sha ?? null} />],
         ["CI", <Status key="c" value={ciView(rt).kind} label={ciView(rt).label} tone={ciView(rt).tone} />],
-        ["Merge", h!.merge.state === "VERIFIED" ? <span key="m">Verified · <Sha s={h!.merge.commit} /> · <At t={h!.merge.at} /></span> : h!.merge.state === "NOT_OBSERVED" ? "Not observed" : NOT_YET],
       ]} />}
     </Section>
 
     <Section title="Production record">
       <Facts items={[
-        ["Verified PR", pr?.state === "verified" ? <a key="p" href={pr.pr.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 font-medium underline-offset-2 hover:underline">
-          PR #{pr.pr.number}{pr.pr.merged ? " · merged" : ""}<ExternalLink className="size-3" aria-hidden /></a>
-          : pr?.state === "unverified" ? "Unverified (no link)" : NOT_YET],
-        ["Commit", <Sha key="c" s={t.pull_request?.commit ?? null} />],
         ["Supervisor verdict", t.supervisor ? `${humanize(t.supervisor.verdict)}${t.supervisor.notes ? `: ${t.supervisor.notes}` : ""}` : NOT_YET],
         ["Result", t.result || NOT_YET],
         ["Error", t.error || <Muted key="e">None recorded</Muted>],
