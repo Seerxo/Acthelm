@@ -273,6 +273,8 @@ class Receipt(_Strict):
 
 class _Grant(_Strict):
     status: Literal["NONE", "ACTIVE", "CONSUMED", "EXPIRED", "INVALID"]
+    # When an ACTIVE grant ends, so a reader never shows it as approved past that time (a report can be minutes old).
+    expires_at: datetime | None
 
 
 class _PR(_Strict):
@@ -1157,11 +1159,13 @@ def _grant_view(db: Session, task: models.Task | None, hid: str, now: datetime) 
     row = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
     value = row.value if row is not None and isinstance(row.value, dict) else {}
     if task is None or value.get("task_key") != task.key or value.get("handoff_id") != hid:
-        return {"status": "NONE"}
+        return {"status": "NONE", "expires_at": None}
     denial = control._authorization_denial(db, row, task.key, value.get("source_sha") or "", now) \
         or grant_denial(db, task, value, now)
-    return {"status": {None: "ACTIVE", "stage_c_authorization_consumed": "CONSUMED",
-                       "stage_c_authorization_expired": "EXPIRED"}.get(denial, "INVALID")}   # a status code only
+    status = {None: "ACTIVE", "stage_c_authorization_consumed": "CONSUMED",
+              "stage_c_authorization_expired": "EXPIRED"}.get(denial, "INVALID")
+    expires = _utc(value.get("expires_at")) if status == "ACTIVE" else None
+    return {"status": status, "expires_at": expires.isoformat() if expires else None}   # a code and its end time only
 
 
 def snapshot(db: Session, hid: str, now: datetime | None = None) -> dict:
