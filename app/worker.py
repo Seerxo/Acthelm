@@ -1259,7 +1259,9 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
                autonomy={"stage": "C" if code_ready else "B", "code_write_flag": ENABLE_AUTONOMOUS_CODE_WRITE,
                          "code_write_implemented": True,
                          "stage_c_foundation": list(stage_c.FOUNDATION), "auto_pr": code_ready,
-                         "external_release": ENABLE_AUTOMATIC_EXTERNAL_RELEASE},
+                         "external_release": ENABLE_AUTOMATIC_EXTERNAL_RELEASE,
+                         # B5: the release route sends nothing unless this worker can sign (stage_c_handoff.sign).
+                         "handoff_signing_key": stage_c_handoff._signing_key() is not None},
                runtime=RUNTIME)
     paused = control.agents_paused(db)
     # B5 handoff sender (off by default, a no-op then): status reads continue while paused; deliveries, activations

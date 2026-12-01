@@ -190,9 +190,9 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
         raise ValueError(f"{task_key} does not exist")
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
-    now = after_locks(now)
     before = dict(row.value) if row and isinstance(row.value, dict) else None
-    binding = stage_c_handoff.authorization_binding(db, task, handoff_id, payload_sha256, now)
+    # The binding takes the last lock (an import's handoff row) and reads the decision time after it.
+    binding, now = stage_c_handoff.authorization_binding(db, task, handoff_id, payload_sha256, now)
     run_id = (before or {}).get("consumed_by_run_id")
     run = db.get(models.AgentRun, run_id) if type(run_id) is int else None
     going = run is not None and run.status == enums.AgentRunStatus.STARTED

@@ -1187,11 +1187,14 @@ def release_task_to_stage_c(key: str, request: Request, body: schemas.HandoffRel
     the founder's click is not yet bound to the exact task version the Desk showed (an edit between viewing and
     clicking is released as stored); that binding comes with the Desk release (R4b). Idempotent per task."""
     who = approval_identity.require_founder(request)
-    if ((worker.worker_state(db).get("autonomy") or {}).get("code_write_flag")) is not False:
+    autonomy = worker.worker_state(db).get("autonomy") or {}
+    if autonomy.get("code_write_flag") is not False:
         raise HTTPException(409, "this worker writes code itself; the handoff sender runs only where code write is off")
+    if autonomy.get("handoff_signing_key") is not True:   # the worker's heartbeat: it can sign, so it can send
+        raise HTTPException(503, "HANDOFF_DISABLED")
     task = _by_key(db, models.Task, key)
     try:
-        return stage_c_handoff.release(db, task, founder=who.id)
+        return stage_c_handoff.release(db, task, founder=who.id, shown_sha256=body.source_sha256 if body else None)
     except stage_c_handoff.HandoffError as e:
         db.rollback()
         raise HTTPException(e.status, e.code)
@@ -1282,7 +1285,7 @@ async def handoff_activate(hid: str, request: Request, db: Session = Depends(get
         raise HTTPException(422, "MALFORMED")
     return await _handoff_call_off_loop("POST", get_route_path(request.scope), raw, lambda: (
         200, stage_c_handoff.activate_import(db, hid, body.payload_sha256, sent_at=body.sent_at,
-                                             signature=body.signature, renew=body.renew)), db)
+                                             signature=body.signature, renew=body.renew, end=body.end)), db)
 
 
 @app.post("/control/agents")

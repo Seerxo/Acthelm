@@ -268,7 +268,7 @@ class Receipt(_Strict):
 
 class ActivationAck(_Strict):
     id: str = Field(pattern=UUID_RE)
-    activation: Literal["ACTIVATED"]
+    activation: Literal["ACTIVATED", "ENDED"]
     task_key: str = Field(pattern=_KEY, max_length=32)
 
 
@@ -385,17 +385,32 @@ def _open_dependencies(db: Session, task: models.Task) -> bool:
                             models.Task.status != enums.TaskStatus.DONE)) > 0
 
 
-def release(db: Session, task: models.Task, *, founder: str, now: datetime | None = None) -> dict:
-    """The founder releases `task` as it is stored: the packet is built from the task under its row lock and the
-    release audit row records its digest and the task's source digest. One release per task: a repeat returns it
-    (and restarts a SUSPENDED or REFUSED delivery of that exact packet, which delivery re-verifies). Caller handles
-    commit failures; this commits on success."""
+def view_digest(db: Session, task: models.Task) -> str:
+    """The digest of what the founder sees before releasing (the Desk computes the same from the task detail): the
+    title, objective, success criteria, write scope and project, as stored."""
+    ctx = task.context if isinstance(task.context, dict) else {}
+    scope = ctx.get("stage_c") if isinstance(ctx.get("stage_c"), dict) else {}
+    project = db.get(models.Project, task.project_id) if task.project_id is not None else None
+    return hashlib.sha256(canonical({"title": task.title, "objective": task.objective,
+                                     "success_criteria": task.success_criteria, "paths": scope.get("paths"),
+                                     "project": project.key if project is not None else None})).hexdigest()
+
+
+def release(db: Session, task: models.Task, *, founder: str, shown_sha256: str | None,
+            now: datetime | None = None) -> dict:
+    """The founder releases `task` exactly as it was shown: `shown_sha256` (view_digest of what the Desk displayed) must
+    equal the task as stored, re-derived under its row lock, else nothing is released (409 SOURCE_CHANGED, also when
+    absent). The packet is built from the task under that lock and the release audit row records its digest and the
+    task's source digest. One release per task: a repeat returns it (and restarts a SUSPENDED or REFUSED delivery of
+    that exact packet, which delivery re-verifies). Caller handles commit failures; this commits on success."""
     if not approval_identity.is_founder_id(founder):
         raise PermissionError("only the verified founder may release a task to Stage C")
     if not sender_enabled():
         raise HandoffError(403, "HANDOFF_DISABLED")
     db.refresh(task, with_for_update=True)
     now = _now(now)
+    if not isinstance(shown_sha256, str) or not hmac.compare_digest(shown_sha256, view_digest(db, task)):
+        raise HandoffError(409, "SOURCE_CHANGED")
     remote = _remote(task)
     if remote is not None:
         if remote.get("delivery") in ("SUSPENDED", "REFUSED") and task.status == enums.TaskStatus.WAITING_EXTERNAL:
@@ -416,7 +431,12 @@ def release(db: Session, task: models.Task, *, founder: str, now: datetime | Non
             > MAX_REQUEST_BYTES:
         raise HandoffError(422, "TASK_TOO_LARGE")   # never parked with a packet the receiver would refuse
     previous = task.status
-    remote = _set_remote(task, id=packet["id"], payload_sha256=packet["payload_sha256"],
+    # Rollback safety (class D): the local scheduling opt-ins are kept in the record and cleared on the task, so a
+    # previous worker (which knows nothing of the handoff) can never claim or release the task locally.
+    ctx = dict(task.context or {})
+    local = {k: ctx.pop(k) for k in ("autonomous", "release_on_dependencies") if k in ctx}
+    task.context = ctx
+    remote = _set_remote(task, local_opt_ins=local, id=packet["id"], payload_sha256=packet["payload_sha256"],
                          source_sha256=source_digest(task), packet=packet, released_by=founder,
                          released_at=now.isoformat(), expires_at=packet["expires_at"], delivery="PENDING",
                          attempts=0, attempt=None, next_attempt_at=None, last_attempt_at=None, last_success_at=None,
@@ -463,6 +483,9 @@ def _release_denial(db: Session, task: models.Task, remote: dict) -> str | None:
         return "TASK_CHANGED"
     if _open_dependencies(db, task):
         return "DEPENDENCIES_OPEN"
+    project = db.get(models.Project, task.project_id) if task.project_id is not None else None
+    if task.project_id is not None and (project is None or project.status != enums.ProjectStatus.ACTIVE):
+        return "PROJECT_NOT_ACTIVE"
     if control.agents_paused(db):
         return "PAUSED"
     return None
@@ -578,18 +601,35 @@ def sync(db: Session, transport: Transport | None = None, *, paused: bool = Fals
     """Deterministic, model-free, bounded: at most REQUESTS_PER_TICK work items, renewing polls first (a lease must not
     starve behind deliveries), then activations, then deliveries. Only tasks still waiting on Stage C are read. Each
     item re-checks pause and its release under its own row lock; no lock or transaction is held across a request."""
-    if not sender_enabled() or _signing_key() is None:   # only a process holding the release key sends anything
+    if not sender_enabled():
         return {"handoff": "disabled"}
+    if _signing_key() is None:   # only a process holding the release key sends anything: say so on the record
+        for task in db.scalars(select(models.Task).where(
+                models.Task.status == enums.TaskStatus.WAITING_EXTERNAL,
+                models.Task.context["remote_stage_c"]["id"].as_string().is_not(None))):
+            if released(task) and _remote(task).get("last_error_code") != "SIGNING_KEY_MISSING":
+                _set_remote(task, last_error_code="SIGNING_KEY_MISSING")
+        db.commit()
+        return {"handoff": "no_signing_key"}
     transport = transport or http_transport
-    rows = db.execute(select(models.Task.id, models.Task.context).where(
-        models.Task.status == enums.TaskStatus.WAITING_EXTERNAL,
+    rows = db.execute(select(models.Task.id, models.Task.status, models.Task.context).where(
+        models.Task.status.in_((enums.TaskStatus.WAITING_EXTERNAL, enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED)),
         models.Task.context["remote_stage_c"]["id"].as_string().is_not(None)).order_by(models.Task.id)).all()
     db.commit()  # end the read transaction before any network call
     at = _now(now)
-    polls, activations, deliveries = [], [], []
-    for task_id, ctx in rows:
+    ends, polls, activations, deliveries = [], [], [], []
+    for task_id, status, ctx in rows:
         remote = ctx.get("remote_stage_c") if isinstance(ctx, dict) else None
-        if not isinstance(remote, dict) or remote.get("origin") is not None or not _due(remote, at):
+        if not isinstance(remote, dict) or remote.get("origin") is not None:
+            continue
+        if status != enums.TaskStatus.WAITING_EXTERNAL:
+            # Closed by the founder: Stage C may hold an import of it; end its lease once (signed), then nothing.
+            # Its own schedule (end_next_at): the poll schedule never delays it, failures back off.
+            if (remote.get("delivery") in ("IMPORTED", "DELIVERED") and not remote.get("ended")
+                    and _due({"next_attempt_at": remote.get("end_next_at")}, at)):
+                ends.append(task_id)
+            continue
+        if not _due(remote, at):
             continue
         if remote.get("delivery") == "DELIVERED":
             polls.append((remote.get("last_attempt_at") or "", task_id))
@@ -597,12 +637,13 @@ def sync(db: Session, transport: Transport | None = None, *, paused: bool = Fals
             activations.append(task_id)
         elif remote.get("delivery") == "PENDING" and not paused:
             deliveries.append(task_id)
-    work = [("poll", i) for _, i in sorted(polls)] + [("activate", i) for i in activations] + \
-           [("deliver", i) for i in deliveries]
+    work = [("end", i) for i in ends] + [("poll", i) for _, i in sorted(polls)] + \
+           [("activate", i) for i in activations] + [("deliver", i) for i in deliveries]
     done = []
     for kind, task_id in work[:REQUESTS_PER_TICK]:
         try:
-            done.append({"poll": _poll, "activate": _activate, "deliver": _deliver}[kind](db, task_id, transport, now))
+            done.append({"end": _end, "poll": _poll, "activate": _activate, "deliver": _deliver}[kind](
+                db, task_id, transport, now))
         except Exception:  # noqa: BLE001 - one bad row must not stop the others or the worker tick
             db.rollback()
             log.exception("stage c handoff %s failed for task id %s", kind, task_id)
@@ -705,7 +746,7 @@ def _confirmation(hid: str, sha: str, at: datetime, op: str) -> bytes:
     """A signed activation ("activate") or renewal ("renew"), decided at `at`: the signature binds the decision time,
     so a replay of this body never moves the confirmation lease past at + ACTIVATION_LEASE."""
     sent = at.astimezone(timezone.utc).isoformat()
-    return canonical({"payload_sha256": sha, "sent_at": sent, "renew": op == "renew",
+    return canonical({"payload_sha256": sha, "sent_at": sent, "renew": op == "renew", "end": op == "end",
                       "signature": sign(op, id=hid, payload_sha256=sha, sent_at=sent)})
 
 
@@ -750,6 +791,51 @@ def _activate(db: Session, task_id: int, transport: Transport, now: datetime | N
                  task_id=task.id, after={"id": hid, "payload_sha256": sha, "remote_task_key": ack.task_key})
     db.commit()
     return {"task": task.key, "kind": "activate", "outcome": "ACTIVATED"}
+
+
+def _end(db: Session, task_id: int, transport: Transport, now: datetime | None) -> dict:
+    """The founder closed a released task (DONE or CANCELLED): send one signed lease end, so Stage C refuses every
+    grant, claim and running step for the import now instead of when the last lease runs out. Retried with back-off
+    until Stage C acknowledges it; the acknowledgement only stops the retries (Stage C's own record decides)."""
+    task = _locked(db, task_id)
+    remote = _remote(task) if task is not None else None
+    at = _now(now)
+    if (remote is None or task.status == enums.TaskStatus.WAITING_EXTERNAL or remote.get("ended")
+            or remote.get("delivery") not in ("IMPORTED", "DELIVERED")
+            or not _due({"next_attempt_at": remote.get("end_next_at")}, at)):
+        db.commit()
+        return {"task_id": task_id, "kind": "end", "outcome": "SKIPPED"}
+    hid, sha = remote["id"], remote["payload_sha256"]
+    body = _confirmation(hid, sha, at, "end")
+    token = uuid.uuid4().hex
+    _set_remote(task, attempt=token, end_next_at=(at + timedelta(seconds=DEADLINE_S + 30)).isoformat())
+    db.commit()
+    path = f"{API_PREFIX}{hid}/activate"
+    status, reply, sig = transport("POST", path, body)
+    task = _locked(db, task_id)
+    remote = _remote(task) if task is not None else None
+    if remote is None or remote.get("attempt") != token:
+        db.commit()
+        return {"task_id": task_id, "kind": "end", "outcome": "SKIPPED"}
+    at = _now(now)
+    data = _verified("POST", path, status, body, reply, sig) if status == 200 else None
+    try:
+        ack = ActivationAck.model_validate(data) if data is not None else None
+    except ValidationError:
+        ack = None
+    if ack is None or ack.id != hid or ack.activation != "ENDED":
+        failures = int(remote.get("end_failures") or 0) + 1
+        code = _transport_code(status) if status != 200 else "BAD_MAC"
+        _set_remote(task, attempt=None, end_failures=failures, last_error_code=code, last_attempt_at=at.isoformat(),
+                    end_next_at=(at + _backoff(failures)).isoformat())
+        db.commit()
+        return {"task": task.key, "kind": "end", "outcome": code}
+    _set_remote(task, ended=True, attempt=None, last_error_code=None, last_attempt_at=at.isoformat(),
+                end_next_at=None)
+    audit.record(db, actor="company-worker", action="handoff.end", entity_type="task", entity_key=task.key,
+                 task_id=task.id, after={"id": hid, "status": task.status.value})
+    db.commit()
+    return {"task": task.key, "kind": "end", "outcome": "ENDED"}
 
 
 def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None) -> dict:
@@ -983,14 +1069,15 @@ def confirmed(hv: dict, now: datetime) -> bool:
 
 
 def activate_import(db: Session, hid: str, sha: str, now: datetime | None = None, sent_at=None,
-                    signature: str | None = None, renew: bool = False) -> dict:
-    """Phase 2 (`renew` False) or a renewal (`renew` True), each only with production's signature over the digest
-    and its decision time. Locks task -> handoff row, then reads the time: a first activation needs an imported,
-    unexpired, open import; a renewal needs one already activated. Every confirmation extends the lease (_lease);
-    nothing is read or written before the signature and the clock-skew checks."""
+                    signature: str | None = None, renew: bool = False, end: bool = False) -> dict:
+    """Phase 2 (activate), a renewal (`renew`) or the lease end (`end`: the founder closed the production task), each
+    only with production's signature over that operation, the digest and its decision time. Locks task -> handoff
+    row, then reads the time: a first activation needs an imported, unexpired, open import; a renewal needs one
+    already activated; an end sets the lease to now for good (idempotent: nothing is confirmed after it). Every other
+    confirmation extends the lease (_lease); nothing is read or written before the signature and clock-skew checks."""
+    op = "end" if end else "renew" if renew else "activate"
     at = _utc(sent_at)
-    if at is None or not signed_by_production(signature, "renew" if renew else "activate", id=hid,
-                                              payload_sha256=sha, sent_at=at.isoformat()):
+    if at is None or not signed_by_production(signature, op, id=hid, payload_sha256=sha, sent_at=at.isoformat()):
         raise HandoffError(403, "ACTIVATION_UNVERIFIED")
     if at > _now(now) + CLOCK_SKEW:
         raise HandoffError(400, "CLOCK_SKEW")   # retryable (not a HARD_STOP): production's next tick re-dates it
@@ -1007,6 +1094,15 @@ def activate_import(db: Session, hid: str, sha: str, now: datetime | None = None
         raise HandoffError(409, "PAYLOAD_CONFLICT")
     if task is None or value.get("task_key") != task_key:
         raise HandoffError(409, "NOT_IMPORTED")
+    if end:
+        if not value.get("ended_at"):
+            row.value = {**value, "ended_at": now.isoformat(), "confirmed_until": now.isoformat()}
+            audit.record(db, actor=SERVICE, action="handoff.end", entity_type="control_state",
+                         entity_key=KEY_PREFIX + hid, task_id=task.id, after={"id": hid, "task_key": task.key})
+        db.commit()
+        return {"id": hid, "activation": "ENDED", "task_key": task.key}
+    if value.get("ended_at"):
+        raise HandoffError(410, "ENDED")   # production closed it: no activation or renewal is ever accepted again
     if task.status in CLOSED:
         raise HandoffError(410, "CLOSED")
     if value.get("state") == "ACTIVATED":
@@ -1152,6 +1248,8 @@ def _import_denial(db: Session, task, hv: dict, now: datetime) -> str | None:
         return "stage_c_handoff_closed"
     if hv.get("state") != "ACTIVATED":
         return "stage_c_handoff_not_activated"
+    if hv.get("ended_at"):
+        return "stage_c_handoff_unconfirmed"
     if not confirmed(hv, now):
         return "stage_c_handoff_unconfirmed"
     return None
@@ -1159,13 +1257,16 @@ def _import_denial(db: Session, task, hv: dict, now: datetime) -> str | None:
 
 def run_denial(db: Session, task) -> str | None:
     """For a run already going (stage_c_worker owns()): an import stops when the receiver is off, its record is
-    broken or its content drifted. None for a native task."""
+    broken, its content drifted, or production's confirmation lease ended (the founder closed the production task,
+    or production stopped confirming). None for a native task."""
     rec = import_record(db, task)
     if rec is None:
         return None
     if not receiver_enabled():
         return "stage_c_handoff_receiver_off"
-    return "stage_c_handoff_content_changed" if not rec[1] or _content_denial(db, task, rec[1]) else None
+    if not rec[1] or _content_denial(db, task, rec[1]):
+        return "stage_c_handoff_content_changed"
+    return None if confirmed(rec[1], _now(None)) else "stage_c_handoff_unconfirmed"
 
 
 def runnable_import(db: Session, task, now: datetime | None = None) -> bool:
@@ -1189,19 +1290,20 @@ def grant_denial(db: Session, task, value: dict, now: datetime | None = None) ->
 
 
 def authorization_binding(db: Session, task, handoff_id: str | None, payload_sha256: str | None,
-                          now: datetime) -> dict | None:
-    """Checked by control.authorize_pilot under its locks (the time read after them): the founder must name this
-    import's id and digest, _import_denial must find nothing, and the first authorization must come before the
-    packet expires."""
+                          now: datetime | None) -> tuple[dict | None, datetime]:
+    """Checked by control.authorize_pilot under its task and grant locks: takes the handoff row lock (the last one),
+    then reads the decision time, which it returns for the grant. The founder must name this import's id and digest,
+    _import_denial must find nothing, and the first authorization must come before the packet expires."""
     rec = import_record(db, task)
     if rec is None:
         if handoff_id or payload_sha256:
             raise ValueError("this task was not handed off; a handoff binding does not apply")
-        return None
+        return None, _now(now)
     hid, record = rec
     if not hid or not record or handoff_id != hid:
         raise ValueError("an imported task's authorization must name its handoff id and payload digest")
     row = _row(db, hid, lock=True)
+    now = _now(now)
     hv = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
     if hv.get("payload_sha256") != payload_sha256 or hv.get("task_key") != task.key:
         raise ValueError("the handoff record does not match this task")
@@ -1212,4 +1314,4 @@ def authorization_binding(db: Session, task, handoff_id: str | None, payload_sha
         raise ValueError("the handoff expired before its first authorization; release a new task on production")
     if not hv.get("first_authorized_at"):
         row.value = {**hv, "first_authorized_at": now.isoformat()}
-    return {"handoff_id": handoff_id, "payload_sha256": payload_sha256}
+    return {"handoff_id": handoff_id, "payload_sha256": payload_sha256}, now
