@@ -219,6 +219,10 @@ async def middleware(request, call_next):
     # Off the Desk hostname (the internal API host, no Access in front) the bearer alone is accepted, and an
     # assertion, if one is sent, must still verify. An assertion here never becomes a founder principal.
     machine = bearer == "handoff" and _match(HANDOFF, method, path)
+    if bearer == "handoff" and not machine:
+        # Scoped strictly to its machine routes: elsewhere the handoff bearer is anonymous, so it can never stand in
+        # for an API bearer and skip verification of an Access assertion sent with it (e.g. log mode, GET /tasks).
+        bearer, authorization = "anonymous", None
     service_id = os.environ.get("STAGE_C_HANDOFF_ACCESS_CLIENT_ID")
     if machine and (is_desk_host or assertion is not None) and not (
             service_id and await cloudflare_access.verify_service(assertion or "", service_id)):

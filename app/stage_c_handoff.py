@@ -321,10 +321,23 @@ class Snapshot(_Strict):
 
 
 # =========================================================================== production (sender)
+# Handoff state in task context is written only by release() (production) and import_packet() (Stage C). Callers
+# never write it: POST /tasks refuses these keys (caller_context_refusal), so every reader below can trust the record.
+RESERVED_CONTEXT = ("remote_stage_c",)
+
+
+def caller_context_refusal(ctx) -> str | None:
+    """The trust boundary for caller-written task context: handoff state is server-written only."""
+    bad = [k for k in RESERVED_CONTEXT if isinstance(ctx, dict) and k in ctx]
+    return f"context keys {bad} are written only by the Stage C handoff" if bad else None
+
+
 def _remote(task: models.Task) -> dict | None:
     ctx = task.context if isinstance(task.context, dict) else {}
     remote = ctx.get("remote_stage_c")
-    return remote if isinstance(remote, dict) and remote.get("origin") is None else None
+    # Defense in depth for rows written before the boundary: the id is a UUID (it is put in request paths).
+    return (remote if isinstance(remote, dict) and remote.get("origin") is None
+            and isinstance(remote.get("id"), str) and re.fullmatch(UUID_RE, remote["id"]) else None)
 
 
 def released(task: models.Task) -> bool:
@@ -481,8 +494,8 @@ def _release_denial(db: Session, task: models.Task, remote: dict) -> str | None:
         return "PACKET_INVALID"
     if _release_entry(db, task, remote) is None:
         return "RELEASE_NOT_AUTHORIZED"
-    if task.status != enums.TaskStatus.WAITING_EXTERNAL:
-        return "RELEASE_WITHDRAWN"
+    if task.status != enums.TaskStatus.WAITING_EXTERNAL or remote.get("withdrawal", "NONE") != "NONE":
+        return "RELEASE_WITHDRAWN"   # a closed task's withdrawal outranks any later status: never "open" again
     if source_digest(task) != remote.get("source_sha256"):
         return "TASK_CHANGED"
     if _open_dependencies(db, task):
@@ -507,8 +520,12 @@ def delivery_denial(db: Session, task: models.Task, now: datetime) -> str | None
 def status_refusal(task: models.Task, status: enums.TaskStatus) -> str | None:
     """What the founder's status route may not do to a handed-off task: production never runs it. The founder closes
     it by hand (DONE or CANCELLED): closed() then withdraws the import on Stage C."""
-    if _remote(task) is None or status in (enums.TaskStatus.CANCELLED, enums.TaskStatus.DONE,
-                                            enums.TaskStatus.WAITING_EXTERNAL):
+    remote = _remote(task)
+    if remote is not None and status == enums.TaskStatus.WAITING_EXTERNAL and remote.get("withdrawal", "NONE") != "NONE":
+        # Reopening would end the withdrawal's retries (sync reads only closed tasks for it) and restart "open".
+        return "a closed task handed to Stage C stays closed: its import is withdrawn there for good"
+    if remote is None or status in (enums.TaskStatus.CANCELLED, enums.TaskStatus.DONE,
+                                    enums.TaskStatus.WAITING_EXTERNAL):
         return None
     return "a task handed to Stage C stays WAITING_EXTERNAL until the founder closes it (DONE or CANCELLED)"
 
@@ -531,9 +548,10 @@ def http_transport(method: str, path: str, body: bytes | None,
                    extra: dict | None = None) -> tuple[int, bytes, str | None]:
     """One HTTPS request to the configured Stage C origin: certificate verification on, no redirects, no proxy
     environment, no content encoding, the response size bounded before any byte past it is kept. Every socket
-    operation (connect, each read, each write) has the hard timeout TIMEOUT_S, and the whole request DEADLINE_S: at
-    the deadline the client (its socket) is closed, which ends a blocked read, and the request thread is joined
-    before this returns, so no thread or socket outlives the call. Transport errors are status 0, never raised."""
+    operation (connect, each read, each write) has a timeout of at most TIMEOUT_S, and the whole request DEADLINE_S: at
+    the deadline this returns without waiting for the request thread (never joined: a reply dripping header bytes, or a
+    slow name lookup, could hold a join open). The client (its socket) is closed, so the abandoned thread ends at its
+    next socket operation. Transport errors are status 0, never raised."""
     import httpx
     origin, token = stage_c_origin(), _token()
     if origin is None or token is None:
@@ -559,15 +577,16 @@ def http_transport(method: str, path: str, body: bytes | None,
             return r.status_code, data, r.headers.get(MAC_HEADER)
     pool = ThreadPoolExecutor(max_workers=1)
     try:
-        client = httpx.Client(trust_env=False, follow_redirects=False, verify=True, timeout=TIMEOUT_S)
-        return pool.submit(call).result(timeout=DEADLINE_S)
+        client = httpx.Client(trust_env=False, follow_redirects=False, verify=True,
+                              timeout=max(min(TIMEOUT_S, deadline - time.monotonic()), 0.01))
+        return pool.submit(call).result(timeout=max(deadline - time.monotonic(), 0))
     except Exception:  # noqa: BLE001 - any transport failure or the deadline is a retryable "unreachable"
         log.warning("stage c handoff transport failed: %s %s", method, path)
         return 0, b"", None
     finally:
         if client is not None:
             client.close()          # closes the socket: a request still running past the deadline ends here
-        pool.shutdown(wait=True)    # joined: at most one more socket timeout (TIMEOUT_S), never a lingering thread
+        pool.shutdown(wait=False, cancel_futures=True)   # the deadline bounds the worker tick: never wait on the thread
 
 
 def _verified(method: str, path: str, status: int, request: bytes | None, body: bytes, sig: str | None) -> dict | None:
@@ -632,27 +651,41 @@ def sync(db: Session, transport: Transport | None = None, *, paused: bool = Fals
             polls.append((remote.get("last_attempt_at") or "", task_id))
         elif remote.get("delivery") == "PENDING" and not paused:
             deliveries.append(task_id)
-    withdrawals = withdrawals[:REQUESTS_PER_TICK - (1 if deliveries else 0)]
-    work = [("withdraw", i) for i in withdrawals] + [("deliver", i) for i in deliveries] + \
-           [("poll", i) for _, i in sorted(polls)]
+    # One slot is kept for the oldest due poll: its signed "open" statement renews Stage C's lease, which due
+    # withdrawals and deliveries must never starve (they share the rest; withdrawals still leave one for deliveries).
+    polls = [i for _, i in sorted(polls)]
+    free = REQUESTS_PER_TICK - (1 if polls else 0)
+    withdrawals = withdrawals[:free - (1 if deliveries else 0)]
+    deliveries = deliveries[:free - len(withdrawals)]
+    work = [("withdraw", i) for i in withdrawals] + [("deliver", i) for i in deliveries] + [("poll", i) for i in polls]
     done = []
     for kind, task_id in work[:REQUESTS_PER_TICK]:
+        held: dict = {}   # the attempt token this item reserved, if any (_errored applies only to that attempt)
         try:
-            done.append({"withdraw": _withdraw, "poll": _poll, "deliver": _deliver}[kind](db, task_id, transport, now))
+            done.append({"withdraw": _withdraw, "poll": _poll, "deliver": _deliver}[kind](db, task_id, transport, now,
+                                                                                          held))
         except Exception:  # noqa: BLE001 - one bad row must not stop the others or the worker tick
             db.rollback()
             log.exception("stage c handoff %s failed for task id %s", kind, task_id)
-            done.append(_errored(db, task_id, kind, now))
+            done.append(_errored(db, task_id, kind, now, held.get("token")))
     return {"handoff": "enabled", "requests": done}
 
 
-def _errored(db: Session, task_id: int, kind: str, now: datetime | None) -> dict:
+_PHASE = {"deliver": ("delivery", "PENDING", "attempt"), "poll": ("delivery", "DELIVERED", "attempt"),
+          "withdraw": ("withdrawal", "PENDING", "withdraw_attempt")}
+
+
+def _errored(db: Session, task_id: int, kind: str, now: datetime | None, token: str | None = None) -> dict:
     """An item raised: its failure counter advances and it backs off like any other failure (a delivery is SUSPENDED
-    at MAX_DELIVERY_FAILURES), so a reply that makes the code raise can never retry without bound."""
+    at MAX_DELIVERY_FAILURES), so a reply that makes the code raise can never retry without bound. Only for the same
+    attempt: the record must still be in the item's phase and, once the item reserved a token, still name it (a raise
+    before reserving happened under the item's own lock, with nothing newer to overwrite), so a late exception never
+    overwrites a newer result or reservation."""
     try:
         task = _locked(db, task_id)
         remote = _remote(task) if task is not None else None
-        if remote is None:
+        field, phase, slot = _PHASE[kind]
+        if remote is None or remote.get(field) != phase or (token is not None and remote.get(slot) != token):
             db.commit()
         elif kind == "withdraw":
             _withdraw_failed(db, task, remote, "ERROR", _now(now))
@@ -663,11 +696,13 @@ def _errored(db: Session, task_id: int, kind: str, now: datetime | None) -> dict
     return {"task_id": task_id, "kind": kind, "outcome": "ERROR"}
 
 
-def _reserve(task: models.Task, now: datetime) -> str:
+def _reserve(task: models.Task, now: datetime, held: dict | None = None) -> str:
     """Reserve one request on the record (caller holds the lock, commits): its reply is applied only while the record
     still names this attempt in the same phase, so a late reply never moves the handoff backwards."""
     token = uuid.uuid4().hex
     _set_remote(task, attempt=token, next_attempt_at=(now + timedelta(seconds=DEADLINE_S + 30)).isoformat())
+    if held is not None:
+        held["token"] = token
     return token
 
 
@@ -705,7 +740,7 @@ def _refusal(method: str, path: str, status: int, request: bytes | None, body: b
     return code if isinstance(code, str) and re.fullmatch(_CODE, code) else None
 
 
-def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | None) -> dict:
+def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | None, held: dict | None = None) -> dict:
     task = _locked(db, task_id)
     remote = _remote(task) if task is not None else None
     at = _now(now)
@@ -717,13 +752,13 @@ def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | No
         db.commit()
         return {"task": task.key, "kind": "deliver", "outcome": "PAUSED"}
     if denial == "RELEASE_EXPIRED":
-        return _probe_expired(db, task, remote, transport, now)
+        return _probe_expired(db, task, remote, transport, now, held)
     if denial:
         return _fail(db, task, remote, denial, hard=True, now=at, delivery=True)
     entry, hid, sha, by = _release_entry(db, task, remote), remote["id"], remote["payload_sha256"], remote["released_by"]
     body = canonical({**remote["packet"], "release": {"released_by": by, "audit_id": entry.id, "signature": sign(
         "import", id=hid, payload_sha256=sha, released_by=by, audit_id=entry.id)}})
-    token = _reserve(task, at)   # status, pause, dependencies and release were re-checked just above, under this lock
+    token = _reserve(task, at, held)   # status, pause, dependencies and release were re-checked just above, under this lock
     db.commit()   # release the row lock before the network call
     # One more look right before sending (no lock is held across a request, so a window always remains). The window
     # is safe: Stage C never runs an import without its founder's own grant and a fresh signed "open" statement;
@@ -765,13 +800,14 @@ def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | No
     return {"task": task.key, "kind": "deliver", "outcome": "IMPORTED"}
 
 
-def _probe_expired(db: Session, task: models.Task, remote: dict, transport: Transport, now: datetime | None) -> dict:
+def _probe_expired(db: Session, task: models.Task, remote: dict, transport: Transport, now: datetime | None,
+                   held: dict | None = None) -> dict:
     """The release expired before production recorded a receipt. Stage C may still hold the import (a lost reply):
     ask it (read-only GET by id) before giving up, so production never loses track of an import that exists. Found:
     recorded as delivered. Stage C's own MAC'd NOT_FOUND: REFUSED with RELEASE_EXPIRED, which the founder's retry
     renews (release). Anything else: a retryable failure."""
     hid, sha = remote["id"], remote["payload_sha256"]
-    token = _reserve(task, _now(now))
+    token = _reserve(task, _now(now), held)
     db.commit()
     path = API_PREFIX + hid
     status, reply, sig = transport("GET", path, None, None)
@@ -801,7 +837,7 @@ def _probe_expired(db: Session, task: models.Task, remote: dict, transport: Tran
                  delivery=True)
 
 
-def _withdraw(db: Session, task_id: int, transport: Transport, now: datetime | None) -> dict:
+def _withdraw(db: Session, task_id: int, transport: Transport, now: datetime | None, held: dict | None = None) -> dict:
     """The founder closed a released task: send the signed, idempotent withdrawal of its import (id and digest) on
     the import route. Stage C stores it for good and refuses grant, claim and a running step for that import. Until
     Stage C's reply is recorded the withdrawal stays PENDING (retried with back-off, shown as not confirmed). The
@@ -813,10 +849,19 @@ def _withdraw(db: Session, task_id: int, transport: Transport, now: datetime | N
             or not _due({"next_attempt_at": remote.get("withdraw_next_at")}, at)):
         db.commit()
         return {"task_id": task_id, "kind": "withdraw", "outcome": "SKIPPED"}
+    if _release_entry(db, task, remote) is None or not _founder_closed(db, task):
+        # Task context is caller-writable (POST /tasks takes status and context): a withdrawal is signed only for the
+        # founder's audited release of this very task and the founder's audited close of it. Anything else is
+        # dropped for good (not PENDING), so a forged row cannot hold a withdrawal slot every tick either.
+        _set_remote(task, withdrawal="REFUSED", withdraw_attempt=None, last_error_code="RELEASE_NOT_AUTHORIZED")
+        db.commit()
+        return {"task_id": task_id, "kind": "withdraw", "outcome": "RELEASE_NOT_AUTHORIZED"}
     hid, sha = remote["id"], remote["payload_sha256"]
     body = canonical({"version": VERSION, "id": hid, "withdrawn": True, "payload_sha256": sha,
                       "signature": sign("withdraw", id=hid, payload_sha256=sha)})
     token = uuid.uuid4().hex
+    if held is not None:
+        held["token"] = token
     _set_remote(task, withdraw_attempt=token, withdraw_next_at=(at + timedelta(seconds=DEADLINE_S + 30)).isoformat())
     db.commit()
     path = API_PREFIX + hid
@@ -840,6 +885,17 @@ def _withdraw(db: Session, task_id: int, transport: Transport, now: datetime | N
     return {"task": task.key, "kind": "withdraw", "outcome": "WITHDRAWN"}
 
 
+def _founder_closed(db: Session, task: models.Task) -> bool:
+    """The newest status change of the task is the founder's close to its current status (the status route requires
+    the founder for DONE and CANCELLED and records it)."""
+    entry = db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == "task.status", models.AuditLog.entity_key == task.key,
+        models.AuditLog.task_id == task.id).order_by(models.AuditLog.id.desc()).limit(1)).first()
+    after = entry.after if entry is not None and isinstance(entry.after, dict) else {}
+    return (entry is not None and approval_identity.is_founder_id(entry.actor) and task.status in CLOSED
+            and after.get("status") == task.status.value)
+
+
 def _withdraw_failed(db: Session, task: models.Task, remote: dict, code: str, now: datetime) -> dict:
     failures = int(remote.get("withdraw_failures") or 0) + 1
     _set_remote(task, withdraw_attempt=None, withdraw_failures=failures, last_error_code=code,
@@ -852,7 +908,7 @@ def _transport_code(status: int) -> str:
     return "UNREACHABLE" if status == 0 else f"HTTP_{status}"
 
 
-def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None) -> dict:
+def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None, held: dict | None = None) -> dict:
     """Read Stage C's report for the Desk; its reply is applied only to the same attempt. While the task is still
     WAITING_EXTERNAL and every release check passes (checked here under the task lock, the time read then), the
     request carries production's signed "open" statement for this import: Stage C grants and claims only within
@@ -868,7 +924,7 @@ def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None)
     sent = at.astimezone(timezone.utc).isoformat()
     still_open = ({OPEN_AT_HEADER: sent, OPEN_SIG_HEADER: sign("open", id=hid, payload_sha256=sha, sent_at=sent)}
                   if _release_denial(db, task, remote) is None else None)
-    token = _reserve(task, at)
+    token = _reserve(task, at, held)
     db.commit()
     path = API_PREFIX + hid
     status, reply, sig = transport("GET", path, None, still_open)
@@ -1089,6 +1145,13 @@ def withdraw_import(db: Session, hid: str, raw, now: datetime | None = None, _re
     task_key = peek.value.get("task_key") if peek is not None and isinstance(peek.value, dict) else None
     task = db.scalar(select(models.Task).where(models.Task.key == task_key).with_for_update()) if task_key else None
     row = _row(db, hid, lock=True)
+    if row is not None and isinstance(row.value, dict) and row.value.get("task_key") != task_key:
+        # An import committed between the peek and this lock: its task was not locked, so a claim could still act
+        # on the unwithdrawn record. Start over (once) so the task lock is taken first, like a grant and a claim.
+        db.rollback()
+        if _retried:
+            raise HandoffError(409, "PAYLOAD_CONFLICT")
+        return withdraw_import(db, hid, raw, None, _retried=True)
     now = _now(now)
     if row is None:
         try:
@@ -1191,9 +1254,15 @@ def snapshot(db: Session, hid: str, now: datetime | None = None) -> dict:
         projection = {k: p[k] for k in ("status", "stage", "test_verdict", "reviewer_verdict", "tested_fingerprint",
                                         "reviewed_fingerprint", "fingerprint_match", "pr", "ci", "failure_category",
                                         "needs_founder", "history")}
+    grant = _grant_view(db, task, hid, now)
+    expires = _utc(value.get("expires_at"))
+    if grant["status"] == "NONE" and not value.get("first_authorized_at") and (expires is None or now >= expires):
+        # Never authorized before it expired: it can never be (authorization_binding). Said explicitly so the
+        # production Desk shows why; the founder closes that task (withdrawal) and releases a new one.
+        grant = {"status": "EXPIRED", "expires_at": None}
     return {"version": VERSION, "id": hid, "payload_sha256": value.get("payload_sha256"),
             "task_key": task_key, "generated_at": now.isoformat(),
-            "authorization": _grant_view(db, task, hid, now), "task": projection,
+            "authorization": grant, "task": projection,
             "production_open": "CURRENT" if not value.get("withdrawn_at") and open_current(value, now) else "STALE"}
 
 
@@ -1280,16 +1349,11 @@ def _import_denial(db: Session, task, hv: dict, now: datetime) -> str | None:
 
 
 def run_denial(db: Session, task) -> str | None:
-    """For a run already going (stage_c_worker owns()): an import stops when the receiver is off, production withdrew
-    it, its record is broken or its content drifted. None for a native task."""
+    """For a run already going (stage_c_worker owns(), under the task lock): the same checks as a grant or claim
+    (_import_denial), production's "open" lease included, so a run stops at its next step once production paused,
+    closed or went silent for OPEN_WINDOW. None for a native task."""
     rec = import_record(db, task)
-    if rec is None:
-        return None
-    if not receiver_enabled():
-        return "stage_c_handoff_receiver_off"
-    if rec[1].get("withdrawn_at"):
-        return "stage_c_handoff_withdrawn"
-    return "stage_c_handoff_content_changed" if not rec[1] or _content_denial(db, task, rec[1]) else None
+    return None if rec is None else _import_denial(db, task, rec[1], _now(None))
 
 
 def runnable_import(db: Session, task, now: datetime | None = None) -> bool:
