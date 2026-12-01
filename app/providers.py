@@ -281,7 +281,9 @@ class ClaudeCodeProvider(Provider):
 # config-defined node_repl MCP server both printed a canary file). --ignore-user-config drops config.toml MCP servers,
 # plugins and hooks (auth still comes from CODEX_HOME); the --disable names are `codex features list` flags. With
 # these, the same probe answered NO_TOOL. The Claude equivalent is `--tools ""`.
-NO_TOOLS = ("--ignore-user-config", "--ignore-rules",
+# project_doc_max_bytes=0: no AGENTS.md (or other project doc) from the working directory joins the instructions, so
+# a file in any directory Codex runs in can never change what the reviewer is told.
+NO_TOOLS = ("--ignore-user-config", "--ignore-rules", "-c", "project_doc_max_bytes=0",
             *(a for f in ("shell_tool", "unified_exec", "code_mode_host", "multi_agent", "view_image",
                           "browser_use", "computer_use", "plugins", "apps", "memories") for a in ("--disable", f)))
 CREDENTIAL_WINDOW = 24

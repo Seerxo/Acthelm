@@ -18,9 +18,12 @@ import json
 import socket
 import os
 import secrets
+import select
+import shutil
 import stat
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -31,6 +34,19 @@ IDENTITY_MAX_AGE = timedelta(minutes=15)
 MANIFEST_LIFETIME = timedelta(hours=2)
 REVIEW_TIMEOUT_S = 900
 MAX_BUILD_RECORD = 1 << 20           # a build record is a few KiB; the gateway reads nothing bigger
+# The candidate's checkout, verified by the signer and read into the review prompt as data (docker-compose.yml
+# mounts it :ro into company-review-signer only; no model container sees it). Fixed like the signer's paths; absent, no checkout is exported and the review is
+# diff-only, unless the signer is configured to require one, which then refuses (fail closed).
+REVIEW_CHECKOUT_ROOT = Path("/var/lib/review-checkout")
+# Export bounds, refused above (fail closed: the reviewer is not asked). This repository is ~500 files / ~7 MB, so
+# these leave ~40x headroom; review_signer.MAX_CHECKOUT_* / MAX_COMMIT_BYTES hold the same numbers (a test pins
+# them). EXPORT_TIMEOUT_S bounds each git/tar step.
+MAX_CHECKOUT_FILES, MAX_CHECKOUT_BYTES, EXPORT_TIMEOUT_S = 20_000, 256 << 20, 120
+MAX_COMMIT_BYTES = 1 << 20   # review_signer.MAX_COMMIT_BYTES; a real commit object is a few KiB
+
+
+class CheckoutTooLarge(ValueError):
+    """The export is refused: over a bound, or a tree it cannot reproduce exactly (the reviewer is not asked)."""
 
 
 class Config:
@@ -175,7 +191,167 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.socket_path)
 
 
+class _Child:
+    """A git child whose stdout is read with select() against one hard deadline, so a stalled child can never block
+    the gateway: past the deadline it is killed (TimeoutExpired). stdin, when given, is written in full per request
+    (a few dozen bytes; git reads it before answering)."""
+
+    def __init__(self, argv: list, deadline: float, stdin: bool = False):
+        self.deadline, self.buf = deadline, b""
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.fd = self.proc.stdout.fileno()
+
+    def _fill(self) -> bool:
+        left = self.deadline - time.monotonic()
+        if left <= 0 or not select.select([self.fd], [], [], left)[0]:
+            raise subprocess.TimeoutExpired("git", EXPORT_TIMEOUT_S)
+        chunk = os.read(self.fd, 1 << 16)
+        self.buf += chunk
+        return bool(chunk)
+
+    def until(self, sep: bytes, limit: int) -> bytes | None:
+        """The next record up to `sep` (excluded), None at a clean end of output; over `limit` bytes is refused."""
+        while sep not in self.buf:
+            if len(self.buf) > limit:
+                raise CheckoutTooLarge("git record over its length bound")
+            if not self._fill():
+                if self.buf:
+                    raise CheckoutTooLarge("git output ended mid-record")
+                return None
+        rec, self.buf = self.buf.split(sep, 1)
+        return rec
+
+    def exactly(self, n: int):
+        """Yield exactly n bytes in chunks (never more than 64 KiB + buffered held at once)."""
+        while n > 0:
+            if not self.buf and not self._fill():
+                raise CheckoutTooLarge("git output ended mid-object")
+            part, self.buf = self.buf[:n], self.buf[n:]
+            n -= len(part)
+            yield part
+
+    def ask(self, line: bytes) -> None:
+        self.proc.stdin.write(line)
+        self.proc.stdin.flush()
+
+    def close(self) -> int:
+        for f in (self.proc.stdin, self.proc.stdout):
+            if f:
+                f.close()
+        if self.proc.poll() is None:
+            try:
+                return self.proc.wait(timeout=max(0.1, self.deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+                raise
+        return self.proc.returncode
+
+
+def _listing(git: list, sha: str, deadline: float) -> list[tuple[bytes, bytes, int, bytes]]:
+    """(mode, oid, size, path) of every entry of the commit's tree, from the streamed `git ls-tree -r -l -z`,
+    refused once it passes MAX_CHECKOUT_FILES entries or MAX_CHECKOUT_BYTES of blob size (uncompressed, so a highly
+    compressible blob is caught) or the deadline. A submodule, or a path component that is empty, `.` or `..`, is
+    refused: the export could not reproduce it, or it could leave dest."""
+    child, entries, total = _Child([*git, "ls-tree", "-r", "-l", "-z", "--full-tree", sha], deadline), [], 0
+    try:
+        while (rec := child.until(b"\0", 8192)) is not None:
+            meta, _, path = rec.partition(b"\t")
+            mode, kind, oid, size = meta.split()
+            if kind != b"blob" or mode not in (b"100644", b"100755", b"120000"):
+                raise CheckoutTooLarge("tree holds an entry the export cannot reproduce (submodule)")
+            if any(part in (b"", b".", b"..") for part in path.split(b"/")):
+                raise CheckoutTooLarge("tree holds an unsafe path")
+            entries.append((mode, oid, int(size), path))
+            total += int(size)
+            if len(entries) > MAX_CHECKOUT_FILES or total > MAX_CHECKOUT_BYTES:
+                raise CheckoutTooLarge(f"over {len(entries)} entries or {total} bytes")
+    finally:
+        code = child.close()
+    if code != 0:
+        raise subprocess.CalledProcessError(code, "git ls-tree")
+    return entries
+
+
+def _write_blobs(git: list, entries: list, tree: Path, deadline: float) -> None:
+    """Each blob through one `git cat-file --batch`: raw objects, so no .gitattributes, export-subst or filter can
+    change a byte (git archive applied them). Each object's size is checked against the listing BEFORE anything is
+    written, so the disk budget the listing checked is the budget written. Files are created O_EXCL|O_NOFOLLOW under
+    directories this export made itself; modes 0644/0755 and symlinks are kept, so the signer's tree id matches."""
+    child = _Child([*git, "cat-file", "--batch"], deadline, stdin=True)
+    try:
+        for mode, oid, size, path in entries:
+            child.ask(oid + b"\n")
+            header = child.until(b"\n", 200)
+            if header != b"%s blob %d" % (oid, size):
+                raise CheckoutTooLarge("blob does not match the listing")
+            parent = tree
+            for part in path.split(b"/")[:-1]:
+                parent = parent / os.fsdecode(part)
+                try:
+                    parent.mkdir()
+                    os.chmod(parent, 0o755)
+                except FileExistsError:
+                    if not stat.S_ISDIR(os.lstat(parent).st_mode):
+                        raise CheckoutTooLarge("tree holds a path under a non-directory") from None
+            target = parent / os.fsdecode(path.split(b"/")[-1])
+            if mode == b"120000":
+                if size > 4096:
+                    raise CheckoutTooLarge("symlink target over 4 KiB")
+                os.symlink(b"".join(child.exactly(size)), target)
+            else:
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    for part in child.exactly(size):
+                        f.write(part)
+                os.chmod(target, 0o755 if mode == b"100755" else 0o644)
+            if b"".join(child.exactly(1)) != b"\n":
+                raise CheckoutTooLarge("git cat-file framing")
+    finally:
+        code = child.close()
+    if code != 0:
+        raise subprocess.CalledProcessError(code, "git cat-file")
+
+
+def export_checkout(clone: Path, sha: str, dest: Path) -> None:
+    """dest/commit = the raw commit object, dest/tree = the commit's tree written from verified git blobs, from the
+    gateway's own clone, readable by the signer's uid (0644/0755) and owned by the gateway; the signer mounts it
+    read-only and re-derives the tree id from these files (review_signer.checkout_problem). Every git step runs
+    under one hard deadline (EXPORT_TIMEOUT_S); sizes are checked before anything is written."""
+    git = ["git", "-C", str(clone), "-c", "core.hooksPath=/dev/null"]
+    deadline = time.monotonic() + EXPORT_TIMEOUT_S
+    size = int(subprocess.run([*git, "cat-file", "-s", sha], check=True, capture_output=True,
+                              timeout=EXPORT_TIMEOUT_S).stdout)
+    if size > MAX_COMMIT_BYTES:
+        raise CheckoutTooLarge(f"commit object {size} bytes")
+    entries = _listing(git, sha, deadline)
+    dest.mkdir(mode=0o755)
+    os.chmod(dest, 0o755)
+    (dest / "commit").write_bytes(subprocess.run([*git, "cat-file", "commit", sha], check=True, capture_output=True,
+                                                 timeout=max(0.1, deadline - time.monotonic())).stdout)
+    os.chmod(dest / "commit", 0o644)
+    (dest / "tree").mkdir()
+    os.chmod(dest / "tree", 0o755)
+    _write_blobs(git, entries, dest / "tree", deadline)
+
+
 def default_review(cfg: Config, packet: dict) -> dict:
+    """Export the candidate's checkout (when REVIEW_CHECKOUT_ROOT exists), ask the signer, and always remove the
+    checkout afterwards. A failed export is infrastructure: the reviewer was not asked."""
+    checkout = REVIEW_CHECKOUT_ROOT / packet["nonce"]
+    try:
+        if REVIEW_CHECKOUT_ROOT.is_dir():
+            try:
+                export_checkout(cfg.clone, packet["sha"], checkout)
+            except (OSError, subprocess.SubprocessError, CheckoutTooLarge) as error:   # incl. TimeoutExpired
+                raise ReviewNotAsked(f"candidate checkout could not be exported: {type(error).__name__}") from None
+        return _ask_signer(cfg, packet)
+    finally:
+        shutil.rmtree(checkout, ignore_errors=True)
+
+
+def _ask_signer(cfg: Config, packet: dict) -> dict:
     """POST /review to company-review-signer over its Unix socket, signed with the gateway key so no one else can
     obtain a signed verdict. The signer asks the reviewer itself. Any transport or HTTP error is an infrastructure
     failure (raise); a 200 answer is still verified by the caller."""
@@ -194,7 +370,13 @@ def default_review(cfg: Config, packet: dict) -> dict:
     finally:
         conn.close()
     if resp.status in NOT_ASKED_STATUSES:
-        raise ReviewNotAsked(f"review signer declined before review: HTTP {resp.status}")
+        # The signer's own fixed refusal (e.g. "the checkout is not exactly the candidate commit's tree") is kept,
+        # bounded, so the host canary can tell a tree mismatch from any other refusal.
+        try:
+            why = str(json.loads(data).get("error", ""))[:200]
+        except (ValueError, AttributeError):
+            why = ""
+        raise ReviewNotAsked(f"review signer declined before review: HTTP {resp.status}: {why}")
     if resp.status != 200:
         raise RuntimeError(f"review signer answered HTTP {resp.status}")
     return json.loads(data)

@@ -227,6 +227,9 @@ services:
     user: "10002:10002"
     environment:
       REASONER_URL: http://company-reasoner:8100
+      # app/review_signer: each review's checkout is proved to be the candidate commit, then the changed files are
+      # read from it into the prompt as verified data. Only the signer mounts it; the model never gets a shell.
+      REVIEW_CHECKOUT_ROOT: /checkout
       REVIEW_SIGNING_KEY: /run/review-signer/key
       REVIEW_REQUESTER_KEY: /run/review-signer/gateway.pub
       REVIEW_SIGNER_SOCKET: /run/review-signer-socket/signer.sock
@@ -237,6 +240,7 @@ services:
       # app/review_signer.FINDINGS_LOG (why each verdict was given; never the diff or a key). Root creates it owned by
       # 10002, mode 0700; without it the signer answers 503 and signs nothing.
       - /var/lib/review-signer:/var/lib/review-signer
+      - /var/lib/review-checkout:/checkout:ro
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777

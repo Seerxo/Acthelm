@@ -572,7 +572,7 @@ def test_codex_runs_with_no_tool_that_can_read_its_auth_file(tmp_path):
     argv = seen["argv"]
     schema = argv[argv.index("--output-schema") + 1]
     assert argv == ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--json",
-                    "--ignore-user-config", "--ignore-rules",
+                    "--ignore-user-config", "--ignore-rules", "-c", "project_doc_max_bytes=0",
                     "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "code_mode_host",
                     "--disable", "multi_agent", "--disable", "view_image", "--disable", "browser_use",
                     "--disable", "computer_use", "--disable", "plugins", "--disable", "apps", "--disable", "memories",
