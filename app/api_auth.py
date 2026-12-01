@@ -64,8 +64,7 @@ FOUNDER_SCOPE = [("POST", r"/control/agents"), ("POST", r"/tasks/[A-Za-z0-9_-]+/
 # The only bearer the Desk hostname honours, and only on these exact paths; the handlers also require exactly
 # service:handoff, so admin/local/host callers (allowed everywhere above) and founder assertions are refused there.
 _HANDOFF_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
-HANDOFF = [("PUT", rf"/stage-c/handoff-api/{_HANDOFF_ID}"), ("GET", rf"/stage-c/handoff-api/{_HANDOFF_ID}"),
-           ("POST", rf"/stage-c/handoff-api/{_HANDOFF_ID}/activate")]
+HANDOFF = [("PUT", rf"/stage-c/handoff-api/{_HANDOFF_ID}"), ("GET", rf"/stage-c/handoff-api/{_HANDOFF_ID}")]
 FOUNDER_SCOPE += [("POST", r"/tasks/[A-Za-z0-9_-]+/handoff"), ("GET", r"/desk/handoffs")]
 SCOPES = {"desk": DESK, "youtube": YOUTUBE, "handoff": HANDOFF}
 TOKENS = {"admin": "COMPANY_API_TOKEN_ADMIN", "desk": "COMPANY_API_TOKEN_DESK",
@@ -212,9 +211,13 @@ async def middleware(request, call_next):
     # callers. They keep their own scopes; none can bypass founder verification on
     # the Desk hostname.
     bearer = caller(None, authorization)
-    # The one Desk-hostname exception: the handoff bearer on its own machine paths. Any Access assertion that
-    # Cloudflare adds for the path's service token is ignored there; it never becomes a founder principal.
+    # The one Desk-hostname exception: the handoff bearer on its own machine paths. An Access assertion there must
+    # verify as the handoff's own service token (STAGE_C_HANDOFF_ACCESS_CLIENT_ID); any other one is refused, and
+    # it never becomes a founder principal. Only an absent assertion is accepted with the bearer alone.
     machine = bearer == "handoff" and _match(HANDOFF, method, path)
+    if machine and assertion is not None and not await cloudflare_access.verify_service(
+            assertion, os.environ.get("STAGE_C_HANDOFF_ACCESS_CLIENT_ID")):
+        return JSONResponse({"detail": "the handoff service assertion did not verify"}, status_code=401)
     api_bearer = bearer != "anonymous" and (not is_desk_host or machine)
     access_request = not machine and ((assertion is not None and not api_bearer) or is_desk_host)
     if access_request:

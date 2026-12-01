@@ -67,6 +67,8 @@ services:
       STAGE_C_HANDOFF_URL: ${STAGE_C_HANDOFF_URL:-}
       # Stage C verifies production's release signatures with this public key (the private key: worker only).
       STAGE_C_HANDOFF_RELEASE_PUBKEY: ${STAGE_C_HANDOFF_RELEASE_PUBKEY:-}
+      # Stage C: the Access service token production uses (its client id, not the secret) for the machine routes.
+      STAGE_C_HANDOFF_ACCESS_CLIENT_ID: ${STAGE_C_HANDOFF_ACCESS_CLIENT_ID:-}
       # Optional direct Founder Desk Access identity; API only, no worker credentials.
       CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN:-}
       CF_ACCESS_DESK_AUD: ${CF_ACCESS_DESK_AUD:-}
