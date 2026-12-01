@@ -1223,7 +1223,10 @@ def release_task_to_stage_c(key: str, body: schemas.HandoffRelease, request: Req
     screen that computes and sends the digest ships with the Desk release (R4b, #110); until then only a caller that
     computes it can release. Idempotent per task."""
     who = approval_identity.require_founder(request)
-    autonomy = worker.worker_state(db).get("autonomy") or {}
+    state = worker.worker_state(db)
+    if state.get("status") in ("STALE", "NO_DATA"):   # a stopped worker's last flags are not a current capability
+        raise HTTPException(503, "HANDOFF_WORKER_STALE")
+    autonomy = state.get("autonomy") or {}
     if autonomy.get("code_write_flag") is not False:
         raise HTTPException(409, "this worker writes code itself; the handoff sender runs only where code write is off")
     if autonomy.get("handoff_signing_key") is not True:   # the worker's heartbeat: it can sign, so it can send
