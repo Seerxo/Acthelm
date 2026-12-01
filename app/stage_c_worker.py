@@ -67,7 +67,10 @@ def mirror_path():
 
 def admission(db, task):
     ctx = task.context if isinstance(task.context, dict) else {}
-    if ctx.get("autonomous") is not True or task.risk_level != enums.RiskLevel.LOW or task.approval_required:
+    # B5: an import is stored without `autonomous` (its content digest excludes it, and a previous worker must never
+    # claim it); its opt-in is its durable, founder-released import record, checked fresh (runnable_import).
+    opted_in = ctx.get("autonomous") is True or stage_c_handoff.runnable_import(db, task)
+    if not opted_in or task.risk_level != enums.RiskLevel.LOW or task.approval_required:
         return "needs_human_gate"
     if ctx.get("write") is not True:
         return "stage_c_scope_refused"
@@ -303,8 +306,8 @@ def execute(db, task, spec, usable):
     def owns():
         """Under the task row lock: same owner state as at the start, and still this run's claim (ABA: a task
         cancelled and claimed again can return to the same status, agent and owner version). An import (B5) also
-        stops when the receiver is turned off or its content drifted from the released packet; the confirmation
-        lease is checked at grant and claim (stage_c_handoff._import_denial), not here."""
+        stops on every grant/claim check (stage_c_handoff.run_denial): receiver off, withdrawn, content drifted, or
+        production's signed "open" lease stale."""
         row, current = owner_state(db, task.id, lock=True)
         return (row is not None and current == attempt_base and worker.holds_attempt(db, row, run)
                 and stage_c_handoff.run_denial(db, row) is None)

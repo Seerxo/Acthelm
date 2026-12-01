@@ -66,7 +66,8 @@ class World:
         self.mp, self.prod, self.sc, self.calls, self.sent = monkeypatch, _engine(), _engine(), [], {}
         self.headers = {"cf-access-jwt-assertion": "service-assertion"}   # what Cloudflare Access adds for the token
         with Session(self.sc) as s:
-            s.add_all([models.Project(key="company-os", name="Company OS", status=enums.ProjectStatus.ACTIVE),
+            s.add_all([models.Project(key="company-os", name="Company OS", status=enums.ProjectStatus.ACTIVE,
+                                      repository="seerxo/acthelm"),
                        models.Agent(key="developer", role="dev")])
             s.commit()
         with Session(self.prod) as s:   # a production developer code task, as the materializer or Desk stores it
@@ -298,6 +299,18 @@ def test_e2e(w):
     assert _authorize(w, imp.key, sha_shown=None, handoff_id=hid, payload_sha256=sha).status_code == 422
     assert _authorize(w, imp.key, sha_shown="b" * 40, handoff_id=hid, payload_sha256=sha).status_code == 409
     assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha).status_code == 201
+    # The worker's own gate admits the READY import (stored without `autonomous`): no needs_human_gate.
+    from app import stage_c_worker, worker
+    w.mp.setattr(worker, "ENABLE_AUTONOMOUS_CODE_WRITE", True)
+    w.mp.setattr(stage_c_worker, "runtime_ready", lambda db: True)      # host readiness: not under test here
+    w.mp.setattr(stage_c_worker, "launcher_cooling", lambda db: False)
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        task.status = enums.TaskStatus.READY
+        s.commit()
+        s.get(models.Agent, task.assigned_agent_id).enabled = True
+        s.commit()
+        assert worker._admission_gate(s, task, {"developer": "spec"}) == (None, "spec")
     assert _claim(w, imp.key) is None
     assert _claim(w, imp.key) == "stage_c_authorization_consumed"
     # A resubmitted packet (lost reply, retry, replay): same receipt, nothing new.
@@ -886,7 +899,36 @@ def test_dl(monkeypatch):
     status, body, _ = h.http_transport("GET", h.API_PREFIX + "x", None)
     assert status == 0 and body == b"" and time.monotonic() - t0 < 2.5
     import threading
-    assert [t for t in threading.enumerate() if t.name.startswith("ThreadPoolExecutor")] == []   # joined, none left
+    for _ in range(50):   # not joined: the abandoned thread ends at its next chunk (deadline) on its own
+        if not [t for t in threading.enumerate() if t.name.startswith("ThreadPoolExecutor")]:
+            break
+        time.sleep(0.05)
+    assert [t for t in threading.enumerate() if t.name.startswith("ThreadPoolExecutor")] == []
+
+
+def test_dl_headers(monkeypatch):
+    """A reply that never sends its headers cannot hold the tick past the deadline: the thread is not joined."""
+    import threading
+    import time
+
+    import httpx
+    monkeypatch.setenv(h.TOKEN_ENV, TOKEN)
+    monkeypatch.setenv(h.URL_ENV, f"https://{SC_HOST}")
+    monkeypatch.setattr(h, "DEADLINE_S", 0.5, raising=False)
+    gate = threading.Event()
+
+    def stall(request):
+        gate.wait(10)
+        return httpx.Response(200, content=b"{}")
+    real = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real(
+        transport=httpx.MockTransport(stall), **{k: v for k, v in kw.items() if k != "verify"}))
+    t0 = time.monotonic()
+    try:
+        assert h.http_transport("GET", h.API_PREFIX + "x", None) == (0, b"", None)
+        assert time.monotonic() - t0 < 1.5
+    finally:
+        gate.set()
 
 
 @pytest.mark.parametrize("reply", ["big", "gzip"])
@@ -1233,3 +1275,50 @@ def test_changed_before_put(w):
         return len(n) > 1 or real_paused(db)
     w.mp.setattr(control, "agents_paused", paused)
     assert w.sync()["requests"][0]["outcome"] == "CHANGED" and w.calls == []
+
+
+def test_forged_withdraw(w):
+    """A task whose caller-written context names a real import (POST /tasks takes status and context) never makes the
+    worker sign a withdrawal: only the founder's audited release and close of that very task do."""
+    old, imp = _live(w)
+    forged = {"id": old["id"], "payload_sha256": old["payload_sha256"], "withdrawal": "PENDING",
+              "released_by": FID, "delivery": "DELIVERED"}
+    with w.on("prod"):
+        r = w.client(host="api.example.invalid").post("/tasks", headers={"authorization": f"Bearer {ADMIN}"}, json={
+            "title": "x", "success_criteria": "not founder's", "status": "CANCELLED",
+            "context": {"remote_stage_c": forged}})   # an admin bearer, not the founder
+    assert r.status_code == 201, r.text
+    before = len(w.calls)
+    outcomes = [x["outcome"] for x in w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=61))["requests"]]
+    assert "RELEASE_NOT_AUTHORIZED" in outcomes and ("PUT", h.API_PREFIX + old["id"]) not in w.calls[before:]
+    assert not _hv(w, old["id"]).get("withdrawn_at")
+    assert all(x["kind"] != "withdraw" for x in w.sync(now=datetime.now(timezone.utc) + timedelta(hours=1))["requests"])
+
+
+def test_closed_stays(w):
+    """A closed task stays closed until its withdrawal is delivered, and no "open" is signed meanwhile."""
+    old, imp = _live(w)
+    _close(w)
+    with w.on("prod"):
+        assert w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
+            "status": "WAITING_EXTERNAL", "actor": "founder"}).status_code == 409
+    with Session(w.prod) as s:   # even if it got there another way, no "open" while the withdrawal is pending
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        task.status = enums.TaskStatus.WAITING_EXTERNAL
+        s.commit()
+        assert h._release_denial(s, task, h._remote(task)) == "RELEASE_WITHDRAWN"
+    seen = []
+    w.sync(lambda m, p, b, hd=None: (seen.append(hd), (0, b"", None))[1],
+           now=datetime.now(timezone.utc) + timedelta(seconds=61))
+    assert seen == [None]
+
+
+def test_run_lease(w):
+    """A run already going stops once production's signed "open" lease is stale (not only at grant and claim)."""
+    old, imp = _live(w)
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.run_denial(s, s.get(models.Task, imp.id)) is None
+    stale = datetime.now(timezone.utc) - h.OPEN_WINDOW - timedelta(seconds=1)
+    _hv(w, old["id"], last_open_at=stale.isoformat())
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_open_stale"
