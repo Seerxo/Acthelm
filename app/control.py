@@ -166,7 +166,7 @@ def pilot_authorization_denial(db: Session, task_key: str, sha: str, now: dateti
 
 def after_locks(now: datetime | None) -> datetime:
     """The decision time: callers call this only after their row locks are held, so a lock wait can never let an
-    expired grant or lease pass under a time read before it. Production callers pass None (the clock is read here);
+    expired grant pass under a time read before it. Production callers pass None (the clock is read here);
     an explicit `now` is a test's simulated clock."""
     return now if now is not None else datetime.now(timezone.utc)
 
@@ -183,16 +183,16 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
         raise PermissionError("only a verified founder identity may issue a Stage C authorization")
     if not _TASK_KEY.match(task_key) or not _SHA.match(sha) or not (timedelta(0) < ttl <= AUTH_MAX_TTL):
         raise ValueError("authorization needs a task key, a 40-hex source SHA and a ttl up to one hour")
-    # Lock order task -> grant -> handoff row, the same as a claim (consume_write_authorization) and activation.
+    # Lock order task -> grant -> handoff row, the same as a claim (consume_write_authorization).
     task = db.scalar(select(models.Task).where(models.Task.key == task_key).with_for_update()
                      .execution_options(populate_existing=True))
     if task is None:
         raise ValueError(f"{task_key} does not exist")
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
-    now = after_locks(now)
     before = dict(row.value) if row and isinstance(row.value, dict) else None
-    binding = stage_c_handoff.authorization_binding(db, task, handoff_id, payload_sha256, now)
+    # The binding takes the last lock (an import's handoff row) and reads the decision time after it.
+    binding, now = stage_c_handoff.authorization_binding(db, task, handoff_id, payload_sha256, now)
     run_id = (before or {}).get("consumed_by_run_id")
     run = db.get(models.AgentRun, run_id) if type(run_id) is int else None
     going = run is not None and run.status == enums.AgentRunStatus.STARTED

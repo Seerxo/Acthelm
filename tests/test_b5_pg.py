@@ -3,8 +3,8 @@ decision that waited on a row lock is made with the time read after the wait (cl
 for one production task both commit, or an authorization or claim that waited past the confirmation lease is still
 granted.
 
-Same disposable-database guard as the other PostgreSQL tests: CI fails rather than skips when its URL is missing,
-and only the disposable test database is allowed."""
+The fixture drops and recreates every table, so it runs only on a local disposable database the caller opted into:
+the disposable database name, a localhost host, and B5_PG_TEST_DROP=1; otherwise it skips (CI sets all three)."""
 import os
 import threading
 import time
@@ -43,12 +43,11 @@ def _packet(issued):
 @pytest.fixture
 def engine(monkeypatch):
     url = os.environ.get("EXTERNAL_RELEASE_TEST_DATABASE_URL")
-    if not url:
-        if os.environ.get("GITHUB_ACTIONS") == "true":
-            pytest.fail("CI requires the disposable PostgreSQL URL; skipping is forbidden")
-        pytest.skip("disposable PostgreSQL URL not supplied")
-    if make_url(url).database != "company_external_release_test":
-        pytest.fail("Only the disposable external-release test database is allowed")
+    if not url or os.environ.get("B5_PG_TEST_DROP") != "1":
+        pytest.skip("drops tables: needs the disposable PostgreSQL URL and B5_PG_TEST_DROP=1")
+    parsed = make_url(url)
+    if parsed.database != "company_external_release_test" or parsed.host not in ("localhost", "127.0.0.1"):
+        pytest.skip("only the local disposable external-release test database is ever dropped")
     from app import worker
     monkeypatch.setattr(worker, "worker_state", lambda db: {})
     for k, v in {h.RELEASE_PUBKEY_ENV: KEY.public_key().public_bytes_raw().hex(), h.RECEIVER_FLAG: "true",
@@ -95,18 +94,14 @@ def test_pg_or(engine, monkeypatch):
 
 
 def test_pg_wait(engine):
-    """Class B on real locks: an authorization that waited on the task's row lock while the confirmation lease ran
-    out is refused, because its decision time is read after the lock, not before."""
+    """Class B on real locks: a first authorization that waited on the task's row lock past the release's expiry is
+    refused, because its decision time is read after the locks, not before."""
     p = _packet(datetime.now(timezone.utc))
     with Session(engine) as s:
         _, receipt = h.import_packet(s, p["id"], p)
         key = receipt["task_key"]
-        at = datetime.now(timezone.utc)
-        sig = KEY.sign(h._statement("activate", id=p["id"], payload_sha256=p["payload_sha256"],
-                                    sent_at=at.isoformat())).hex()
-        h.activate_import(s, p["id"], p["payload_sha256"], sent_at=at, signature=sig)
-        row = h._row(s, p["id"])   # the lease ends 1.5 s from now
-        row.value = {**row.value, "confirmed_until": (datetime.now(timezone.utc) + timedelta(seconds=1.5)).isoformat()}
+        row = h._row(s, p["id"])   # the release expires 1.5 s from now
+        row.value = {**row.value, "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=1.5)).isoformat()}
         s.commit()
     errors = []
 
@@ -121,10 +116,10 @@ def test_pg_wait(engine):
         holder.scalar(select(models.Task).where(models.Task.key == key).with_for_update())
         t = threading.Thread(target=authorize)
         t.start()
-        time.sleep(2.5)                       # the lease ends while the authorization waits on the lock
+        time.sleep(2.5)                       # the release expires while the authorization waits on the lock
         assert t.is_alive()
         holder.commit()
     t.join(30)
-    assert not t.is_alive() and errors and "unconfirmed" in errors[0]
+    assert not t.is_alive() and errors and "expired before its first authorization" in errors[0]
     with Session(engine) as s:
         assert s.get(models.ControlState, control.PILOT_AUTHORIZATION) is None

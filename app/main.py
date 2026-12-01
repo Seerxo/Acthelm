@@ -779,8 +779,8 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     if body.status == enums.TaskStatus.DONE:
         if not (body.evidence or body.result):
             raise HTTPException(422, "DONE requires evidence or a result (§35, §130)")
-    # B5: a task handed to Stage C never runs here; the founder closes it by hand (DONE or CANCELLED), which ends
-    # production's confirmations, so Stage C refuses new grants and claims for it within the confirmation lease.
+    # B5: a task handed to Stage C never runs here; the founder closes it by hand (DONE or CANCELLED), which stops
+    # its polling. A run on Stage C is stopped there (revoke, pause).
     if refusal := stage_c_handoff.status_refusal(task, body.status):
         db.rollback()
         raise HTTPException(409, f"{task.key}: {refusal}")
@@ -1219,11 +1219,14 @@ def release_task_to_stage_c(key: str, request: Request, body: schemas.HandoffRel
     the founder's click is not yet bound to the exact task version the Desk showed (an edit between viewing and
     clicking is released as stored); that binding comes with the Desk release (R4b). Idempotent per task."""
     who = approval_identity.require_founder(request)
-    if ((worker.worker_state(db).get("autonomy") or {}).get("code_write_flag")) is not False:
+    autonomy = worker.worker_state(db).get("autonomy") or {}
+    if autonomy.get("code_write_flag") is not False:
         raise HTTPException(409, "this worker writes code itself; the handoff sender runs only where code write is off")
+    if autonomy.get("handoff_signing_key") is not True:   # the worker's heartbeat: it can sign, so it can send
+        raise HTTPException(503, "HANDOFF_DISABLED")
     task = _by_key(db, models.Task, key)
     try:
-        return stage_c_handoff.release(db, task, founder=who.id)
+        return stage_c_handoff.release(db, task, founder=who.id, shown_sha256=body.source_sha256 if body else None)
     except stage_c_handoff.HandoffError as e:
         db.rollback()
         raise HTTPException(e.status, e.code)
@@ -1301,20 +1304,6 @@ def handoff_snapshot(hid: str, request: Request, db: Session = Depends(get_db)) 
     _handoff_service(request, hid)
     return _handoff_call("GET", get_route_path(request.scope), None,
                          lambda: (200, stage_c_handoff.snapshot(db, hid)), db)
-
-
-@app.post("/stage-c/handoff-api/{hid}/activate")
-async def handoff_activate(hid: str, request: Request, db: Session = Depends(get_db)) -> Response:
-    """Stage C: production's signed activation or renewal; only it makes an import authorizable."""
-    _handoff_service(request, hid)
-    raw = await _handoff_body(request)
-    try:
-        body = schemas.HandoffActivate.model_validate(_json(raw))
-    except ValueError:
-        raise HTTPException(422, "MALFORMED")
-    return await _handoff_call_off_loop("POST", get_route_path(request.scope), raw, lambda: (
-        200, stage_c_handoff.activate_import(db, hid, body.payload_sha256, sent_at=body.sent_at,
-                                             signature=body.signature, renew=body.renew)), db)
 
 
 @app.post("/control/agents")
