@@ -27,13 +27,15 @@ export function releaseBlock(o: {
   if (!o.founder) return "Only the verified founder may release a task to Stage C."
   if (!o.enabled) return "The Stage C handoff is off on this host, so nothing can be sent."
   if (o.status === null) return "Record the task first."
+  // LOW only, for a first release and a retry alike; a risk not reported is not LOW. The server enforces the same
+  // (stage_c_handoff._eligible_text at release; a retry re-sends the released packet only while source_digest, which
+  // covers the risk, is unchanged: delivery_denial TASK_CHANGED).
+  if (o.risk !== "LOW") return o.risk ? `A ${o.risk}-risk task cannot be sent to Stage C (LOW only).` : "The task's risk is not reported; only a LOW-risk task can be sent to Stage C."
   if (o.handoff) {
     if (o.handoff.cancellation !== "NONE") return "This handoff was cancelled."
     if (o.handoff.delivery === "SUSPENDED" || o.handoff.delivery === "REFUSED") return o.bodyError
     return "Already released."
   }
-  // Stage C imports every packet as LOW risk and the release route does not check it, so the screen does.
-  if (o.risk !== undefined && o.risk !== "LOW") return `A ${o.risk}-risk task cannot be sent to Stage C (LOW only).`
   if (!(RELEASABLE as readonly string[]).includes(o.status)) return `A ${o.status} task cannot be released (BACKLOG, READY or BLOCKED only).`
   return o.bodyError
 }

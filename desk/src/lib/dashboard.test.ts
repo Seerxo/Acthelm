@@ -140,3 +140,10 @@ test("after a failed Stage C read, the stale state never says ready to merge: St
   assert.ok(v.items.some(i => i.id === "task:TASK-9"))                            // the Desk's own row stays
   assert.deepEqual(v.unknown, ["Stage C tasks", "Stage C readiness"])
 })
+
+test("only a REVIEW task at READY_TO_MERGE is offered for merge, never a WAITING_APPROVAL one (R4b review finding 4)", () => {
+  const s = sc({ tasks: [{ key: "TASK-5", status: "WAITING_APPROVAL", stage: "READY_TO_MERGE", pr: { number: 50 } }] })
+  const v = needsYou(state({ tasks: [task("TASK-5", "WAITING_APPROVAL")] }), s)
+  assert.ok(!v.items.some(i => i.id === "sc:merge:TASK-5"))
+  assert.equal(autonomy(state(), s).counts?.readyToMerge, 0)
+})

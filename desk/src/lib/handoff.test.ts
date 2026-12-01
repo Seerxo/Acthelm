@@ -5,14 +5,15 @@ import { approvalState, liveView, releaseBlock, shownTask, type HandoffView } fr
 const H: HandoffView = { id: "00000000-0000-4000-8000-000000000001", payload_sha256: "a".repeat(64), delivery: "PENDING",
   remote_task_key: null, released_at: "2026-11-17T10:00:00+00:00", expires_at: "2026-11-18T10:00:00+00:00",
   last_error_code: null, cancellation: "NONE", freshness: "UNKNOWN", snapshot: null }
-const ok = { founder: true, enabled: true, status: "BACKLOG", handoff: null, bodyError: null }
+const ok = { founder: true, enabled: true, status: "BACKLOG", risk: "LOW", handoff: null, bodyError: null }
 
 test("only the verified founder, on an enabled sender, releases an unreleased releasable task", () => {
   assert.equal(releaseBlock(ok), null)
   assert.equal(releaseBlock({ ...ok, risk: "LOW" }), null)
   for (const s of ["READY", "BLOCKED"]) assert.equal(releaseBlock({ ...ok, status: s }), null)
   for (const f of [{ founder: null }, { founder: false }, { enabled: false }, { status: null }, { status: "IN_PROGRESS" },
-    { status: "DONE" }, { handoff: H }, { risk: "MEDIUM" }, { risk: "HIGH" }, { bodyError: "Choose at least one file the task may change." }])
+    { status: "DONE" }, { handoff: H }, { risk: "MEDIUM" }, { risk: "HIGH" }, { risk: undefined },
+    { bodyError: "Choose at least one file the task may change." }])
     assert.ok(releaseBlock({ ...ok, ...f }), JSON.stringify(f))
 })
 
@@ -50,4 +51,10 @@ test("a late answer for another task is never shown or released (R4 pre-review f
   assert.equal(shownTask("TASK-0002", one), null)   // a poll for the previously opened task landed late
   assert.equal(shownTask(null, one), null)          // reset ("Start another") while a read was in flight
   assert.equal(shownTask("TASK-0001", null), null)
+})
+
+test("LOW only for a retry too, and an unreported risk is never LOW (R4b review finding 3)", () => {
+  for (const delivery of ["SUSPENDED", "REFUSED"]) for (const risk of ["HIGH", "MEDIUM", undefined])
+    assert.ok(releaseBlock({ ...ok, risk, status: "WAITING_EXTERNAL", handoff: { ...H, delivery } }), `${delivery} ${risk}`)
+  assert.match(releaseBlock({ ...ok, risk: undefined })!, /not reported/)
 })

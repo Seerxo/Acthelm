@@ -154,6 +154,17 @@ def test_frontend_tests_run_in_exactly_one_place():
     for step in ("npm ci --prefix desk", "npm run build --prefix desk", "Verify the built Desk bundle",
                  "npm test --prefix desk", "npm run lint --prefix desk"):
         assert step in frontend
+    # R4b review finding 1: the bundle check is byte for byte, and the served bytes are proven by a required gate.
+    verify = frontend.split("- name: Verify the built Desk bundle", 1)[1].split("- name:", 1)[0]
+    for line in ('test "$(find app/static -type f | wc -l)" -eq 6', 'mv app/static "$RUNNER_TEMP/desk-first"',
+                 "npm run build --prefix desk", 'diff -r "$RUNNER_TEMP/desk-first" app/static'):
+        assert line in verify, line
+    python = (root / ".github/workflows/python-tests.yml").read_text()
+    image = python.split("- name: Real Desk image build serves the desk stage, not the git copy", 1)[1]
+    image = image.split("- name:", 1)[0]
+    assert 'SEERXO_REAL_DESK_IMAGE: "1"' in image and "tests/test_desk_image_bundle.py" in image
+    required = github.load_policy(root / "agents/repository_guardian.yaml")["workflows"]
+    assert {".github/workflows/frontend.yml", ".github/workflows/python-tests.yml"} <= set(required)
 
 
 CIRCLE = {"login": "circleci-app[bot]", "id": 127350680}

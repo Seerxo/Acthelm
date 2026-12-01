@@ -26,3 +26,11 @@ test("the running version says unknown for what is missing", () => {
     migration: { database: null, code_head: "0042" }, stage_c_enabled: null, guardian_enabled: null, drift: [] })!
   assert.equal(v.api, "abcdef1"); assert.equal(v.worker, "unknown"); assert.equal(v.schema, "unknown"); assert.equal(v.schemaOk, false)
 })
+
+test("the worker is the same commit only for an equal full SHA, never an equal prefix (R4b review finding 6)", () => {
+  const rt = (worker: string) => ({ api: { git_sha: "abcdef1" + "0".repeat(33), started_at: "x" },
+    worker: { git_sha: worker, image: null, started_at: null }, migration: { database: "1", code_head: "1" },
+    stage_c_enabled: null, guardian_enabled: null, drift: [] })
+  assert.equal(runningVersion(rt("abcdef1" + "1".repeat(33)))!.sameCommit, false)
+  assert.equal(runningVersion(rt("abcdef1" + "0".repeat(33)))!.sameCommit, true)
+})

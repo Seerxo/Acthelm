@@ -26,7 +26,10 @@ export const sha7 = (v: string | null | undefined) => (v && /^[0-9a-f]{7,40}$/.t
 export function runningVersion(r: Runtime | undefined) {
   if (!r) return null
   const api = sha7(r.api.git_sha), worker = sha7(r.worker.git_sha)
-  return { api: api ?? "unknown", worker: worker ?? "unknown", sameCommit: !!api && api === worker,
+  // Same commit only for equal full SHAs: two different commits can share a 7-character display prefix.
+  const full = (v: string | null | undefined) => (v && /^[0-9a-f]{40}$/.test(v) ? v : null)
+  const apiSha = full(r.api.git_sha)
+  return { api: api ?? "unknown", worker: worker ?? "unknown", sameCommit: !!apiSha && apiSha === full(r.worker.git_sha),
     schema: r.migration.database ?? "unknown", codeHead: r.migration.code_head ?? "unknown",
     schemaOk: !!r.migration.database && r.migration.database === r.migration.code_head, drift: r.drift, startedAt: r.api.started_at,
     tone: (r.drift.length ? "danger" : api ? "success" : "warning") as Tone }

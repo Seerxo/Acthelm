@@ -26,14 +26,24 @@ export function acceptEvidence(t: Pick<TaskDetail, "status" | "pull_request">): 
     : typeof commit === "string" && SHA.test(commit) ? `${url} at head ${commit}` : null
 }
 
-/** What the founder may accept: a merged PR, or (explicitly) a REVIEW task with a recorded result and no PR. Never a code task
- *  whose PR is unmerged or unverified: that waits for the merge. */
-export function acceptOffer(t: Pick<TaskDetail, "status" | "pull_request" | "context" | "key" | "result">): { evidence: string; merged: boolean } | null {
+/** What the founder may accept: a merged PR (its evidence), or (explicitly) a REVIEW task with a recorded result and no
+ *  PR (the result text, which resultEvidence binds). "No PR" is the API's explicit pull_request: null; an older API that
+ *  omits the field proves nothing, so nothing is offered. Never a code task whose PR is unmerged or unverified. */
+export function acceptOffer(t: Pick<TaskDetail, "status" | "pull_request" | "context" | "key" | "result">):
+  { evidence: string; merged: true } | { result: string; merged: false } | null {
   if (t.status !== "REVIEW") return null
   const evidence = acceptEvidence(t)
   if (evidence) return { evidence, merged: true }
-  if (t.pull_request || (t.context as { write?: unknown } | null)?.write === true || !t.result?.trim()) return null
-  return { evidence: `${t.key}: founder reviewed the recorded result in the Desk and accepted it`, merged: false }
+  if (t.pull_request !== null || (t.context as { write?: unknown } | null)?.write === true || !t.result?.trim()) return null
+  return { result: t.result, merged: false }
+}
+
+/** The DONE evidence for a result accepted without a PR: the SHA-256 of exactly the result text the founder was shown,
+ *  so the audit names the version that was accepted. */
+export async function resultEvidence(key: string, result: string): Promise<string> {
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(result))
+  const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("")
+  return `${key}: founder accepted the recorded result shown in the Desk (sha256 ${hex}, ${result.length} characters)`
 }
 
 /** The exact body sent. No `reason`: the API audits `reason or evidence`, so a reason would hide the evidence. */

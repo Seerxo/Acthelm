@@ -22,7 +22,7 @@ import { ErrorBoundary } from "@/components/error-boundary"
 import { checkAgentDetail, checkTaskDetail } from "@/lib/validate"
 import { attendedPlans, canOfferReady, isCodeWrite, readyBlock, readyNote } from "@/lib/ready"
 import { AcceptDone, AuthorizeStageC, MarkReady } from "@/components/controls"
-import { acceptOffer, mergedForReview, prLink } from "@/lib/accept"
+import { acceptOffer, mergedForReview, prLink, resultEvidence } from "@/lib/accept"
 import { taskPipeline, type Step, type StepState } from "@/lib/pipeline"
 import { primaryAction, type NextAction } from "@/lib/next-action"
 import { deliverableItems } from "@/lib/deliverable"
@@ -129,6 +129,13 @@ function StandsNow({ t }: { t: TaskDetail }) {
   const [agent, setAgent] = useState(t.assigned_agent ?? "")
   const agents = (data?.agents ?? []).filter(a => a.enabled !== false)
   const accept = acceptOffer(t), link = prLink(t)
+  // A result accepted without a PR is named by its SHA-256 (computed in the browser); the control waits for it.
+  const [hashed, setHashed] = useState<{ result: string; evidence: string } | null>(null)
+  const unhashed = accept && !accept.merged ? accept.result : null
+  useEffect(() => {
+    if (unhashed !== null) void resultEvidence(t.key, unhashed).then(evidence => setHashed({ result: unhashed, evidence }))
+  }, [t.key, unhashed])
+  const evidence = !accept ? null : accept.merged ? accept.evidence : hashed?.result === accept.result ? hashed.evidence : null
   // A code task's order is explicit: Authorize Stage C, then Mark READY (the API refuses READY without it).
   const authorize = isCodeWrite(t) && !["DONE", "CANCELLED"].includes(t.status) && !mergedForReview(t)
   const ready = canOfferReady(t), block = ready ? readyBlock(t) : null
@@ -160,7 +167,7 @@ function StandsNow({ t }: { t: TaskDetail }) {
         <div className="grid min-w-0 gap-2">
           {/* Phones: one full-width button per row. */}
           <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center max-sm:[&_button]:w-full">
-            {accept && <AcceptDone taskKey={t.key} evidence={accept.evidence} merged={accept.merged} primary={first === "accept"} />}
+            {accept && evidence && <AcceptDone taskKey={t.key} evidence={evidence} merged={accept.merged} primary={first === "accept"} />}
             {s.founder.includes("approve") && <Button size="sm" variant={v("approve")} className="h-9 max-sm:h-11" onClick={() => { open(null); go("approvals") }}>Decide in Approvals</Button>}
             {authorize && <AuthorizeStageC taskKey={t.key} primary={first === "authorize"} handoff={t.stage_c_handoff} />}
             {ready && <MarkReady taskKey={t.key} status={t.status} codeWrite={isCodeWrite(t)} note={readyNote(t)} blocked={!!block} primary={first === "ready"} />}

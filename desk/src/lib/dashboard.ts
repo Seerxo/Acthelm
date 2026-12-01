@@ -21,10 +21,9 @@ const level = (v: string): NeedLevel => (v === "critical" || v === "info" ? v : 
 // Ranks for items the Desk adds, placed among desk.py _RANK (APPROVAL 4, BLOCKED_P0 5, PROVIDER 7, OTHER 8).
 const R = { readyToMerge: 4.1, awaitingApproval: 4.2, mergedAccept: 4.3, stopped: 5.5, review: 6, stageC: 7.5 }
 const CLOSED = ["DONE", "CANCELLED"]
-/** Merging is the founder's only while the backend still holds the task open: a BLOCKED or FAILED task can keep its
- *  READY_TO_MERGE stage (e.g. its PR head moved, or a refreshed head lacks context review) and must show as stopped. */
-const mergeable = (t: { stage: string | null; status: string }) =>
-  t.stage === "READY_TO_MERGE" && !CLOSED.includes(t.status) && t.status !== "BLOCKED" && t.status !== "FAILED"
+/** Merging is the founder's only while the task is in REVIEW at READY_TO_MERGE. Any other status can keep the stage
+ *  (BLOCKED or FAILED after a moved head or an unreviewed refresh, WAITING_APPROVAL, a closed task) and is no merge. */
+const mergeable = (t: { stage: string | null; status: string }) => t.stage === "READY_TO_MERGE" && t.status === "REVIEW"
 
 /** Everything that waits on the founder, most urgent first: critical before warning before info, then the API's own
  *  rank, then oldest first. One item per task: the API's row wins, then the more specific Stage C reason. */

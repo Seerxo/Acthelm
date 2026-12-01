@@ -138,7 +138,10 @@ export function waitingReason(h: Handoff): string | null {
       if (reviewView(t).badge !== "READY") return `Independent review: ${reviewView(t).label}`
       if (ci.kind === "running") return "Waiting for CI on the PR"
       if (ci.kind !== "passed") return `CI: ${ci.label}`
-      return h.merge.state === "VERIFIED" ? "Merged; waiting for Stage C to close it" : "Ready to merge; waiting for the founder's merge"
+      if (h.merge.state === "VERIFIED") return "Merged; waiting for Stage C to close it"
+      // Green checks are not a merge decision: only Stage C's READY_TO_MERGE stage is.
+      return t.stage === "READY_TO_MERGE" ? "Ready to merge; waiting for the founder's merge"
+        : `Checks passed at ${t.stage ? words(t.stage) : "an unreported stage"}; not ready to merge yet`
     }
     case "IN_PROGRESS": case "DONE": return null
     default: return `Unrecognised Stage C status ${t.status}`

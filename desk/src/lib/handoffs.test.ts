@@ -59,7 +59,7 @@ test("waiting reasons come from recorded fields", () => {
   assert.equal(waitingReason(parseHandoff(view({}, remote({ needs_founder: true })))!), "Stage C reports it needs you")
   assert.equal(waitingReason(parseHandoff(view({}, remote({ reviewer_verdict: null })))!), "Waiting for the independent review")
   assert.equal(waitingReason(parseHandoff(view({}, remote({ ci: { state: "PENDING", sha: HEAD } })))!), "Waiting for CI on the PR")
-  assert.equal(waitingReason(parseHandoff(view({}, remote()))!), "Ready to merge; waiting for the founder's merge")
+  assert.equal(waitingReason(parseHandoff(view({}, remote({ stage: "READY_TO_MERGE" })))!), "Ready to merge; waiting for the founder's merge")
   assert.equal(waitingReason(parseHandoff(view({ cancellation: "PENDING" }))!), "Cancel requested; Stage C has not acknowledged the stop yet")
   const queued = view({}, remote({ status: "READY" }))
   queued.snapshot.authorization = { status: "EXPIRED" }
@@ -96,4 +96,10 @@ test("freshness expires in the browser even when the server last said FRESH", ()
   assert.equal(liveFreshness("UNKNOWN", at, t0), "UNKNOWN")
   assert.equal(liveFreshness("FRESH", null, t0), "UNKNOWN")
   assert.equal(liveFreshness("FRESH", "not a date", t0), "UNKNOWN")
+})
+
+test("green checks alone are never ready to merge: only the READY_TO_MERGE stage is (R4b review finding 4)", () => {
+  for (const stage of ["CI", "PR_OPEN", null])
+    assert.doesNotMatch(waitingReason(parseHandoff(view({}, remote({ stage })))!)!, /Ready to merge/, String(stage))
+  assert.equal(waitingReason(parseHandoff(view({}, remote()))!), "Checks passed at ci; not ready to merge yet")
 })

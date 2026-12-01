@@ -156,8 +156,9 @@ export function AutomationPage() {
         aside={{ head: "State", cell: x => x.state }} />
     </Section>
     <Section title="Autonomy gates" description="Reported by the runtime; read-only here."
-      // Stage C runs on its own host only; where the runtime does not report it on, there is nothing here to withdraw.
-      action={r?.stage_c_enabled === true ? <RevokeStageC /> : undefined}>
+      // Always offered: a one-task or standing grant can be live whatever the runtime flag says, and withdrawing
+      // authority is always safe (lib/revoke.test.ts).
+      action={<RevokeStageC />}>
       <DataRows label="Autonomy gates" headless descColumn rows={gates} rowKey={x => x.name} title={x => x.name} desc={x => x.what}
         aside={{ head: "State", cell: x => x.state }} />
       <p className="mt-3 text-xs text-muted-foreground">The Stage C flag is a permission, not proof of preflight readiness or a completed pilot.</p>
