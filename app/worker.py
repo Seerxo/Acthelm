@@ -1265,7 +1265,9 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
                          "stage_c_foundation": list(stage_c.FOUNDATION), "auto_pr": code_ready,
                          "external_release": ENABLE_AUTOMATIC_EXTERNAL_RELEASE,
                          # B5: the release route sends nothing unless this worker can sign (stage_c_handoff.sign).
-                         "handoff_signing_key": stage_c_handoff._signing_key() is not None},
+                         "handoff_signing_key": stage_c_handoff._signing_key() is not None,
+                         # B5: and it holds the Access service-token credentials the receiver requires.
+                         "handoff_access": stage_c_handoff.access_credentials()},
                runtime=RUNTIME)
     paused = control.agents_paused(db)
     # B5 handoff sender (off by default, a no-op then): withdrawals continue while paused, deliveries do not (each

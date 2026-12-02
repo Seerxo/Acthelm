@@ -74,6 +74,7 @@ MAC_HEADER = "x-acthelm-handoff-mac"
 _MAC_LABEL = b"acthelm-b5-response-mac-v2"
 KEY_PREFIX = "handoff:"              # + handoff id: Stage C's record of one import
 ORIGIN_PREFIX = "handoff-origin:"    # + production task key: the one import a production task may have
+CAPACITY_KEY = "handoff-capacity"   # production: the row every release locks to count live releases atomically
 TASK_PREFIX = "handoff-task:"        # + Stage C task key: the durable mark that a task is an import
 API_PREFIX = "/stage-c/handoff-api/"
 MAX_TTL = timedelta(hours=24)
@@ -136,6 +137,12 @@ def stage_c_origin() -> str | None:
 def sender_enabled() -> bool:
     return (_on(SENDER_FLAG) and not _on(RECEIVER_FLAG) and _token() is not None and stage_c_origin() is not None
             and os.environ.get("ENABLE_AUTONOMOUS_CODE_WRITE", "false").lower() != "true")
+
+
+def access_credentials() -> bool:
+    """The sender's Cloudflare Access service-token credentials (the receiver requires its verified assertion on every
+    host). The worker reports this in its heartbeat; the release route refuses without it, and nothing is sent."""
+    return bool(os.environ.get(ACCESS_ID_ENV) and os.environ.get(ACCESS_SECRET_ENV))
 
 
 def receiver_enabled() -> bool:
@@ -484,10 +491,14 @@ def release(db: Session, task: models.Task, *, founder: str, shown_sha256: str |
         return {"id": remote["id"], "payload_sha256": remote["payload_sha256"], "delivery": remote["delivery"]}
     if task.status not in RELEASABLE:
         raise HandoffError(409, "TASK_NOT_RELEASABLE")
-    live = db.scalar(select(func.count()).select_from(models.Task).where(
+    # Capacity, atomic in the database: every release locks one row (after its task's), then counts the live
+    # releases with THE predicate (_remote: audited only; legacy rows never count). renew() keeps every live lease
+    # current only up to MAX_POLLS (its invariant below); concurrent releases of different tasks serialize here.
+    _locked_state(db, CAPACITY_KEY)
+    waiting = db.scalars(select(models.Task).where(
         models.Task.status == enums.TaskStatus.WAITING_EXTERNAL,
-        models.Task.context["remote_stage_c"]["id"].as_string().is_not(None)))
-    if live >= MAX_POLLS:   # renew() keeps every live lease current only up to MAX_POLLS (its invariant below)
+        models.Task.context["remote_stage_c"]["id"].as_string().is_not(None))).all()
+    if sum(1 for t in waiting if released(db, t)) >= MAX_POLLS:
         raise HandoffError(409, "HANDOFF_CAPACITY")
     text = _eligible_text(db, task)
     packet = {"version": VERSION, "id": str(uuid.uuid4()), "origin": "production", "origin_task_key": task.key,
@@ -599,6 +610,11 @@ def closed(db: Session, task: models.Task, status: enums.TaskStatus, actor: str)
 Transport = Callable[..., tuple[int, bytes, str | None]]   # (method, path, body, extra headers | None)
 
 
+HTTP_SLOTS = 2   # the renewal thread and the worker tick
+_HTTP_POOL = ThreadPoolExecutor(max_workers=HTTP_SLOTS, thread_name_prefix="stage-c-handoff-http")
+_HTTP_FREE = threading.BoundedSemaphore(HTTP_SLOTS)
+
+
 def http_transport(method: str, path: str, body: bytes | None,
                    extra: dict | None = None) -> tuple[int, bytes, str | None]:
     """One HTTPS request to the configured Stage C origin: certificate verification on, no redirects, no proxy
@@ -615,9 +631,10 @@ def http_transport(method: str, path: str, body: bytes | None,
                **(extra or {})}
     if body is not None:
         headers["content-type"] = "application/json"
-    if os.environ.get(ACCESS_ID_ENV) and os.environ.get(ACCESS_SECRET_ENV):
-        headers["cf-access-client-id"] = os.environ[ACCESS_ID_ENV]
-        headers["cf-access-client-secret"] = os.environ[ACCESS_SECRET_ENV]
+    if not access_credentials():
+        return 0, b"", None
+    headers["cf-access-client-id"] = os.environ[ACCESS_ID_ENV]
+    headers["cf-access-client-secret"] = os.environ[ACCESS_SECRET_ENV]
     deadline, client = time.monotonic() + DEADLINE_S, None
 
     def call() -> tuple[int, bytes, str | None]:
@@ -630,18 +647,29 @@ def http_transport(method: str, path: str, body: bytes | None,
                     return 0, b"", None
                 data += chunk
             return r.status_code, data, r.headers.get(MAC_HEADER)
-    pool = ThreadPoolExecutor(max_workers=1)
+    # Bounded: at most HTTP_SLOTS requests in flight (queued or running) on one shared pool of that many threads. A
+    # request whose thread is stuck past its deadline (e.g. a name lookup, which no socket timeout covers) keeps its
+    # slot until it ends; when every slot is taken the call is refused at once (status 0: retried later with
+    # back-off), so stalled requests can never grow threads or a queue.
+    if not _HTTP_FREE.acquire(blocking=False):
+        log.warning("stage c handoff transport busy: %s %s", method, path)
+        return 0, b"", None
+    future = None
     try:
+        wait = max(min(TIMEOUT_S, deadline - time.monotonic()), 0.01)
         client = httpx.Client(trust_env=False, follow_redirects=False, verify=True,
-                              timeout=max(min(TIMEOUT_S, deadline - time.monotonic()), 0.01))
-        return pool.submit(call).result(timeout=max(deadline - time.monotonic(), 0))
+                              timeout=httpx.Timeout(connect=wait, read=wait, write=wait, pool=wait))
+        future = _HTTP_POOL.submit(call)
+        future.add_done_callback(lambda _: _HTTP_FREE.release())
+        return future.result(timeout=max(deadline - time.monotonic(), 0))
     except Exception:  # noqa: BLE001 - any transport failure or the deadline is a retryable "unreachable"
         log.warning("stage c handoff transport failed: %s %s", method, path)
         return 0, b"", None
     finally:
+        if future is None:
+            _HTTP_FREE.release()    # never submitted: the slot is free again
         if client is not None:
             client.close()          # closes the socket: a request still running past the deadline ends here
-        pool.shutdown(wait=False, cancel_futures=True)   # the deadline bounds the worker tick: never wait on the thread
 
 
 def _verified(method: str, path: str, status: int, request: bytes | None, body: bytes, sig: str | None) -> dict | None:
@@ -708,6 +736,8 @@ def sync(db: Session, transport: Transport | None = None, *, paused: bool = Fals
         return {"handoff": "disabled"}
     if _signing_key() is None:   # only a process holding the release key sends anything (the release route refuses)
         return {"handoff": "no_signing_key"}
+    if not access_credentials():   # the receiver requires the Access assertion: sending without it only fails
+        return {"handoff": "no_access_credentials"}
     work, at = _work(db), _now(now)
     withdrawals = [t.id for t, r in work if t.status != enums.TaskStatus.WAITING_EXTERNAL
                    and _due({"next_attempt_at": r.get("withdraw_next_at")}, at)]
@@ -722,7 +752,7 @@ def renew(db: Session, transport: Transport | None = None, *, now: datetime | No
     """Lease renewal on its own budget: every due status poll of a delivered release, oldest first. Each carries the
     signed "open" statement only while the release still stands under its task lock (_poll). release() keeps at most
     MAX_POLLS releases live, so one pass renews them all."""
-    if not sender_enabled() or _signing_key() is None:
+    if not sender_enabled() or _signing_key() is None or not access_credentials():
         return {"handoff": "disabled"}
     at = _now(now)
     polls = sorted((r.get("last_attempt_at") or "", t.id) for t, r in _work(db)

@@ -130,8 +130,9 @@ def test_pg_wait(engine):
         _, receipt = h.import_packet(s, p["id"], p)
         key = receipt["task_key"]
         row = h._row(s, p["id"])   # the release expires 1.5 s from now
+        at = datetime.now(timezone.utc).isoformat()
         row.value = {**row.value, "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=1.5)).isoformat(),
-                     "last_open_at": datetime.now(timezone.utc).isoformat()}   # production's "open" is current
+                     "last_open_at": at, "lease_since": at}   # production's "open" lease is current
         s.commit()
     errors = []
 
@@ -153,3 +154,43 @@ def test_pg_wait(engine):
     assert not t.is_alive() and errors and "expired before its first authorization" in errors[0]
     with Session(engine) as s:
         assert s.get(models.ControlState, control.PILOT_AUTHORIZATION) is None
+
+
+def test_pg_capacity(engine, monkeypatch):
+    """Concurrent releases of DIFFERENT production tasks cannot exceed MAX_POLLS: every release locks the capacity
+    row in the database before counting live (audited) releases, so exactly one of two takes the last slot."""
+    for k, v in {h.SENDER_FLAG: "true", h.URL_ENV: "https://stagec.example.invalid", h.RELEASE_KEY_ENV: "00" * 32,
+                 h.ACCESS_ID_ENV: "id", h.ACCESS_SECRET_ENV: "secret"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv(h.RECEIVER_FLAG, raising=False)
+    monkeypatch.setattr(h, "MAX_POLLS", 1)
+    with Session(engine) as s:
+        dev = s.scalar(select(models.Agent).where(models.Agent.key == "developer"))
+        dev.enabled = True
+        for key in ("TASK-0001", "TASK-0002"):
+            s.add(models.Task(key=key, title=BODY["title"], objective=BODY["objective"],
+                              success_criteria=BODY["success_criteria"], status=enums.TaskStatus.BACKLOG,
+                              assigned_agent_id=dev.id, context={"write": True, "stage_c": {"paths": BODY["paths"]}}))
+        s.commit()
+    out, start = {}, threading.Barrier(2)
+
+    def run(key):
+        with Session(engine) as s:
+            task = s.scalar(select(models.Task).where(models.Task.key == key))
+            shown = h.view_digest(s, task)
+            s.commit()
+            start.wait()
+            try:
+                out[key] = h.release(s, task, founder=FID, shown_sha256=shown)["delivery"]
+            except h.HandoffError as e:
+                s.rollback()
+                out[key] = e.code
+    threads = [threading.Thread(target=run, args=(k,)) for k in ("TASK-0001", "TASK-0002")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+        assert not t.is_alive()
+    assert sorted(out.values()) == ["HANDOFF_CAPACITY", "PENDING"], out
+    with Session(engine) as s:
+        assert sum(h.released(s, t) for t in s.scalars(select(models.Task))) == 1

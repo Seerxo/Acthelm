@@ -1199,6 +1199,8 @@ def release_task_to_stage_c(key: str, body: schemas.HandoffRelease, request: Req
         raise HTTPException(409, "this worker writes code itself; the handoff sender runs only where code write is off")
     if autonomy.get("handoff_signing_key") is not True:   # the worker's heartbeat: it can sign, so it can send
         raise HTTPException(503, "HANDOFF_DISABLED")
+    if autonomy.get("handoff_access") is not True:   # nor without the Access credentials: nothing would ever arrive
+        raise HTTPException(503, "HANDOFF_ACCESS_MISSING")   # refused before any state change
     task = _by_key(db, models.Task, key)
     try:
         return stage_c_handoff.release(db, task, founder=who.id, shown_sha256=body.source_sha256)

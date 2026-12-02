@@ -33,7 +33,7 @@ KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
 KEY_HEX, PUB_HEX = bytes(range(32)).hex(), KEY.public_key().public_bytes_raw().hex()
 SIDES = {
     "prod": {"CF_ACCESS_DESK_HOST": PROD_HOST, h.SENDER_FLAG: "true", h.URL_ENV: f"https://{SC_HOST}",
-             h.RECEIVER_FLAG: None, h.RELEASE_KEY_ENV: KEY_HEX},
+             h.RECEIVER_FLAG: None, h.RELEASE_KEY_ENV: KEY_HEX, h.ACCESS_SECRET_ENV: "s" * 40},
     "sc": {"CF_ACCESS_DESK_HOST": SC_HOST, h.RECEIVER_FLAG: "true", h.SENDER_FLAG: None, h.URL_ENV: None,
            h.RELEASE_KEY_ENV: None},
 }
@@ -164,7 +164,7 @@ def w(monkeypatch):
     monkeypatch.setenv("STAGE_C_HANDOFF_ACCESS_CLIENT_ID", "client-id")
     monkeypatch.setattr(main.worker, "worker_state",
                         lambda db: {"runtime": {"git_sha": SHA}, "autonomy": {"code_write_flag": False,
-                                                                              "handoff_signing_key": True}})
+                                                                              "handoff_signing_key": True, "handoff_access": True}})
     world = World(monkeypatch)
     world.use("prod")
     yield world
@@ -774,7 +774,7 @@ def test_no_key(w):
     r = w.release()
     assert r.status_code == 503 and "HANDOFF_DISABLED" in r.text and "remote_stage_c" not in w.prod_task().context
     w.mp.setattr(main.worker, "worker_state", lambda db: {"runtime": {"git_sha": SHA},
-                                                          "autonomy": {"code_write_flag": False, "handoff_signing_key": True}})
+                                                          "autonomy": {"code_write_flag": False, "handoff_signing_key": True, "handoff_access": True}})
     assert w.release().status_code == 201
     with w.on("prod", **{h.RELEASE_KEY_ENV: None}), Session(w.prod) as s:   # reports it; writes nothing unlocked
         before = dict(w.prod_task().context["remote_stage_c"])
@@ -1427,7 +1427,7 @@ def test_stale_worker(w, monkeypatch):
     task is left as it was."""
     for status in ("STALE", "NO_DATA"):
         monkeypatch.setattr(main.worker, "worker_state", lambda db, st=status: {
-            "status": st, "autonomy": {"code_write_flag": False, "handoff_signing_key": True}})
+            "status": st, "autonomy": {"code_write_flag": False, "handoff_signing_key": True, "handoff_access": True}})
         assert w.release().status_code == 503
     assert w.prod_task().status == enums.TaskStatus.BACKLOG and "remote_stage_c" not in w.prod_task().context
 
@@ -1661,3 +1661,54 @@ def test_transition_atomic(w):
         rows = s.scalars(select(models.AuditLog).where(models.AuditLog.action == "handoff.delivery")).all()
         assert len(rows) == 1 and (rows[0].before["delivery"], rows[0].after["delivery"]) == ("PENDING", "DELIVERED")
     assert len(w.sc_tasks()) == 1
+
+
+def test_access_missing(w, monkeypatch):
+    """A sender without its Access service-token credentials (the receiver requires the assertion on every host): the
+    release is refused before any state change, and the worker sends nothing."""
+    with Session(w.prod) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        task.context = {**task.context, "autonomous": True}
+        s.commit()
+    monkeypatch.setattr(main.worker, "worker_state", lambda db: {
+        "status": "HEALTHY", "autonomy": {"code_write_flag": False, "handoff_signing_key": True,
+                                          "handoff_access": False}})
+    assert w.release().status_code == 503
+    task = w.prod_task()
+    assert task.status == enums.TaskStatus.BACKLOG and task.context.get("autonomous") is True
+    assert "remote_stage_c" not in task.context
+    with Session(w.prod) as s:
+        assert not s.scalars(select(models.AuditLog).where(models.AuditLog.action.like("handoff.%"))).all()
+    w.mp.delenv(h.ACCESS_SECRET_ENV)
+    with Session(w.prod) as s:
+        assert h.sync(s, w.transport) == {"handoff": "no_access_credentials"} and w.calls == []
+        assert h.http_transport("GET", h.API_PREFIX + str(uuid.uuid4()), None) == (0, b"", None)
+
+
+def test_transport_bounded(monkeypatch):
+    """Requests stuck past their deadline (a stalled name lookup no socket timeout covers) hold at most HTTP_SLOTS
+    threads: further calls are refused at once (retried later), and the thread count never grows."""
+    import threading
+    import time
+    import httpx
+    for k, v in {h.URL_ENV: "https://stagec.example.invalid", h.TOKEN_ENV: "t" * 40, h.ACCESS_ID_ENV: "id",
+                 h.ACCESS_SECRET_ENV: "secret"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(h, "DEADLINE_S", 0.05)
+    gate = threading.Event()
+
+    def stuck(self, *a, **k):
+        gate.wait(10)
+        raise httpx.ConnectError("lookup stalled")
+    monkeypatch.setattr(httpx.Client, "stream", stuck)
+    before = threading.active_count()
+    try:
+        assert [h.http_transport("GET", "/x", None) for _ in range(20)] == [(0, b"", None)] * 20
+        assert threading.active_count() - before <= h.HTTP_SLOTS
+        assert sum(t.name.startswith("stage-c-handoff-http") for t in threading.enumerate()) <= h.HTTP_SLOTS
+    finally:
+        gate.set()
+    end = time.monotonic() + 5   # the stuck requests end: every slot is free again
+    while time.monotonic() < end and h._HTTP_FREE._value < h.HTTP_SLOTS:
+        time.sleep(0.01)
+    assert h._HTTP_FREE._value == h.HTTP_SLOTS
