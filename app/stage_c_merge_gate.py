@@ -127,6 +127,10 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
             or facts.get("draft") or not SHA.fullmatch(facts.get("merge_commit") or "")):
         raise ValueError("GitHub does not prove the authorized founder merge")
 
+    from app import stage_c_handoff   # B5: a merge after the handoff's authority ended is never completed under it
+    if late := stage_c_handoff.merge_after_authority(db, task, facts.get("merged_at")):
+        raise ValueError(f"merged after the production handoff's authority ended ({late}): not completed under this "
+                         "authorization; the reconcile records it, flagged for the founder")
     policy = _policy()
     branch = repo_guardian_github.tracked_branch(policy, REPOSITORY)
     _, contexts = repo_guardian_github.merge_statuses(policy)

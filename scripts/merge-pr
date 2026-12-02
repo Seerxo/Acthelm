@@ -13,6 +13,10 @@
 # After a successful merge, the temporary head branch is deleted (see cleanup_branch). Cleanup
 # never fails the merge: the merge is already done, so problems are reported as warnings.
 # Set MERGE_PR_DELETE_BRANCH=0 to keep the branch.
+#
+# Requires timeout(1): the merge call (30 s) and a Stage C task's last authority re-check (20 s) are bounded, and the
+# script refuses to merge without it. A timed-out merge is never read as "not merged": the PR state decides; if
+# GitHub still shows it open after a few checks, the outcome is UNKNOWN (exit 3) and nothing is recorded.
 set -euo pipefail
 
 pr=${1:?usage: merge-pr <pr-number>}
@@ -341,8 +345,8 @@ else
     # Authority is re-checked LAST, after the prompt and every other GitHub read: the handoff lease may have lapsed,
     # or the import been withdrawn or its grant revoked, while the prompt waited. The re-check returns within
     # RECHECK_TIMEOUT and only a local receipt comparison separates it from the bounded merge call.
-    recheck=$(timeout "$RECHECK_TIMEOUT" ssh "${COMPANY_SERVER:-company-os-host}" sudo companyctl stage-c \
-      merge-authorize "$pr" "$head") || {
+    recheck=$(timeout "$RECHECK_TIMEOUT" ssh -n "${COMPANY_SERVER:-company-os-host}" sudo companyctl stage-c \
+      merge-authorize "$pr" "$head" </dev/null) || {
       echo "merge-pr: Stage C task $stage_c_task is no longer authorized; refusing merge" >&2; exit 1; }
     [ "$(printf '%s' "$recheck" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("authorization_id"))')" \
       = "$authorization_id" ] || { echo "merge-pr: Stage C authorization changed; refusing merge" >&2; exit 1; }

@@ -135,6 +135,9 @@ if "merge-complete" in args and os.environ.get("FAKE_SSH_FAIL_COMPLETE_ONCE"):
     if count == 0:
         sys.exit(1)
 if "merge-authorize" in args:
+    if os.environ.get("FAKE_SSH_TTY_LOG"):   # whether this call could read the founder's terminal
+        with open(os.environ["FAKE_SSH_TTY_LOG"], "a") as log:
+            log.write(("tty" if os.isatty(0) else "no-tty") + "\n")
     if os.environ.get("FAKE_BRANCH") != "task/TASK-0070":
         sys.exit(1)
     if os.environ.get("FAKE_SSH_RECHECK_SLEEP"):   # a slow last re-check: its answer would be too old
@@ -573,6 +576,14 @@ def test_merge_call_bound_matches_the_gate_margin():
     assert "MERGE_CALL_TIMEOUT=${MERGE_PR_CALL_TIMEOUT:-%d}" % h.MERGE_CALL_TIMEOUT.total_seconds() in text
     assert "RECHECK_TIMEOUT=%d\n" % h.MERGE_RECHECK_TIMEOUT.total_seconds() in text
     assert h.MERGE_LEASE_MARGIN >= h.CLOCK_SKEW + h.MERGE_RECHECK_TIMEOUT + h.MERGE_CALL_TIMEOUT
+
+
+def test_authority_recheck_cannot_read_the_terminal(env, tmp_path):
+    """The last re-check runs with stdin closed (ssh -n): it can never consume what the founder types."""
+    tty = tmp_path / "tty.log"
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_SSH_TTY_LOG": str(tty)})
+    assert res.returncode == 0, res.stderr
+    assert tty.read_text().splitlines()[-1] == "no-tty"
 
 
 def test_a_slow_authority_recheck_refuses_the_merge(env):

@@ -1026,6 +1026,8 @@ def dispatch_plan(key: str, db: Session = Depends(get_db)) -> dict:
     task = _by_key(db, models.Task, key)
     if stage_c_handoff.imported(db, task):   # B5: never an attended Herdr plan; only the handoff-bound claim runs it
         raise HTTPException(409, f"{key} is a Stage C import; it runs only through its handoff-bound claim")
+    if stage_c_handoff.released(db, task):   # B5: a task handed to Stage C has no local runs on production
+        raise HTTPException(409, f"{key} was handed to Stage C; production plans no local run for it")
     project = db.get(models.Project, task.project_id) if task.project_id else None
     agent = db.get(models.Agent, task.assigned_agent_id) if task.assigned_agent_id else None
     if agent is None:

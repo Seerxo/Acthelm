@@ -106,12 +106,21 @@ public source → CI runner → artifact → release gateway → production host
         evidence commit (`merge_denial(recording=True)` in `complete`, `ingest` and the MERGE_NOT_RECORDED recovery).
         A withdrawal, close or lease lapse after the merge never leaves it unrecorded.
       - A re-run never merges a PR GitHub already merged; it only verifies and records it.
+      - A merge GitHub made after the authority ended (withdrawal, revocation or lease end, compared with GitHub's
+        `merged_at` less CLOCK_SKEW) is recorded as MERGED but flagged: MERGE_AFTER_AUTHORITY on the Desk, an
+        `improvement.merge_after_authority` audit, no merge authorization id, `merge-complete` refuses it, and it never
+        gets a READY_TO_MERGE after the fact.
   - *Push and PR-creation bound:*
     - The authority check runs last, after the privacy re-checks and the remote-head lookup, immediately before the
       push. It runs again immediately before the PR creation.
     - A check passes while the last "open" is at most 300 s old by Stage C's clock, or 360 s by production's.
-    - A push (bounded by the 120 s `_git` timeout) can therefore end up to 120 s after production's earliest close, and
-      a PR creation (bounded to 60 s) up to 60 s after it.
+    - The local call is bounded: the push by the 120 s `_git` timeout, the PR creation by 60 s. The remote write is not
+      bounded the same way. A push or PR creation GitHub accepted may still complete after the local timeout (the
+      server or a credential helper still in flight). The local call can end up to 120 s (push) or 60 s (PR creation)
+      after production's earliest close; a write GitHub completes after the local timeout can come later still.
+    - That late completion is detected and resolved, not prevented. The next publication attempt's recovery path finds
+      the remote branch at the recorded commit and looks the PR up (`find_pr`, `pr_absent`); an unresolved state stays
+      BLOCKED with PR_FAILED for the founder. A PR created without authority cannot merge (merge gate).
   - *Why it stays:* there is no atomic transaction across the Stage C database, production's clock and GitHub.
   - *Compensating control:*
     - Pushes go only to the fork's `task/<KEY>` branch, with a read-only upstream token.
@@ -129,13 +138,24 @@ public source → CI runner → artifact → release gateway → production host
       `test_a_slow_authority_recheck_refuses_the_merge`).
     - `test_first_desk_chain[merged_withdrawn, blocked_withdrawn]`: a merge is recorded after the founder's close;
       `[merge]` checks the call order (check, then push; check, then PR creation).
-- **B5 handoff: a green import PR waits while production's lease is stale.**
-  - *Bound:* until the next successful renewal (60 s cadence) plus one reconcile tick. A lease that is current but has
-    less than MERGE_LEASE_MARGIN left waits the same way.
-  - *Why it stays:* intended. A stale lease may mean production closed the task.
-  - *Compensating control:* `stage_c_ci.ingest` waits (`LEASE_WAIT`) instead of blocking, and the merge gate refuses
-    while the lease is stale or short.
-  - *Evidence:* `test_first_desk_chain[merge]`, the lease-lapse step.
+- **B5 handoff: a green import PR waits while production's lease is stale or short.**
+  - *Bound:* after a renewal outage, until the next successful renewal. Failed renewals back off up to MAX_BACKOFF
+    (15 min), so a green PR can wait about that long after the outage ends, plus one reconcile tick. While production
+    withholds its "open" (the task changed, dependencies open, project not active, gate held, or agents paused), the PR
+    waits indefinitely until the founder acts.
+  - *Why it stays:* intended and fail-safe. A stale lease may mean production closed or changed the task.
+  - *Compensating control:* `stage_c_ci.ingest` waits (`LEASE_WAIT`, which names the lease as the reason) instead of
+    blocking, and the merge gate refuses while the lease is stale or short. The specific production-side reason is on
+    production's Desk, not on Stage C.
+  - *Evidence:* `test_first_desk_chain[merge]`, the lease-lapse and short-lease steps.
+- **B5 handoff: a delivery can be sent just after a close or expiry.** `_deliver` re-checks the release under the task
+  lock (`delivery_denial`) and then sends. A close or release expiry committed after that check is linearized after
+  the send.
+  - *Bound:* the send itself, at most DEADLINE_S (15 s) after the check.
+  - *Why it stays:* the check and the HTTP request cannot be one transaction.
+  - *Compensating control:* the close queues a signed withdrawal, which Stage C applies to the import (it is never run
+    without a fresh grant and a current "open"), and production never sends "open" for a closed task.
+  - *Evidence:* `test_deliver_expiry_race`, `test_deliver_close_race`.
 - **B5 handoff: a CI repair of an imported task is not published.**
   - *Bound:* a state, not a time window. The task ends BLOCKED (PR_FAILED, recovery mismatch) or waits in REVIEW, and
     nothing is pushed.

@@ -1712,6 +1712,39 @@ def merge_denial(db: Session, task, head: str | None = None, margin: timedelta =
     return None
 
 
+def merge_after_authority(db: Session, task, merged_at) -> str | None:
+    """Why GitHub's merge of this import (at `merged_at`, GitHub's clock) came after its authority to merge ended, or
+    None (a native task, or merged while authority stood). Recording a merge needs no authority (merge_denial
+    recording), but a late one is never shown as authorized: stage_c_ci records it MERGED and flagged, without the
+    earlier merge authorization. Authority ended at the first of: production's withdrawal, a revocation of this task's
+    grant (or of the delivery's grant nonce) after the newest delivery evidence, and the lease end (last signed "open"
+    + OPEN_WINDOW). Only a merge whose time, less CLOCK_SKEW, is at or after that end counts as late. An unknown merge
+    time is late (fail closed). ponytail: the lease end is the newest one; a lapse that a later renewal covered is not
+    visible here (the merge gate refused merges during it)."""
+    rec = import_record(db, task)
+    if rec is None:
+        return None
+    at = _utc(merged_at)
+    if at is None:
+        return "merged_at_unknown"
+    hv = rec[1]
+    ends = [("withdrawn", _utc(hv.get("withdrawn_at")))]
+    last = _utc(hv.get("last_open_at"))
+    ends.append(("lease_ended", last + OPEN_WINDOW if last else datetime.min.replace(tzinfo=timezone.utc)))
+    entry = db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == DELIVERY_EVIDENCE, models.AuditLog.entity_key == task.key,
+        models.AuditLog.task_id == task.id).order_by(models.AuditLog.id.desc()).limit(1)).first()
+    nonce = (entry.after or {}).get("grant_nonce") if entry is not None else None
+    for r in db.scalars(select(models.AuditLog).where(
+            models.AuditLog.action == "stage-c.authorization.revoke",
+            models.AuditLog.id > (entry.id if entry is not None else 0))):
+        before = r.before or {}
+        if before.get("task_key") == task.key or (nonce and before.get("claim_nonce") == nonce):
+            ends.append(("revoked", _utc(r.occurred_at if r.occurred_at.tzinfo else
+                                         r.occurred_at.replace(tzinfo=timezone.utc))))
+    return next((why for why, end in ends if end is not None and at - CLOCK_SKEW >= end), None)
+
+
 def publish_grant(db: Session, task, run_id: int) -> str | None:
     """The delivery commit the founder's publication grant names (control.authorize_pilot publish_commit), when run
     `run_id` consumed it for this import; else None (a coding grant, or a native task). Read once after the claim."""

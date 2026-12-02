@@ -34,6 +34,9 @@ from app.commit_statuses import (STATUS_FAILED, STATUS_PAGE, STATUS_QUERY, lates
 
 ACTOR = "stage-c-ci"
 MERGE_NOT_RECORDED = "Merge not recorded: "
+# B5: an import merged on GitHub after its handoff authority ended (stage_c_handoff.merge_after_authority): recorded as
+# MERGED, never as authorized, and flagged for the founder (Desk failure category MERGE_AFTER_AUTHORITY).
+MERGE_AFTER_AUTHORITY = "Merge after authority: "
 MAX_REPAIRS = 2
 FAILED = {"failure", "timed_out", "startup_failure"}
 # A fork PR's workflow run that waits for the founder's "Approve and run workflows" has not run: it is pending, never a
@@ -253,7 +256,9 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
         models.AuditLog.action == "improvement.merge_authorized",
         models.AuditLog.entity_key == task.key,
         models.AuditLog.task_id == task.id).order_by(models.AuditLog.id.desc())))
-    authorization = next((event for event in authorizations if (
+    from app import stage_c_handoff   # late: stage_c_handoff imports modules that import this one
+    late = stage_c_handoff.merge_after_authority(db, task, facts.get("merged_at"))
+    authorization = None if late else next((event for event in authorizations if (
         event.actor == "scripts/merge-pr" and event.entity_type == "task"
         and (event.after or {}).get("repository") == repository
         and (event.after or {}).get("pr_number") == base.get("pr_number")
@@ -269,7 +274,8 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
                      "branch": tracked_branch,
                      "review_audit_id": _evidence(task, "READY_TO_MERGE").get("review_audit_id"),
                      "merge_path": merge_path,
-                     "merge_authorization_id": authorization.id if authorization else None})
+                     "merge_authorization_id": authorization.id if authorization else None,
+                     **({"merge_after_authority": late} if late else {})})
     if recovered_block is not None:
         before = {"status": task.status.value, "error": task.error}
         task.status = enums.TaskStatus.REVIEW
@@ -282,6 +288,14 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
                             "blocked_audit_id": recovered_block.id,
                             "pr_number": base.get("pr_number"), "head_sha": base.get("commit"),
                             "merge_commit": facts["merge_commit"]})
+    if late:   # a fact, recorded; never shown as an authorized merge
+        task.error = MERGE_AFTER_AUTHORITY + late
+        audit.record(db, actor=ACTOR, action="improvement.merge_after_authority", entity_type="task",
+                     entity_key=task.key, task_id=task.id, reason=late,
+                     after={"pr_number": base.get("pr_number"), "head_sha": base.get("commit"),
+                            "merge_commit": facts["merge_commit"], "merged_at": facts.get("merged_at"),
+                            "merged_by": login, "reason": late})
+        return {"outcome": "MERGED", "merge_after_authority": late}
     return {"outcome": "MERGED"}
 
 
@@ -325,7 +339,10 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
         # Polling or an outage may hide the green interval before the founder merges. Reconstruct
         # it only from complete exact-head CI timestamps and the persisted independent review.
         completed, merged_at = _timestamp(facts.get("ci_completed_at")), _timestamp(facts.get("merged_at"))
-        if (stage in ("PR_OPEN", "CI") and completed and merged_at and completed <= merged_at):
+        from app import stage_c_handoff   # late: stage_c_handoff imports modules that import this one
+        # Never a READY_TO_MERGE written after the fact for a merge made after the handoff's authority ended.
+        if (stage in ("PR_OPEN", "CI") and completed and merged_at and completed <= merged_at
+                and not stage_c_handoff.merge_after_authority(db, task, facts.get("merged_at"))):
             context = {**(task.context or {}), "improvement": {
                 **((task.context or {}).get("improvement") or {}), "stage": "READY_TO_MERGE"}}
             premerge_facts = {**facts, "state": "open", "merged": False}
