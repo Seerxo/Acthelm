@@ -1920,6 +1920,32 @@ def test_a_copy_is_trusted_only_after_docker_cp_exits_zero(monkeypatch):
     assert host.api_inventory(API, docker, lambda argv, **kw: Copy(good))["packages"] == [["pip", "25.0.1"]]
 
 
+def test_a_docker_cp_that_cannot_start_is_counted_infrastructure(tmp_path, monkeypatch):
+    """rev13 finding: an OSError starting `docker cp` escaped api_inventory, so _complete_inventory never counted it
+    and the timer retried forever. It is RetryLater (the container is still removed), counted up to
+    INVENTORY_ATTEMPTS, then the founder."""
+    calls = []
+
+    def docker(argv, **kw):
+        calls.append(argv[1])
+        return subprocess.CompletedProcess(argv, 0, stdout=CTR + "\n" if argv[1] == "create" else "", stderr="")
+
+    def popen(argv, **kw):
+        raise FileNotFoundError("docker")
+    with pytest.raises(host.RetryLater, match="docker cp failed to start"):
+        host.api_inventory(API, docker, popen)
+    assert calls == ["create", "rm"]
+    real = host.api_inventory
+    monkeypatch.setattr(host, "api_inventory", lambda image, d: real(image, docker, popen))
+    path, record = _ready_record(tmp_path)
+    for n in range(1, host.INVENTORY_ATTEMPTS + 1):
+        with pytest.raises(host.RetryLater, match=f"{n}/{host.INVENTORY_ATTEMPTS}"):
+            host._complete_inventory(path, json.loads(path.read_text()), docker)
+    with pytest.raises(rg.Refused, match="founder may run prepare --retry"):
+        host._complete_inventory(path, json.loads(path.read_text()), docker)
+
+
+
 def test_inventory_bounded(monkeypatch):
     """The copy is read through a cap and killed past it: never buffered whole."""
     tar = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n" + "x" * 50_000})

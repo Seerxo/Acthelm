@@ -392,8 +392,11 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
         raise rg.Refused("could not create a stopped container from the api image")
     found, dists, files, records = {}, set(), {}, {}
     try:
-        proc = popen(["docker", "cp", f"{ctr}:{SITE_PACKAGES}", "-"], stdout=subprocess.PIPE,
-                     stderr=subprocess.DEVNULL)
+        try:
+            proc = popen(["docker", "cp", f"{ctr}:{SITE_PACKAGES}", "-"], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as error:   # infrastructure: counted, bounded (like create)
+            raise RetryLater(f"docker cp failed to start: {type(error).__name__}") from None
         timed_out, stream_error, drained = threading.Event(), None, False
         timer = threading.Timer(COPY_TIMEOUT_S, lambda: (timed_out.set(), proc.kill()))
         timer.start()
