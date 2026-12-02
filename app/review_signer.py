@@ -7,7 +7,7 @@ the unauthenticated /run; a read-only sandbox still reads files, so the key coul
   internal network shared only with company-reasoner (the worker is not on it), no route to the internet;
 - the gateway reaches it through a Unix socket in a host directory no agent container mounts;
 - each request must be signed by the gateway key (namespace seerxo-review-request), be fresh, and carry a nonce
-  never seen before; only then does the signer build the review itself (fixed RELEASE_REVIEW_PROMPT + the
+  never seen before; only then does the signer build the review itself (fixed rg.review_prompt(packet) + the
   packet), ask company-reasoner, validate the structured answer strictly, and sign the attestation.
 
 Nothing a caller sends can become the verdict: the request has no verdict field, and the reasoner's answer is
@@ -123,7 +123,7 @@ class Signer:
                 return 409, {"error": "nonce already used"}
             self.nonces[packet["nonce"]] = stamp
         try:
-            result = self.ask({"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
+            result = self.ask({"provider": self.provider, "prompt": rg.review_prompt(packet) + json.dumps(packet),
                                "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1})
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}

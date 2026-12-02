@@ -93,6 +93,8 @@ class World:
             "checks_command": ["true"], "identity_report": str(tmp / "identity.json")})
         self.check_calls, self.review_calls = [], []
         self.checks_pass, self.verdict, self.review_key, self.review_error = True, "APPROVE", "reviewer", None
+        self.osv_calls, self.osv_error, self.packets = [], None, []
+        self.provenance_calls, self.provenance_error = [], None
 
     def report(self, last_sha, ok=True, pending=False, at=None, problem=None):
         """The host's identity verdict as root writes it; the gateway only reads it."""
@@ -134,8 +136,26 @@ class World:
         self.check_calls.append(sha)
         return {"passed": self.checks_pass, "summary": "fixture"}
 
+    def osv(self, facts, now):
+        self.osv_calls.append(facts["sha"])
+        if self.osv_error:
+            raise self.osv_error
+        return {"source": "api.osv.dev", "queried_at": now.isoformat(), "response_sha256": "ab" * 32,
+                "vulnerable": {"a==0.9": ["GHSA-x"]}, "fixed": {"GHSA-x": {"a": ["1.0"]}}}
+
+    def provenance(self, lock_text, now):
+        """The gateway's PyPI check with every lock hash taken as published (provenance_evidence is tested offline in
+        tests/test_verify_lock_hashes.py)."""
+        self.provenance_calls.append(lock_text)
+        if self.provenance_error:
+            raise self.provenance_error
+        return svc.provenance_evidence(lock_text, now, lambda name, version: json.dumps({
+            "info": {"version": version}, "urls": [{"digests": {"sha256": h}} for _, hs in rg.parse_lock(lock_text)
+                                                   for h in hs]}).encode())
+
     def review(self, packet):
         self.review_calls.append(packet["nonce"])
+        self.packets.append(packet)
         if self.review_error:
             raise self.review_error
         out = {"verdict": self.verdict, "fingerprint": packet["fingerprint"], "findings": []}
@@ -143,7 +163,8 @@ class World:
         return {"attestation": att, "signature": rg.sign(rg.canonical(att), self.keys[self.review_key][0], rg.NS_REVIEW)}
 
     def tick(self, clock=None):
-        return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=self.checks, review=self.review)
+        return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=self.checks, review=self.review,
+                        osv=self.osv, provenance=self.provenance)
 
     def host_verify(self, name):
         """What the production host does with the outbox entry, from its own clone (here: the work tree)."""
@@ -159,7 +180,9 @@ class World:
                  "changed_paths": rg.git_changed_paths(self.work, ledger["last_sha"], m["sha"]),
                  "ancestor_of_parent": True, "diff": rg.git_release_diff(self.work, ledger["last_sha"], m["sha"]),
                  "inputs_digest": digest, "build_record": record, "driver_bound": True, "driver_sha256": DRIVER,
-                 "images_present": True, "anchored_images": True}
+                 "images_present": True, "anchored_images": True,
+                 "requirements": {k: sh(self.work, "git", "show", f"{c}:requirements.txt") + "\n"
+                                  for k, c in (("running", ledger["last_sha"]), ("release", m["sha"]))}}
         return rg.verify_release(raw, sig, policy=policy, founder_key=self.keys["founder"][1], host_facts=facts,
                                  state=ledger, now=NOW)
 
@@ -176,6 +199,8 @@ def test_a_low_risk_commit_becomes_a_manifest_the_host_accepts(w):
     assert out["outcome"] == "SIGNED" and out["sha"] == sha
     assert w.host_verify(out["detail"])["sha"] == sha
     assert len(w.check_calls) == 1 and len(w.review_calls) == 1
+    assert "dependencies" not in w.packets[0] and w.osv_calls == []   # unchanged recipe: running format, no OSV
+    assert w.provenance_calls == []                                    # ...and no PyPI query (#112 itself, too)
     assert not w.cfg.founder_queue.exists()
 
 
@@ -466,3 +491,295 @@ def test_gateway_state_is_fsynced_with_its_directory(w, monkeypatch):
     w.tick()
     import stat as st
     assert any(st.S_ISREG(m) for m in synced) and any(st.S_ISDIR(m) for m in synced)
+
+
+# --------------------------------------------------------------------------- dependency evidence (R-ev)
+
+DOCKERFILE = "FROM python:3.12-slim AS api\nRUN pip install --no-compile --require-hashes -r requirements.txt\n"
+HASH = " \\\n    --hash=sha256:" + "ab" * 32                  # a release lock must be hash-pinned (rg.parse_pins)
+
+
+def running_lock(w):
+    """Production runs a commit with a real lock and the evidenced install line (the fixture base has neither)."""
+    sha = w.commit("lock", **{"requirements.txt": "a==0.9\n", "Dockerfile": DOCKERFILE})
+    w.push()
+    inputs = w.inputs_of(sha)
+    w.cfg.ledger.write_text(json.dumps(json.loads(w.cfg.ledger.read_text()) | {
+        "last_sha": sha, "bound_inputs": inputs, "bound_images": bound(inputs)}))
+    w.report(sha)
+    return sha
+
+
+def bump(w, lock=f"a==1.0{HASH}\n", dockerfile=DOCKERFILE, packages=(("a", "1.0"), ("pip", "25.0.1"))):
+    """A candidate that changes the lock; root measured `packages` in its api image (None: an old-bundle record)."""
+    sha = w.commit("bump", **{"requirements.txt": lock, "Dockerfile": dockerfile})
+    w.push()
+    digest = w.inputs_of(sha)
+    path = w.builds / f"{digest}.json"
+    record = json.loads(path.read_text()) | {"recipe": "founder"}     # what a founder prepare writes
+    if packages is not None:
+        record["installed"] = {"image": record["images"]["api"], "packages": sorted(map(list, packages))}
+    path.write_text(json.dumps(record))
+    return sha
+
+
+def test_deps_tick_ok(w):
+    running = running_lock(w)
+    sha = bump(w)
+    out = w.tick()
+    assert out["outcome"] == "FOUNDER_REQUIRED" and w.osv_calls == [sha]
+    draft = json.loads(next(w.cfg.founder_queue.iterdir()).read_text())
+    d = draft["evidence"]["dependencies"]
+    assert w.packets[0]["dependencies"] == d and rg.valid_packet(w.packets[0])
+    assert d["pins_changed"] == [["a", "0.9", "1.0"]] and d["installed"]["image"] == draft["images"]["api"]
+    assert d["install"]["status"] == "ready" and "command" not in d["install"]
+    raw = rg.canonical(draft)                       # the founder signs the queued draft; the host verifies it
+    w.cfg.outbox.mkdir()
+    (w.cfg.outbox / "x.json").write_bytes(raw)
+    (w.cfg.outbox / "x.sig").write_text(rg.sign(raw, w.keys["founder"][0], rg.NS_RELEASE))
+    assert w.host_verify("x")["sha"] == sha and running != sha
+
+
+def test_deps_wait(w):
+    """A record without an inventory (built under the old host bundle) waits before any attempt is counted."""
+    running_lock(w)
+    sha = bump(w, packages=None)
+    out = w.tick()
+    assert out["outcome"] == "WAITING" and "inventory" in out["reason"]
+    assert w.check_calls == [] and w.osv_calls == []
+    assert sha not in json.loads(w.cfg.state.read_text()).get("attempts", {})
+
+
+def test_deps_refused(tmp_path):
+    """No install line, a non-pin lock line, an extra package, or the base image's pip missing: refused, unchecked."""
+    for i, (kw, why) in enumerate([
+            ({"lock": "a>=1.0\n"}, "not an exact == pin"),
+            ({"lock": "a==1.0\n"}, "without --hash"),                         # option C: the lock is hash-pinned
+            ({"packages": (("a", "1.0"), ("pip", "25.0.1"), ("evil", "1"))}, "not exactly the lock"),
+            ({"packages": (("a", "1.0"),)}, "not exactly the lock")]):
+        (tmp_path / str(i)).mkdir()
+        w = World(tmp_path / str(i))
+        running_lock(w)
+        bump(w, **kw)
+        out = w.tick()
+        assert out["outcome"] == "REFUSED" and why in out["detail"], out
+        assert w.check_calls == [] and w.review_calls == []
+
+
+@pytest.mark.parametrize("dockerfile", ["FROM scratch AS api\n", "RUN anything \\\n  at all\n"])
+def test_deps_evidence_is_decided_by_measurement_not_dockerfile_text(tmp_path, dockerfile):
+    """rev8 decision (I1): the gateway no longer analyses the Dockerfile; it is diff text for the reviewer. Whatever
+    it says, evidence exists exactly when the host-measured inventory is the lock, and is refused when it is not."""
+    w = World(tmp_path)
+    running_lock(w)
+    bump(w, dockerfile=dockerfile)
+    assert w.tick()["outcome"] == "FOUNDER_REQUIRED" and "dependencies" in w.packets[0]
+    (tmp_path / "b").mkdir()
+    w = World(tmp_path / "b")
+    running_lock(w)
+    bump(w, dockerfile=dockerfile, packages=(("a", "1.0"), ("pip", "25.0.1"), ("evil", "1")))
+    out = w.tick()
+    assert out["outcome"] == "REFUSED" and "not exactly the lock" in out["detail"] and w.review_calls == []
+
+
+def test_deps_simulated_113_carries_full_evidence_including_provenance(w):
+    """Transition: after #112 (no recipe change, old path above), the next recipe-changing release (simulated #113: a
+    hashed lock bumping opentelemetry-api to 1.45.2) is reviewed with full evidence, PyPI provenance included, and
+    the host verifies it from its own clone."""
+    running_lock(w)
+    h1, h2 = "1a" * 32, "2b" * 32
+    lock = f"a==1.0{HASH}\nopentelemetry-api==1.45.2 \\\n    --hash=sha256:{h1} \\\n    --hash=sha256:{h2}\n"
+    sha = bump(w, lock=lock,
+               packages=(("a", "1.0"), ("opentelemetry-api", "1.45.2"), ("pip", "25.0.1")))
+    out = w.tick()
+    assert out["outcome"] == "FOUNDER_REQUIRED" and len(w.provenance_calls) == 1
+    d = w.packets[0]["dependencies"]
+    assert (d["provenance"]["source"], d["provenance"]["pins"], d["provenance"]["hashes"]) == ("pypi.org", 2, 3)
+    assert ["opentelemetry-api", None, "1.45.2"] in d["pins_changed"]
+    draft = json.loads(next(w.cfg.founder_queue.iterdir()).read_text())
+    raw = rg.canonical(draft)
+    w.cfg.outbox.mkdir()
+    (w.cfg.outbox / "x.json").write_bytes(raw)
+    (w.cfg.outbox / "x.sig").write_text(rg.sign(raw, w.keys["founder"][0], rg.NS_RELEASE))
+    assert w.host_verify("x")["sha"] == sha
+
+
+def test_deps_a_lock_hash_pypi_does_not_publish_is_refused_and_never_reviewed(w):
+    running_lock(w)
+    bump(w)
+    w.provenance_error = rg.Refused("the lock's hash sha256:ab… for a==1.0 is not published by PyPI")
+    out = w.tick()
+    assert out["outcome"] == "REFUSED" and "not published by PyPI" in out["detail"] and w.review_calls == []
+
+
+def test_deps_pypi_unreachable_is_counted_infrastructure(w):
+    running_lock(w)
+    bump(w)
+    w.provenance_error = OSError("pypi down")
+    outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 1)]
+    assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] and w.review_calls == []
+
+
+def test_deps_osv_infra(w):
+    """An OSV failure is counted, bounded infrastructure, and the reviewer is never asked."""
+    running_lock(w)
+    bump(w)
+    w.osv_error = OSError("osv down")
+    outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 1)]
+    assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"]
+    assert w.review_calls == [] and len(w.osv_calls) == svc.MAX_ATTEMPTS
+
+
+def test_deps_osv():
+    calls = []
+    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+             "pins_changed": [["a", "0.9", "1.0"]]}
+
+    def fetch(path, body=None):
+        calls.append(path)
+        if path == "querybatch":
+            assert [q["version"] for q in body["queries"]] == ["0.9", "1.0", "25.0.1"]
+            return json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]}).encode()
+        return json.dumps({"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosystem": "PyPI"},
+                                         "ranges": [{"type": "ECOSYSTEM",
+                                                     "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]},
+                                        {"package": {"name": "a", "ecosystem": "npm"}}]}).encode()
+    out = svc.osv_evidence(facts, NOW, fetch)
+    assert out["vulnerable"] == {"a==0.9": ["GHSA-x"]} and out["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
+    assert calls == ["querybatch", "vulns/GHSA-x"] and rg.digest_ok(out["response_sha256"])
+    for answer in ({"results": []}, {"results": [{"next_page_token": "t"}] * 3},      # short, paginated, strange
+                   {"results": [{"vulns": [{"id": "../x"}]}] * 3}):
+        with pytest.raises(ValueError):
+            svc.osv_evidence(facts, NOW, lambda path, body=None, a=answer: json.dumps(a).encode())
+
+
+GOOD_ADVISORY = {"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosystem": "PyPI"}, "ranges": [
+    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]}]}
+PYPI_A = {"package": {"name": "a", "ecosystem": "PyPI"}}
+
+
+@pytest.mark.parametrize("bad", [
+    {"error": "not found"}, {"code": 5, "message": "not found"}, GOOD_ADVISORY | {"error": "x"},
+    {"id": "GHSA-x"}, GOOD_ADVISORY | {"affected": []}, GOOD_ADVISORY | {"affected": None},
+    GOOD_ADVISORY | {"id": "GHSA-y"}, GOOD_ADVISORY | {"affected": ["x"]},
+    GOOD_ADVISORY | {"affected": [{"package": {"ecosystem": "PyPI"}}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": None}]}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "b", "ecosystem": "PyPI"}}]},      # not the reported package
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "npm"}}]}, [], "x",
+    # rev6: a PyPI entry without usable ranges is missing evidence, never "no fixed versions"
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": []}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": []}]}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{}]}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": ["x"]}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": [{}]}]}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"},
+                                   "ranges": [{"events": [{"fixed": 1}]}]}]},
+    # rev7 finding 1 (I2): only OSV's event kinds, one per event; an ECOSYSTEM range with `introduced` is required
+    *[GOOD_ADVISORY | {"affected": [PYPI_A | {"ranges": [r]}]} for r in (
+        {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"unexpected": "value"}]},
+        {"type": "ECOSYSTEM", "events": [{"introduced": "0", "fixed": "1.0"}]},
+        {"events": [{"introduced": "0"}, {"fixed": "1.0"}]},                                     # no type
+        {"type": "GIT", "repo": "r", "events": [{"introduced": "0"}, {"fixed": "abc123"}]},         # GIT only
+        {"type": "ECOSYSTEM", "events": [{"fixed": "1.0"}]},                                     # no introduced
+        {"type": "SEMVER", "events": [{"introduced": "0"}]},                                      # no ECOSYSTEM
+        {"type": "OTHER", "events": [{"introduced": "0"}]})],
+    GOOD_ADVISORY | {"affected": [{"package": "a"}] + GOOD_ADVISORY["affected"]},                 # package not object
+], ids=["err", "grpc", "errbeside", "noaffected", "empty", "null", "otherid", "notobj", "noname", "eventsnull",
+        "otherpkg", "nopypi", "list", "str", "noranges", "emptyranges", "emptyevents", "rangenoevents",
+        "rangenotobj", "emptyevent", "fixednotstr"] + [f"rev7-{i}" for i in range(8)])
+def test_osv_advisory_detail_fails_closed(bad):
+    """rev5 stage-2 finding 2: {"error": ...} used to read as an advisory with no fixed versions (a missing
+    `affected` defaulted to []). An advisory detail is validated like the batch: anything else raises
+    (counted infrastructure), never "no fixed versions"."""
+    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+             "pins_changed": [["a", "0.9", "1.0"]]}
+
+    def fetch(answer):
+        return lambda path, body=None: json.dumps(
+            {"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]} if path == "querybatch" else answer).encode()
+    with pytest.raises(ValueError):
+        svc.osv_evidence(facts, NOW, fetch(bad))
+    assert svc.osv_evidence(facts, NOW, fetch(GOOD_ADVISORY))["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
+    unfixed = GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"},
+                                             "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]}]}
+    assert svc.osv_evidence(facts, NOW, fetch(unfixed))["fixed"] == {"GHSA-x": {"a": []}}   # stated, not missing
+    # A GIT range's `fixed` is a commit, never a version; a repository-only entry is skipped.
+    mixed = GOOD_ADVISORY | {"affected": [{"ranges": [{"type": "GIT", "events": [{"introduced": "0"}]}]}, PYPI_A | {
+        "ranges": [{"type": "GIT", "repo": "r", "events": [{"introduced": "0"}, {"fixed": "abc123"}]},
+                   {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]}]}
+    assert svc.osv_evidence(facts, NOW, fetch(mixed))["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
+
+
+def test_ignored_semver_and_git_ranges_never_turn_osv_into_a_pass(tmp_path):
+    """rev9 (prompt aligned with _osv_fixed): ignoring SEMVER/GIT ranges can never produce a pass. Which versions are
+    vulnerable comes from the fail-closed batch query alone; an advisory whose PyPI entry has only SEMVER/GIT ranges
+    (no ECOSYSTEM range with `introduced`) is no evidence; ECOSYSTEM + GIT still reports the vulnerability, with fixed
+    versions from ECOSYSTEM only (the GIT `fixed` commit is not a version)."""
+    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+             "pins_changed": [["a", "0.9", "1.0"]]}
+    eco = {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}
+    git = {"type": "GIT", "repo": "https://example.invalid/a", "events": [{"introduced": "0"}, {"fixed": "c0ffee"}]}
+    semver = {"type": "SEMVER", "events": [{"introduced": "0.0.0"}, {"fixed": "1.0.0"}]}
+
+    def fetch(*ranges):
+        advisory = {"id": "GHSA-x", "affected": [PYPI_A | {"ranges": list(ranges)}]}
+        return lambda path, body=None: json.dumps(
+            {"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]} if path == "querybatch" else advisory).encode()
+    for ranges in ([git], [semver], [git, semver], [{"type": "SEMVER", "events": [{"fixed": "1.0.0"}]}]):
+        with pytest.raises(ValueError):                           # no ECOSYSTEM range: no evidence at all
+            svc.osv_evidence(facts, NOW, fetch(*ranges))
+    for ranges, fixed in (([eco, git], ["1.0"]), ([git, eco, semver], ["1.0"]),
+                          ([{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}, git], [])):
+        out = svc.osv_evidence(facts, NOW, fetch(*ranges))
+        assert out["vulnerable"] == {"a==0.9": ["GHSA-x"]}         # presence: the batch query, never the ranges
+        assert out["fixed"] == {"GHSA-x": {"a": fixed}} and "c0ffee" not in json.dumps(out)
+    # End to end: an advisory with only GIT/SEMVER ranges is counted infrastructure; the reviewer is never asked.
+    w = World(tmp_path)
+    running_lock(w)
+    bump(w)
+    w.osv = lambda f, now: svc.osv_evidence(f, now, fetch(git, semver))
+    assert w.tick()["outcome"] == "RETRY_LATER" and w.review_calls == [] and not w.cfg.founder_queue.exists()
+
+
+def test_deps_old_signer_400_is_bounded_and_stops(w):
+    """Partial switch: a new gateway sends a recipe-changing packet (with evidence) to a signer still on the old
+    format, which answers 400 every time. That is counted infrastructure: MAX_ATTEMPTS retries, then GIVEN_UP for
+    the founder; the reviewer is never treated as having answered and nothing is signed."""
+    running_lock(w)
+    bump(w)
+    w.review_error = svc.ReviewNotAsked("review signer declined before review: HTTP 400")
+    outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 2)]
+    assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] * 2
+    assert len(w.review_calls) == svc.MAX_ATTEMPTS and "dependencies" in w.packets[0]
+    assert not w.cfg.founder_queue.exists() and not w.cfg.outbox.exists()
+
+
+def test_deps_cutover_interrupted_then_completed_recovers(w):
+    """Interrupted cutover (gateway new, signer still old): fail closed (RETRY_LATER, nothing signed); once the
+    signer is upgraded, the same commit continues and is signed with the full evidence."""
+    running_lock(w)
+    bump(w)
+    w.review_error = svc.ReviewNotAsked("review signer declined before review: HTTP 400")
+    assert w.tick()["outcome"] == "RETRY_LATER" and not w.cfg.founder_queue.exists()
+    w.review_error = None                                     # the founder rebuilds the signer: cutover completes
+    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"          # a recipe change: reviewed, queued for the founder
+    assert "dependencies" in w.packets[-1] and len(w.review_calls) == 2 and any(w.cfg.founder_queue.iterdir())
+
+
+@pytest.mark.parametrize("bad", [
+    {"error": "rate limited"}, {"results": [{}, {}, {}], "error": "x"},            # an error, beside or instead
+    {"results": [{"error": "timeout"}, {}, {}]}, {"results": [{"vulns": None}, {}, {}]},
+    {"results": [{"vulns": [{"id": "GHSA-x", "extra": 1}]}, {}, {}]}, {"results": [{"vulns": [{}]}, {}, {}]},
+    {"results": [{}, {}]}, {"results": [{}, {}, "clean"]}, [], {"results": None},
+], ids=["err", "errbeside", "rowerr", "vnull", "vfield", "noid", "missing", "notobj", "list", "null"])
+def test_osv_fails_closed_on_anything_but_a_clean_well_formed_answer(bad):
+    """rev4 finding: a result without a truthy `vulns` used to read as clean. Now only `{}` (the API's documented
+    empty answer) or `{"vulns": []}` is clean; anything else raises, which the gateway counts as infrastructure."""
+    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+             "pins_changed": [["a", "0.9", "1.0"]]}
+    with pytest.raises(ValueError):
+        svc.osv_evidence(facts, NOW, lambda path, body=None: json.dumps(bad).encode())
+    clean = svc.osv_evidence(facts, NOW, lambda path, body=None: json.dumps(
+        {"results": [{}, {"vulns": []}, {}]}).encode())
+    assert clean["vulnerable"] == {} and clean["fixed"] == {}
