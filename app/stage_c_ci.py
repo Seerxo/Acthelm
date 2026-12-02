@@ -151,7 +151,8 @@ def _eligibility(db: Session, task: models.Task, context: dict, facts: dict,
     return decision
 
 
-# B5: production's signed "open" lease lapsing (a renewal outage) is the one transient handoff refusal. Alone, it
+# B5: production's signed "open" lease lapsing (a renewal outage), or too close to its end for a merge call, is the one
+# transient handoff refusal. Alone, it
 # waits (no READY_TO_MERGE recorded, no block) and the next reconcile re-evaluates it; the merge gate itself still
 # refuses while it lasts. Every other refusal, or this one with another, blocks as before.
 HANDOFF_STANDS = "the production handoff of this task does not stand: "
@@ -159,7 +160,8 @@ LEASE_WAIT = "production handoff lease not current; re-evaluated once renewed"
 
 
 def _lease_wait(decision) -> bool:
-    return bool(decision.reasons) and all(r == HANDOFF_STANDS + "stage_c_handoff_open_stale" for r in decision.reasons)
+    return bool(decision.reasons) and all(r in (HANDOFF_STANDS + "stage_c_handoff_open_stale",
+                                                HANDOFF_STANDS + "stage_c_handoff_lease_short") for r in decision.reasons)
 
 
 def _approval_recorded(db: Session, task: models.Task, context: dict) -> bool:

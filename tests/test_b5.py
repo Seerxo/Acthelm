@@ -2288,7 +2288,8 @@ def test_first_desk_chain(w, tmp_path, case):
     if case == "unrecorded":   # the delivery commit is made, but its evidence is refused at the final check
         real = h.record_delivery
         w.mp.setattr(h, "record_delivery", lambda *a: "stage_c_authorization_revoked")
-        assert _run(w)["verdict"] == "DELIVERY_READY" and _run_error(w, imp) == "stage_c_authorization_revoked"
+        out = _run(w)   # refused: never reported as a delivery
+        assert out["verdict"] == "PUBLISHED_PR_REFUSED" and _run_error(w, imp) == "stage_c_authorization_revoked"
         w.mp.setattr(h, "record_delivery", real)
         wt = tmp_path / "jobs" / imp.key / "worktrees" / imp.key
         commit = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True, text=True,
@@ -2399,6 +2400,15 @@ def test_first_desk_chain(w, tmp_path, case):
             with pytest.raises(ValueError, match=f"production handoff of this task does not stand: {reason}"):
                 stage_c_merge_gate.authorize(s, task, 999, head, {**facts, "head_sha": head})
             return
+        last = _hv(w, hid)["last_open_at"]   # current, but with less life left than the merge call needs
+        _hv(w, hid, last_open_at=(datetime.now(timezone.utc) - h.OPEN_WINDOW + h.MERGE_LEASE_MARGIN
+                                  - timedelta(seconds=5)).isoformat())
+        with pytest.raises(ValueError, match="stage_c_handoff_lease_short"):
+            stage_c_merge_gate.authorize(s, task, 999, commit, facts)
+        assert stage_c_ci.ingest(s, task, facts, repository=stage_c_merge_gate.REPOSITORY, tracked_branch="main",
+                                 required_statuses=contexts, head_repository=fork)["outcome"] == "WAITING"
+        assert task.status == enums.TaskStatus.REVIEW                     # a short lease waits, never blocks
+        _hv(w, hid, last_open_at=last)
         receipt = stage_c_merge_gate.authorize(s, task, 999, commit, facts)
         merged = {**facts, "state": "closed", "merged": True, "merged_by": stage_c_merge_gate.FOUNDER,
                   "merge_commit": MERGE}
@@ -2434,3 +2444,12 @@ def test_idle_tick_commits_nothing(w):
         w.mp.setattr(s, "commit", lambda: commits.append(1))
         assert h.sync(s) == {"handoff": "disabled"}
     assert commits == []
+
+
+@pytest.mark.parametrize("url", ["https://10.0.0.5", "https://[2001:db8::1]:8443", "https://[::ffff:10.0.0.5]",
+                                 "https://stagec.example.invalid"])
+def test_origin_host_only(monkeypatch, url):
+    """The Stage C origin is a host name: an IPv4 or (bracketed) IPv6 literal is refused, since its rebuilt origin
+    loses the brackets the transport needs; a host name passes unchanged."""
+    monkeypatch.setenv(h.URL_ENV, url)
+    assert h.stage_c_origin() == (url if url.endswith(".invalid") else None)

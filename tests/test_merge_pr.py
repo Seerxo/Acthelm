@@ -34,7 +34,14 @@ def count(name):
 if args[:2] == ["pr", "view"]:
     field = args[args.index("--json") + 1]
     if field == "state":
-        print(os.environ.get("FAKE_PR_STATE", "MERGED"))
+        seq = os.environ.get("FAKE_PR_STATE_SEQ")   # one state per state read, the last one repeats
+        if seq:
+            n = sum(1 for line in open(os.environ["GH_LOG"]) if json.loads(line)[:2] == ["pr", "view"]
+                    and "state" in json.loads(line))
+            states = seq.split(",")
+            print(states[min(n, len(states)) - 1])
+        else:   # default: GitHub merges on the merge call
+            print(os.environ.get("FAKE_PR_STATE", "MERGED" if count(["pr", "merge"]) else "OPEN"))
     elif field == "headRefOid":
         # second read simulates a push during the CI wait
         second = os.environ.get("FAKE_HEAD_AFTER_WAIT")
@@ -53,6 +60,9 @@ elif args[:2] == ["pr", "checks"]:
         sys.exit(0)
     print(os.environ.get("FAKE_CHECKS", "[]"))
 elif args[:2] == ["pr", "merge"]:
+    if os.environ.get("FAKE_MERGE_SLEEP"):   # a slow GitHub: the call outlives the script's bound
+        import time
+        time.sleep(float(os.environ["FAKE_MERGE_SLEEP"]))
     if os.environ.get("FAKE_ALREADY_MERGED"):
         print("! Pull request seerxo/acthelm#7 was already merged", file=sys.stderr)
     sys.exit(int(os.environ.get("FAKE_MERGE_RC", "0")))
@@ -503,6 +513,51 @@ def test_stage_c_merge_reauthorizes_right_before_the_merge_call(env):
                     "FAKE_IS_STAGE_C": "1", "MERGE_PR_DELETE_BRANCH": "0", "FAKE_SSH_REFUSE_REAUTHORIZE": "1"})
     assert res.returncode != 0 and "no longer authorized" in res.stderr
     assert not merged(env) and not deleted(env)
+
+
+STAGE_C = {"FAKE_OWNER_REPO": "seerxo/acthelm", "FAKE_BRANCH": "task/TASK-0070", "FAKE_IS_STAGE_C": "1",
+           "MERGE_PR_DELETE_BRANCH": "0", "MERGE_PR_CALL_TIMEOUT": "1", "MERGE_PR_VERIFY_INTERVAL": "0",
+           "FAKE_MERGE_SLEEP": "3"}
+
+
+def _ssh_calls(env, what):
+    path = Path(env["base"]["SSH_LOG"])
+    return sum(what in json.loads(line) for line in path.read_text().splitlines()) if path.exists() else 0
+
+
+def test_merge_timeout_then_remote_success_is_verified_and_completed(env):
+    """The merge call times out but GitHub completes it: the PR state (read again, bounded) decides, and the control
+    plane records the completion. Never a second merge call."""
+    res = run(env, {**STAGE_C, "FAKE_PR_STATE_SEQ": "OPEN,OPEN,OPEN,MERGED"})
+    assert res.returncode == 0, res.stderr
+    assert len(merged(env)) == 1 and _ssh_calls(env, "merge-complete") == 1
+    assert "GitHub confirmed authorized founder merge after command error" in res.stdout
+
+
+def test_merge_timeout_with_remote_not_merged_stays_unknown(env):
+    """A timeout never means "not merged": GitHub still shows OPEN after the bounded checks, so the outcome is UNKNOWN,
+    nothing is recorded either way (no completion) and nothing is cleaned up."""
+    res = run(env, {**STAGE_C, "FAKE_PR_STATE_SEQ": "OPEN", "MERGE_PR_DELETE_BRANCH": "1"})
+    assert res.returncode == 3 and "merge outcome UNKNOWN" in res.stderr, res.stderr
+    assert len(merged(env)) == 1 and _ssh_calls(env, "merge-complete") == 0 and not deleted(env)
+
+
+def test_unknown_merge_that_completed_later_is_never_merged_again(env):
+    """After an UNKNOWN outcome GitHub completed the merge: the next run finds the PR merged before its merge call,
+    makes no second merge call and only verifies and records the completion."""
+    first = run(env, {**STAGE_C, "FAKE_PR_STATE_SEQ": "OPEN"})
+    assert first.returncode == 3
+    env["log"].unlink()
+    second = run(env, {**STAGE_C, "FAKE_PR_STATE_SEQ": "MERGED"})
+    assert second.returncode == 0, second.stderr
+    assert merged(env) == [] and _ssh_calls(env, "merge-complete") == 1
+
+
+def test_merge_call_bound_matches_the_gate_margin():
+    """scripts/merge-pr bounds the merge call by the time the merge gate keeps in reserve (MERGE_CALL_TIMEOUT)."""
+    from app import stage_c_handoff as h
+    assert "MERGE_CALL_TIMEOUT=${MERGE_PR_CALL_TIMEOUT:-%d}" % h.MERGE_CALL_TIMEOUT.total_seconds() in SCRIPT.read_text()
+    assert h.MERGE_LEASE_MARGIN >= h.CLOCK_SKEW + h.MERGE_CALL_TIMEOUT
 
 
 def test_stage_c_task_refuses_merge_when_control_plane_is_unavailable(env):

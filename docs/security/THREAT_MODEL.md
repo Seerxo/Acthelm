@@ -89,21 +89,43 @@ public source → CI runner → artifact → release gateway → production host
   handoff lease, no withdrawal and no revocation. It is re-checked immediately before each external write for an
   import: the push and PR creation (`stage_c_runner.publish`, `before_publish`) and the GitHub merge call
   (`scripts/merge-pr` re-authorizes after the typed confirmation).
-  - *Bound:* the duration of one write after a passing check: push up to 120 s (`_git` timeout), PR creation up to
-    60 s, merge one API call. Production applies a close only after OPEN_WINDOW plus CLOCK_SKEW (360 s) without a
-    signed "open", while a check passes only when the last "open" is at most 300 s old. A push can therefore overlap
-    an applied close by about 60 s at most.
+  - *Merge bound:*
+    - The merge gate passes only while the lease has MERGE_LEASE_MARGIN left (CLOCK_SKEW 60 s + MERGE_CALL_TIMEOUT
+      30 s + 30 s = 120 s). That means production's last signed "open" is at most 180 s old by Stage C's clock, and at
+      most 240 s old by production's clock if Stage C lags by up to CLOCK_SKEW.
+    - The merge call is bounded to 30 s, so it ends at most 270 s after that "open". Production applies a close only
+      after 360 s (OPEN_WINDOW + CLOCK_SKEW), which leaves at least 90 s.
+    - Remaining case: GitHub completes a call that timed out, after the timeout. This is detected and resolved, not
+      prevented:
+      - merge-pr re-reads the PR state a bounded number of times.
+      - If the PR is still not merged, it exits UNKNOWN (code 3) and records nothing either way.
+      - The Stage C reconcile records the merge if GitHub completes it.
+      - A re-run never merges a PR GitHub already merged; it only verifies and records the completion.
+  - *Push and PR-creation bound:*
+    - There is no margin. A check passes while the last "open" is at most 300 s old by Stage C's clock, or 360 s by
+      production's.
+    - A push can therefore end up to 120 s (`_git` timeout) after production's earliest close, and a PR creation up to
+      60 s after it.
   - *Why it stays:* there is no atomic transaction across the Stage C database, production's clock and GitHub.
-  - *Compensating control:* pushes go only to the fork's `task/<KEY>` branch with a read-only upstream token. A PR
-    without authority cannot merge: the merge gate runs at authorize, again before the merge call, and at completion,
-    and withdrawal and revocation are append-only.
-  - *Evidence:* `tests/test_b5.py::test_first_desk_chain` (`revoke_mid`, `revoke_after_push`, `recover_revoked`,
-    `withdrawn`, `revoked`), `tests/test_merge_pr.py::test_stage_c_merge_reauthorizes_right_before_the_merge_call`.
+  - *Compensating control:*
+    - Pushes go only to the fork's `task/<KEY>` branch, with a read-only upstream token.
+    - A PR without authority cannot merge: the merge gate runs at authorize, again before the merge call, and at
+      completion.
+    - Withdrawal and revocation are append-only.
+  - *Evidence:*
+    - `tests/test_b5.py::test_first_desk_chain` (`revoke_mid`, `revoke_after_push`, `recover_revoked`, `withdrawn`,
+      `revoked`; the short-lease refusal in `merge`).
+    - `tests/test_merge_pr.py` (`test_stage_c_merge_reauthorizes_right_before_the_merge_call`,
+      `test_merge_timeout_then_remote_success_is_verified_and_completed`,
+      `test_merge_timeout_with_remote_not_merged_stays_unknown`,
+      `test_unknown_merge_that_completed_later_is_never_merged_again`,
+      `test_merge_call_bound_matches_the_gate_margin`).
 - **B5 handoff: a green import PR waits while production's lease is stale.**
-  - *Bound:* until the next successful renewal (60 s cadence) plus one reconcile tick.
+  - *Bound:* until the next successful renewal (60 s cadence) plus one reconcile tick. A lease that is current but has
+    less than MERGE_LEASE_MARGIN left waits the same way.
   - *Why it stays:* intended. A stale lease may mean production closed the task.
   - *Compensating control:* `stage_c_ci.ingest` waits (`LEASE_WAIT`) instead of blocking, and the merge gate refuses
-    while the lease is stale.
+    while the lease is stale or short.
   - *Evidence:* `test_first_desk_chain[merge]`, the lease-lapse step.
 - **B5 handoff: a CI repair of an imported task is not published.**
   - *Bound:* a state, not a time window. The task ends BLOCKED (PR_FAILED, recovery mismatch) or waits in REVIEW, and

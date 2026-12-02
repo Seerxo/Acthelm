@@ -37,6 +37,7 @@ Trust, by class:
 """
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -95,6 +96,11 @@ CLOCK_SKEW = timedelta(seconds=60)   # a packet or report dated further ahead of
 # Stage C grants or claims an import only while production said, within this window, that the task is still open
 # there: a signed "open" statement rides on every status poll (POLL_EVERY). One timestamp, no state machine.
 OPEN_WINDOW = timedelta(minutes=5)
+# The merge gate needs more lease life than "current": the GitHub merge call (scripts/merge-pr MERGE_CALL_TIMEOUT, the
+# same value) plus the clock skew between Stage C and production plus a margin must still fit inside the lease, so the
+# call ends before production could apply a close (OPEN_WINDOW + CLOCK_SKEW after its last "open").
+MERGE_CALL_TIMEOUT = timedelta(seconds=30)
+MERGE_LEASE_MARGIN = CLOCK_SKEW + MERGE_CALL_TIMEOUT + timedelta(seconds=30)
 OPEN_AT_HEADER, OPEN_SIG_HEADER = "x-acthelm-handoff-open-at", "x-acthelm-handoff-open-signature"
 # The newest Stage C grant's claim nonce, echoed in the signed "open": production confirms that very grant (claim).
 OPEN_NONCE_HEADER = "x-acthelm-handoff-open-nonce"
@@ -132,7 +138,8 @@ def _token() -> str | None:
 
 
 def stage_c_origin() -> str | None:
-    """The one configured Stage C origin: https, a host name, no credentials, path, query or fragment."""
+    """The one configured Stage C origin: https, a host name (never an IP literal), no credentials, path, query or
+    fragment."""
     raw = os.environ.get(URL_ENV, "").strip()
     try:
         parts = urlsplit(raw)
@@ -142,6 +149,11 @@ def stage_c_origin() -> str | None:
     if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
             or parts.path not in ("", "/") or parts.query or parts.fragment):
         return None
+    try:   # IPv4 or (bracketed) IPv6: refused, a host name only
+        ipaddress.ip_address(parts.hostname)
+        return None
+    except ValueError:
+        pass
     return f"https://{parts.hostname}" + (f":{port}" if port else "")
 
 
@@ -1655,7 +1667,7 @@ def _import_denial(db: Session, task, hv: dict, now: datetime) -> str | None:
 DELIVERY_EVIDENCE = "handoff.delivery_ready"   # audit action: the immutable delivery evidence of an import
 
 
-def merge_denial(db: Session, task, head: str | None = None) -> str | None:
+def merge_denial(db: Session, task, head: str | None = None, margin: timedelta = MERGE_LEASE_MARGIN) -> str | None:
     """The merge gate for an import (stage_c_ci._eligibility), on records that are never rewritten, not on the live
     (mutable, singleton) grant: the handoff still stands (_import_denial: receiver on, record intact, not withdrawn,
     content as released, task not closed, production's signed lease current), the newest delivery evidence of this
@@ -1663,13 +1675,17 @@ def merge_denial(db: Session, task, head: str | None = None) -> str | None:
     and no revocation (append-only audit) after that evidence names this task's grant (the delivery's or the founder's
     publication grant) or the delivery's grant nonce. A later authorization of
     another task changes none of these. The founder's own merge approval stays required (stage_c_ci,
-    merge_authorization): a matching commit alone never authorizes a merge. None for a native task."""
+    merge_authorization): a matching commit alone never authorizes a merge. The lease must also have `margin` left
+    (MERGE_LEASE_MARGIN for a merge; publication_denial passes none). None for a native task."""
     rec = import_record(db, task)
     if rec is None:
         return None
     hid, hv = rec
-    if denial := _import_denial(db, task, hv, _now(None)):
+    now = _now(None)
+    if denial := _import_denial(db, task, hv, now):
         return denial
+    if not open_current(hv, now + margin):
+        return "stage_c_handoff_lease_short"   # current, but too close to its end for the merge call to finish
     entry = db.scalars(select(models.AuditLog).where(
         models.AuditLog.action == DELIVERY_EVIDENCE, models.AuditLog.entity_key == task.key,
         models.AuditLog.task_id == task.id).order_by(models.AuditLog.id.desc()).limit(1)).first()
@@ -1707,7 +1723,7 @@ def publication_denial(db: Session, task, run_id: int, commit: str) -> str | Non
     else is ever pushed for an import. None: it may be published."""
     if import_record(db, task) is None:
         return "stage_c_handoff_not_imported"
-    return run_denial(db, task, run_id) or merge_denial(db, task, head=commit)
+    return run_denial(db, task, run_id) or merge_denial(db, task, head=commit, margin=timedelta(0))
 
 
 def record_consumption(db: Session, task, run_id: int) -> None:

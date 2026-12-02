@@ -603,8 +603,10 @@ def execute(db, task, spec, usable):
             task.artifacts = {**(task.artifacts or {}), "delivery": out["evidence"], "commit": out["commit"],
                               "run_id": run.id}
             run.status = enums.AgentRunStatus.SUCCEEDED
-        elif owns_attempt:
+        elif owns_attempt:   # refused: never reported as a delivery
             task.status, run.status, run.error = enums.TaskStatus.READY, enums.AgentRunStatus.FAILED, denial
+            outcome = "PUBLISHED_PR_REFUSED"
+            run.tool_calls = {**run.tool_calls, "outcome": outcome}
         else:
             run.status = enums.AgentRunStatus.SUCCEEDED
     elif outcome in ("WAITING_FOR_INDEPENDENT_PROVIDER", "WAITING_BEFORE_PUBLISH", "LEASE_BUSY"):
