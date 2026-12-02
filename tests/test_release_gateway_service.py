@@ -584,3 +584,28 @@ def test_deps_osv():
                    {"results": [{"vulns": [{"id": "../x"}]}] * 3}):
         with pytest.raises(ValueError):
             svc.osv_evidence(facts, NOW, lambda path, body=None, a=answer: json.dumps(a).encode())
+
+
+def test_deps_old_signer_400_is_bounded_and_stops(w):
+    """Partial switch: a new gateway sends a recipe-changing packet (with evidence) to a signer still on the old
+    format, which answers 400 every time. That is counted infrastructure: MAX_ATTEMPTS retries, then GIVEN_UP for
+    the founder; the reviewer is never treated as having answered and nothing is signed."""
+    running_lock(w)
+    bump(w)
+    w.review_error = svc.ReviewNotAsked("review signer declined before review: HTTP 400")
+    outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 2)]
+    assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] * 2
+    assert len(w.review_calls) == svc.MAX_ATTEMPTS and "dependencies" in w.packets[0]
+    assert not w.cfg.founder_queue.exists() and not w.cfg.outbox.exists()
+
+
+def test_deps_cutover_interrupted_then_completed_recovers(w):
+    """Interrupted cutover (gateway new, signer still old): fail closed (RETRY_LATER, nothing signed); once the
+    signer is upgraded, the same commit continues and is signed with the full evidence."""
+    running_lock(w)
+    bump(w)
+    w.review_error = svc.ReviewNotAsked("review signer declined before review: HTTP 400")
+    assert w.tick()["outcome"] == "RETRY_LATER" and not w.cfg.founder_queue.exists()
+    w.review_error = None                                     # the founder rebuilds the signer: cutover completes
+    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"          # a recipe change: reviewed, queued for the founder
+    assert "dependencies" in w.packets[-1] and len(w.review_calls) == 2 and any(w.cfg.founder_queue.iterdir())

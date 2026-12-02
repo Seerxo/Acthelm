@@ -100,6 +100,12 @@ path or a migration, because the host re-classifies the change from its own diff
    the new packet shape and the full prompt. An old signer answers 400 to it (retried as infrastructure), and the
    verifier derives the expected prompt from the packet it rebuilds, so a downgraded attestation is refused. Upgrading
    the lagging component recovers; nothing passes silently.
+   Install order for the release that introduces this (it changes the Dockerfile and is reviewed by the running
+   gateway, so it carries no evidence): (1) the running host verifier applies it (old-format review, no dependency
+   check); (2) `scripts/install-release-bundle.py` installs the new host and gateway bundles, and it refuses any SHA
+   that is not already applied, so the new verifier is never in place first; (3) the founder rebuilds the signer at
+   any time (it accepts both formats). The new verifier never accepts a recipe change without evidence. A new
+   gateway facing an old signer gets 400, counted as infrastructure: MAX_ATTEMPTS retries, then GIVEN_UP.
 5. `release_transaction` on the host, under one exclusive lock: refuse unless bootstrapped and production runs
    exactly the ledger's release (BLOCKED, nothing written); load the founder-signed policy (no older than the
    newest applied), `verify_release` against the host's own fetch (`git_changed_paths`: `--no-renames -z`, so a

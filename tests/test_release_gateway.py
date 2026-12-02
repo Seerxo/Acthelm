@@ -1670,3 +1670,37 @@ def test_python_version_markers_normalize_trailing_zeros():
     assert not rg._marker("python_version != '3.12.0'", env)
     assert rg._marker("python_full_version == '3.12.15.0'", env) and rg._marker("python_version < '3.12.1'", env)
     assert rg._marker("python_version >= '3.12.0'", env) and not rg._marker("python_version > '3.12.0'", env)
+
+
+def _running_verifier():
+    """app/release_gateway.py as production runs it (6f6bd9a), loaded from git history (CI: fetch-depth 0)."""
+    import types
+    out = subprocess.run(["git", "-C", str(ROOT), "show", "6f6bd9a:app/release_gateway.py"], capture_output=True,
+                         text=True)
+    if out.returncode != 0:
+        pytest.skip("the running verifier's source (6f6bd9a) is not in this clone")
+    mod = types.ModuleType("running_release_gateway")
+    exec(compile(out.stdout, "running_release_gateway.py", "exec"), mod.__dict__)
+    return mod
+
+
+def test_transition_recipe_release_reviewed_by_the_running_gateway(keys, policy):
+    """r-ev finding: this release changes the Dockerfile and is reviewed by the RUNNING gateway, so its review has
+    no dependency evidence. Install order (existing installers only):
+      1. the running host verifier applies it: it checks the old-format review and has no dependency check;
+      2. scripts/install-release-bundle.py then installs the new host and gateway bundles, and it refuses any SHA
+         that is not already applied (tests/test_install_release_bundle.py::test_pending_or_wrong_sha...), so the
+         new verifier can never be in place before this release is applied;
+      3. the signer is rebuilt by the founder at any time: it accepts both formats (test_deps_signer_takes_...).
+    The NEW verifier never accepts a recipe change without evidence, including this manifest."""
+    old_review = signed_review(diff=DIFF)                      # evidence-free: the running gateway's packet
+    assert old_review["attestation"]["prompt_sha256"] == PROD_PROMPT_SHA256
+    m = manifest(changed_paths=["Dockerfile"], approver="founder")
+    m["evidence"]["review"] = old_review
+    host = facts(changed_paths=["Dockerfile"])
+    refused("no dependency evidence", release, keys, policy, m, "founder", host=host)   # new verifier: never
+    old = _running_verifier()
+    raw = old.canonical(m)
+    out = old.verify_release(raw, old.sign(raw, keys["founder"][0], old.NS_RELEASE), policy=policy,
+                             founder_key=keys["founder"][1], host_facts=host, state=STATE, now=NOW)
+    assert out["sha"] == SHA                                   # step 1: the running verifier applies it
