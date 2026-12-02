@@ -85,3 +85,40 @@ public source → CI runner → artifact → release gateway → production host
   driver leaves the release `pending` until the owner reconciles it (fail-closed, but not self-healing).
 - **Model review is not a proof.** Independent review lowers, but does not remove, the risk of a
   harmful change in a scoped path.
+- **B5 handoff: an external write that has already started can outlive its authority.** Authority means a current
+  handoff lease, no withdrawal and no revocation. It is re-checked immediately before each external write for an
+  import: the push and PR creation (`stage_c_runner.publish`, `before_publish`) and the GitHub merge call
+  (`scripts/merge-pr` re-authorizes after the typed confirmation).
+  - *Bound:* the duration of one write after a passing check: push up to 120 s (`_git` timeout), PR creation up to
+    60 s, merge one API call. Production applies a close only after OPEN_WINDOW plus CLOCK_SKEW (360 s) without a
+    signed "open", while a check passes only when the last "open" is at most 300 s old. A push can therefore overlap
+    an applied close by about 60 s at most.
+  - *Why it stays:* there is no atomic transaction across the Stage C database, production's clock and GitHub.
+  - *Compensating control:* pushes go only to the fork's `task/<KEY>` branch with a read-only upstream token. A PR
+    without authority cannot merge: the merge gate runs at authorize, again before the merge call, and at completion,
+    and withdrawal and revocation are append-only.
+  - *Evidence:* `tests/test_b5.py::test_first_desk_chain` (`revoke_mid`, `revoke_after_push`, `recover_revoked`,
+    `withdrawn`, `revoked`), `tests/test_merge_pr.py::test_stage_c_merge_reauthorizes_right_before_the_merge_call`.
+- **B5 handoff: a green import PR waits while production's lease is stale.**
+  - *Bound:* until the next successful renewal (60 s cadence) plus one reconcile tick.
+  - *Why it stays:* intended. A stale lease may mean production closed the task.
+  - *Compensating control:* `stage_c_ci.ingest` waits (`LEASE_WAIT`) instead of blocking, and the merge gate refuses
+    while the lease is stale.
+  - *Evidence:* `test_first_desk_chain[merge]`, the lease-lapse step.
+- **B5 handoff: a CI repair of an imported task is not published.**
+  - *Bound:* a state, not a time window. The task ends BLOCKED (PR_FAILED, recovery mismatch) or waits in REVIEW, and
+    nothing is pushed.
+  - *Why it stays:* repair publication of an import is automatic publication, which is R4a-2b scope.
+  - *Compensating control:* the founder closes the PR and the task or re-releases it, and the Desk shows the block.
+  - *Evidence:* `stage_c_runner.publish` recovery path requires the remote head to equal the recorded commit.
+- **B5 handoff: privacy scan coverage.** Private task text can pass the scan if it is disguised (homoglyphs,
+  encodings, rewording, translation) or split into fragments under 8 words or 64 characters.
+  - *Bound:* the documented heuristic ceiling in `stage_c_runner`.
+  - *Compensating control:* the founder reviews the PR before merging, and the credential pattern scan also runs.
+  - *Evidence:* `tests/test_stage_c_privacy_gate.py`, `test_first_desk_chain[private]`.
+- **B5 handoff: re-delivery under a new founder coding grant.** Another founder coding grant writes new delivery
+  evidence for the same local commit; `delivery_commit` is idempotent.
+  - *Bound:* one explicit founder action per grant.
+  - *Why it is not removed:* it is a founder decision, not a bypass. `merge_denial` binds to the newest evidence and
+    refuses after any later revocation of this task's grant.
+  - *Evidence:* `test_merge_binding`, `test_first_desk_chain[revoked]`.

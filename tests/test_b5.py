@@ -2422,3 +2422,15 @@ def test_publish_commit_bound(w):
         s.commit()
         with pytest.raises(ValueError, match="publication grant"):
             control.authorize_pilot(s, "TASK-0900", SHA, founder=FID, publish_commit="d" * 40)
+
+
+def test_idle_tick_commits_nothing(w):
+    """A worker tick with nothing to close commits nothing when the sender is off (a no-op): finalize_closing reads its
+    candidates without ending the transaction. An extra empty commit per tick shifted every commit the crash-recovery
+    harness numbers (tests/test_worker_crash_recovery_postgres.py, crash_at=10)."""
+    _live(w)
+    commits = []
+    with w.on("prod", **{h.SENDER_FLAG: None}), Session(w.prod) as s:
+        w.mp.setattr(s, "commit", lambda: commits.append(1))
+        assert h.sync(s) == {"handoff": "disabled"}
+    assert commits == []

@@ -747,8 +747,10 @@ def _backoff(failures: int) -> timedelta:
     return min(timedelta(seconds=30 * 2 ** min(max(failures - 1, 0), 10)), MAX_BACKOFF)   # exponent capped
 
 
-def _work(db: Session) -> list[tuple[models.Task, dict]]:
-    """The tasks with a release (the _remote predicate), waiting on Stage C or closed with a withdrawal pending."""
+def _work(db: Session, end: bool = True) -> list[tuple[models.Task, dict]]:
+    """The tasks with a release (the _remote predicate), waiting on Stage C or closed with a withdrawal pending.
+    `end`: commit to end the read transaction before any network call; finalize_closing (no network) reads without it,
+    so a tick with nothing to close writes and commits nothing (the sender off is a no-op)."""
     remote_col = models.Task.context["remote_stage_c"]
     tasks = db.scalars(select(models.Task).where(
         remote_col["id"].as_string().is_not(None),
@@ -756,7 +758,8 @@ def _work(db: Session) -> list[tuple[models.Task, dict]]:
         | (models.Task.status.in_((enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED))
            & (remote_col["withdrawal"].as_string() == "PENDING"))).order_by(models.Task.id)).all()
     out = [(t, r) for t in tasks if (r := _remote(db, t)) is not None]   # an invalid row is never scheduled
-    db.commit()  # end the read transaction before any network call
+    if end:
+        db.commit()  # end the read transaction before any network call
     return out
 
 
@@ -1109,7 +1112,7 @@ def finalize_closing(db: Session, now: datetime | None = None) -> list[str]:
     """Worker tick (first, whatever the sender's state): apply the close of CLOSING tasks whose Stage C authority ended
     by lease expiry, the only way a close is applied. Returns the task keys closed."""
     out = []
-    for task, remote in _work(db):
+    for task, remote in _work(db, end=False):
         if not _closing(remote):
             continue
         task = _locked(db, task.id)
