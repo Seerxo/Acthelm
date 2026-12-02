@@ -552,7 +552,7 @@ def test_replies(w, reply):
 
     def answer(method, p, request, headers=None):
         sig = {"bare": None, "forged": "0" * 64,
-               "verified": h.mac(method, p, 409, request, body)}[reply]
+               "verified": h.mac(method, p, 409, h.request_binding(request, (headers or {}).get(h.REQUEST_NONCE_HEADER)), body)}[reply]
         return 409, body, sig
     out = w.sync(answer)["requests"][0]
     remote = w.prod_task().context["remote_stage_c"]
@@ -576,8 +576,9 @@ def test_reports(w):
     status, body, sig = w.last
     later = datetime.now(timezone.utc) + timedelta(minutes=4)
     for resp, code in (((status, body.replace(b'"MERGED"', b'"CI"'), sig), "BAD_MAC"), ((status, body, None), "BAD_MAC"),
-                       ((status, body, h.mac("GET", h.API_PREFIX + hid, 201, None, body)), "BAD_MAC"),
-                       (old, "STALE"), ((500, b"", None), "HTTP_500"), ((0, b"", None), "UNREACHABLE")):
+                       ((status, body, h.mac("GET", h.API_PREFIX + hid, 201, h.request_binding(None, ""), body)), "BAD_MAC"),
+                       (old, "BAD_MAC"),   # a replayed older reply: its MAC answers another request's nonce
+                       ((500, b"", None), "HTTP_500"), ((0, b"", None), "UNREACHABLE")):
         out = w.sync(lambda m, p, b, hd=None, r=resp: r if m == "GET" else (0, b"", None), now=later)["requests"][0]
         later += timedelta(hours=1)
         assert out["outcome"] == code, (code, out)
@@ -585,13 +586,13 @@ def test_reports(w):
     other = json.loads(body)
     other["payload_sha256"] = "0" * 64
     raw = h.canonical(other)
-    out = w.sync(lambda m, p, b, hd=None: (200, raw, h.mac("GET", h.API_PREFIX + hid, 200, None, raw)), now=later)
+    out = w.sync(lambda m, p, b, hd=None: (200, raw, h.mac("GET", h.API_PREFIX + hid, 200, h.request_binding(None, (hd or {}).get(h.REQUEST_NONCE_HEADER)), raw)), now=later)
     assert out["requests"][0]["outcome"] == "BINDING_MISMATCH"
     later += timedelta(hours=1)
     same = h.canonical({**json.loads(body), "generated_at": later.isoformat()})
-    out = w.sync(lambda m, p, b, hd=None: (200, same, h.mac("GET", h.API_PREFIX + hid, 200, None, same)), now=later)
+    out = w.sync(lambda m, p, b, hd=None: (200, same, h.mac("GET", h.API_PREFIX + hid, 200, h.request_binding(None, (hd or {}).get(h.REQUEST_NONCE_HEADER)), same)), now=later)
     assert out["requests"][0]["outcome"] == "UNCHANGED"
-    out = w.sync(lambda m, p, b, hd=None: (200, same, h.mac("GET", h.API_PREFIX + hid, 200, None, same)),
+    out = w.sync(lambda m, p, b, hd=None: (200, same, h.mac("GET", h.API_PREFIX + hid, 200, h.request_binding(None, (hd or {}).get(h.REQUEST_NONCE_HEADER)), same)),
                  now=later + timedelta(minutes=2))
     assert out["requests"][0]["outcome"] == "STALE"                          # an exact replay is not fresh evidence
     with Session(w.prod) as s:
@@ -1127,7 +1128,7 @@ def test_ci_success(w, pr):
                             "no_head": {"number": 7, "head_sha": None}}[pr]}}
     raw = h.canonical(snap)
     path = h.API_PREFIX + old["id"]
-    out = w.sync(lambda m, p, b, hd=None: (200, raw, h.mac("GET", path, 200, None, raw)),
+    out = w.sync(lambda m, p, b, hd=None: (200, raw, h.mac("GET", path, 200, h.request_binding(None, (hd or {}).get(h.REQUEST_NONCE_HEADER)), raw)),
                  now=datetime.now(timezone.utc) + timedelta(minutes=2))
     assert out["requests"][0]["outcome"] == "BINDING_MISMATCH"
 
@@ -1247,7 +1248,7 @@ def test_open(w):
     seen = []
     w.sync(lambda m, p, b, hd=None: (seen.append(hd), w.transport(m, p, b, hd))[1],
            now=datetime.now(timezone.utc) + timedelta(seconds=61))
-    assert seen == [None] and h._utc(_hv(w, hid)["last_open_at"]) == first
+    assert [hd.get(h.OPEN_SIG_HEADER) for hd in seen] == [None] and h._utc(_hv(w, hid)["last_open_at"]) == first
 
 
 def test_damaged_mark(w):
@@ -1310,21 +1311,28 @@ def test_changed_before_put(w):
 
 
 def test_closed_stays(w):
-    """A closed task stays closed until its withdrawal is delivered, and no "open" is signed meanwhile."""
+    """The founder's close makes the task CLOSING, not closed: no "open" statement or grant confirmation is sent from
+    then on, nothing but the close itself is accepted, and the task is closed only once Stage C has recorded the
+    withdrawal (so a closed task can never get a new claim: R105_CLOSE_WITHDRAW_DESIGN.md)."""
     old, imp = _live(w)
     _close(w)
+    task = w.prod_task()
+    assert task.status == enums.TaskStatus.WAITING_EXTERNAL and task.context["remote_stage_c"]["withdrawal"] == "PENDING"
     with w.on("prod"):
-        assert w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
-            "status": "WAITING_EXTERNAL", "actor": "founder"}).status_code == 409
-    with Session(w.prod) as s:   # even if it got there another way, no "open" while the withdrawal is pending
+        for status in ("WAITING_EXTERNAL", "READY", "DONE"):
+            assert w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
+                "status": status, "actor": "founder", "evidence": "x"}).status_code == 409, status
+    with Session(w.prod) as s:
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
-        task.status = enums.TaskStatus.WAITING_EXTERNAL
-        s.commit()
         assert h._release_denial(s, task, h._remote(s, task)) == "RELEASE_WITHDRAWN"
     seen = []
-    w.sync(lambda m, p, b, hd=None: (seen.append(hd), (0, b"", None))[1],
-           now=datetime.now(timezone.utc) + timedelta(seconds=61))
-    assert seen == [None]
+    later = datetime.now(timezone.utc) + timedelta(seconds=61)
+    assert _poll_now(w, lambda m, p, b, hd=None: (seen.append((m, hd)), (0, b"", None))[1]) == []   # no poll at all
+    w.sync(lambda m, p, b, hd=None: (seen.append((m, hd)), (0, b"", None))[1], now=later)
+    assert [m for m, _ in seen] == ["PUT"] and all(h.OPEN_SIG_HEADER not in hd for _, hd in seen)
+    assert w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL            # not confirmed: still closing
+    assert w.sync(now=later + timedelta(hours=1))["requests"][0]["outcome"] == "WITHDRAWN"
+    assert w.prod_task().status == enums.TaskStatus.CANCELLED and w.prod_task().completed_at is not None
 
 
 def test_withdraw_race(w, monkeypatch):
@@ -1674,16 +1682,18 @@ def test_released_needs_audit(w):
 
 
 def test_close_audit(w):
-    """The close is audited correctly: the status row's before-image is taken before any change (withdrawal NONE),
-    and the handoff's own transition row records NONE -> PENDING."""
+    """The close is audited correctly: the founder's close is one transition (withdrawal NONE -> PENDING, close_to),
+    and the applied close is another (status WAITING_EXTERNAL -> CANCELLED, withdrawal PENDING -> CONFIRMED)."""
     _live(w)
     _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
     with Session(w.prod) as s:
-        rows = {a: e for e in s.scalars(select(models.AuditLog).order_by(models.AuditLog.id))
-                for a in [e.action]}
-        assert rows["task.status"].before["context"]["remote_stage_c"]["withdrawal"] == "NONE"
-        assert (rows["handoff.close"].before["withdrawal"], rows["handoff.close"].after["withdrawal"]) == (
-            "NONE", "PENDING")
+        rows = {e.action: e for e in s.scalars(select(models.AuditLog).order_by(models.AuditLog.id))}
+        close, done = rows["handoff.close"], rows["handoff.withdrawn"]
+        assert close.actor == FID and (close.before["withdrawal"], close.after["withdrawal"]) == ("NONE", "PENDING")
+        assert close.after["close_to"] == "CANCELLED"
+        assert (done.before["status"], done.after["status"]) == ("WAITING_EXTERNAL", "CANCELLED")
+        assert (done.before["withdrawal"], done.after["withdrawal"]) == ("PENDING", "CONFIRMED")
 
 
 def test_transition_atomic(w):
@@ -1777,7 +1787,7 @@ def test_presend_close(w, monkeypatch):
     monkeypatch.setattr(h, "_reserve", reserve_then_close)
     seen = []
     _poll_now(w, lambda m, p, b, hd=None: (seen.append(hd), w.transport(m, p, b, hd))[1])
-    assert seen == [None]
+    assert [hd.get(h.OPEN_SIG_HEADER) for hd in seen] == [None]
     assert _hv(w, old["id"]).get("open_nonce") != _hv(w, old["id"])["claim_nonce"]
     assert _try_claim(w, imp.key) == "stage_c_handoff_awaiting_production"
 

@@ -788,7 +788,10 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
         raise HTTPException(409, f"{task.key}: {refusal}")
     before = redact_data(audit.snapshot(task))   # before any change, the handoff's withdrawal included
     # DONE/CANCELLED: the import is withdrawn on Stage C (signed, retried); audited as its own transition.
-    stage_c_handoff.closed(db, task, body.status, who.id)
+    if stage_c_handoff.closed(db, task, body.status, who.id):
+        db.commit()   # closing: the worker applies the close once Stage C confirms the withdrawal
+        db.refresh(task)
+        return task
     previous = task.status
     task.status = body.status
     if body.result:
@@ -1274,7 +1277,8 @@ async def handoff_import(hid: str, request: Request, db: Session = Depends(get_d
     # The same route takes production's signed withdrawal of this import id (a body with "withdrawn": true).
     fn = (stage_c_handoff.withdraw_import if isinstance(packet, dict) and "withdrawn" in packet
           else stage_c_handoff.import_packet)
-    return await _handoff_call_off_loop("PUT", get_route_path(request.scope), raw, lambda: fn(db, hid, packet), db)
+    bound = stage_c_handoff.request_binding(raw, request.headers.get(stage_c_handoff.REQUEST_NONCE_HEADER))
+    return await _handoff_call_off_loop("PUT", get_route_path(request.scope), bound, lambda: fn(db, hid, packet), db)
 
 
 @app.get("/stage-c/handoff-api/{hid}")
@@ -1286,7 +1290,8 @@ def handoff_snapshot(hid: str, request: Request, db: Session = Depends(get_db)) 
     if sent_at is not None:
         stage_c_handoff.confirm_open(db, hid, sent_at, request.headers.get(stage_c_handoff.OPEN_SIG_HEADER),
                                      nonce=request.headers.get(stage_c_handoff.OPEN_NONCE_HEADER, ""))
-    return _handoff_call("GET", get_route_path(request.scope), None,
+    bound = stage_c_handoff.request_binding(None, request.headers.get(stage_c_handoff.REQUEST_NONCE_HEADER))
+    return _handoff_call("GET", get_route_path(request.scope), bound,
                          lambda: (200, stage_c_handoff.snapshot(db, hid)), db)
 
 

@@ -417,9 +417,10 @@ def consume_write_authorization(db: Session, task, sha: str, run_id: int, now: d
     if stage_c_handoff.imported(db, task):
         row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
                         .with_for_update().execution_options(populate_existing=True))
-        now = after_locks(now)
+        given, now = now, after_locks(now)
+        # grant_denial takes the handoff row lock last and reads its decision time after it (class B).
         return (_authorization_denial(db, row, task.key, sha, now) or stage_c_handoff.grant_denial(
-            db, task, row.value if row is not None else {}, now)
+            db, task, row.value if row is not None else {}, given, lock=True)
             or consume_pilot_authorization(db, task.key, sha, run_id, now))   # no standing fallback
     if consume_pilot_authorization(db, task.key, sha, run_id, now) is None:
         return None
