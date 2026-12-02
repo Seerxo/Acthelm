@@ -1839,7 +1839,7 @@ CHANGE = "d" * 40
 
 
 def _permit(w, imp, wait=None):
-    """Stage C's publication permit for CHANGE; `wait` stands for the time production's renewal loop takes."""
+    """Stage C's publication permit for a PR creation of CHANGE; `wait` stands for production's renewal loop."""
     with w.on("sc"), Session(w.sc) as s:
         return h.publication_permit(s, s.get(models.Task, imp.id), CHANGE, wait or (lambda _: _poll_now(w)))
 
@@ -1901,12 +1901,7 @@ def test_close_after_publish(w, closer):
     assert task.status == enums.TaskStatus.WAITING_EXTERNAL and task.context["remote_stage_c"]["close_state"] == \
         "CLEANUP_PENDING"
     branches = []
-    result = {"ok": True, "fails": False, "unknown": None}[closer]
-    with Session(w.sc) as s:   # the publishing run has ended and the settle time has passed: the outcome is known
-        for run in s.scalars(select(models.AgentRun)):
-            run.status = enums.AgentRunStatus.SUCCEEDED
-        s.commit()
-    w.mp.setattr(h, "PUBLISH_SETTLE", timedelta(0))
+    result = {"ok": [7], "fails": None, "unknown": None}[closer]   # ok: GitHub lists the branch's PR, now closed
     with w.on("sc"), Session(w.sc) as s:
         out = h.cleanup_withdrawn(s, lambda b: (branches.append(b), result)[1])
     assert branches == [f"task/{imp.key}"] and out[0]["cleanup"] == ("DONE" if closer == "ok" else "PENDING")
@@ -1960,27 +1955,73 @@ def test_withdrawn_merge_gate(w):
         assert not decision.eligible and "the production handoff of this task was withdrawn" in decision.reasons
 
 
-def test_cleanup_unresolved(w, monkeypatch):
-    """No open PR right now is not proof of cleanup: while a used publication permit's GitHub operation may still
-    complete (its run is going, or the settle time has not passed), the cleanup stays PENDING."""
+def test_cleanup_unresolved(w):
+    """Cleanup is DONE only when every permitted PR creation's outcome is explicitly known: never by elapsed time, and
+    "no PR found" is never proof. A PR_FAILED run (outcome unknown) or a crashed run that recovery marked FAILED stays
+    CLEANUP_PENDING across restarts and outages, until GitHub lists the PR (now closed)."""
     old, imp = _live(w)
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
-    assert _claim(w, imp.key) is None and _permit(w, imp) is None
-    _close(w)
-    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
-    none_open = lambda b: True  # noqa: E731
-
-    def cleanup():
-        with w.on("sc"), Session(w.sc) as s:
-            return h.cleanup_withdrawn(s, none_open)[0]["cleanup"]
-    assert cleanup() == "PENDING"                                              # its run is still STARTED
-    with Session(w.sc) as s:
+    assert _claim(w, imp.key) is None and _permit(w, imp) is None             # a PR creation was permitted
+    with Session(w.sc) as s:   # the run ended PR_FAILED (or crashed and recovery marked it FAILED): outcome unknown
         for run in s.scalars(select(models.AgentRun)):
             run.status = enums.AgentRunStatus.FAILED
         s.commit()
-    assert cleanup() == "PENDING"                                              # within PUBLISH_SETTLE
-    monkeypatch.setattr(h, "PUBLISH_SETTLE", timedelta(0))
-    assert cleanup() == "DONE"                                                 # resolved, then re-read: none open
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+
+    def cleanup(found):
+        with w.on("sc"), Session(w.sc) as s:   # a fresh session per pass: a worker restart
+            return h.cleanup_withdrawn(s, lambda b: found)[0]["cleanup"]
+    far = datetime.now(timezone.utc) + timedelta(days=30)   # however much time passes
+    _hv(w, old["id"], **{"publish_used": [{**u, "at": (far - timedelta(days=60)).isoformat()}
+                                          for u in _hv(w, old["id"])["publish_used"]]})
+    assert cleanup([]) == "PENDING"                                            # no PR found: not proof
+    assert cleanup(None) == "PENDING"                                          # GitHub unreachable (outage)
+    assert _hv(w, old["id"])["cleanup"] == "PENDING"                           # persisted, never lost
+    _poll_now(w)
+    assert w.prod_task().context["remote_stage_c"]["close_state"] == "CLEANUP_PENDING"
+    assert cleanup([9]) == "DONE"                                              # GitHub lists the PR, now closed
+
+
+@pytest.mark.parametrize("case", ["created", "push_only"])
+def test_cleanup_known(w, case):
+    """A PR creation the run recorded (CREATED, number) is resolved only when GitHub lists that PR closed; a push
+    alone creates no PR."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        assert h.publication_permit(s, task, CHANGE, lambda _: _poll_now(w),
+                                    "push" if case == "push_only" else "pr") is None
+        if case == "created":
+            h.record_publication(s, task, CHANGE, "https://github.com/seerxo/acthelm/pull/7")
+            s.commit()
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    with w.on("sc"), Session(w.sc) as s:
+        first = h.cleanup_withdrawn(s, lambda b: [])[0]["cleanup"]
+    assert first == ("DONE" if case == "push_only" else "PENDING")             # PR 7 not listed: not proof
+    if case == "created":
+        with w.on("sc"), Session(w.sc) as s:
+            assert h.cleanup_withdrawn(s, lambda b: [7])[0]["cleanup"] == "DONE"
+
+
+def test_pr_closer(monkeypatch):
+    """gh_pr_closer closes the branch's open PRs and returns all its PR numbers only when a re-read shows none open;
+    any failure or a PR still open is unknown (None)."""
+    import subprocess
+    from app import repo_guardian_github, stage_c_runner
+    pages = [[{"number": 7, "state": "open"}, {"number": 5, "state": "closed"}],
+             [{"number": 7, "state": "closed"}, {"number": 5, "state": "closed"}]]
+    monkeypatch.setattr(repo_guardian_github, "api", lambda path, expr: pages.pop(0))
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **k: (calls.append(argv), subprocess.CompletedProcess(argv, 0))[1])
+    close = stage_c_runner.gh_pr_closer("seerxo/acthelm", "main", "seerxo-agent/acthelm")
+    assert close("task/TASK-0001") == [5, 7] and len(calls) == 1 and "repos/seerxo/acthelm/pulls/7" in calls[0]
+    pages[:] = [[{"number": 7, "state": "open"}], [{"number": 7, "state": "open"}]]
+    assert close("task/TASK-0001") is None                                     # still open after the close
+
 
 
 def test_permit_bound_to_run(w, monkeypatch):

@@ -444,7 +444,7 @@ def execute(db, task, spec, usable):
                                 db.commit()
                                 raise PublishedPRRefused("upstream_role_not_read_only")
                             before_push(None)
-                        def before_push(change=None):
+                        def before_push(change=None, kind="pr"):
                             """B5: re-read right before each external write (push, PR creation), after the slow
                             steps (role lookup, privacy scans): a lease that lapsed meanwhile publishes nothing. An
                             import also needs production's committed, single-use publication permit for exactly
@@ -454,7 +454,7 @@ def execute(db, task, spec, usable):
                                 db.commit()
                                 raise PublishedPRRefused(reason)
                             if change is not None and (reason := stage_c_handoff.publication_permit(
-                                    db, task, change, wait)):
+                                    db, task, change, wait, kind)):
                                 db.commit()
                                 raise PublishedPRRefused(reason)
                             if change is not None and (reason := step_refusal()):
@@ -545,6 +545,8 @@ def execute(db, task, spec, usable):
             task.artifacts = {**(task.artifacts or {}), "pr": out["pr"], "commit": out["commit"], "run_id": run.id}
         run.status = enums.AgentRunStatus.SUCCEEDED
         run.supervisor_verdict = enums.SupervisorVerdict.APPROVED
+        # B5: the PR exists (owned or not): its permit's outcome is now known, for any later withdrawal's cleanup.
+        stage_c_handoff.record_publication(db, task, out.get("commit"), out.get("pr"))
     elif outcome == "PUBLISHED_PR_REFUSED":
         # Blocked by an owner change, merge/close, or unclear GitHub state; no retry is spent.
         # Return only the exact claim we started with; a same-status founder takeover is kept too.

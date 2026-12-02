@@ -1679,7 +1679,7 @@ PERMIT_WAIT = 3 * POLL_EVERY + timedelta(seconds=DEADLINE_S)   # two polls of pr
 PERMIT_STEP_S = 5.0
 
 
-def publication_permit(db: Session, task, change: str, wait: Callable[[float], None]) -> str | None:
+def publication_permit(db: Session, task, change: str, wait: Callable[[float], None], kind: str = "pr") -> str | None:
     """Stage C, immediately before ONE GitHub write (a push or a PR creation) of commit `change` for an import: a
     publication permit that production committed (publish_permit) for exactly this task, change and request nonce, in
     a signed answer newer than every earlier one, under the current lease and this run's grant. Single use. Asks by
@@ -1709,7 +1709,10 @@ def publication_permit(db: Session, task, change: str, wait: Callable[[float], N
         bound = isinstance(req, dict) and all(req.get(k) == v for k, v in binding.items())
         if (bound and got.get("nonce") == req.get("nonce") and got.get("change") == change
                 and req.get("nonce") not in [u.get("nonce") if isinstance(u, dict) else u for u in used]):
-            use = {"nonce": req["nonce"], "change": change, "run": binding["run"], "at": _now(None).isoformat()}
+            # A push creates no PR (outcome NONE); a PR creation's outcome is UNKNOWN until the run records it
+            # (record_publication) or a later cleanup finds the PR.
+            use = {"nonce": req["nonce"], "change": change, "run": binding["run"], "at": _now(None).isoformat(),
+                   "kind": "push" if kind == "push" else "pr", "outcome": "NONE" if kind == "push" else "UNKNOWN"}
             row.value = {**hv, "publish_request": None, "publish_used": (used + [use])[-50:]}
             audit.record(db, actor="company-worker", action="handoff.publish_permit_used", entity_type="task",
                          entity_key=task.key, task_id=task.id, after={"id": hid, **use, "seq": hv.get("seq")})
@@ -1723,28 +1726,49 @@ def publication_permit(db: Session, task, change: str, wait: Callable[[float], N
         wait(PERMIT_STEP_S)
 
 
-PUBLISH_SETTLE = timedelta(minutes=10)   # well past a GitHub request's own timeout (gh pr create: 60 s)
+def record_publication(db: Session, task, change: str, pr_url: str) -> None:
+    """Stage C worker: the run's recorded outcome of a PR creation it was permitted (publish returned PR_OPEN): that
+    permit's outcome becomes CREATED with the PR number, so a later withdrawal's cleanup knows exactly which PR to
+    close. Caller commits. A PR creation whose outcome the run could not establish stays UNKNOWN."""
+    rec = import_record(db, task)
+    number = int(pr_url.rsplit("/", 1)[-1]) if isinstance(pr_url, str) and re.fullmatch(r".*/pull/[1-9][0-9]*",
+                                                                                         pr_url) else None
+    if rec is None or not rec[0] or number is None:
+        return
+    row = _row(db, rec[0], lock=True)
+    hv = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
+    used = [dict(u) for u in hv.get("publish_used") or [] if isinstance(u, dict)]
+    for use in reversed(used):
+        if use.get("kind") == "pr" and use.get("change") == change and use.get("outcome") == "UNKNOWN":
+            use.update(outcome="CREATED", pr=number)
+            row.value = {**hv, "publish_used": used}
+            audit.record(db, actor="company-worker", action="handoff.publication_recorded", entity_type="task",
+                         entity_key=task.key, task_id=task.id, after={"change": change, "pr": number})
+            return
 
 
-def _unresolved_publication(db: Session, hv: dict) -> bool:
-    """A used publication permit whose GitHub operation may still complete: its run is still STARTED (or unknown),
-    or the permit was used less than PUBLISH_SETTLE ago."""
-    now = _now(None)
+def _cleanup_state(hv: dict, found: list[int] | None) -> str:
+    """DONE only when every permitted PR creation's outcome is explicitly known and its PR is confirmed not open:
+    CREATED with a number GitHub lists for the branch (now closed), or UNKNOWN for which GitHub lists a PR for the
+    branch in any state (now closed). "No PR found" is never proof: an unknown outcome with nothing found, a failed
+    or unreadable GitHub answer, stays PENDING until the founder resolves it. Elapsed time never decides it."""
+    if found is None:
+        return "PENDING"
     for use in hv.get("publish_used") or []:
-        if not isinstance(use, dict):
-            return True
-        run = db.get(models.AgentRun, use.get("run")) if type(use.get("run")) is int else None
-        at = _utc(use.get("at"))
-        if run is None or run.status == enums.AgentRunStatus.STARTED or at is None or now - at < PUBLISH_SETTLE:
-            return True
-    return False
+        if not isinstance(use, dict) or use.get("kind") not in ("push", "pr"):
+            return "PENDING"   # an unreadable permit record: unknown
+        if use["kind"] == "pr" and not ((use.get("outcome") == "CREATED" and use.get("pr") in found)
+                                        or (use.get("outcome") == "UNKNOWN" and found)):
+            return "PENDING"
+    return "DONE"
 
 
-def cleanup_withdrawn(db: Session, close_prs: Callable[[str], bool | None]) -> list[dict]:
-    """Stage C worker: for every withdrawn import whose task may have published (a publication permit was used), close
-    the task branch's open PR(s) (close_prs(branch): True all closed or none open, False failed, None unknown). The
-    result is recorded on the import as cleanup DONE or PENDING, audited and reported to production; a PENDING or
-    unverifiable GitHub operation is never counted as cleaned up, and it is retried on the next pass."""
+def cleanup_withdrawn(db: Session, close_prs: Callable[[str], list[int] | None]) -> list[dict]:
+    """Stage C worker: for every withdrawn import, close every open PR of its task branch and record the cleanup as
+    DONE or PENDING (_cleanup_state), audited and reported to production. close_prs(branch) closes the open ones and
+    returns the numbers of ALL the branch's PRs, every one now confirmed not open; None when GitHub could not be read
+    or a close failed. A PENDING cleanup is persisted on the import, survives restarts and outages, is retried on the
+    next pass, and never turns into DONE by itself."""
     out = []
     rows = db.scalars(select(models.ControlState).where(models.ControlState.key.like(KEY_PREFIX + "%"))).all()
     pending = [(r.key, dict(r.value)) for r in rows if isinstance(r.value, dict) and r.value.get("withdrawn_at")
@@ -1752,20 +1776,17 @@ def cleanup_withdrawn(db: Session, close_prs: Callable[[str], bool | None]) -> l
     db.commit()
     for key, hv in pending:
         branch = f"task/{hv['task_key']}"
-        unresolved = _unresolved_publication(db, hv)
         try:
-            closed = close_prs(branch) if hv.get("publish_used") else True
+            found = close_prs(branch) if hv.get("publish_used") else []
         except Exception:  # noqa: BLE001 - an unknown outcome stays pending
-            closed = None
-        # "No open PR right now" proves nothing while a permitted GitHub write may still land: DONE only once every
-        # used permit's operation is resolved (its run has ended and PUBLISH_SETTLE has passed) and a re-read after
-        # that shows no open PR.
-        state = "DONE" if closed is True and not unresolved else "PENDING"
+            found = None
+        found = found if isinstance(found, list) and all(type(n) is int for n in found) else None
+        state = _cleanup_state(hv, found)
         row = db.scalar(select(models.ControlState).where(models.ControlState.key == key).with_for_update())
         if row is not None and isinstance(row.value, dict) and row.value.get("cleanup") != state:
             row.value = {**row.value, "cleanup": state}
             audit.record(db, actor="company-worker", action="handoff.cleanup", entity_type="control_state",
-                         entity_key=key, after={"branch": branch, "cleanup": state})
+                         entity_key=key, after={"branch": branch, "cleanup": state, "found": found})
         db.commit()
         out.append({"import": key, "cleanup": state})
     return out
