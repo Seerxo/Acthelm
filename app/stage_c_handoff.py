@@ -90,6 +90,9 @@ CLOCK_SKEW = timedelta(seconds=60)   # a packet or report dated further ahead of
 # there: a signed "open" statement rides on every status poll (POLL_EVERY). One timestamp, no state machine.
 OPEN_WINDOW = timedelta(minutes=5)
 OPEN_AT_HEADER, OPEN_SIG_HEADER = "x-acthelm-handoff-open-at", "x-acthelm-handoff-open-signature"
+# The newest Stage C grant's claim nonce, echoed in the signed "open": production confirms that very grant (claim).
+OPEN_NONCE_HEADER = "x-acthelm-handoff-open-nonce"
+_NONCE = r"^[0-9a-f]{32}$"
 MAX_BACKOFF = timedelta(minutes=15)
 RELEASABLE = (enums.TaskStatus.BACKLOG, enums.TaskStatus.READY, enums.TaskStatus.BLOCKED)
 CLOSED = (enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED, enums.TaskStatus.FAILED)
@@ -348,6 +351,8 @@ class Snapshot(_Strict):
     task: _RemoteTask | None
     # Whether Stage C holds a recent enough signed "open" statement from production to grant or claim (OPEN_WINDOW).
     production_open: Literal["CURRENT", "STALE"]
+    # The newest founder grant's nonce, for production to confirm (echo) in its next signed "open" while still open.
+    claim_nonce: str | None = Field(default=None, pattern=_NONCE)
 
 
 # =========================================================================== production (sender)
@@ -716,12 +721,14 @@ def _work(db: Session) -> list[tuple[models.Task, dict]]:
 def _run(db: Session, work: list, transport: Transport, now: datetime | None) -> list:
     done = []
     for kind, task_id in work:
+        held: dict = {}   # the unique token of the reservation this item made, if any: its error cleans only that
         try:
-            done.append({"withdraw": _withdraw, "poll": _poll, "deliver": _deliver}[kind](db, task_id, transport, now))
+            done.append({"withdraw": _withdraw, "poll": _poll, "deliver": _deliver}[kind](db, task_id, transport, now,
+                                                                                          held))
         except Exception:  # noqa: BLE001 - one bad row must not stop the others
             db.rollback()
             log.exception("stage c handoff %s failed for task id %s", kind, task_id)
-            done.append(_errored(db, task_id, kind, now))
+            done.append(_errored(db, task_id, kind, now, held.get("token")))
     return done
 
 
@@ -793,20 +800,25 @@ _PHASE = {"deliver": ("delivery", "PENDING", "attempt", "next_attempt_at"),
           "withdraw": ("withdrawal", "PENDING", "withdraw_attempt", "withdraw_next_at")}
 
 
-def _errored(db: Session, task_id: int, kind: str, now: datetime | None) -> dict:
+def _errored(db: Session, task_id: int, kind: str, now: datetime | None, token: str | None) -> dict:
     """An item raised: its failure counter advances and it backs off like any other failure (a delivery is SUSPENDED
-    at MAX_DELIVERY_FAILURES), so a reply that makes the code raise can never retry without bound. Only while the
-    record is still in the item's phase and either unreserved (it raised before reserving, under its own lock) or
-    still under the item's live reservation: a newer result, or a reservation after this one expired, is never
-    overwritten. One sender process (the worker); within it a kind is handled by one thread (tick or renewal)."""
+    at MAX_DELIVERY_FAILURES), so a reply that makes the code raise can never retry without bound. Bound to the item's
+    own reservation token: after it reserved, only while the record still names that token in the item's phase; if it
+    raised before reserving (under its own lock), only while no live reservation of anyone else is recorded. An old
+    error can therefore never clear or overwrite a newer request's reservation or result."""
     try:
         task = _locked(db, task_id)
         remote = _remote(db, task) if task is not None else None
         field, phase, slot, until = _PHASE[kind]
         at = _now(now)
-        reserved = _utc(remote.get(until)) if remote is not None else None
-        live = remote is not None and (remote.get(slot) is None or (reserved is not None and reserved > at))
-        if remote is None or remote.get(field) != phase or not live:
+        if remote is None or remote.get(field) != phase:
+            mine = False
+        elif token is not None:
+            mine = remote.get(slot) == token
+        else:
+            reserved = _utc(remote.get(until))
+            mine = remote.get(slot) is None or reserved is None or reserved <= at
+        if not mine:
             db.commit()
         elif kind == "withdraw":
             _withdraw_failed(db, task, remote, "ERROR", at)
@@ -817,11 +829,14 @@ def _errored(db: Session, task_id: int, kind: str, now: datetime | None) -> dict
     return {"task_id": task_id, "kind": kind, "outcome": "ERROR"}
 
 
-def _reserve(db: Session, task: models.Task, now: datetime) -> str:
+
+def _reserve(db: Session, task: models.Task, now: datetime, held: dict | None = None) -> str:
     """Reserve one request on the record (caller holds the lock, commits): its reply is applied only while the record
     still names this attempt in the same phase, so a late reply never moves the handoff backwards."""
     token = uuid.uuid4().hex
     _transition(db, task, attempt=token, next_attempt_at=(now + timedelta(seconds=DEADLINE_S + 30)).isoformat())
+    if held is not None:
+        held["token"] = token
     return token
 
 
@@ -866,7 +881,8 @@ def _refusal(method: str, path: str, status: int, request: bytes | None, body: b
     return code if isinstance(code, str) and re.fullmatch(_CODE, code) else None
 
 
-def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | None) -> dict:
+def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | None,
+             held: dict | None = None) -> dict:
     task = _locked(db, task_id)
     remote = _remote(db, task) if task is not None else None
     at = _now(now)
@@ -878,13 +894,13 @@ def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | No
         db.commit()
         return {"task": task.key, "kind": "deliver", "outcome": "PAUSED"}
     if denial == "RELEASE_EXPIRED":
-        return _probe_expired(db, task, remote, transport, now)
+        return _probe_expired(db, task, remote, transport, now, held)
     if denial:
         return _fail(db, task, remote, denial, hard=True, now=at, delivery=True)
     entry, hid, sha, by = _release_entry(db, task, remote), remote["id"], remote["payload_sha256"], remote["released_by"]
     body = canonical({**remote["packet"], "release": {"released_by": by, "audit_id": entry.id, "signature": sign(
         "import", id=hid, payload_sha256=sha, released_by=by, audit_id=entry.id)}})
-    token = _reserve(db, task, at)   # status, pause, dependencies and release were re-checked just above, under this lock
+    token = _reserve(db, task, at, held)   # status, pause, dependencies and release were re-checked just above, under this lock
     db.commit()   # release the row lock before the network call
     # One more look right before sending (no lock is held across a request, so a window always remains). The window
     # is safe: Stage C never runs an import without its founder's own grant and a fresh signed "open" statement;
@@ -934,14 +950,15 @@ def _same_attempt(db: Session, task_id: int, token: str) -> tuple[models.Task | 
     return task, remote
 
 
-def _probe_expired(db: Session, task: models.Task, remote: dict, transport: Transport, now: datetime | None) -> dict:
+def _probe_expired(db: Session, task: models.Task, remote: dict, transport: Transport, now: datetime | None,
+                   held: dict | None = None) -> dict:
     """The release expired before production recorded a receipt. Stage C may still hold the import (a lost reply):
     ask it (read-only GET by id) before giving up, so production never loses track of an import that exists. Found:
     recorded as delivered. Stage C's own MAC'd NOT_FOUND: REFUSED with RELEASE_EXPIRED. The record keeps this id
     either way (no renewal before R4a-2b), so the founder's close withdraws it on Stage C, even an import that
     commits late. Anything else: a retryable failure."""
     hid, sha = remote["id"], remote["payload_sha256"]
-    token = _reserve(db, task, _now(now))
+    token = _reserve(db, task, _now(now), held)
     db.commit()
     path = API_PREFIX + hid
     status, reply, sig = transport("GET", path, None, None)
@@ -967,7 +984,8 @@ def _probe_expired(db: Session, task: models.Task, remote: dict, transport: Tran
                  delivery=True)
 
 
-def _withdraw(db: Session, task_id: int, transport: Transport, now: datetime | None) -> dict:
+def _withdraw(db: Session, task_id: int, transport: Transport, now: datetime | None,
+              held: dict | None = None) -> dict:
     """The founder closed a released task: send the signed, idempotent withdrawal of its import (id and digest) on
     the import route. Stage C stores it for good and refuses grant, claim and a running step for that import. Until
     Stage C's reply is recorded the withdrawal stays PENDING (retried with back-off, shown as not confirmed). The
@@ -990,6 +1008,8 @@ def _withdraw(db: Session, task_id: int, transport: Transport, now: datetime | N
     body = canonical({"version": VERSION, "id": hid, "withdrawn": True, "payload_sha256": sha,
                       "signature": sign("withdraw", id=hid, payload_sha256=sha)})
     token = uuid.uuid4().hex
+    if held is not None:
+        held["token"] = token
     _transition(db, task, withdraw_attempt=token, withdraw_next_at=(at + timedelta(seconds=DEADLINE_S + 30)).isoformat())
     db.commit()
     path = API_PREFIX + hid
@@ -1035,7 +1055,8 @@ def _transport_code(status: int) -> str:
     return "UNREACHABLE" if status == 0 else f"HTTP_{status}"
 
 
-def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None) -> dict:
+def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None,
+          held: dict | None = None) -> dict:
     """Read Stage C's report for the Desk; its reply is applied only to the same attempt. While the task is still
     WAITING_EXTERNAL and every release check passes (checked here under the task lock, the time read then), the
     request carries production's signed "open" statement for this import: Stage C grants and claims only within
@@ -1049,10 +1070,22 @@ def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None)
         return {"task_id": task_id, "kind": "poll", "outcome": "SKIPPED"}
     hid, sha = remote["id"], remote["payload_sha256"]
     sent = at.astimezone(timezone.utc).isoformat()
-    still_open = ({OPEN_AT_HEADER: sent, OPEN_SIG_HEADER: sign("open", id=hid, payload_sha256=sha, sent_at=sent)}
+    stored = (task.artifacts or {}).get("remote_stage_c") if isinstance(task.artifacts, dict) else None
+    nonce = ((stored or {}).get("snapshot") or {}).get("claim_nonce") if isinstance(stored, dict) else None
+    nonce = nonce if isinstance(nonce, str) and re.fullmatch(_NONCE, nonce) else ""
+    still_open = ({OPEN_AT_HEADER: sent, OPEN_NONCE_HEADER: nonce,
+                   OPEN_SIG_HEADER: sign("open", id=hid, payload_sha256=sha, sent_at=sent, nonce=nonce)}
                   if _release_denial(db, task, remote) is None else None)
-    token = _reserve(db, task, at)
+    token = _reserve(db, task, at, held)
     db.commit()
+    # Last look right before sending: a close (withdrawal PENDING), change or pause since the signature sends the
+    # poll without it. Production never confirms a grant (claim) once it has closed the task.
+    if still_open is not None:
+        again = _locked(db, task_id)
+        rec = _remote(db, again) if again is not None else None
+        if rec is None or rec.get("attempt") != token or _release_denial(db, again, rec) is not None:
+            still_open = None
+        db.commit()
     path = API_PREFIX + hid
     status, reply, sig = transport("GET", path, None, still_open)
     task, remote = _reclaim(db, task_id, token, "DELIVERED")
@@ -1273,6 +1306,8 @@ def withdraw_import(db: Session, hid: str, raw, now: datetime | None = None, _re
     peek = _row(db, hid)   # lock order task -> handoff row, as a grant and a claim
     task_key = peek.value.get("task_key") if peek is not None and isinstance(peek.value, dict) else None
     task = db.scalar(select(models.Task).where(models.Task.key == task_key).with_for_update()) if task_key else None
+    grant = db.scalar(select(models.ControlState).where(models.ControlState.key == control.PILOT_AUTHORIZATION)
+                      .with_for_update().execution_options(populate_existing=True)) if task is not None else None
     row = _row(db, hid, lock=True)
     if row is not None and isinstance(row.value, dict) and row.value.get("task_key") != task_key:
         # An import committed between the peek and this lock: its task was not locked, so a claim could still act
@@ -1298,6 +1333,18 @@ def withdraw_import(db: Session, hid: str, raw, now: datetime | None = None, _re
             raise HandoffError(409, "PAYLOAD_CONFLICT")
         if not value.get("withdrawn_at"):
             row.value = {**value, "withdrawn_at": now.isoformat()}
+    gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
+    if task is not None and gv.get("task_key") == task_key and gv.get("handoff_id") == hid and not gv.get("revoked_at"):
+        # Terminal for this import's grant too, in the same transaction: an unused grant is deleted (a replacement
+        # task needs no manual revoke); a consumed one is kept revoked (its run, if going, stops at its next step).
+        before = dict(gv)
+        if gv.get("consumed_at") is None:
+            db.delete(grant)
+            after = None
+        else:
+            grant.value = after = {**gv, "revoked_at": now.isoformat(), "revoked_by": SERVICE}
+        audit.record(db, actor=SERVICE, action="stage-c.authorization.revoke", entity_type="control_state",
+                     entity_key=control.PILOT_AUTHORIZATION, reason="handoff withdrawn", before=before, after=after)
     audit.record(db, actor=SERVICE, action="handoff.withdraw", entity_type="control_state",
                  entity_key=KEY_PREFIX + hid, task_id=task.id if task is not None else None,
                  after={"id": hid, "payload_sha256": w.payload_sha256, "task_key": task_key})
@@ -1305,7 +1352,7 @@ def withdraw_import(db: Session, hid: str, raw, now: datetime | None = None, _re
     return 200, {"id": hid, "withdrawn": True}
 
 
-def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None = None) -> bool:
+def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None = None, nonce="") -> bool:
     """Stage C: production's signed statement, sent with a status poll, that the task of this import is still open
     there at `sent_at`. Verified against the stored digest; a time beyond CLOCK_SKEW ahead of this clock is refused.
     Stores last_open_at = max(stored, sent_at): a replay never advances it. Nothing after a withdrawal. Anything
@@ -1315,15 +1362,18 @@ def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None
     value = dict(row.value) if row is not None and isinstance(row.value, dict) else None
     now = _now(now)
     ok = (value is not None and not value.get("withdrawn_at") and at <= now + CLOCK_SKEW
+          and isinstance(nonce, str) and (nonce == "" or re.fullmatch(_NONCE, nonce) is not None)
           and signed_by_production(signature, "open", id=hid, payload_sha256=value.get("payload_sha256"),
-                                   sent_at=at.isoformat()))
+                                   sent_at=at.isoformat(), nonce=nonce))
     if ok:
         last = _utc(value.get("last_open_at"))
         if last is None or at > last:
             # A statement after the lease lapsed (or the first one) starts a NEW lease: grants and runs are bound to
             # the lease they began under (lease_since), so an expired lease is never revived for them.
             new_lease = not open_current(value, now)
-            row.value = {**value, "last_open_at": at.isoformat(),
+            # The echoed nonce is production's confirmation of the grant it names; only the newest statement counts,
+            # so an older or replayed one never confirms (nor un-confirms) anything.
+            row.value = {**value, "last_open_at": at.isoformat(), "open_nonce": nonce or None,
                          **({"lease_since": at.isoformat()} if new_lease else {})}
     db.commit()
     return bool(ok)
@@ -1358,7 +1408,8 @@ def _grant_view(db: Session, task: models.Task | None, hid: str, now: datetime) 
         return {"status": "NONE", "expires_at": None}
     denial = control._authorization_denial(db, row, task.key, value.get("source_sha") or "", now) \
         or grant_denial(db, task, value, now)
-    status = {None: "ACTIVE", "stage_c_authorization_consumed": "CONSUMED",
+    status = {None: "ACTIVE", "stage_c_handoff_awaiting_production": "ACTIVE",   # claimable once production confirms
+              "stage_c_authorization_consumed": "CONSUMED",
               "stage_c_authorization_expired": "EXPIRED"}.get(denial, "INVALID")
     expires = _utc(value.get("expires_at")) if status == "ACTIVE" else None
     return {"status": status, "expires_at": expires.isoformat() if expires else None}   # a code and its end time only
@@ -1396,13 +1447,14 @@ def snapshot(db: Session, hid: str, now: datetime | None = None) -> dict:
     return {"version": VERSION, "id": hid, "payload_sha256": value.get("payload_sha256"),
             "task_key": task_key, "generated_at": now.isoformat(),
             "authorization": grant, "task": projection,
-            "production_open": "CURRENT" if not value.get("withdrawn_at") and open_current(value, now) else "STALE"}
+            "production_open": "CURRENT" if not value.get("withdrawn_at") and open_current(value, now) else "STALE",
+            "claim_nonce": None if value.get("withdrawn_at") else value.get("claim_nonce")}
 
 
 # ---------------------------------------------------------------------------- Stage C grant binding
 IMPORT_CONTEXT = {"write", "stage_c", "remote_stage_c", "improvement"}
 _GRANT_FIELDS = ("task_key", "source_sha", "issued_at", "expires_at", "issued_by", "handoff_id", "payload_sha256",
-                 "lease_since")
+                 "lease_since", "claim_nonce")
 
 
 def import_record(db: Session, task) -> tuple[str, dict] | None:
@@ -1521,7 +1573,12 @@ def grant_denial(db: Session, task, value: dict, now: datetime | None = None) ->
         return "stage_c_handoff_authorization_mismatch"
     if value.get("lease_since") != hv.get("lease_since"):
         return "stage_c_handoff_lease_lapsed"   # issued under a lease that has since run out: never revived
-    return _import_denial(db, task, hv, _now(now))
+    if denial := _import_denial(db, task, hv, _now(now)):
+        return denial
+    if (not value.get("claim_nonce") or value.get("claim_nonce") != hv.get("claim_nonce")
+            or hv.get("open_nonce") != value.get("claim_nonce")):
+        return "stage_c_handoff_awaiting_production"   # production has not confirmed this grant while open
+    return None
 
 
 def authorization_binding(db: Session, task, handoff_id: str | None, payload_sha256: str | None,
@@ -1547,6 +1604,7 @@ def authorization_binding(db: Session, task, handoff_id: str | None, payload_sha
     expires = _utc(hv.get("expires_at"))
     if not hv.get("first_authorized_at") and (expires is None or now >= expires):
         raise ValueError("the handoff expired before its first authorization; release a new task on production")
-    if not hv.get("first_authorized_at"):
-        row.value = {**hv, "first_authorized_at": now.isoformat()}
-    return {"handoff_id": handoff_id, "payload_sha256": payload_sha256, "lease_since": hv.get("lease_since")}, now
+    nonce = uuid.uuid4().hex   # this grant's claim nonce: claimable only once production echoes it while open
+    row.value = {**hv, "first_authorized_at": hv.get("first_authorized_at") or now.isoformat(), "claim_nonce": nonce}
+    return {"handoff_id": handoff_id, "payload_sha256": payload_sha256, "lease_since": hv.get("lease_since"),
+            "claim_nonce": nonce}, now

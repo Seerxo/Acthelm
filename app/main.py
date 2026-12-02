@@ -1284,7 +1284,8 @@ def handoff_snapshot(hid: str, request: Request, db: Session = Depends(get_db)) 
     _handoff_service(request, hid)
     sent_at = request.headers.get(stage_c_handoff.OPEN_AT_HEADER)
     if sent_at is not None:
-        stage_c_handoff.confirm_open(db, hid, sent_at, request.headers.get(stage_c_handoff.OPEN_SIG_HEADER))
+        stage_c_handoff.confirm_open(db, hid, sent_at, request.headers.get(stage_c_handoff.OPEN_SIG_HEADER),
+                                     nonce=request.headers.get(stage_c_handoff.OPEN_NONCE_HEADER, ""))
     return _handoff_call("GET", get_route_path(request.scope), None,
                          lambda: (200, stage_c_handoff.snapshot(db, hid)), db)
 

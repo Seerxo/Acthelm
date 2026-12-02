@@ -171,10 +171,27 @@ def w(monkeypatch):
     main.app.dependency_overrides.clear()
 
 
-def _authorize(w, task_key, sha_shown=SHA, **binding):
+def _authorize(w, task_key, sha_shown=SHA, confirm=True, **binding):
+    """The Stage C founder's grant; then (unless confirm=False) production confirms it: two status polls, the first
+    reads the grant's claim nonce, the second echoes it in the signed "open" (as the renewal loop does)."""
     with w.on("sc"):
         body = {"task_key": task_key, **binding, **({"expected_source_sha": sha_shown} if sha_shown else {})}
-        return w.client().post("/stage-c/authorization", json=body, headers=ASSERT)
+        r = w.client().post("/stage-c/authorization", json=body, headers=ASSERT)
+    if r.status_code == 201 and confirm:
+        for _ in range(2):
+            _poll_now(w)
+    return r
+
+
+def _poll_now(w, transport=None):
+    """One renewal pass now: every delivered release made due first (production's renewal loop, without waiting)."""
+    with Session(w.prod) as s:
+        for t in s.scalars(select(models.Task)):
+            if isinstance(t.context, dict) and isinstance(t.context.get("remote_stage_c"), dict):
+                t.context = {**t.context, "remote_stage_c": {**t.context["remote_stage_c"], "next_attempt_at": None}}
+        s.commit()
+    with w.on("prod"), Session(w.prod) as s:
+        return h.renew(s, transport or w.transport)["requests"]
 
 
 def _try_claim(w, key, at=None, keep=False):
@@ -338,14 +355,14 @@ def test_e2e(w):
     snap = row["handoff"]["snapshot"]
     assert row["handoff"]["freshness"] == "FRESH" and detail["snapshot"] == snap
     assert set(snap) == {"version", "id", "payload_sha256", "task_key", "generated_at", "authorization", "task",
-                         "production_open"} and snap["production_open"] == "CURRENT"
+                         "production_open", "claim_nonce"} and snap["production_open"] == "CURRENT"
     assert snap["authorization"] == {"status": "CONSUMED", "expires_at": None}   # a status code, no internals
     assert snap["task"]["stage"] == "MERGED" and snap["task"]["pr"] == {"number": 7, "head_sha": HEAD}
     assert snap["task_key"] == imp.key
     assert w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL       # a report never closes production work
     with Session(w.prod) as s:
         actions = [a for (a,) in s.execute(select(models.AuditLog.action).order_by(models.AuditLog.id))]
-        assert actions == ["handoff.release", "handoff.delivery", "handoff.observed", "handoff.observed"]
+        assert actions[:2] == ["handoff.release", "handoff.delivery"] and set(actions[2:]) == {"handoff.observed"}
     with w.on("prod"):   # production never runs it; the founder closes it by hand, with evidence
         assert w.client().post("/tasks/TASK-0001/status", json={"status": "READY", "actor": "x"},
                                headers=ASSERT).status_code == 409
@@ -899,7 +916,10 @@ def test_dl(monkeypatch):
     import httpx
     monkeypatch.setenv(h.TOKEN_ENV, TOKEN)
     monkeypatch.setenv(h.URL_ENV, f"https://{SC_HOST}")
+    monkeypatch.setenv(h.ACCESS_ID_ENV, "client-id")
+    monkeypatch.setenv(h.ACCESS_SECRET_ENV, "s" * 40)
     monkeypatch.setattr(h, "DEADLINE_S", 0.5, raising=False)
+    called = []
 
     def drip():
         for _ in range(25):
@@ -907,11 +927,12 @@ def test_dl(monkeypatch):
             yield b" "
     real = httpx.Client
     monkeypatch.setattr(httpx, "Client", lambda **kw: real(
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=drip())),
+        transport=httpx.MockTransport(lambda request: (called.append(request), httpx.Response(200, content=drip()))[1]),
         **{k: v for k, v in kw.items() if k != "verify"}))
     t0 = time.monotonic()
     status, body, _ = h.http_transport("GET", h.API_PREFIX + "x", None)
     assert status == 0 and body == b"" and time.monotonic() - t0 < 2.5
+    assert len(called) == 1 and called[0].headers["cf-access-client-id"] == "client-id"   # really sent
     import threading
     for _ in range(50):   # not joined: the abandoned thread ends at its next chunk (deadline) on its own
         if not [t for t in threading.enumerate() if t.name.startswith("ThreadPoolExecutor")]:
@@ -928,10 +949,13 @@ def test_dl_headers(monkeypatch):
     import httpx
     monkeypatch.setenv(h.TOKEN_ENV, TOKEN)
     monkeypatch.setenv(h.URL_ENV, f"https://{SC_HOST}")
+    monkeypatch.setenv(h.ACCESS_ID_ENV, "client-id")
+    monkeypatch.setenv(h.ACCESS_SECRET_ENV, "s" * 40)
     monkeypatch.setattr(h, "DEADLINE_S", 0.5, raising=False)
-    gate = threading.Event()
+    gate, called = threading.Event(), threading.Event()
 
     def stall(request):
+        called.set()
         gate.wait(10)
         return httpx.Response(200, content=b"{}")
     real = httpx.Client
@@ -940,7 +964,7 @@ def test_dl_headers(monkeypatch):
     t0 = time.monotonic()
     try:
         assert h.http_transport("GET", h.API_PREFIX + "x", None) == (0, b"", None)
-        assert time.monotonic() - t0 < 1.5
+        assert time.monotonic() - t0 < 1.5 and called.is_set()   # the request really reached the transport
     finally:
         gate.set()
 
@@ -951,12 +975,16 @@ def test_cap(monkeypatch, reply):
     import httpx
     monkeypatch.setenv(h.TOKEN_ENV, TOKEN)
     monkeypatch.setenv(h.URL_ENV, f"https://{SC_HOST}")
+    monkeypatch.setenv(h.ACCESS_ID_ENV, "client-id")
+    monkeypatch.setenv(h.ACCESS_SECRET_ENV, "s" * 40)
+    called = []
     response = (httpx.Response(200, content=b"x" * (h.MAX_RESPONSE_BYTES + 1)) if reply == "big"
                 else httpx.Response(200, stream=httpx.ByteStream(b"{}"), headers={"content-encoding": "gzip"}))
     real = httpx.Client
-    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(lambda request: response),
-                                                           **{k: v for k, v in kw.items() if k != "verify"}))
-    assert h.http_transport("GET", h.API_PREFIX + "x", None) == (0, b"", None)
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real(
+        transport=httpx.MockTransport(lambda request: (called.append(request), response)[1]),
+        **{k: v for k, v in kw.items() if k != "verify"}))
+    assert h.http_transport("GET", h.API_PREFIX + "x", None) == (0, b"", None) and len(called) == 1
 
 
 def test_compose_handoff_env():
@@ -1120,8 +1148,9 @@ def test_withdraw(w):
         task.context = {**task.context, "autonomous": True}
         s.commit()
     old, imp = _live(w)
-    auth = lambda: _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"])  # noqa: E731
-    assert auth().status_code == 201
+    auth = lambda: _authorize(w, imp.key, confirm=False, handoff_id=old["id"],  # noqa: E731
+                              payload_sha256=old["payload_sha256"])
+    assert auth().status_code == 201   # granted on Stage C; production closes before it confirms the grant
     _close(w)
     t0 = datetime.now(timezone.utc)
     assert w.sync(lambda m, p, b, hd=None: (0, b"", None), now=t0)["requests"][0]["outcome"] == "UNREACHABLE"
@@ -1129,19 +1158,30 @@ def test_withdraw(w):
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
         assert h.desk_view(s, task)["withdrawal"] == "PENDING" and "autonomous" not in task.context
     assert w.sync(now=t0)["requests"] == []                                    # backs off
-    assert _try_claim(w, imp.key) is None                                      # Stage C has not heard yet
+    # Stage C has not heard of the close and its lease is still current, yet the claim is refused: production never
+    # confirmed this grant while open, and never polls (confirms) a closed task (R105_CLOSE_WITHDRAW_DESIGN.md).
+    assert _hv(w, old["id"])["last_open_at"] and _poll_now(w) == []
+    assert _try_claim(w, imp.key) == "stage_c_handoff_awaiting_production"
     assert w.sync(now=t0 + timedelta(hours=1))["requests"][0]["outcome"] == "WITHDRAWN"
     with Session(w.prod) as s:
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
         assert h.desk_view(s, task)["withdrawal"] == "CONFIRMED" and task.context["autonomous"] is True
-    assert _try_claim(w, imp.key) == "stage_c_handoff_withdrawn" and auth().status_code == 422
+    with Session(w.sc) as s:   # the withdrawal invalidated the unused grant in the same transaction
+        assert s.get(models.ControlState, control.PILOT_AUTHORIZATION) is None
+    assert _try_claim(w, imp.key) == "stage_c_authorization_missing" and auth().status_code == 422
     with w.on("sc"), Session(w.sc) as s:
         assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_withdrawn"
         at = datetime.now(timezone.utc)   # a later (even validly signed) "open" statement changes nothing
         sig = KEY.sign(h._statement("open", id=old["id"], payload_sha256=old["payload_sha256"],
-                                    sent_at=at.isoformat())).hex()
+                                    sent_at=at.isoformat(), nonce="")).hex()
         assert h.confirm_open(s, old["id"], at.isoformat(), sig) is False
-    assert _try_claim(w, imp.key) == "stage_c_handoff_withdrawn"
+        nonce = h._row(s, old["id"]).value.get("claim_nonce")   # a NEWER statement confirming the old grant
+        later = at + timedelta(seconds=1)
+        sig = KEY.sign(h._statement("open", id=old["id"], payload_sha256=old["payload_sha256"],
+                                    sent_at=later.isoformat(), nonce=nonce)).hex()
+        assert h.confirm_open(s, old["id"], later.isoformat(), sig, nonce=nonce) is False   # terminal: refused
+        assert h._row(s, old["id"]).value.get("open_nonce") != nonce
+    assert _try_claim(w, imp.key) == "stage_c_authorization_missing"
     assert w.sync(now=t0 + timedelta(hours=2))["requests"] == []               # confirmed once, then nothing
 
 
@@ -1183,12 +1223,12 @@ def test_open(w):
     first = h._utc(_hv(w, hid)["last_open_at"])
     get = ("GET", h.API_PREFIX + hid)
     assert w.sent[get] is None
-    assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha).status_code == 201       # open is current
+    assert _authorize(w, imp.key, confirm=False, handoff_id=hid, payload_sha256=sha).status_code == 201   # open
     with w.on("sc"), Session(w.sc) as s:   # an ACTIVE grant is reported with its end time, never without
         grant = h.snapshot(s, hid)["authorization"]
         assert grant["status"] == "ACTIVE" and h._utc(grant["expires_at"]) > datetime.now(timezone.utc)
     sign = lambda at, key=KEY: key.sign(h._statement("open", id=hid, payload_sha256=sha,   # noqa: E731
-                                                     sent_at=at.isoformat())).hex()
+                                                     sent_at=at.isoformat(), nonce="")).hex()
     with w.on("sc"), Session(w.sc) as s:
         for at, sig in ((first - timedelta(minutes=3), None), (first + timedelta(hours=1), None),
                         (first + timedelta(seconds=5), "0" * 128),
@@ -1461,11 +1501,12 @@ def _copy(w, key):
         s.commit()
 
 
-def _open_now(w, hid, sha, at):
-    """Stage C receives production's signed "open" statement sent at `at`."""
+def _open_now(w, hid, sha, at, nonce=None):
+    """Stage C receives production's signed "open" statement sent at `at`, echoing the current grant's nonce."""
+    nonce = _hv(w, hid).get("claim_nonce") or "" if nonce is None else nonce
     with w.on("sc"), Session(w.sc) as s:
-        sig = KEY.sign(h._statement("open", id=hid, payload_sha256=sha, sent_at=at.isoformat())).hex()
-        return h.confirm_open(s, hid, at.isoformat(), sig, now=at)
+        sig = KEY.sign(h._statement("open", id=hid, payload_sha256=sha, sent_at=at.isoformat(), nonce=nonce)).hex()
+        return h.confirm_open(s, hid, at.isoformat(), sig, now=at, nonce=nonce)
 
 
 @pytest.mark.parametrize("imported", [True, False])
@@ -1501,10 +1542,13 @@ def test_recreate(w):
     new = w.release(key="TASK-0002").json()
     assert w.sync()["requests"][0]["outcome"] == "IMPORTED"
     imp2 = next(t for t in w.sc_tasks() if t.id != imp.id)
-    assert _try_claim(w, imp.key) == "stage_c_handoff_withdrawn"
-    assert _try_claim(w, imp2.key) is not None                                 # the old grant names the old import
+    with Session(w.sc) as s:   # the withdrawal deleted the old, unused grant: no manual revoke needed
+        assert s.get(models.ControlState, control.PILOT_AUTHORIZATION) is None
+    assert _try_claim(w, imp.key) is not None and _try_claim(w, imp2.key) is not None
     assert _authorize(w, imp2.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 422
-    assert new["id"] != old["id"]
+    _poll_now(w)                                                               # the new import's first lease
+    assert _authorize(w, imp2.key, handoff_id=new["id"], payload_sha256=new["payload_sha256"]).status_code == 201
+    assert _try_claim(w, imp2.key) is None and new["id"] != old["id"]          # the replacement runs, with its grant
 
 
 def test_forged_withdraw(w):
@@ -1712,3 +1756,64 @@ def test_transport_bounded(monkeypatch):
     while time.monotonic() < end and h._HTTP_FREE._value < h.HTTP_SLOTS:
         time.sleep(0.01)
     assert h._HTTP_FREE._value == h.HTTP_SLOTS
+
+
+def test_presend_close(w, monkeypatch):
+    """A poll whose "open" (with the grant confirmation) was signed and reserved before a close committed is sent
+    without it: production re-checks right before sending, so a pre-reserved poll never confirms after a close."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, confirm=False, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    _poll_now(w)                                     # production has read the grant's claim nonce
+    real = h._reserve
+
+    def reserve_then_close(db, task, now, held=None):
+        token = real(db, task, now, held)
+        with Session(w.prod) as other:               # the founder's close commits meanwhile
+            t = other.get(models.Task, task.id)
+            t.status = enums.TaskStatus.CANCELLED
+            t.context = {**t.context, "remote_stage_c": {**t.context["remote_stage_c"], "withdrawal": "PENDING"}}
+            other.commit()
+        return token
+    monkeypatch.setattr(h, "_reserve", reserve_then_close)
+    seen = []
+    _poll_now(w, lambda m, p, b, hd=None: (seen.append(hd), w.transport(m, p, b, hd))[1])
+    assert seen == [None]
+    assert _hv(w, old["id"]).get("open_nonce") != _hv(w, old["id"])["claim_nonce"]
+    assert _try_claim(w, imp.key) == "stage_c_handoff_awaiting_production"
+
+
+def test_errored_token(w):
+    """An old request's error never clears a newer request's reservation: cleanup is bound to the request's own
+    reservation token (its reply would otherwise be discarded)."""
+    w.release()
+    with Session(w.prod) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        live = (datetime.now(timezone.utc) + timedelta(seconds=40)).isoformat()
+        h._transition(s, task, attempt="b" * 32, next_attempt_at=live)   # the newer request's live reservation
+        s.commit()
+        h._errored(s, task.id, "deliver", None, "a" * 32)                # the old request (expired token) fails
+        remote = s.scalar(select(models.Task).where(models.Task.id == task.id)).context["remote_stage_c"]
+        assert remote["attempt"] == "b" * 32 and remote.get("attempts") == 0
+        h._errored(s, task.id, "deliver", None, None)                    # raised before reserving: not its slot
+        remote = s.scalar(select(models.Task).where(models.Task.id == task.id)).context["remote_stage_c"]
+        assert remote["attempt"] == "b" * 32 and remote.get("attempts") == 0
+        h._errored(s, task.id, "deliver", None, "b" * 32)                # its own: counted, cleared
+        remote = s.scalar(select(models.Task).where(models.Task.id == task.id)).context["remote_stage_c"]
+        assert remote["attempt"] is None and remote["attempts"] == 1
+
+
+def test_withdraw_grant(w):
+    """A withdrawal reaching Stage C while the grant's run is going keeps that consumed grant revoked (the run stops at
+    its next step), in the same transaction; nothing re-activates it."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None                                          # a run STARTED, grant consumed
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    with w.on("sc"), Session(w.sc) as s:
+        value = s.get(models.ControlState, control.PILOT_AUTHORIZATION).value
+        assert value["revoked_at"] and value["consumed_by_run_id"]
+        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_withdrawn"
+        rows = s.scalars(select(models.AuditLog).where(models.AuditLog.action == "stage-c.authorization.revoke")).all()
+        assert len(rows) == 1 and rows[0].after["revoked_at"]
+    assert _try_claim(w, imp.key) == "stage_c_authorization_revoked"

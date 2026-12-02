@@ -194,3 +194,56 @@ def test_pg_capacity(engine, monkeypatch):
     assert sorted(out.values()) == ["HANDOFF_CAPACITY", "PENDING"], out
     with Session(engine) as s:
         assert sum(h.released(s, t) for t in s.scalars(select(models.Task))) == 1
+
+
+def test_pg_withdraw_claim(engine):
+    """Withdrawal and claim race on real locks (task -> grant -> handoff row): whichever wins, the result is
+    consistent. A claim that won keeps its grant only as revoked and its run is refused at its next step; a claim
+    that lost is refused. The import ends withdrawn and no live grant remains."""
+    from app import stage_c_handoff
+    p = _packet(datetime.now(timezone.utc))
+    with Session(engine) as s:
+        _, receipt = h.import_packet(s, p["id"], p)
+        key = receipt["task_key"]
+        now = datetime.now(timezone.utc).isoformat()
+        row = h._row(s, p["id"])
+        row.value = {**row.value, "last_open_at": now, "lease_since": now}
+        s.commit()
+        control.authorize_pilot(s, key, "c" * 40, founder=FID, handoff_id=p["id"], payload_sha256=p["payload_sha256"])
+        row = h._row(s, p["id"])
+        row.value = {**row.value, "open_nonce": row.value["claim_nonce"]}   # production confirmed the grant
+        s.commit()
+    w = {"version": 1, "id": p["id"], "withdrawn": True, "payload_sha256": p["payload_sha256"],
+         "signature": KEY.sign(h._statement("withdraw", id=p["id"], payload_sha256=p["payload_sha256"])).hex()}
+    out, start = {}, threading.Barrier(2)
+
+    def claim():
+        with Session(engine) as s:
+            task = s.scalar(select(models.Task).where(models.Task.key == key))
+            run = models.AgentRun(task_id=task.id, status=enums.AgentRunStatus.STARTED, tool_calls={"stage_c": True})
+            s.add(run)
+            s.flush()
+            start.wait()
+            out["claim"] = control.consume_write_authorization(s, task, "c" * 40, run.id)
+            s.commit() if out["claim"] is None else s.rollback()
+
+    def withdraw():
+        with Session(engine) as s:
+            start.wait()
+            out["withdraw"] = stage_c_handoff.withdraw_import(s, p["id"], w)[0]
+    threads = [threading.Thread(target=f) for f in (claim, withdraw)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+        assert not t.is_alive()
+    assert out["withdraw"] == 200
+    with Session(engine) as s:
+        grant = s.get(models.ControlState, control.PILOT_AUTHORIZATION)
+        task = s.scalar(select(models.Task).where(models.Task.key == key))
+        if out["claim"] is None:   # the claim won: its grant is kept revoked and the run is stopped
+            assert grant is not None and grant.value["revoked_at"] and grant.value["consumed_by_run_id"]
+            assert h.run_denial(s, task) == "stage_c_handoff_withdrawn"
+        else:                      # the withdrawal won: the unused grant is gone and the claim was refused
+            assert grant is None and out["claim"] in ("stage_c_handoff_withdrawn", "stage_c_authorization_missing")
+        assert h._row(s, p["id"]).value["withdrawn_at"]
