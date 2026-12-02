@@ -121,6 +121,12 @@ if "merge-complete" in args and os.environ.get("FAKE_SSH_FAIL_COMPLETE_ONCE"):
 if "merge-authorize" in args:
     if os.environ.get("FAKE_BRANCH") != "task/TASK-0070":
         sys.exit(1)
+    if os.environ.get("FAKE_SSH_REFUSE_REAUTHORIZE"):   # authority lost while the prompt waited
+        count_file = os.environ["SSH_LOG"] + ".authorize-count"
+        count = int(open(count_file).read()) if os.path.exists(count_file) else 0
+        open(count_file, "w").write(str(count + 1))
+        if count == 1:
+            sys.exit(1)
     authorization_id = json.loads(os.environ.get("FAKE_AUTHORIZATION_ID", "71"))
     pr_number = json.loads(os.environ.get("FAKE_AUTHORIZATION_PR_NUMBER", "7"))
     print(json.dumps({"authorization_id": authorization_id, "pr_number": pr_number,
@@ -490,6 +496,15 @@ def test_stage_c_task_merges_require_control_plane_receipts_before_and_after_mer
     assert "merge verified by the control plane" in res.stdout
 
 
+def test_stage_c_merge_reauthorizes_right_before_the_merge_call(env):
+    """The handoff lease may lapse, or the import be withdrawn or its grant revoked, while the prompt waits: the
+    control plane authorizes again after the typed confirmation, and a refusal then means no merge call."""
+    res = run(env, {"FAKE_OWNER_REPO": "seerxo/acthelm", "FAKE_BRANCH": "task/TASK-0070",
+                    "FAKE_IS_STAGE_C": "1", "MERGE_PR_DELETE_BRANCH": "0", "FAKE_SSH_REFUSE_REAUTHORIZE": "1"})
+    assert res.returncode != 0 and "no longer authorized" in res.stderr
+    assert not merged(env) and not deleted(env)
+
+
 def test_stage_c_task_refuses_merge_when_control_plane_is_unavailable(env):
     res = run(env, {"FAKE_OWNER_REPO": "seerxo/acthelm", "FAKE_BRANCH": "task/TASK-0070",
                     "FAKE_SSH_FAIL": "1"})
@@ -564,7 +579,8 @@ def test_stage_c_merge_completion_can_be_retried_after_github_merge(env):
     second = run(env, common)
     assert second.returncode == 0, second.stderr
     ssh_calls = [json.loads(line) for line in Path(env["base"]["SSH_LOG"]).read_text().splitlines()]
-    assert sum("merge-authorize" in call for call in ssh_calls) == 2
+    # Each run authorizes before the prompt and again right before the merge call.
+    assert sum("merge-authorize" in call for call in ssh_calls) == 4
     assert sum("merge-complete" in call for call in ssh_calls) == 2
     assert "merge verified by the control plane" in second.stdout
 

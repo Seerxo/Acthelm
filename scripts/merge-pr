@@ -320,6 +320,14 @@ IFS= read -r typed || true
 if [ "$typed" != "$head" ]; then
   echo "merge-pr: typed SHA does not match the checked head; refusing merge" >&2; exit 1
 fi
+if [ -n "$stage_c_task" ]; then
+  # Authority is re-checked right before the merge call, not only before the prompt: the handoff lease may have
+  # lapsed, or the import been withdrawn or its grant revoked, while the prompt waited (stage_c_ci._eligibility).
+  recheck=$(ssh "${COMPANY_SERVER:-company-os-host}" sudo companyctl stage-c merge-authorize "$pr" "$head") || {
+    echo "merge-pr: Stage C task $stage_c_task is no longer authorized; refusing merge" >&2; exit 1; }
+  [ "$(printf '%s' "$recheck" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("authorization_id"))')" \
+    = "$authorization_id" ] || { echo "merge-pr: Stage C authorization changed; refusing merge" >&2; exit 1; }
+fi
 merge_out=$(gh pr merge "$pr" --merge --match-head-commit "$head" 2>&1) || merge_rc=$?
 [ -n "$merge_out" ] && echo "$merge_out"
 

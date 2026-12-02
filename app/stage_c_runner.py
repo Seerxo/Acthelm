@@ -900,8 +900,11 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             return _stop(db, "DRIFT", _redact(e.stderr.decode(errors="replace")))
         if on_branch != branch or actual != expected:
             return _stop(db, "DRIFT", f"worktree is not {branch} at base + the approved diff")
+        if existing is not None and head != existing:
+            # B5: only the recorded delivery commit is ever published for an import, never a new commit of its tree.
+            return _stop(db, "DRIFT", "worktree HEAD is not the recorded delivery commit; not published")
         fresh = False   # the recorded delivery commit, not yet on the remote: published below, never re-committed
-        if head != job.base and existing is not None and head == existing:
+        if existing is not None:
             try:
                 fresh = _git(worktree, "ls-remote", remote, f"refs/heads/{branch}", protocol=protocol) == ""
             except subprocess.CalledProcessError:
@@ -947,6 +950,8 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
                         raise PrivacyGateError("unreadable")
                 except Exception:
                     return _stop(db, PRIVACY_ERROR, "privacy publication binding changed; not published")
+                if existing is not None:
+                    before_publish()   # B5: the import's authority is re-checked right before the PR is created
                 try:
                     url = open_pr(branch, pr_title, pr_body, head)
                 except Exception:
@@ -970,8 +975,8 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             except Exception:
                 pass
             return blocked
-        if fresh and before_publish is not None:
-            before_publish()   # the founder's grant and the handoff are re-checked right before an import's push
+        if existing is not None:
+            before_publish()   # B5: the import's authority is re-checked right before its push
         if not stage_c.holds(db, job.repository, token):
             return _stop(db, "LEASE_LOST", "lease expired or was taken before the push")
         # The scan is bound to `commit`, which the push names by SHA; nothing may have moved since.
@@ -1001,6 +1006,8 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             return _stop(db, "PUSH_FAILED", _redact(e.stderr.decode(errors="replace")))
         if remote_head != commit:
             return _stop(db, "PUSH_FAILED", f"remote {branch} is {remote_head!r}, not {commit}")
+        if existing is not None and not previous.get("pr"):
+            before_publish()   # B5: the import's authority is re-checked right before the PR is created
         try:
             url = previous.get("pr") or open_pr(branch, pr_title, pr_body, commit)
         except Exception as e:

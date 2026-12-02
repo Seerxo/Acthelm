@@ -68,6 +68,12 @@ def test_pg_guard():
             del os.environ[env]
 
 
+def test_pg_serialized(request):
+    """These tests drop and recreate the shared disposable database's tables: under CI's `-n 4 --dist loadgroup` they
+    run on one worker with every other shared-PostgreSQL test (tests/conftest.py groups them), never concurrently."""
+    assert [m.args for m in request.node.iter_markers("xdist_group")] == [("shared-postgres",)]
+
+
 @pytest.fixture
 def engine(monkeypatch):
     url = os.environ.get("EXTERNAL_RELEASE_TEST_DATABASE_URL")

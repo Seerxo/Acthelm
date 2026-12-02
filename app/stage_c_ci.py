@@ -147,8 +147,19 @@ def _eligibility(db: Session, task: models.Task, context: dict, facts: dict,
         # (acknowledged or not: the lease lapses), expired, revoked, receiver off or damaged never passes the merge gate
         # (scripts/merge-pr, stage_c_merge_gate.authorize) or READY_TO_MERGE.
         decision.eligible = False
-        decision.reasons.append(f"the production handoff of this task does not stand: {denial}")
+        decision.reasons.append(HANDOFF_STANDS + denial)
     return decision
+
+
+# B5: production's signed "open" lease lapsing (a renewal outage) is the one transient handoff refusal. Alone, it
+# waits (no READY_TO_MERGE recorded, no block) and the next reconcile re-evaluates it; the merge gate itself still
+# refuses while it lasts. Every other refusal, or this one with another, blocks as before.
+HANDOFF_STANDS = "the production handoff of this task does not stand: "
+LEASE_WAIT = "production handoff lease not current; re-evaluated once renewed"
+
+
+def _lease_wait(decision) -> bool:
+    return bool(decision.reasons) and all(r == HANDOFF_STANDS + "stage_c_handoff_open_stale" for r in decision.reasons)
 
 
 def _approval_recorded(db: Session, task: models.Task, context: dict) -> bool:
@@ -444,6 +455,8 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
             # whose tree publish proved is base + the approved diff). Never recorded twice.
             decision = _eligibility(db, task, task.context or {}, facts, repository, tracked_branch,
                                     required_statuses, head_repository=head_repository)
+            if _lease_wait(decision):
+                return {"outcome": "WAITING", "reason": LEASE_WAIT}
             if not decision.eligible:
                 _block(db, task, "Merge eligibility refused: " + "; ".join(decision.reasons),
                        {**base, "merge_eligibility": "refused", "reasons": decision.reasons})
@@ -455,6 +468,8 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
         context["improvement"] = improvement
         decision = _eligibility(db, task, context, facts, repository, tracked_branch, required_statuses,
                                 head_repository=head_repository)
+        if _lease_wait(decision):
+            return {"outcome": "WAITING", "reason": LEASE_WAIT}
         if not decision.eligible:
             _block(db, task, "Merge eligibility refused: " + "; ".join(decision.reasons),
                    {**base, "merge_eligibility": "refused", "reasons": decision.reasons})

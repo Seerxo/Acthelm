@@ -2202,6 +2202,16 @@ def _chain_worker(w, tmp_path):
         found = gate(wt, base, sha, *a, **k)
         return hooks.get("during_scan", lambda found: found)(found)
     w.mp.setattr(stage_c_runner, "_privacy_gate", scan)
+    git = stage_c_runner._git
+    def git_hooked(repo, *args, **kw):   # hooks["after_push"] acts right after the push returns
+        out = git(repo, *args, **kw)
+        if "push" in args and hooks.get("after_push"):
+            hooks["after_push"]()
+        return out
+    w.mp.setattr(stage_c_runner, "_git", git_hooked)
+    # GitHub's PR lookup for a recovered publication: no PR exists yet for the branch.
+    w.mp.setattr(stage_c_runner, "gh_pr_lookup", lambda *a: lambda branch, head: None)
+    w.mp.setattr(stage_c_runner, "gh_pr_absent", lambda *a: lambda branch: True)
     return fork, remote, hooks, scans
 
 
@@ -2237,7 +2247,8 @@ def _stages(w, key):
 
 
 @pytest.mark.parametrize("case", ["merge", "other_head", "revoked", "withdrawn", "private", "revoke_mid",
-                                  "publish_first", "unrecorded"])
+                                  "publish_first", "unrecorded", "reset_head", "revoke_after_push",
+                                  "recover_revoked"])
 def test_first_desk_chain(w, tmp_path, case):
     """The whole first-Desk chain, nothing written by hand past the founder's own acts (no direct PR_OPEN, no stage
     advance): Desk release -> signed import on Stage C -> founder coding grant (confirmed by production) -> claim and
@@ -2247,7 +2258,10 @@ def test_first_desk_chain(w, tmp_path, case):
     revocation after publication, or a production withdrawal. Attended Herdr dispatch and run reports refuse the
     import throughout. Before it: a publication grant never codes (publish_first); a privacy finding in the delivery
     commit blocks the push and keeps that commit (private); a revocation during publication stops the push
-    (revoke_mid); a local commit without recorded delivery evidence is never published (unrecorded)."""
+    (revoke_mid); a local commit without recorded delivery evidence is never published (unrecorded); a worktree reset
+    to the base is never re-committed and pushed (reset_head); a revocation after the push stops the PR creation
+    (revoke_after_push), also when an already pushed commit is recovered (recover_revoked). A lapse of production's
+    lease while CI is green only waits, then merges once renewed (merge)."""
     from app import repo_guardian_github, stage_c_ci, stage_c_merge_gate, stage_c_runner
     with Session(w.prod) as s:   # a Desk task whose write scope the local coder double edits
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
@@ -2309,24 +2323,43 @@ def test_first_desk_chain(w, tmp_path, case):
             s.commit()
     # 6. The founder's publication grant names exactly the delivery commit; publish() scans and pushes that commit.
     assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha, publish_commit=commit).status_code == 201
+    def revoke(found=None):
+        with w.on("sc"), Session(w.sc) as s:
+            assert control.revoke_pilot_authorization(s, actor=FID)
+        return found
+    with Session(w.sc) as s:
+        wt = s.scalar(select(models.Task).where(models.Task.key == imp.key)).artifacts["delivery"]["worktree"]
+    git = lambda *a: subprocess.run(["git", "-C", wt, *a], capture_output=True, text=True,  # noqa: E731
+                                    check=True).stdout.strip()
+    if case == "reset_head":   # same tree, HEAD back at the base: never a new commit of it
+        git("reset", "-q", "--soft", "HEAD^")
+        assert _run(w)["verdict"] == "DRIFT" and ls() == [""] and hooks["opened"] == []
+        return
+    if case == "revoke_after_push":
+        hooks["after_push"] = revoke
+        out = _run(w)
+        assert out["verdict"] == "PUBLISHED_PR_REFUSED" and _run_error(w, imp) == "stage_c_authorization_revoked"
+        assert ls() == [f"refs/heads/task/{imp.key} {commit}", ""] and hooks["opened"] == []
+        assert "PR_OPEN" not in _stages(w, imp.key)
+        return
+    if case == "recover_revoked":   # already pushed (an earlier attempt died before the PR): recovery opens it
+        git("push", "-q", str(remote), f"{commit}:refs/heads/task/{imp.key}")
+        hooks["during_scan"] = revoke
+        out = _run(w)
+        assert out["verdict"] == "PUBLISHED_PR_REFUSED" and _run_error(w, imp) == "stage_c_authorization_revoked"
+        assert hooks["opened"] == [] and "PR_OPEN" not in _stages(w, imp.key)
+        return
     if case == "private":   # the scan finds private task text in the delivery commit
         hooks["during_scan"] = lambda found: ([{"category": "private_task_text", "path": "tests/test_metrics.py",
                                                 "line": 1}], found[1])
     elif case == "revoke_mid":   # the founder revokes after the first check, before the push
-        def revoke(found):
-            with w.on("sc"), Session(w.sc) as s:
-                assert control.revoke_pilot_authorization(s, actor=FID)
-            return found
         hooks["during_scan"] = revoke
     out = _run(w)
     if case in ("private", "revoke_mid"):
         assert out["verdict"] == (stage_c_runner.PRIVACY_BLOCKED if case == "private" else "PUBLISHED_PR_REFUSED"), out
         assert case == "private" or _run_error(w, imp) == "stage_c_authorization_revoked"
         assert ls() == [""] and hooks["opened"] == [] and "PR_OPEN" not in _stages(w, imp.key)
-        with Session(w.sc) as s:   # the recorded delivery commit is kept, never reset and re-made
-            wt = s.scalar(select(models.Task).where(models.Task.key == imp.key)).artifacts["delivery"]["worktree"]
-        assert subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], capture_output=True, text=True,
-                              check=True).stdout.strip() == commit
+        assert git("rev-parse", "HEAD") == commit   # the recorded delivery commit is kept, never reset and re-made
         return
     assert out["verdict"] == "PR_OPEN", out
     assert scans and set(scans) == {commit}                                 # the privacy scan saw the pushed commit
@@ -2342,6 +2375,11 @@ def test_first_desk_chain(w, tmp_path, case):
              "checks": [{"name": "test", "status": "completed", "conclusion": "success"}]}
     with w.on("sc"), Session(w.sc) as s:
         task = s.scalar(select(models.Task).where(models.Task.key == imp.key))
+        with pytest.MonkeyPatch.context() as mp:   # production's lease lapsed (renewal outage): it only waits
+            mp.setattr(h, "open_current", lambda hv, now: False)
+            assert stage_c_ci.ingest(s, task, facts, repository=stage_c_merge_gate.REPOSITORY, tracked_branch="main",
+                                     required_statuses=contexts, head_repository=fork)["outcome"] == "WAITING"
+            assert task.status == enums.TaskStatus.REVIEW and _stages(w, imp.key)[-1] != "READY_TO_MERGE"
         assert stage_c_ci.ingest(s, task, facts, repository=stage_c_merge_gate.REPOSITORY, tracked_branch="main",
                                  required_statuses=contexts, head_repository=fork)["outcome"] == "READY_TO_MERGE"
         s.commit()
