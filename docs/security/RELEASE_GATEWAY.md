@@ -125,12 +125,17 @@ path or a migration, because the host re-classifies the change from its own diff
    the new packet shape and the full prompt. An old signer answers 400 to it (retried as infrastructure), and the
    verifier derives the expected prompt from the packet it rebuilds, so a downgraded attestation is refused. Upgrading
    the lagging component recovers; nothing passes silently.
-   Install order for the release that introduces this (it changes the Dockerfile and is reviewed by the running
-   gateway, so it carries no evidence): (1) the running host verifier applies it (old-format review, no dependency
-   check); (2) `scripts/install-release-bundle.py` installs the new host and gateway bundles, and it refuses any SHA
-   that is not already applied, so the new verifier is never in place first; (3) the founder rebuilds the signer at
-   any time (it accepts both formats). The new verifier never accepts a recipe change without evidence. A new
-   gateway facing an old signer gets 400, counted as infrastructure: MAX_ATTEMPTS retries, then GIVEN_UP.
+   Install order for the release that introduces this. Its requirements.txt and install line are production's; its
+   only Dockerfile change against 6f6bd9a is the signer stage's COPY of `app/redact.py`, byte-identical to the
+   release before it (#110). Applied after #110, as ordered, it changes no recipe file, so it needs no evidence under
+   the old or the new verifier, and re-verifying or re-applying it later passes the new verifier too. Applied
+   directly on 6f6bd9a it would be a recipe change without evidence: the old verifier would apply it, the new one
+   refuses it (fail closed; recovery is to apply #110 first). Then: (1) the running host verifier applies it
+   (old-format review, no dependency check); (2) `scripts/install-release-bundle.py` installs the new host and
+   gateway bundles, and it refuses any SHA that is not already applied, so the new verifier is never in place first;
+   (3) the founder rebuilds the signer at any time (it accepts both formats). The new verifier never accepts a recipe
+   change without evidence. A new gateway facing an old signer gets 400, counted as infrastructure: MAX_ATTEMPTS
+   retries, then GIVEN_UP.
    Reviewer identity: `review_signer.REVIEWER_ID = "codex"` aligns this repository with the signer production already
    runs (built from b90b008) and with policy v6, which enrols only `codex` (read-only host checks 2026-12-01). It is
    not an identity change and needs no policy change; a test pins it to the policy template's enrolled reviewer.

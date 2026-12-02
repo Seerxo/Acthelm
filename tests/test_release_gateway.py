@@ -1774,8 +1774,10 @@ def _running_verifier():
 
 
 def test_transition_recipe_release_reviewed_by_the_running_gateway(keys, policy):
-    """r-ev finding: this release changes the Dockerfile and is reviewed by the RUNNING gateway, so its review has
-    no dependency evidence. Install order (existing installers only):
+    """r-ev finding: the release that introduces dependency evidence is reviewed by the RUNNING gateway, so its
+    review has none. In the ordered delivery (after #110) it changes no recipe file (see
+    test_the_evidence_release_after_110_passes_the_new_verifier_too); this test covers the fail-closed case of
+    applying it straight on a Dockerfile it changes. Install order (existing installers only):
       1. the running host verifier applies it: it checks the old-format review and has no dependency check;
       2. scripts/install-release-bundle.py then installs the new host and gateway bundles, and it refuses any SHA
          that is not already applied (tests/test_install_release_bundle.py::test_pending_or_wrong_sha...), so the
@@ -1793,6 +1795,16 @@ def test_transition_recipe_release_reviewed_by_the_running_gateway(keys, policy)
     out = old.verify_release(raw, old.sign(raw, keys["founder"][0], old.NS_RELEASE), policy=policy,
                              founder_key=keys["founder"][1], host_facts=host, state=STATE, now=NOW)
     assert out["sha"] == SHA                                   # step 1: the running verifier applies it
+
+
+def test_the_evidence_release_after_110_passes_the_new_verifier_too(keys, policy):
+    """rev17 finding: re-verifying or re-applying the evidence release must not need the old verifier. After #110
+    (same Dockerfile) its host-computed changes hold no recipe path, so the NEW verifier accepts its evidence-free,
+    running-format review as well."""
+    old_review = signed_review(diff=DIFF)
+    m = manifest(changed_paths=["app/release_gateway.py"], approver="founder")
+    m["evidence"]["review"] = old_review
+    assert release(keys, policy, m, "founder", host=facts(changed_paths=["app/release_gateway.py"]))["sha"] == SHA
 
 
 def test_the_dependency_facts_are_the_pinned_targets():
