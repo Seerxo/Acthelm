@@ -75,6 +75,89 @@ path or a migration, because the host re-classifies the change from its own diff
    binding reviewer, packet digest (diff, commits, nonce), instruction digest, verdict and fingerprint. A caller can
    send no verdict, no prompt and no extra field. The gateway builds the manifest and calls `gateway_approve`.
    Low risk → signs with namespace `seerxo-release`. High risk → queues for the founder.
+   Dependency evidence (a release that changes `Dockerfile` or `requirements.txt`; the packet field `dependencies`,
+   null otherwise, also copied to `manifest.evidence.dependencies`, bound by the attestation's `packet_sha256`).
+   What each part proves, and what it does not:
+   - `pins` / `pins_changed`: the commit's `requirements.txt`, every logical line one `==` pin with optional
+     `--hash=sha256:` options (uv's `--generate-hashes` format; anything else refused), and its difference from the
+     running release (version or environment marker; hashes are left out, a hash-only change shows in the diff). The
+     host re-parses both blobs from its own clone and refuses any difference. The release's lock must carry a hash on
+     every pin (`parse_pins(hashed=True)`, gateway and host).
+   - `installed`: the name and version each `*.dist-info/METADATA` states in the bound api image's
+     `/usr/local/lib/python3.12/site-packages`, read by root in `prepare` or the timer
+     (`release_host.api_inventory`: `docker create`, a streamed and size-bounded
+     `docker cp`, `docker rm`; never started). Every file streamed is hashed: each must match the sha256 and size
+     of one row of a pip `RECORD` in the same image (the RECORD itself and the base's `README.txt`, pinned by
+     hash, excepted). Any `.pyc`, link, unrecorded file, member outside site-packages or named twice, egg or
+     top-level `.pth` is refused (the current lock installs no `.pth`: observed 2026-12-02); recorded bytecode may
+     only be absent. The running Dockerfile installs with bytecode compilation, so the first recipe-changing release
+     must install with `--no-compile` (and hash checking) or its inventory is refused. This proves only consistency
+     inside the image: RECORDs and METADATA come from the same image and are not authenticated against the wheels or
+     PyPI, so a build step can change a package's files together with its RECORD and METADATA. It must be exactly the
+     pins whose markers hold on the target
+     (CPython 3.12.15 Linux, x86_64 and aarch64 alike; an unknown marker is refused) plus `BASE_PACKAGES` (pip
+     25.0.1, taken from the pinned `python:3.12-slim` digest). A record without it waits (the next prepare or
+     timer tick measures it, bounded); a mismatch is refused before any attempt is counted.
+   - `install`: the gateway's copy of the build record's status (must be `ready`), recipe, attempt and times; the
+     host verifier re-checks only that record's `inputs_digest` and `installed`, not these fields.
+   - MEASURED per release (gateway and host, each refused on failure): every pin hashed; site-packages RECORD
+     consistency (above); installed == lock + base pip; `provenance`; `osv` (below).
+   - `provenance`: `release_gateway_service.provenance_evidence`, after the checks pass, fetches
+     `https://pypi.org/pypi/<name>/<version>/json` for every pin (stdlib, `PYPI_TIMEOUT_S`, `MAX_PYPI_RESPONSE`,
+     at most `MAX_PROVENANCE_PINS`) and requires every lock hash to be one of that release's published sha256
+     digests. A hash PyPI does not publish is REFUSED (never reviewed); a network, HTTP, size or format failure is a
+     counted infrastructure retry, never a pass. The evidence states `pins`, `hashes`, `queried_at` and a digest of
+     the answers; the host recounts pins and hashes from its own clone. `scripts/verify-lock-hashes.py` runs the
+     same function by hand after the lock is regenerated.
+   - NOT MEASURED, no guarantee (diff text for the reviewer): that PyPI's published artifacts are benign; the
+     Dockerfile (including whether the install uses `--require-hashes --only-binary=:all:`), the base image, apt
+     packages, the desk stage, the interpreter and whether it uses that directory, everything outside site-packages
+     in the api image (standard library, console scripts, `/app`), the worker and other images, and any rebuild
+     without a recipe change. Where pip checks the hashes they prove only that downloaded artifacts are
+     byte-identical to the locked ones: not the absence of vulnerabilities, not post-install integrity, not
+     whole-image evidence.
+   - `osv`: the gateway's own query of `api.osv.dev` (stdlib, bounded) at `queried_at`, after the checks pass; an
+     error is a counted infrastructure retry and the reviewer is not asked.
+   Cutover without a deadlock: a packet with no dependency evidence keeps the running format byte for byte (no
+   `dependencies` key) and the running instructions (`RELEASE_REVIEW_PROMPT_V1`, sha256 `ce99da18…`). So this
+   transition release (reviewed by the running gateway and signer) and every release that does not change the
+   recipe pass any mix of old and new gateway, signer and host verifier. A recipe-changing release carries evidence:
+   the new packet shape and the full prompt. An old signer answers 400 to it (retried as infrastructure), and the
+   verifier derives the expected prompt from the packet it rebuilds, so a downgraded attestation is refused. Upgrading
+   the lagging component recovers; nothing passes silently.
+   Install order for the release that introduces this. It changes no recipe file: its Dockerfile, requirements.txt
+   and requirements.in are byte-identical to production 6f6bd9a, so it carries no dependency evidence, is reviewed in
+   the running packet format, and both the old and the new verifier accept it (also when it is re-verified later).
+   Then: (1) the running host verifier applies it (old-format review, no dependency check); (2)
+   `scripts/install-release-bundle.py` installs the new host and gateway bundles, and it refuses any SHA that is not
+   already applied, so the new verifier is never in place first; (3) the founder rebuilds the signer at any time (it
+   accepts both formats). The new verifier never accepts a recipe change without evidence. A new gateway facing an
+   old signer gets 400, counted as infrastructure: MAX_ATTEMPTS retries, then GIVEN_UP.
+   Rolling back a recipe-changing release (for example the hashed lock) follows the existing rule: a new reviewed
+   commit that descends from the applied release. Because it changes Dockerfile or requirements.txt it is itself a
+   recipe change and must carry full evidence: a lock hashed on every pin with PyPI-published hashes (older versions
+   are re-pinned in hashed form, not restored as the old unhashed lock), an install that writes no bytecode (a .pyc
+   is refused), installed == lock and OSV. Restoring the pre-hash recipe byte for byte is therefore refused. There is
+   no emergency bypass: the anchored rollback images only restore the previous release's images when an apply is
+   interrupted or fails (journalled phases, founder recovery of the ledger); they do not undo an applied release.
+   OSV fails closed: only `{}` (the API's empty answer) or `{"vulns": [...]}` of `{id, modified}` entries count;
+   an error, unexpected field, page token or missing entry is counted infrastructure, never "no vulnerabilities".
+   Each advisory detail (`vulns/{id}`) must be that id and name the PyPI package it was reported for; every PyPI
+   entry needs an ECOSYSTEM range, every ECOSYSTEM range needs `introduced`, other ranges may only be SEMVER or GIT
+   (ignored for fixed versions: a GIT `fixed` is a commit), and every event in any range is exactly one
+   `introduced`/`fixed`/`last_affected`/`limit` string. Fixed versions come only from ECOSYSTEM ranges; which
+   versions are vulnerable comes from the fail-closed batch query alone. Anything else is infrastructure, never
+   "no fixed versions".
+   Invariants of the dependency evidence (each backed by a fail-closed check and a test): (I1) every claim in the
+   review prompt and here is enforced by the gateway or host, or stated as not measured; (I2) no OSV answer the
+   gateway does not fully understand yields "no vulnerability" or "no fix"; (I3) every file in the api image's
+   site-packages matches a RECORD in the same image (consistency only, not authenticity), or the inventory is
+   refused; (I4) the installed set is exactly
+   the lock (markers for CPython 3.12.15 Linux) plus the base image's pip, or the release is refused.
+   Inventory: measured only for recipe-changing releases (only they carry dependency evidence). A Docker failure
+   (create/cp/rm exit, cp timeout, transport) is RetryLater: the built record stays ready without an inventory,
+   the gateway waits uncounted, and the next prepare or timer tick re-measures it without a rebuild, at most
+   INVENTORY_ATTEMPTS (3) times; a content refusal (.pth, egg, bad METADATA) still fails the record.
 5. `release_transaction` on the host, under one exclusive lock: refuse unless bootstrapped and production runs
    exactly the ledger's release (BLOCKED, nothing written); load the founder-signed policy (no older than the
    newest applied), `verify_release` against the host's own fetch (`git_changed_paths`: `--no-renames -z`, so a
@@ -97,6 +180,7 @@ path or a migration, because the host re-classifies the change from its own diff
 | Shadowing module, import-reachable file, test or skill change, odd or quoted path, rename hiding a file | allow-list + normalisation + host diff with both sides of a rename |
 | Forged or replayed review: agent/founder key, reviewer not enrolled or a coder identity, another diff/commit/base/nonce, REJECT, wrong fingerprint, other instructions, stale or future attestation, extra fields, signature swapped between attestations | `verify_review`: enrolled reviewer key in the founder-signed policy, packet rebuilt from the verifier's own diff, fixed instruction digest |
 | Founder-signed release without a review | the signed independent review is required for every approver |
+| Recipe change without dependency evidence, evidence on a release that changes no recipe, evidence for another commit or image inputs, an inventory other than the host's own build record or of another api image, an installed set other than the lock plus the base packages, evidence changed or stripped after review | `_check_dependencies` against the host's own changed paths, `inputs_digest` and build record; `packet_sha256` |
 | Ill-typed policy (`"false"`, `"40"`, `[]`, `null`) or ill-typed manifest (`True` as 1, numbers as timestamps) | strict types; refused, never coerced |
 | Reorder / roll back / fork | `parent_sha` must equal the applied release and the commit must descend from it |
 | Edit the manifest after signing | signature over canonical bytes fails; non-canonical encodings refused |
