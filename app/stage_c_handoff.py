@@ -93,6 +93,9 @@ OPEN_WINDOW = timedelta(minutes=5)
 OPEN_AT_HEADER, OPEN_SIG_HEADER = "x-acthelm-handoff-open-at", "x-acthelm-handoff-open-signature"
 # The newest Stage C grant's claim nonce, echoed in the signed "open": production confirms that very grant (claim).
 OPEN_NONCE_HEADER = "x-acthelm-handoff-open-nonce"
+# Production's answer is sequenced (OPEN_SEQ) and may carry one publication permit (nonce + change it covers).
+OPEN_SEQ_HEADER, OPEN_PUBLISH_HEADER, OPEN_CHANGE_HEADER = (
+    "x-acthelm-handoff-open-seq", "x-acthelm-handoff-open-publish", "x-acthelm-handoff-open-change")
 _NONCE = r"^[0-9a-f]{32}$"
 MAX_BACKOFF = timedelta(minutes=15)
 RELEASABLE = (enums.TaskStatus.BACKLOG, enums.TaskStatus.READY, enums.TaskStatus.BLOCKED)
@@ -354,6 +357,11 @@ class _RemoteTask(_Strict):
     history: list[_Step] = Field(max_length=12)
 
 
+class _PublishRequest(_Strict):
+    nonce: str = Field(pattern=_NONCE)
+    change: str = Field(pattern=_SHA40)
+
+
 class Snapshot(_Strict):
     """Stage C's report for the Desk. Shown, never acted on: no production state changes because of it."""
     version: Literal[1]
@@ -367,6 +375,10 @@ class Snapshot(_Strict):
     production_open: Literal["CURRENT", "STALE"]
     # The newest founder grant's nonce, for production to confirm (echo) in its next signed "open" while still open.
     claim_nonce: str | None = Field(default=None, pattern=_NONCE)
+    # A Stage C run's request for a publication permit (one GitHub write of exactly this commit).
+    publish_request: _PublishRequest | None = None
+    # After a withdrawal: whether Stage C has withdrawn what it published (a PR closed) or cannot verify it yet.
+    cleanup: Literal["NONE", "DONE", "PENDING"] = "NONE"
 
 
 # =========================================================================== production (sender)
@@ -606,6 +618,8 @@ def status_refusal(db: Session, task: models.Task, status: enums.TaskStatus) -> 
     """What the founder's status route may not do to a handed-off task: production never runs it. The founder closes
     it by hand (DONE or CANCELLED): closed() then withdraws the import on Stage C."""
     remote = _remote(db, task) if released(db, task) else None
+    if remote is not None and remote.get("close_state") == "CLEANUP_PENDING" and status.value != remote.get("close_to"):
+        return "cleanup pending: the task closes once Stage C reports what it published as withdrawn"
     if remote is not None and remote.get("withdrawal") == "PENDING" and status.value != remote.get("close_to"):
         return "the task is closing: it closes once Stage C confirms the withdrawal of its import"
     if remote is not None and status == enums.TaskStatus.WAITING_EXTERNAL and remote.get("withdrawal", "NONE") != "NONE":
@@ -624,9 +638,10 @@ def closed(db: Session, task: models.Task, status: enums.TaskStatus, actor: str)
     only after Stage C refuses its import for good: a closed task can never get a new claim. True when the caller must
     not apply the status itself (closing, or already closing)."""
     remote = _remote(db, task)
-    if remote is None or status not in (enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED) \
-            or remote.get("withdrawal") == "CONFIRMED":
+    if remote is None or status not in (enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED):
         return False
+    if remote.get("withdrawal") == "CONFIRMED":   # CLEANUP_PENDING stays pending; CLOSED is closed already
+        return remote.get("close_state") == "CLEANUP_PENDING"
     if remote.get("withdrawal") != "PENDING":
         _transition(db, task, "handoff.close", actor=actor, after_extra={"close_to": status.value},
                     withdrawal="PENDING", close_to=status.value, withdraw_next_at=None)
@@ -767,6 +782,7 @@ def sync(db: Session, transport: Transport | None = None, *, paused: bool = Fals
         return {"handoff": "no_signing_key"}
     if not access_credentials():   # the receiver requires the Access assertion: sending without it only fails
         return {"handoff": "no_access_credentials"}
+    finalize_closing(db, now)
     work, at = _work(db), _now(now)
     withdrawals = [t.id for t, r in work if r.get("withdrawal") == "PENDING"
                    and _due({"next_attempt_at": r.get("withdraw_next_at")}, at)]
@@ -786,7 +802,8 @@ def renew(db: Session, transport: Transport | None = None, *, now: datetime | No
     at = _now(now)
     polls = sorted((r.get("last_attempt_at") or "", t.id) for t, r in _work(db)
                    if t.status == enums.TaskStatus.WAITING_EXTERNAL and r.get("delivery") == "DELIVERED"
-                   and r.get("withdrawal", "NONE") == "NONE" and _due(r, at))
+                   and (r.get("withdrawal", "NONE") == "NONE" or r.get("close_state") == "CLEANUP_PENDING")
+                   and _due(r, at))
     return {"handoff": "enabled",
             "requests": _run(db, [("poll", i) for _, i in polls[:MAX_POLLS]], transport or http_transport, now)}
 
@@ -1046,18 +1063,61 @@ def _withdraw(db: Session, task_id: int, transport: Transport, now: datetime | N
     data = _verified("PUT", path, status, bound, reply, sig) if status == 200 else None
     if data != {"id": hid, "withdrawn": True}:
         return _withdraw_failed(db, task, remote, _transport_code(status) if status != 200 else "BAD_MAC", at)
-    # Stage C refuses the import for good: only now is the founder's close applied, and the task's local opt-ins
-    # (kept aside at release) go back on the closed task.
-    previous = task.status
-    if remote.get("close_to") in (enums.TaskStatus.DONE.value, enums.TaskStatus.CANCELLED.value):
-        task.status, task.completed_at = enums.TaskStatus(remote["close_to"]), at
-    task.context = {**task.context, **(remote.get("local_opt_ins") or {})}
-    _transition(db, task, "handoff.withdrawn", before_extra={"status": previous.value},
-                after_extra={"payload_sha256": sha, "status": task.status.value},
-                withdrawal="CONFIRMED", withdraw_attempt=None, withdraw_next_at=None, last_error_code=None,
-                local_opt_ins={})
+    # Stage C refuses the import for good: its authority has ended. The close is applied once nothing it may have
+    # published is left unverified (_finalize).
+    remote = _transition(db, task, "handoff.withdrawn", after_extra={"payload_sha256": sha},
+                         withdrawal="CONFIRMED", withdraw_attempt=None, withdraw_next_at=None, last_error_code=None)
+    _finalize(db, task, remote, at, authority_ended=True)
     db.commit()
     return {"task": task.key, "kind": "withdraw", "outcome": "WITHDRAWN"}
+
+
+def _authority_ended(remote: dict, now: datetime) -> bool:
+    """Stage C can no longer act on this import: it confirmed the withdrawal, or production's last signed answer is
+    beyond OPEN_WINDOW (plus clock skew) old, and production signs none while closing."""
+    last = _utc(remote.get("last_signed_at"))
+    return remote.get("withdrawal") == "CONFIRMED" or last is None or now - last > OPEN_WINDOW + CLOCK_SKEW
+
+
+def _finalize(db: Session, task: models.Task, remote: dict, now: datetime, *, authority_ended: bool = False,
+              cleanup: str | None = None) -> None:
+    """The close lifecycle after CLOSING: once Stage C's authority has ended, the founder's close is applied (CLOSED)
+    unless a publication permit was ever issued and Stage C has not reported its cleanup DONE. Then the task stays
+    CLEANUP_PENDING (visible, audited) until it does: a GitHub operation authorized before the close may complete
+    later, and a pending one is never counted as cleaned up. Caller holds the task lock and commits."""
+    if remote.get("withdrawal") not in ("PENDING", "CONFIRMED") or remote.get("close_state") == "CLOSED" or not (
+            authority_ended or _authority_ended(remote, now)):
+        return
+    cleanup = cleanup or remote.get("cleanup") or "NONE"
+    if remote.get("publication_permitted") and cleanup != "DONE":
+        if remote.get("close_state") != "CLEANUP_PENDING" or remote.get("cleanup") != cleanup:
+            _transition(db, task, "handoff.cleanup_pending", after_extra={"cleanup": cleanup},
+                        close_state="CLEANUP_PENDING", cleanup=cleanup)
+        return
+    previous = task.status
+    if remote.get("close_to") in (enums.TaskStatus.DONE.value, enums.TaskStatus.CANCELLED.value):
+        task.status, task.completed_at = enums.TaskStatus(remote["close_to"]), now
+    task.context = {**task.context, **(remote.get("local_opt_ins") or {})}
+    _transition(db, task, "handoff.closed", before_extra={"status": previous.value},
+                after_extra={"status": task.status.value, "cleanup": cleanup},
+                close_state="CLOSED", cleanup=cleanup, local_opt_ins={})
+
+
+def finalize_closing(db: Session, now: datetime | None = None) -> list[str]:
+    """Worker tick: apply the close of CLOSING tasks whose Stage C authority ended by lease expiry (no withdrawal
+    acknowledgement needed for that), subject to the same cleanup rule. Returns the task keys closed or pending."""
+    out = []
+    for task, remote in _work(db):
+        if remote.get("close_state") == "CLOSED" or remote.get("withdrawal") not in ("PENDING", "CONFIRMED"):
+            continue
+        task = _locked(db, task.id)
+        remote = _remote(db, task) if task is not None else None
+        if remote is not None:
+            _finalize(db, task, remote, _now(now))
+            if (_remote(db, task) or {}).get("close_state"):
+                out.append(task.key)
+        db.commit()
+    return out
 
 
 def _founder_closed(db: Session, task: models.Task, remote: dict) -> bool:
@@ -1093,17 +1153,13 @@ def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None,
     remote = _remote(db, task) if task is not None else None
     at = _now(now)
     if remote is None or remote.get("delivery") != "DELIVERED" or not _due(remote, at) \
-            or task.status != enums.TaskStatus.WAITING_EXTERNAL or remote.get("withdrawal", "NONE") != "NONE":
+            or task.status != enums.TaskStatus.WAITING_EXTERNAL \
+            or remote.get("withdrawal", "NONE") not in ("NONE", "CONFIRMED"):
         db.commit()
         return {"task_id": task_id, "kind": "poll", "outcome": "SKIPPED"}
     hid, sha = remote["id"], remote["payload_sha256"]
     sent = at.astimezone(timezone.utc).isoformat()
-    stored = (task.artifacts or {}).get("remote_stage_c") if isinstance(task.artifacts, dict) else None
-    nonce = ((stored or {}).get("snapshot") or {}).get("claim_nonce") if isinstance(stored, dict) else None
-    nonce = nonce if isinstance(nonce, str) and re.fullmatch(_NONCE, nonce) else ""
-    still_open = ({OPEN_AT_HEADER: sent, OPEN_NONCE_HEADER: nonce,
-                   OPEN_SIG_HEADER: sign("open", id=hid, payload_sha256=sha, sent_at=sent, nonce=nonce)}
-                  if _release_denial(db, task, remote) is None else None)
+    still_open = _answer(db, task, remote, sent) if _release_denial(db, task, remote) is None else None
     token = _reserve(db, task, at, held)
     db.commit()
     # Last look right before sending: a close (withdrawal PENDING), change or pause since the signature sends the
@@ -1137,6 +1193,35 @@ def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None,
     return _observe(db, task, snap, at)
 
 
+def _answer(db: Session, task: models.Task, remote: dict, sent: str) -> dict:
+    """Production's signed answer, built under the task lock while the release stands (the caller checked): the
+    founder's close is a transition on this same row, so a permit and a close are linearized here, whichever commits
+    first. The newest Stage C report's requests become permits COMMITTED here before anything is signed: the grant's
+    claim (claim_permit) and one GitHub write of exactly one commit (publish_permit). After a close commits, no new
+    claim or publication permit is issued. Every answer has the next sequence number."""
+    stored = (task.artifacts or {}).get("remote_stage_c") if isinstance(task.artifacts, dict) else None
+    snap = (stored or {}).get("snapshot") if isinstance(stored, dict) else None
+    snap = snap if isinstance(snap, dict) else {}
+    claim = snap.get("claim_nonce") if isinstance(snap.get("claim_nonce"), str) else ""
+    claim = claim if re.fullmatch(_NONCE, claim or "") else ""
+    req = _request_view(snap.get("publish_request"))
+    seq = int(remote.get("seq") or 0) + 1
+    if claim and (remote.get("claim_permit") or {}).get("nonce") != claim:
+        remote = _transition(db, task, "handoff.claim_permit", after_extra={"nonce": claim, "seq": seq},
+                             claim_permit={"nonce": claim, "seq": seq})
+    if req and (remote.get("publish_permit") or {}).get("nonce") != req["nonce"]:
+        remote = _transition(db, task, "handoff.publish_permit", after_extra={**req, "seq": seq},
+                             publish_permit={**req, "seq": seq}, publication_permitted=True)
+    remote = _transition(db, task, seq=seq, last_signed_at=sent)
+    claim = (remote.get("claim_permit") or {}).get("nonce") or ""
+    permit = remote.get("publish_permit") or {}
+    publish, change = permit.get("nonce") or "", permit.get("change") or ""
+    return {OPEN_AT_HEADER: sent, OPEN_NONCE_HEADER: claim, OPEN_SEQ_HEADER: str(seq), OPEN_PUBLISH_HEADER: publish,
+            OPEN_CHANGE_HEADER: change,
+            OPEN_SIG_HEADER: sign("open", id=remote["id"], payload_sha256=remote["payload_sha256"], sent_at=sent,
+                                  nonce=claim, seq=seq, publish=publish, change=change)}
+
+
 def _observe(db, task, snap: Snapshot, now: datetime) -> dict:
     """Store the newest report for the Desk. A report is newer only by its own generation time (recent, and later
     than the one stored); it is shown, never acted on."""
@@ -1150,7 +1235,9 @@ def _observe(db, task, snap: Snapshot, now: datetime) -> dict:
         _transition(db, task, **{**fresh, "last_error_code": "STALE_REPORT"})
         db.commit()
         return {"task": task.key, "kind": "poll", "outcome": "STALE"}
-    _transition(db, task, **fresh, last_success_at=now.isoformat())
+    remote = _transition(db, task, **fresh, last_success_at=now.isoformat())
+    if remote.get("withdrawal") == "CONFIRMED":   # CLEANUP_PENDING: Stage C's report of what it withdrew
+        _finalize(db, task, remote, now, authority_ended=True, cleanup=snap.cleanup)
     dumped = snap.model_dump(mode="json")
     changed = {k: v for k, v in dumped.items() if k != "generated_at"} != {
         k: v for k, v in (stored.get("snapshot") or {}).items() if k != "generated_at"}
@@ -1195,6 +1282,8 @@ def desk_view(db: Session, task: models.Task, now: datetime | None = None) -> di
             # REFUSED: the withdrawal was not signed (no founder release/close audit): shown, never hidden as NONE.
             "withdrawal": remote.get("withdrawal") if remote.get("withdrawal") in ("PENDING", "CONFIRMED", "REFUSED")
             else "NONE",
+            # OPEN (None) -> CLOSING (withdrawal PENDING) -> CLEANUP_PENDING / CLOSED.
+            "close_state": remote.get("close_state") or ("CLOSING" if remote.get("withdrawal") == "PENDING" else None),
             "observed_at": stored.get("observed_at"), "snapshot": stored.get("snapshot")}
 
 
@@ -1382,7 +1471,8 @@ def withdraw_import(db: Session, hid: str, raw, now: datetime | None = None, _re
     return 200, {"id": hid, "withdrawn": True}
 
 
-def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None = None, nonce="") -> bool:
+def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None = None, nonce="", seq=None,
+                 publish="", change="") -> bool:
     """Stage C: production's signed statement, sent with a status poll, that the task of this import is still open
     there at `sent_at`. Verified against the stored digest; a time beyond CLOCK_SKEW ahead of this clock is refused.
     Stores last_open_at = max(stored, sent_at): a replay never advances it. Nothing after a withdrawal. Anything
@@ -1393,8 +1483,11 @@ def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None
     now = _now(now)
     ok = (value is not None and not value.get("withdrawn_at") and at <= now + CLOCK_SKEW
           and isinstance(nonce, str) and (nonce == "" or re.fullmatch(_NONCE, nonce) is not None)
+          and isinstance(seq, int) and seq > int(value.get("seq") or 0)   # an older or replayed answer: refused
+          and isinstance(publish, str) and (publish == "" or re.fullmatch(_NONCE, publish) is not None)
+          and isinstance(change, str) and (change == "" or re.fullmatch(_SHA40, change) is not None)
           and signed_by_production(signature, "open", id=hid, payload_sha256=value.get("payload_sha256"),
-                                   sent_at=at.isoformat(), nonce=nonce))
+                                   sent_at=at.isoformat(), nonce=nonce, seq=seq, publish=publish, change=change))
     if ok:
         last = _utc(value.get("last_open_at"))
         if last is None or at > last:
@@ -1403,10 +1496,17 @@ def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None
             new_lease = not open_current(value, now)
             # The echoed nonce is production's confirmation of the grant it names; only the newest statement counts,
             # so an older or replayed one never confirms (nor un-confirms) anything.
-            row.value = {**value, "last_open_at": at.isoformat(), "open_nonce": nonce or None,
+            row.value = {**value, "last_open_at": at.isoformat(), "open_nonce": nonce or None, "seq": seq,
+                         "open_publish": {"nonce": publish, "change": change} if publish else None,
                          **({"lease_since": at.isoformat()} if new_lease else {})}
     db.commit()
     return bool(ok)
+
+
+def _request_view(req) -> dict | None:
+    return ({"nonce": req["nonce"], "change": req["change"]} if isinstance(req, dict)
+            and isinstance(req.get("nonce"), str) and re.fullmatch(_NONCE, req["nonce"])
+            and isinstance(req.get("change"), str) and re.fullmatch(_SHA40, req["change"]) else None)
 
 
 def open_current(hv: dict, now: datetime) -> bool:
@@ -1478,7 +1578,9 @@ def snapshot(db: Session, hid: str, now: datetime | None = None) -> dict:
             "task_key": task_key, "generated_at": now.isoformat(),
             "authorization": grant, "task": projection,
             "production_open": "CURRENT" if not value.get("withdrawn_at") and open_current(value, now) else "STALE",
-            "claim_nonce": None if value.get("withdrawn_at") else value.get("claim_nonce")}
+            "claim_nonce": None if value.get("withdrawn_at") else value.get("claim_nonce"),
+            "publish_request": None if value.get("withdrawn_at") else _request_view(value.get("publish_request")),
+            "cleanup": value.get("cleanup") if value.get("cleanup") in ("DONE", "PENDING") else "NONE"}
 
 
 # ---------------------------------------------------------------------------- Stage C grant binding
@@ -1562,6 +1664,74 @@ def _import_denial(db: Session, task, hv: dict, now: datetime) -> str | None:
     if not open_current(hv, now):
         return "stage_c_handoff_open_stale"   # no recent signed "open" from production: it may be closed there
     return None
+
+
+PERMIT_WAIT = 3 * POLL_EVERY + timedelta(seconds=DEADLINE_S)   # two polls of production's renewal loop, and slack
+PERMIT_STEP_S = 5.0
+
+
+def publication_permit(db: Session, task, change: str, wait: Callable[[float], None]) -> str | None:
+    """Stage C, immediately before ONE GitHub write (a push or a PR creation) of commit `change` for an import: a
+    publication permit that production committed (publish_permit) for exactly this task, change and request nonce, in
+    a signed answer newer than every earlier one, under the current lease and this run's grant. Single use. Asks by
+    putting the request in its report, then waits (committing, so no lock is held) at most PERMIT_WAIT: production
+    unreachable, paused, closing or the task changed means no permit, and nothing is published (fail closed). None for
+    a native task. The caller re-checks its ownership afterwards (its row lock was released while waiting)."""
+    rec = import_record(db, task)
+    if rec is None:
+        return None
+    hid = rec[0]
+    if not isinstance(change, str) or not re.fullmatch(_SHA40, change):
+        return "stage_c_publication_change_invalid"
+    deadline = time.monotonic() + PERMIT_WAIT.total_seconds()
+    while True:
+        if denial := run_denial(db, task):
+            db.commit()
+            return denial
+        row = _row(db, hid, lock=True)
+        hv = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
+        req, got, used = hv.get("publish_request"), hv.get("open_publish") or {}, list(hv.get("publish_used") or [])
+        if (isinstance(req, dict) and req.get("change") == change and got.get("nonce") == req.get("nonce")
+                and got.get("change") == change and req.get("nonce") not in used):
+            row.value = {**hv, "publish_request": None, "publish_used": (used + [req["nonce"]])[-50:]}
+            audit.record(db, actor="company-worker", action="handoff.publish_permit_used", entity_type="task",
+                         entity_key=task.key, task_id=task.id,
+                         after={"id": hid, "nonce": req["nonce"], "change": change, "seq": hv.get("seq")})
+            db.commit()
+            return None
+        if not isinstance(req, dict) or req.get("change") != change or req.get("nonce") in used:
+            row.value = {**hv, "publish_request": {"nonce": uuid.uuid4().hex, "change": change}}
+        db.commit()
+        if time.monotonic() >= deadline:
+            return "stage_c_publication_permit_missing"
+        wait(PERMIT_STEP_S)
+
+
+def cleanup_withdrawn(db: Session, close_prs: Callable[[str], bool | None]) -> list[dict]:
+    """Stage C worker: for every withdrawn import whose task may have published (a publication permit was used), close
+    the task branch's open PR(s) (close_prs(branch): True all closed or none open, False failed, None unknown). The
+    result is recorded on the import as cleanup DONE or PENDING, audited and reported to production; a PENDING or
+    unverifiable GitHub operation is never counted as cleaned up, and it is retried on the next pass."""
+    out = []
+    rows = db.scalars(select(models.ControlState).where(models.ControlState.key.like(KEY_PREFIX + "%"))).all()
+    pending = [(r.key, dict(r.value)) for r in rows if isinstance(r.value, dict) and r.value.get("withdrawn_at")
+               and r.value.get("task_key") and r.value.get("cleanup") != "DONE"]
+    db.commit()
+    for key, hv in pending:
+        branch = f"task/{hv['task_key']}"
+        try:
+            closed = close_prs(branch) if hv.get("publish_used") else True
+        except Exception:  # noqa: BLE001 - an unknown outcome stays pending
+            closed = None
+        state = "DONE" if closed is True else "PENDING"
+        row = db.scalar(select(models.ControlState).where(models.ControlState.key == key).with_for_update())
+        if row is not None and isinstance(row.value, dict) and row.value.get("cleanup") != state:
+            row.value = {**row.value, "cleanup": state}
+            audit.record(db, actor="company-worker", action="handoff.cleanup", entity_type="control_state",
+                         entity_key=key, after={"branch": branch, "cleanup": state})
+        db.commit()
+        out.append({"import": key, "cleanup": state})
+    return out
 
 
 def run_denial(db: Session, task) -> str | None:

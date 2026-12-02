@@ -247,3 +247,71 @@ def test_pg_withdraw_claim(engine):
         else:                      # the withdrawal won: the unused grant is gone and the claim was refused
             assert grant is None and out["claim"] in ("stage_c_handoff_withdrawn", "stage_c_authorization_missing")
         assert h._row(s, p["id"]).value["withdrawn_at"]
+
+
+def _prod_released(engine, monkeypatch, key):
+    """Production side on the same PostgreSQL: a released, delivered task whose stored Stage C report asks for a
+    claim and a publication permit."""
+    for k, v in {h.SENDER_FLAG: "true", h.URL_ENV: "https://stagec.example.invalid", h.RELEASE_KEY_ENV: "00" * 32,
+                 h.ACCESS_ID_ENV: "id", h.ACCESS_SECRET_ENV: "secret"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv(h.RECEIVER_FLAG, raising=False)
+    monkeypatch.setattr(h, "MAX_POLLS", 100)
+    with Session(engine) as s:
+        dev = s.scalar(select(models.Agent).where(models.Agent.key == "developer"))
+        dev.enabled = True
+        task = models.Task(key=key, title=BODY["title"], objective=BODY["objective"],
+                           success_criteria=BODY["success_criteria"], status=enums.TaskStatus.BACKLOG,
+                           assigned_agent_id=dev.id, context={"write": True, "stage_c": {"paths": BODY["paths"]}})
+        s.add(task)
+        s.commit()
+        h.release(s, task, founder=FID, shown_sha256=h.view_digest(s, task))
+        task = s.scalar(select(models.Task).where(models.Task.key == key))
+        h._transition(s, task, delivery="DELIVERED", remote_task_key="TASK-0001")
+        task.artifacts = {"remote_stage_c": {"snapshot": {"claim_nonce": "a" * 32,
+                                                          "publish_request": {"nonce": "b" * 32, "change": "c" * 40}}}}
+        s.commit()
+        return task.id
+
+
+@pytest.mark.parametrize("order", ["close_first", "permit_first", "concurrent"])
+def test_pg_permit_close(engine, monkeypatch, order):
+    """Claim/publication permits and the founder's close are linearized on production's task row: after a close
+    commits, no claim or publication permit is ever recorded or signed (any permit's audit row precedes the close)."""
+    task_id = _prod_released(engine, monkeypatch, "TASK-0101")
+    sent, start = [], threading.Barrier(2)
+
+    def permit():
+        with Session(engine) as s:
+            if order == "concurrent":
+                start.wait()
+            h._poll(s, task_id, lambda m, p, b, hd=None: (sent.append(hd), (0, b"", None))[1], None)
+
+    def close():
+        with Session(engine) as s:
+            if order == "concurrent":
+                start.wait()
+            task = s.scalar(select(models.Task).where(models.Task.id == task_id).with_for_update())
+            assert h.closed(s, task, enums.TaskStatus.CANCELLED, FID)
+            s.commit()
+    steps = {"close_first": [close, permit], "permit_first": [permit, close], "concurrent": [permit, close]}[order]
+    if order == "concurrent":
+        threads = [threading.Thread(target=f) for f in steps]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+            assert not t.is_alive()
+    else:
+        for f in steps:
+            f()
+    with Session(engine) as s:
+        rows = {a.action: a.id for a in s.scalars(select(models.AuditLog).order_by(models.AuditLog.id))}
+        close_id = rows["handoff.close"]
+        for action in ("handoff.claim_permit", "handoff.publish_permit"):
+            assert rows.get(action, 0) < close_id, (order, action)
+        signed = [hd for hd in sent if hd and hd.get(h.OPEN_SIG_HEADER)]
+        if order == "close_first":
+            assert "handoff.claim_permit" not in rows and "handoff.publish_permit" not in rows and signed == []
+        if order == "permit_first":
+            assert signed and signed[0][h.OPEN_PUBLISH_HEADER] == "b" * 32 and signed[0][h.OPEN_NONCE_HEADER] == "a" * 32

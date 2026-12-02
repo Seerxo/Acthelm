@@ -355,14 +355,16 @@ def test_e2e(w):
     snap = row["handoff"]["snapshot"]
     assert row["handoff"]["freshness"] == "FRESH" and detail["snapshot"] == snap
     assert set(snap) == {"version", "id", "payload_sha256", "task_key", "generated_at", "authorization", "task",
-                         "production_open", "claim_nonce"} and snap["production_open"] == "CURRENT"
+                         "production_open", "claim_nonce", "publish_request", "cleanup"} and \
+        snap["production_open"] == "CURRENT"
     assert snap["authorization"] == {"status": "CONSUMED", "expires_at": None}   # a status code, no internals
     assert snap["task"]["stage"] == "MERGED" and snap["task"]["pr"] == {"number": 7, "head_sha": HEAD}
     assert snap["task_key"] == imp.key
     assert w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL       # a report never closes production work
     with Session(w.prod) as s:
         actions = [a for (a,) in s.execute(select(models.AuditLog.action).order_by(models.AuditLog.id))]
-        assert actions[:2] == ["handoff.release", "handoff.delivery"] and set(actions[2:]) == {"handoff.observed"}
+        assert actions[:2] == ["handoff.release", "handoff.delivery"]
+        assert set(actions[2:]) == {"handoff.observed", "handoff.claim_permit"}   # the grant's claim, committed
     with w.on("prod"):   # production never runs it; the founder closes it by hand, with evidence
         assert w.client().post("/tasks/TASK-0001/status", json={"status": "READY", "actor": "x"},
                                headers=ASSERT).status_code == 409
@@ -1176,11 +1178,11 @@ def test_withdraw(w):
         sig = KEY.sign(h._statement("open", id=old["id"], payload_sha256=old["payload_sha256"],
                                     sent_at=at.isoformat(), nonce="")).hex()
         assert h.confirm_open(s, old["id"], at.isoformat(), sig) is False
-        nonce = h._row(s, old["id"]).value.get("claim_nonce")   # a NEWER statement confirming the old grant
-        later = at + timedelta(seconds=1)
+        hv = h._row(s, old["id"]).value   # a NEWER, higher-sequence, validly signed answer confirming the old grant
+        nonce, seq, later = hv.get("claim_nonce"), int(hv.get("seq") or 0) + 5, at + timedelta(seconds=1)
         sig = KEY.sign(h._statement("open", id=old["id"], payload_sha256=old["payload_sha256"],
-                                    sent_at=later.isoformat(), nonce=nonce)).hex()
-        assert h.confirm_open(s, old["id"], later.isoformat(), sig, nonce=nonce) is False   # terminal: refused
+                                    sent_at=later.isoformat(), nonce=nonce, seq=seq, publish="", change="")).hex()
+        assert h.confirm_open(s, old["id"], later.isoformat(), sig, nonce=nonce, seq=seq) is False   # terminal
         assert h._row(s, old["id"]).value.get("open_nonce") != nonce
     assert _try_claim(w, imp.key) == "stage_c_authorization_missing"
     assert w.sync(now=t0 + timedelta(hours=2))["requests"] == []               # confirmed once, then nothing
@@ -1509,12 +1511,16 @@ def _copy(w, key):
         s.commit()
 
 
-def _open_now(w, hid, sha, at, nonce=None):
-    """Stage C receives production's signed "open" statement sent at `at`, echoing the current grant's nonce."""
-    nonce = _hv(w, hid).get("claim_nonce") or "" if nonce is None else nonce
+def _open_now(w, hid, sha, at, nonce=None, seq=None, publish="", change=""):
+    """Stage C receives production's signed answer sent at `at` (next sequence), echoing the current grant's nonce."""
+    hv = _hv(w, hid)
+    nonce = hv.get("claim_nonce") or "" if nonce is None else nonce
+    seq = int(hv.get("seq") or 0) + 1 if seq is None else seq
     with w.on("sc"), Session(w.sc) as s:
-        sig = KEY.sign(h._statement("open", id=hid, payload_sha256=sha, sent_at=at.isoformat(), nonce=nonce)).hex()
-        return h.confirm_open(s, hid, at.isoformat(), sig, now=at, nonce=nonce)
+        sig = KEY.sign(h._statement("open", id=hid, payload_sha256=sha, sent_at=at.isoformat(), nonce=nonce, seq=seq,
+                                    publish=publish, change=change)).hex()
+        return h.confirm_open(s, hid, at.isoformat(), sig, now=at, nonce=nonce, seq=seq, publish=publish,
+                              change=change)
 
 
 @pytest.mark.parametrize("imported", [True, False])
@@ -1689,11 +1695,11 @@ def test_close_audit(w):
     assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
     with Session(w.prod) as s:
         rows = {e.action: e for e in s.scalars(select(models.AuditLog).order_by(models.AuditLog.id))}
-        close, done = rows["handoff.close"], rows["handoff.withdrawn"]
+        close, ack, done = rows["handoff.close"], rows["handoff.withdrawn"], rows["handoff.closed"]
         assert close.actor == FID and (close.before["withdrawal"], close.after["withdrawal"]) == ("NONE", "PENDING")
         assert close.after["close_to"] == "CANCELLED"
+        assert (ack.before["withdrawal"], ack.after["withdrawal"]) == ("PENDING", "CONFIRMED")
         assert (done.before["status"], done.after["status"]) == ("WAITING_EXTERNAL", "CANCELLED")
-        assert (done.before["withdrawal"], done.after["withdrawal"]) == ("PENDING", "CONFIRMED")
 
 
 def test_transition_atomic(w):
@@ -1827,3 +1833,122 @@ def test_withdraw_grant(w):
         rows = s.scalars(select(models.AuditLog).where(models.AuditLog.action == "stage-c.authorization.revoke")).all()
         assert len(rows) == 1 and rows[0].after["revoked_at"]
     assert _try_claim(w, imp.key) == "stage_c_authorization_revoked"
+
+
+CHANGE = "d" * 40
+
+
+def _permit(w, imp, wait=None):
+    """Stage C's publication permit for CHANGE; `wait` stands for the time production's renewal loop takes."""
+    with w.on("sc"), Session(w.sc) as s:
+        return h.publication_permit(s, s.get(models.Task, imp.id), CHANGE, wait or (lambda _: _poll_now(w)))
+
+
+def test_publish_permit(w, monkeypatch):
+    """Every GitHub write of an import needs a publication permit production COMMITTED (audited) for exactly that task
+    and commit, in a newer signed answer, used once. Production unreachable: no permit, nothing published."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None
+    assert _permit(w, imp) is None
+    remote = w.prod_task().context["remote_stage_c"]
+    assert remote["publish_permit"]["change"] == CHANGE and remote["publication_permitted"] is True
+    with Session(w.prod) as s:
+        assert s.scalars(select(models.AuditLog).where(models.AuditLog.action == "handoff.publish_permit")).all()
+    monkeypatch.setattr(h, "PERMIT_WAIT", timedelta(0))
+    assert _permit(w, imp, wait=lambda _: None) == "stage_c_publication_permit_missing"   # reuse refused; outage
+    with w.on("sc"), Session(w.sc) as s:
+        hv = h._row(s, old["id"]).value
+        assert hv["open_publish"]["nonce"] in hv["publish_used"] and hv["publish_request"]["nonce"] not in hv["publish_used"]
+
+
+def test_delayed_answer(w):
+    """A delayed or replayed signed answer (sequence not above the newest) is refused, whatever its content."""
+    old, imp = _live(w)
+    hv = _hv(w, old["id"])
+    at = datetime.now(timezone.utc)
+    assert not _open_now(w, old["id"], old["payload_sha256"], at, seq=int(hv["seq"]))                # replay
+    assert not _open_now(w, old["id"], old["payload_sha256"], at, seq=int(hv["seq"]) - 1,
+                         publish="e" * 32, change=CHANGE)                                             # older
+    assert _hv(w, old["id"]).get("open_publish") is None
+    assert _open_now(w, old["id"], old["payload_sha256"], at, seq=int(hv["seq"]) + 1)
+
+
+def test_close_before_publish(w, monkeypatch):
+    """After a close commits, no publication permit is issued: the run's push is refused (fail closed)."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None
+    _close(w)
+    monkeypatch.setattr(h, "PERMIT_WAIT", timedelta(seconds=0.2))
+    assert _permit(w, imp, wait=lambda _: (_poll_now(w), __import__("time").sleep(0.05))) == \
+        "stage_c_publication_permit_missing"
+    assert "publish_permit" not in w.prod_task().context["remote_stage_c"]
+
+
+@pytest.mark.parametrize("closer", ["ok", "fails", "unknown"])
+def test_close_after_publish(w, closer):
+    """A close after a committed publication permit: the GitHub write authorized before it may complete, so the task
+    is CLEANUP_PENDING until Stage C reports the PR withdrawn (closed); a failed or unknown close stays pending,
+    visible, never counted as cleaned up."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None and _permit(w, imp) is None   # the PR may now be opened
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    task = w.prod_task()
+    assert task.status == enums.TaskStatus.WAITING_EXTERNAL and task.context["remote_stage_c"]["close_state"] == \
+        "CLEANUP_PENDING"
+    branches = []
+    result = {"ok": True, "fails": False, "unknown": None}[closer]
+    with w.on("sc"), Session(w.sc) as s:
+        out = h.cleanup_withdrawn(s, lambda b: (branches.append(b), result)[1])
+    assert branches == [f"task/{imp.key}"] and out[0]["cleanup"] == ("DONE" if closer == "ok" else "PENDING")
+    _poll_now(w)
+    task = w.prod_task()
+    with Session(w.prod) as s:
+        view = h.desk_view(s, s.get(models.Task, task.id))
+    if closer == "ok":
+        assert task.status == enums.TaskStatus.CANCELLED and view["close_state"] == "CLOSED"
+    else:
+        assert task.status == enums.TaskStatus.WAITING_EXTERNAL and view["close_state"] == "CLEANUP_PENDING"
+        with w.on("prod"):   # the founder cannot short-cut a pending cleanup
+            r = w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
+                "status": "CANCELLED", "actor": "founder", "evidence": "x"})
+        assert r.status_code == 200 and w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_lease_expiry_close(w, published):
+    """Stage C's authority also ends when the lease runs out with no withdrawal acknowledgement (production signs
+    nothing while closing): the close is then applied, unless a publication permit was issued (CLEANUP_PENDING)."""
+    old, imp = _live(w)
+    if published:
+        assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+        assert _claim(w, imp.key) is None and _permit(w, imp) is None
+    _close(w)
+    down = lambda m, p, b, hd=None: (0, b"", None)  # noqa: E731
+    t = datetime.now(timezone.utc)
+    w.sync(down, now=t)
+    assert w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL   # within the lease: still CLOSING
+    w.sync(down, now=t + h.OPEN_WINDOW + h.CLOCK_SKEW + timedelta(seconds=5))
+    task = w.prod_task()
+    if published:
+        assert task.status == enums.TaskStatus.WAITING_EXTERNAL
+        assert task.context["remote_stage_c"]["close_state"] == "CLEANUP_PENDING"
+    else:
+        assert task.status == enums.TaskStatus.CANCELLED and task.context["remote_stage_c"]["close_state"] == "CLOSED"
+        assert task.context["remote_stage_c"]["withdrawal"] == "PENDING"   # still retried until Stage C answers
+
+
+def test_withdrawn_merge_gate(w):
+    """A withdrawn import's PR never passes the merge gate (stage_c_ci._eligibility, used by scripts/merge-pr via
+    stage_c_merge_gate.authorize and by READY_TO_MERGE)."""
+    from app import stage_c_ci
+    old, imp = _live(w)
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        decision = stage_c_ci._eligibility(s, task, task.context or {}, {}, "seerxo/acthelm", "main", ())
+        assert not decision.eligible and "the production handoff of this task was withdrawn" in decision.reasons

@@ -142,6 +142,12 @@ def task_paths() -> list[str]:
     return sorted(set(executor["allowed_paths"]) & SAFE_FILES) if executor else []
 
 
+def pr_closer():
+    """B5 cleanup: closes the open PRs of a withdrawn import's task branch (stage_c_runner.gh_pr_closer)."""
+    head = repo_guardian_github.publish_repository(repo_guardian_github.load_policy(POLICY), REPOSITORY)
+    return stage_c_runner.gh_pr_closer(REPOSITORY, "main", head)
+
+
 def publication_role() -> tuple[str, str]:
     """GitHub's answer, right now, for the worker token's role on the upstream repository (PASS = read-only).
     With a separate PR token (GH_PR_TOKEN), it must be read-only upstream too: it may open PRs, never push or merge."""
@@ -437,11 +443,21 @@ def execute(db, task, spec, usable):
                             if role != "PASS":
                                 db.commit()
                                 raise PublishedPRRefused("upstream_role_not_read_only")
-                            before_push()
-                        def before_push():
+                            before_push(None)
+                        def before_push(change=None):
                             """B5: re-read right before each external write (push, PR creation), after the slow
-                            steps (role lookup, privacy scans): a lease that lapsed meanwhile publishes nothing."""
+                            steps (role lookup, privacy scans): a lease that lapsed meanwhile publishes nothing. An
+                            import also needs production's committed, single-use publication permit for exactly
+                            this commit (stage_c_handoff.publication_permit; it waits without holding locks), and
+                            ownership is re-checked after it."""
                             if reason := step_refusal():
+                                db.commit()
+                                raise PublishedPRRefused(reason)
+                            if change is not None and (reason := stage_c_handoff.publication_permit(
+                                    db, task, change, wait)):
+                                db.commit()
+                                raise PublishedPRRefused(reason)
+                            if change is not None and (reason := step_refusal()):
                                 db.commit()
                                 raise PublishedPRRefused(reason)
                         out = stage_c_runner.publish(db, task, job, diff, worktree,

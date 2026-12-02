@@ -843,7 +843,7 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             before_publish: Callable[[], None] | None = None,
             find_pr: Callable[[str, str], str] | None = None,
             pr_absent: Callable[[str], bool] | None = None,
-            before_push: Callable[[], None] | None = None) -> dict:
+            before_push: Callable[[str], None] | None = None) -> dict:
     """Push task/<KEY> and open its PR. Outcomes: NOT_APPROVED, LEASE_BUSY, DRIFT, LEASE_LOST,
     PUSH_FAILED, PR_FAILED (branch pushed, delivery unverified), PR_OPEN.
 
@@ -940,7 +940,7 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
                 except Exception:
                     return _stop(db, PRIVACY_ERROR, "privacy publication binding changed; not published")
                 if before_push is not None:
-                    before_push()   # last look before the external write (B5 lease), outside any catch
+                    before_push(head)   # last look and publication permit before the PR (B5), outside any catch
                 try:
                     url = open_pr(branch, pr_title, pr_body, head)
                 except Exception:
@@ -978,7 +978,7 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             return _stop(db, PRIVACY_ERROR, "the scanned commit changed before the push; not published")
         if before_push is not None:
             try:
-                before_push()   # last look before the push (B5 lease): the scans above can take minutes
+                before_push(commit)   # last look and publication permit before the push (B5)
             except BaseException:
                 try:   # back to base + the approved change uncommitted, so the retry pushes normally (no recovery)
                     _git(worktree, "reset", "-q", "--soft", job.base)
@@ -1000,7 +1000,7 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
         if remote_head != commit:
             return _stop(db, "PUSH_FAILED", f"remote {branch} is {remote_head!r}, not {commit}")
         if before_push is not None and not previous.get("pr"):
-            before_push()   # and before the PR is created
+            before_push(commit)   # and its own permit before the PR is created
         try:
             url = previous.get("pr") or open_pr(branch, pr_title, pr_body, commit)
         except Exception as e:
@@ -1069,6 +1069,40 @@ def gh_pr_absent(repository: str, base_branch: str, head_repository: str | None 
             return False
         return isinstance(pulls, list) and len(pulls) == 0
     return absent
+
+
+def gh_pr_closer(repository: str, base_branch: str,
+                 head_repository: str | None = None) -> Callable[[str], bool | None]:
+    """B5 cleanup of a withdrawn import: close every OPEN PR of its task branch into `base_branch`. True only when a
+    re-read shows none left open; False when a close failed; None when GitHub could not be read (unknown). Closes
+    with the PR-only token (GH_PR_TOKEN, Pull requests: write on the upstream) that creates them, when configured."""
+    repository = repo_guardian.repository_name(repository)
+    head_repository = repo_guardian.repository_name(head_repository or repository)
+    if not repository or not head_repository or not repo_guardian_github.BRANCH.fullmatch(base_branch):
+        raise ValueError("PR cleanup requires a repository and tracked base branch")
+
+    def close(branch: str) -> bool | None:
+        _validate_pr_identity(branch, "0" * 40)
+        head = quote(f"{head_repository.split('/')[0]}:{branch}", safe="")
+        query = f"repos/{repository}/pulls?state=open&head={head}&base={quote(base_branch, safe='')}&per_page=10"
+        env = {**os.environ, "GH_TOKEN": os.environ["GH_PR_TOKEN"]} if os.environ.get("GH_PR_TOKEN") else None
+        try:
+            pulls = repo_guardian_github.api(query, ".")
+            if not isinstance(pulls, list):
+                return None
+            for pr in pulls:
+                number = pr.get("number") if isinstance(pr, dict) else None
+                if type(number) is not int or number <= 0:
+                    return None
+                done = subprocess.run(["gh", "api", "--method", "PATCH", f"repos/{repository}/pulls/{number}",
+                                       "-f", "state=closed"], capture_output=True, text=True, timeout=30, env=env)
+                if done.returncode:
+                    return False
+            left = repo_guardian_github.api(query, ".")
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+            return None
+        return isinstance(left, list) and len(left) == 0
+    return close
 
 
 def _validate_pr_identity(branch: str, commit: str) -> None:

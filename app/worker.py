@@ -1277,6 +1277,12 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
     except Exception:  # noqa: BLE001
         db.rollback()
         log.exception("stage c handoff sync failed")
+    if stage_c_handoff.receiver_enabled():   # B5 on Stage C: withdraw what withdrawn imports published (safe direction)
+        try:
+            stage_c_handoff.cleanup_withdrawn(db, stage_c_worker.pr_closer())
+        except Exception:  # noqa: BLE001 - recorded as PENDING per import; never fails the tick
+            db.rollback()
+            log.exception("stage c handoff cleanup failed")
     if paused or control.agents_paused(db):   # re-read: a pause committed during the handoff's network work counts
         _heartbeat(db, last="paused")
         return {"paused": True, "model_calls": 0}
