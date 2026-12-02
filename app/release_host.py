@@ -374,7 +374,7 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
     COPY_TIMEOUT_S, never buffered whole) and only *.dist-info/METADATA headers parsed, so no candidate code runs as
     root. Every regular file in site-packages must be claimed by a dist-info's pip RECORD with the same sha256 and
     size (one RECORD per path; the RECORD itself and BASE_UNRECORDED excepted). Bytecode is refused outright: the
-    Dockerfile installs with --no-compile (not checked: a .pyc is refused either way), and pip records
+    install must use --no-compile (a .pyc is refused whatever the Dockerfile says), and pip records
     bytecode without a hash; recorded bytecode may only be absent (the base image strips pip's). RECORD rows outside
     site-packages (`../`, the console scripts) are not measured. This proves consistency inside the image only: the
     RECORDs come from the same image and are not authenticated, so a build step can change a file and its RECORD

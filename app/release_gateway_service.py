@@ -38,6 +38,10 @@ OSV_URL = "https://api.osv.dev/v1"
 OSV_TIMEOUT_S = 30
 MAX_OSV_RESPONSE = 4 << 20
 MAX_OSV_VULNS = 64                   # advisories looked up per release; more is an infrastructure failure
+PYPI_URL = "https://pypi.org/pypi"
+PYPI_TIMEOUT_S = 30
+MAX_PYPI_RESPONSE = 8 << 20
+MAX_PROVENANCE_PINS = 512            # PyPI requests per release; a bigger lock is refused
 
 
 class Config:
@@ -173,6 +177,45 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
     install = {k: record.get(k) for k in ("status", "recipe", "attempt", "built_at", "built_from_sha")}
     return {"sha": sha, "inputs_digest": inputs, "install": install,
             "installed": installed, "pins": pins, "pins_changed": rg.pins_changed(old, pins)}, None
+
+
+def _pypi_fetch(name: str, version: str) -> bytes:
+    with urllib.request.urlopen(f"{PYPI_URL}/{name}/{version}/json", timeout=PYPI_TIMEOUT_S) as response:
+        raw = response.read(MAX_PYPI_RESPONSE + 1)
+        if response.status != 200 or len(raw) > MAX_PYPI_RESPONSE:
+            raise RuntimeError(f"PyPI answered HTTP {response.status} with {len(raw)} bytes")
+    return raw
+
+
+def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch) -> dict:
+    """The gateway's check that every --hash in the lock is a sha256 PyPI publishes for that exact pinned release
+    (one bounded JSON request per pin). Raises rg.Refused when a pin has no hash or a hash is not published: the lock
+    names an artifact that is not PyPI's. Any other failure (network, HTTP, size, an answer for another version, no
+    files, a malformed digest) raises another error, which the caller counts as infrastructure; it is never a pass.
+    response_sha256 covers every raw answer in lock order."""
+    locked = rg.parse_lock(lock_text, hashed=True)
+    if len(locked) > MAX_PROVENANCE_PINS:
+        raise rg.Refused(f"the lock has {len(locked)} pins, more than {MAX_PROVENANCE_PINS}")
+    raws = []
+    for (name, version, _), hashes in locked:
+        raws.append(fetch(name, version))
+        answer = json.loads(raws[-1])
+        files = answer.get("urls") if isinstance(answer, dict) else None
+        if not isinstance(answer.get("info"), dict) or answer["info"].get("version") != version \
+                or not isinstance(files, list) or not files:
+            raise ValueError(f"PyPI answered no files for {name}=={version}")
+        published = set()
+        for f in files:
+            digest = (f.get("digests") or {}).get("sha256") if isinstance(f, dict) else None
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(f"PyPI answered a malformed digest for {name}=={version}")
+            published.add(digest)
+        unknown = sorted(set(hashes) - published)
+        if unknown:
+            raise rg.Refused(f"the lock's hash sha256:{unknown[0]} for {name}=={version} is not published by PyPI")
+    digest = hashlib.sha256(rg.canonical([hashlib.sha256(r).hexdigest() for r in raws])).hexdigest()
+    return {"source": rg.PROVENANCE_SOURCE, "queried_at": now.isoformat(), "response_sha256": digest,
+            "pins": len(locked), "hashes": sum(len(h) for _, h in locked)}
 
 
 def _osv_fetch(path: str, body: dict | None = None) -> bytes:
@@ -329,24 +372,26 @@ def default_review(cfg: Config, packet: dict) -> dict:
 
 
 def tick(cfg: Config, *, now: datetime | None = None, clock=None, checks=None, review=None, fetch=True,
-         osv=None) -> dict:
+         osv=None, provenance=None) -> dict:
     """One gateway step under an exclusive lock (two overlapping ticks would lose each other's decisions).
     Returns {"outcome": ..., ...}; every outcome is also kept in the gateway state file."""
     cfg.state.parent.mkdir(parents=True, exist_ok=True)
     with open(cfg.state.with_name(cfg.state.name + ".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            return _tick(cfg, now=now, clock=clock, checks=checks, review=review, fetch=fetch, osv=osv)
+            return _tick(cfg, now=now, clock=clock, checks=checks, review=review, fetch=fetch, osv=osv,
+                         provenance=provenance)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv) -> dict:
+def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) -> dict:
     clock = clock or (lambda: datetime.now(timezone.utc))
     now = now or clock()
     checks = checks or (lambda sha: default_checks(cfg, sha))
     review = review or (lambda packet: default_review(cfg, packet))
     osv = osv or osv_evidence
+    provenance = provenance or provenance_evidence
     founder_key = cfg.founder_key.read_text().strip()
     ledger = rg.read_ledger(cfg.ledger)
     policy = rg.load_policy(cfg.policy.read_bytes(), cfg.policy_sig.read_text(), founder_key,
@@ -447,9 +492,12 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv) -> dict:
     dependencies = None
     if facts is not None:
         try:
-            dependencies = {**facts, "osv": osv(facts, clock())}
-        except Exception as error:   # OSV unreachable or malformed: infrastructure; the reviewer is never asked
-            return _infra(cfg, state, sha, attempts, f"OSV query failed: {type(error).__name__}", now)
+            dependencies = {**facts, "osv": osv(facts, clock()),
+                            "provenance": provenance(_blob(cfg, sha, "requirements.txt"), clock())}
+        except rg.Refused as refused:   # a lock hash PyPI does not publish: never reviewed
+            return _decide(cfg, state, sha, "REFUSED", str(refused), now)
+        except Exception as error:   # OSV or PyPI unreachable or malformed: infrastructure; the reviewer is never asked
+            return _infra(cfg, state, sha, attempts, f"dependency query failed: {type(error).__name__}", now)
         if not rg.valid_dependencies(dependencies, sha):
             return _decide(cfg, state, sha, "REFUSED", "the dependency evidence is malformed or too large", now)
     nonce = secrets.token_hex(16)

@@ -22,15 +22,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-# Set before the install, with --no-compile below: no bytecode is written into site-packages, so every file there
-# is one its pip RECORD declares with a sha256 (release_host.api_inventory verifies each and refuses any .pyc).
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 COPY requirements.txt .
-# The lock pins every dependency (`==`) with sha256 hashes: --require-hashes installs only those exact artifacts and
-# fails on any dependency missing from the lock, --only-binary=:all: builds no sdist, and pip check proves the set
-# is mutually compatible. For dependency evidence the host measures the result in the built image
-# (release_host.api_inventory) and refuses any installed set other than the lock.
-RUN pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: -r requirements.txt && pip check
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY alembic.ini .
 COPY migrations ./migrations
@@ -44,6 +37,7 @@ COPY skills ./skills
 COPY docs/PERMANENT_FACTS.md ./docs/PERMANENT_FACTS.md
 RUN chmod +x scripts/*.sh
 
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 EXPOSE 8000
 
 # No host port is published in compose — §109, internal only.

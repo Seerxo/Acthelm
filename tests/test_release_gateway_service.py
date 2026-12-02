@@ -94,6 +94,7 @@ class World:
         self.check_calls, self.review_calls = [], []
         self.checks_pass, self.verdict, self.review_key, self.review_error = True, "APPROVE", "reviewer", None
         self.osv_calls, self.osv_error, self.packets = [], None, []
+        self.provenance_calls, self.provenance_error = [], None
 
     def report(self, last_sha, ok=True, pending=False, at=None, problem=None):
         """The host's identity verdict as root writes it; the gateway only reads it."""
@@ -142,6 +143,16 @@ class World:
         return {"source": "api.osv.dev", "queried_at": now.isoformat(), "response_sha256": "ab" * 32,
                 "vulnerable": {"a==0.9": ["GHSA-x"]}, "fixed": {"GHSA-x": {"a": ["1.0"]}}}
 
+    def provenance(self, lock_text, now):
+        """The gateway's PyPI check with every lock hash taken as published (provenance_evidence is tested offline in
+        tests/test_verify_lock_hashes.py)."""
+        self.provenance_calls.append(lock_text)
+        if self.provenance_error:
+            raise self.provenance_error
+        return svc.provenance_evidence(lock_text, now, lambda name, version: json.dumps({
+            "info": {"version": version}, "urls": [{"digests": {"sha256": h}} for _, hs in rg.parse_lock(lock_text)
+                                                   for h in hs]}).encode())
+
     def review(self, packet):
         self.review_calls.append(packet["nonce"])
         self.packets.append(packet)
@@ -153,7 +164,7 @@ class World:
 
     def tick(self, clock=None):
         return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=self.checks, review=self.review,
-                        osv=self.osv)
+                        osv=self.osv, provenance=self.provenance)
 
     def host_verify(self, name):
         """What the production host does with the outbox entry, from its own clone (here: the work tree)."""
@@ -189,6 +200,7 @@ def test_a_low_risk_commit_becomes_a_manifest_the_host_accepts(w):
     assert w.host_verify(out["detail"])["sha"] == sha
     assert len(w.check_calls) == 1 and len(w.review_calls) == 1
     assert "dependencies" not in w.packets[0] and w.osv_calls == []   # unchanged recipe: running format, no OSV
+    assert w.provenance_calls == []                                    # ...and no PyPI query (#112 itself, too)
     assert not w.cfg.founder_queue.exists()
 
 
@@ -568,6 +580,44 @@ def test_deps_evidence_is_decided_by_measurement_not_dockerfile_text(tmp_path, d
     bump(w, dockerfile=dockerfile, packages=(("a", "1.0"), ("pip", "25.0.1"), ("evil", "1")))
     out = w.tick()
     assert out["outcome"] == "REFUSED" and "not exactly the lock" in out["detail"] and w.review_calls == []
+
+
+def test_deps_simulated_113_carries_full_evidence_including_provenance(w):
+    """Transition: after #112 (no recipe change, old path above), the next recipe-changing release (simulated #113: a
+    hashed lock bumping opentelemetry-api to 1.45.2) is reviewed with full evidence, PyPI provenance included, and
+    the host verifies it from its own clone."""
+    running_lock(w)
+    h1, h2 = "1a" * 32, "2b" * 32
+    lock = f"a==1.0{HASH}\nopentelemetry-api==1.45.2 \\\n    --hash=sha256:{h1} \\\n    --hash=sha256:{h2}\n"
+    sha = bump(w, lock=lock,
+               packages=(("a", "1.0"), ("opentelemetry-api", "1.45.2"), ("pip", "25.0.1")))
+    out = w.tick()
+    assert out["outcome"] == "FOUNDER_REQUIRED" and len(w.provenance_calls) == 1
+    d = w.packets[0]["dependencies"]
+    assert (d["provenance"]["source"], d["provenance"]["pins"], d["provenance"]["hashes"]) == ("pypi.org", 2, 3)
+    assert ["opentelemetry-api", None, "1.45.2"] in d["pins_changed"]
+    draft = json.loads(next(w.cfg.founder_queue.iterdir()).read_text())
+    raw = rg.canonical(draft)
+    w.cfg.outbox.mkdir()
+    (w.cfg.outbox / "x.json").write_bytes(raw)
+    (w.cfg.outbox / "x.sig").write_text(rg.sign(raw, w.keys["founder"][0], rg.NS_RELEASE))
+    assert w.host_verify("x")["sha"] == sha
+
+
+def test_deps_a_lock_hash_pypi_does_not_publish_is_refused_and_never_reviewed(w):
+    running_lock(w)
+    bump(w)
+    w.provenance_error = rg.Refused("the lock's hash sha256:ab… for a==1.0 is not published by PyPI")
+    out = w.tick()
+    assert out["outcome"] == "REFUSED" and "not published by PyPI" in out["detail"] and w.review_calls == []
+
+
+def test_deps_pypi_unreachable_is_counted_infrastructure(w):
+    running_lock(w)
+    bump(w)
+    w.provenance_error = OSError("pypi down")
+    outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 1)]
+    assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] and w.review_calls == []
 
 
 def test_deps_osv_infra(w):

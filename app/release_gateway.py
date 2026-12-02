@@ -509,14 +509,17 @@ on every pin; (2) every file in that site-packages matches the sha256 and size o
 image, with no bytecode (.pyc), link, unrecorded file, egg or top-level .pth (bytecode a RECORD lists may only be
 absent); this is consistency inside the image only, because RECORDs and METADATA come from the same image and a
 build step can change a package's files together with them; (3) "installed" is exactly the pins whose markers hold
-on CPython 3.12.15 Linux plus pip 25.0.1; (4) "osv", below.
-NOT MEASURED, and no guarantee is given about it: whether the lock's hashes are PyPI's published digests (the
-gateway does not check this; scripts/verify-lock-hashes.py does when it is run), whether the image was installed
-from the lock with hash checking (Dockerfile text), the Dockerfile and its base image, apt packages and the desk
-stage, the interpreter and whether it uses that directory, everything outside site-packages (standard library,
-console scripts, /app), the worker and other images, and any rebuild of an image without a recipe change. Hashes,
-where pip checks them, prove only that downloaded artifacts are byte-identical to the locked ones: not the absence
-of vulnerabilities, not post-install integrity, not the whole image. Those parts are diff text you must judge.
+on CPython 3.12.15 Linux plus pip 25.0.1; (4) "provenance": the gateway fetched PyPI's JSON for every pinned
+release and every lock hash is one of the sha256 digests PyPI publishes for it ("pins" and "hashes" count what was
+checked; the host re-counts them from its own clone; a hash PyPI does not publish is refused, an unusable answer is
+no evidence); (5) "osv", below.
+NOT MEASURED, and no guarantee is given about it: that PyPI's published artifacts are themselves benign, whether the
+image was installed from the lock with hash checking (Dockerfile text), the Dockerfile and its base image, apt
+packages and the desk stage, the interpreter and whether it uses that directory, everything outside site-packages
+(standard library, console scripts, /app), the worker and other images, and any rebuild of an image without a recipe
+change. Hashes, where pip checks them, prove only that downloaded artifacts are byte-identical to the locked ones:
+not the absence of vulnerabilities, not post-install integrity, not the whole image. Those parts are diff text you
+must judge.
 "install" is the gateway's copy of the build record's status, recipe, attempt and times; the host verifier
 re-checks only that record's inputs digest and inventory. "osv" is the gateway's own query of
 api.osv.dev for these versions, at the time it states: "fixed" lists the fixed versions from each advisory's PyPI
@@ -576,8 +579,12 @@ RECIPE_PATHS = ("Dockerfile", "requirements.txt")
 # hold one dist-info, pip-25.0.1. A base digest change must update this, or every inventory is refused.
 BASE_PACKAGES = {"pip": "25.0.1"}
 OSV_SOURCE = "api.osv.dev"
+PROVENANCE_SOURCE = "pypi.org"
 MAX_DEPENDENCIES = 256 * 1024
-DEPENDENCY_FIELDS = {"sha", "inputs_digest", "install", "installed", "pins", "pins_changed", "osv"}
+DEPENDENCY_FIELDS = {"sha", "inputs_digest", "install", "installed", "pins", "pins_changed", "osv", "provenance"}
+# The gateway's check that every lock hash is one PyPI publishes for that exact release (release_gateway_service.
+# provenance_evidence): how many pins and hashes it checked, and a digest of PyPI's answers.
+PROVENANCE_FIELDS = {"source", "queried_at", "response_sha256", "pins", "hashes"}
 INSTALL_FIELDS = {"status", "recipe", "attempt", "built_at", "built_from_sha"}
 OSV_FIELDS = {"source", "queried_at", "response_sha256", "vulnerable", "fixed"}
 # The api image's interpreter (python:3.12-slim@sha256:02108f5d… sets PYTHON_VERSION=3.12.15) on either host
@@ -672,11 +679,16 @@ def pins_changed(old: list, new: list) -> list[list]:
 
 
 def parse_pins(text: str, hashed: bool = False) -> list[list[str]]:
-    """requirements.txt as [name, version, marker] rows. Refused unless every logical line is one exact `==` pin (no
-    extras, ranges, URLs or includes), optionally followed by `--hash=sha256:<64 hex>` options and nothing else, and
-    each name appears once: anything else is not a lock. A line ending in `\\` continues on the next; a comment or
-    blank line inside a continuation, or a file ending in one, is refused (not guessed). `hashed`: every pin must
-    carry at least one hash (pip's hash-checking mode then requires them all at install)."""
+    """requirements.txt as [name, version, marker] rows (parse_lock without the hashes)."""
+    return [row for row, _ in parse_lock(text, hashed)]
+
+
+def parse_lock(text: str, hashed: bool = False) -> list[tuple[list[str], list[str]]]:
+    """requirements.txt as ([name, version, marker], [sha256 hex, ...]) per pin. Refused unless every logical line is
+    one exact `==` pin (no extras, ranges, URLs or includes), optionally followed by `--hash=sha256:<64 hex>` options
+    and nothing else, and each name appears once: anything else is not a lock. A line ending in `\\` continues on the
+    next; a comment or blank line inside a continuation, or a file ending in one, is refused (not guessed). `hashed`:
+    every pin must carry at least one hash (pip's hash-checking mode then requires them all at install)."""
     pins, buf = [], None
     for raw in text.splitlines():
         cont = raw.rstrip().endswith("\\")
@@ -700,10 +712,10 @@ def parse_pins(text: str, hashed: bool = False) -> list[list[str]]:
             raise Refused(f"requirements.txt line is not an exact == pin: {line[:80]}")
         if hashed and not hashes:
             raise Refused(f"requirements.txt pins {m[1][:80]} without --hash: the lock is not hash-pinned")
-        pins.append([pep503(m[1]), m[2], (m[3] or "").strip()])
+        pins.append(([pep503(m[1]), m[2], (m[3] or "").strip()], re.findall(r"[0-9a-f]{64}", hashes)))
     if buf is not None:
         raise Refused("requirements.txt ends inside a continued line")
-    if not pins or len({p[0] for p in pins}) != len(pins):
+    if not pins or len({p[0][0] for p in pins}) != len(pins):
         raise Refused("requirements.txt is empty or pins a name twice")
     return pins
 
@@ -746,7 +758,7 @@ def valid_dependencies(d, sha: str) -> bool:
     if d is None:
         return True
     try:
-        inst, osv = d["install"], d["osv"]
+        inst, osv, prov = d["install"], d["osv"], d["provenance"]
         ok = (isinstance(d, dict) and set(d) == DEPENDENCY_FIELDS and d["sha"] == sha and digest_ok(d["inputs_digest"])
               and isinstance(inst, dict) and set(inst) == INSTALL_FIELDS and inst["status"] == "ready"
               and inst["recipe"] in ("founder", "auto") and _int(inst["attempt"])
@@ -760,7 +772,10 @@ def valid_dependencies(d, sha: str) -> bool:
               and isinstance(osv["fixed"], dict)
               and all(isinstance(k, str) and isinstance(v, dict)
                       and all(isinstance(n, str) and _str_list(x, nonempty=False) for n, x in v.items())
-                      for k, v in osv["fixed"].items()))
+                      for k, v in osv["fixed"].items())
+              and isinstance(prov, dict) and set(prov) == PROVENANCE_FIELDS and prov["source"] == PROVENANCE_SOURCE
+              and isinstance(prov["queried_at"], str) and digest_ok(prov["response_sha256"])
+              and _int(prov["pins"]) and prov["pins"] >= 1 and _int(prov["hashes"]) and prov["hashes"] >= prov["pins"])
         return bool(ok) and len(canonical(d)) <= MAX_DEPENDENCIES
     except (KeyError, TypeError, ValueError, UnicodeError):
         return False
@@ -883,12 +898,15 @@ def _check_dependencies(m: dict, host_facts: dict) -> None:
         raise Refused("dependency evidence measured another api image than the manifest binds")
     lock = host_facts.get("requirements") or {}
     try:                                            # the host's own reading of the lock, never the gateway's
-        pins = parse_pins(lock.get("release") or "", hashed=True)
+        locked = parse_lock(lock.get("release") or "", hashed=True)
         running = parse_pins(lock.get("running") or "")
     except Refused as refused:
         raise Refused(f"the host cannot read the lock from its own clone: {refused}") from None
+    pins = [row for row, _ in locked]
     if pins != deps["pins"] or pins_changed(running, pins) != deps["pins_changed"]:
         raise Refused("dependency evidence differs from the lock in the host's own clone")
+    if (deps["provenance"]["pins"], deps["provenance"]["hashes"]) != (len(locked), sum(len(h) for _, h in locked)):
+        raise Refused("the provenance check counted other pins or hashes than the lock in the host's own clone")
     problem = inventory_problem(deps["installed"]["packages"], pins)
     if problem:
         raise Refused(f"the built api image is not exactly the lock: {problem}")

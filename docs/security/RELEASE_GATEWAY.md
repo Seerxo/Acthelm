@@ -90,26 +90,32 @@ path or a migration, because the host re-classifies the change from its own diff
      of one row of a pip `RECORD` in the same image (the RECORD itself and the base's `README.txt`, pinned by
      hash, excepted). Any `.pyc`, link, unrecorded file, member outside site-packages or named twice, egg or
      top-level `.pth` is refused (the current lock installs no `.pth`: observed 2026-12-02); recorded bytecode may
-     only be absent. The Dockerfile installs with `--no-compile` after `PYTHONDONTWRITEBYTECODE=1` (not checked: a
-     `.pyc` is refused either way). This proves only consistency inside the image: RECORDs and METADATA come from
-     the same image and are not authenticated against the wheels or PyPI, so a build step can change a package's
-     files together with its RECORD and METADATA. It must be exactly the pins whose markers hold on the target
+     only be absent. The running Dockerfile installs with bytecode compilation, so the first recipe-changing release
+     must install with `--no-compile` (and hash checking) or its inventory is refused. This proves only consistency
+     inside the image: RECORDs and METADATA come from the same image and are not authenticated against the wheels or
+     PyPI, so a build step can change a package's files together with its RECORD and METADATA. It must be exactly the
+     pins whose markers hold on the target
      (CPython 3.12.15 Linux, x86_64 and aarch64 alike; an unknown marker is refused) plus `BASE_PACKAGES` (pip
      25.0.1, taken from the pinned `python:3.12-slim` digest). A record without it waits (the next prepare or
      timer tick measures it, bounded); a mismatch is refused before any attempt is counted.
    - `install`: the gateway's copy of the build record's status (must be `ready`), recipe, attempt and times; the
      host verifier re-checks only that record's `inputs_digest` and `installed`, not these fields.
    - MEASURED per release (gateway and host, each refused on failure): every pin hashed; site-packages RECORD
-     consistency (above); installed == lock + base pip; `osv` (below).
-     Checked outside the gateway: `scripts/verify-lock-hashes.py` checks every lock hash against PyPI's published
-     sha256 digests for that exact release (stdlib, bounded; run when the lock is regenerated; result for this lock:
-     51 pins, 1124 hashes, 0 problems, 2026-12-02). The gateway does not repeat it per release.
-   - NOT MEASURED, no guarantee (diff text for the reviewer): the Dockerfile (including whether the install uses
-     `--require-hashes --only-binary=:all:`, which it does as written), the base image, apt packages, the desk stage,
-     the interpreter and whether it uses that directory, everything outside site-packages in the api image
-     (standard library, console scripts, `/app`), the worker and other images, and any rebuild without a recipe
-     change. Where pip checks the hashes they prove only that downloaded artifacts are byte-identical to the locked
-     ones: not the absence of vulnerabilities, not post-install integrity, not whole-image evidence.
+     consistency (above); installed == lock + base pip; `provenance`; `osv` (below).
+   - `provenance`: `release_gateway_service.provenance_evidence`, after the checks pass, fetches
+     `https://pypi.org/pypi/<name>/<version>/json` for every pin (stdlib, `PYPI_TIMEOUT_S`, `MAX_PYPI_RESPONSE`,
+     at most `MAX_PROVENANCE_PINS`) and requires every lock hash to be one of that release's published sha256
+     digests. A hash PyPI does not publish is REFUSED (never reviewed); a network, HTTP, size or format failure is a
+     counted infrastructure retry, never a pass. The evidence states `pins`, `hashes`, `queried_at` and a digest of
+     the answers; the host recounts pins and hashes from its own clone. `scripts/verify-lock-hashes.py` runs the
+     same function by hand after the lock is regenerated.
+   - NOT MEASURED, no guarantee (diff text for the reviewer): that PyPI's published artifacts are benign; the
+     Dockerfile (including whether the install uses `--require-hashes --only-binary=:all:`), the base image, apt
+     packages, the desk stage, the interpreter and whether it uses that directory, everything outside site-packages
+     in the api image (standard library, console scripts, `/app`), the worker and other images, and any rebuild
+     without a recipe change. Where pip checks the hashes they prove only that downloaded artifacts are
+     byte-identical to the locked ones: not the absence of vulnerabilities, not post-install integrity, not
+     whole-image evidence.
    - `osv`: the gateway's own query of `api.osv.dev` (stdlib, bounded) at `queried_at`, after the checks pass; an
      error is a counted infrastructure retry and the reviewer is not asked.
    Cutover without a deadlock: a packet with no dependency evidence keeps the running format byte for byte (no

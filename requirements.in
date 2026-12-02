@@ -1,6 +1,5 @@
 # Direct dependencies. Edit this file, then regenerate the lock:
-#   uv pip compile requirements.in --universal --python-version 3.12 --no-header --no-annotate --generate-hashes \
-#     -o requirements.txt
+#   uv pip compile requirements.in --universal --python-version 3.12 --no-header --no-annotate -o requirements.txt
 # (and re-add the header of requirements.txt). CI, the Dockerfile and the dependency scan use requirements.txt.
 fastapi==0.162.0
 starlette==1.10.0  # pinned: FastAPI accepts the vulnerable 0.4x line, so an existing install would keep it

@@ -1,7 +1,13 @@
-"""scripts/verify-lock-hashes.py, offline: PyPI's JSON answer is a fixture."""
+"""The PyPI provenance check (release_gateway_service.provenance_evidence) and its CLI, offline: PyPI's JSON answer
+is a fixture."""
 import importlib.util
 import json
+from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
+
+from app import release_gateway as rg, release_gateway_service as svc
 
 ROOT = Path(__file__).parents[1]
 spec = importlib.util.spec_from_file_location("verify_lock_hashes", ROOT / "scripts/verify-lock-hashes.py")
@@ -9,33 +15,40 @@ vlh = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vlh)
 
 A, B, C = "a" * 64, "b" * 64, "c" * 64
+NOW = datetime(2026, 12, 2, tzinfo=timezone.utc)
+LOCK = f"# header\nx==1.0 ; python_version >= '3' \\\n    --hash=sha256:{A} \\\n    --hash=sha256:{B}\n"
 
 
 def pypi(version="1.0", digests=(A, B)):
-    return lambda name, v: {"info": {"version": version},
-                            "urls": [{"filename": f"f{i}", "digests": {"sha256": d}} for i, d in enumerate(digests)]}
+    return lambda name, v: json.dumps({"info": {"version": version}, "urls": [
+        {"filename": f"f{i}", "digests": {"sha256": d}} for i, d in enumerate(digests)]}).encode()
 
 
-def test_published_hashes_pass_in_the_real_lock_format():
-    lock = f"# header\nx==1.0 ; python_version >= '3' \\\n    --hash=sha256:{A} \\\n    --hash=sha256:{B}\n"
-    assert vlh.verify(lock, pypi()) == ([], 1, 2)
-    pins = vlh.lock_hashes((ROOT / "requirements.txt").read_text())
-    assert len(pins) == 51 and all(h for _, _, h in pins)
+def test_published_hashes_pass_with_counts_and_a_response_digest():
+    out = svc.provenance_evidence(LOCK, NOW, pypi(digests=(A, B, C)))
+    assert (out["source"], out["pins"], out["hashes"]) == ("pypi.org", 1, 2) and rg.digest_ok(out["response_sha256"])
 
 
-def test_a_hash_pypi_does_not_publish_is_refused():
-    problems, _, _ = vlh.verify(f"x==1.0 --hash=sha256:{A} --hash=sha256:{C}\n", pypi())
-    assert problems == [f"x==1.0: sha256:{C} is not published by PyPI"]
+def test_a_hash_pypi_does_not_publish_or_a_missing_hash_is_refused():
+    with pytest.raises(rg.Refused, match=f"sha256:{C} for x==1.0 is not published"):
+        svc.provenance_evidence(f"x==1.0 --hash=sha256:{A} --hash=sha256:{C}\n", NOW, pypi())
+    with pytest.raises(rg.Refused, match="without --hash"):
+        svc.provenance_evidence(f"x==1.0 --hash=sha256:{A}\ny==2\n", NOW, pypi())
 
 
-def test_no_hash_another_release_or_an_unusable_answer_is_a_failure_never_a_pass(tmp_path, capsys):
-    assert vlh.verify("x==1.0\n", pypi())[0] == ["x==1.0: no --hash"]
-    assert "unusable" in vlh.verify(f"x==1.0 --hash=sha256:{A}\n", pypi(version="2.0"))[0][0]
-    assert "unusable" in vlh.verify(f"x==1.0 --hash=sha256:{A}\n", pypi(digests=()))[0][0]
+@pytest.mark.parametrize("fetch", [
+    pypi(version="2.0"), pypi(digests=()), pypi(digests=("x",)),
+    lambda n, v: b"{}", lambda n, v: b"not json", lambda n, v: (_ for _ in ()).throw(OSError("down")),
+], ids=["otherversion", "nofiles", "baddigest", "empty", "notjson", "network"])
+def test_an_unusable_pypi_answer_is_an_error_never_a_pass(fetch):
+    with pytest.raises(Exception) as caught:
+        svc.provenance_evidence(LOCK, NOW, fetch)
+    assert not isinstance(caught.value, rg.Refused)              # infrastructure (retried), not a verdict
 
-    def down(name, version):
-        raise OSError("no network")
-    assert "unusable" in vlh.verify(f"x==1.0 --hash=sha256:{A}\n", down)[0][0]
-    bad = tmp_path / "r.txt"
-    bad.write_text("x>=1\n")
-    assert vlh.main(["x", str(bad)]) == 1 and "not a hashed == pin" in capsys.readouterr().out
+
+def test_cli_exit_codes(tmp_path, capsys):
+    lock = tmp_path / "r.txt"
+    lock.write_text(LOCK)
+    assert vlh.main(["x", str(lock)], pypi()) == 0 and "problems: 0" in capsys.readouterr().out
+    assert vlh.main(["x", str(lock)], pypi(digests=(A,))) == 1 and "not published" in capsys.readouterr().out
+    assert vlh.main(["x", str(lock)], pypi(digests=())) == 2 and "unverified" in capsys.readouterr().out

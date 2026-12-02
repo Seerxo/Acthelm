@@ -1517,7 +1517,9 @@ def deps(**over):
             "installed": {"image": bound(PARENT)["api"], "packages": GOOD},
             "pins": PINS, "pins_changed": [["a", "0.9", "1.0"]],
             "osv": {"source": "api.osv.dev", "queried_at": NOW.isoformat(), "response_sha256": "ab" * 32,
-                    "vulnerable": {"a==0.9": ["GHSA-x"]}, "fixed": {"GHSA-x": {"a": ["1.0"]}}}} | over
+                    "vulnerable": {"a==0.9": ["GHSA-x"]}, "fixed": {"GHSA-x": {"a": ["1.0"]}}},
+            "provenance": {"source": "pypi.org", "queried_at": NOW.isoformat(), "response_sha256": "cd" * 32,
+                           "pins": 3, "hashes": 4}} | over
 
 
 def dep_release(keys, policy, d, *, reviewed="same", paths=RECIPE, record=None, **host):
@@ -1548,10 +1550,8 @@ def test_parse_pins_reads_the_hashed_lock_and_nothing_else():
     hash on every pin (hashed=True)."""
     assert rg.parse_pins(LOCK, hashed=True) == PINS == rg.parse_pins(LOCK.replace(" \\\n    ", " "))
     assert PINS[0] == ["a", "1.0", ""] and PINS[2] == ["c", "3", "python_version < '3.14'"]
-    real = (ROOT / "requirements.txt").read_text()
-    pins = rg.parse_pins(real, hashed=True)
-    assert len(pins) == 51 and ["greenlet", "3.5.6"] == pins[[p[0] for p in pins].index("greenlet")][:2]
-    assert rg.marker_holds(pins[[p[0] for p in pins].index("greenlet")][2])    # installed on the Linux target
+    assert [len(h) for _, h in rg.parse_lock(LOCK)] == [2, 1, 1]
+    assert len(rg.parse_pins((ROOT / "requirements.txt").read_text())) == 51     # the running format still reads
     for text in (f"a==1 \\\n    --hash=md5:{'ab' * 16}\n", f"a==1 \\\n    --hash=sha256:{'ab' * 31}\n",
                  f"a==1 {H} --index-url https://x\n", f"a==1 ; python_version >= '3' --index-url x {H}\n",
                  f"a==1 \\\n    # c\n    {H}\n", f"a==1 \\\n\n    {H}\n", f"a==1 # c \\\n    {H}\n",
@@ -1609,13 +1609,6 @@ def test_pip_hash_checking_refuses_a_changed_artifact_and_an_unlocked_dependency
     assert rg.parse_pins(f"alpha==1.0 --hash=sha256:{good}\n", hashed=True) == [["alpha", "1.0", ""]]
 
 
-def test_the_install_takes_only_the_hashed_lock_as_wheels():
-    """Option C: the api install (the worker is FROM api) is hash-checked and binary-only, and the lock is hashed."""
-    lines = [line for line in (ROOT / "Dockerfile").read_text().splitlines() if "pip install" in line]
-    assert lines == ["RUN pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: "
-                     "-r requirements.txt && pip check"]
-
-
 def test_deps_inventory():
     """Exactly the pins whose markers hold on the target plus the base image's own packages, nothing else."""
     for packages, ok in [(GOOD, True),
@@ -1653,7 +1646,11 @@ def test_deps_packet():
               deps(install=deps()["install"] | {"command": "RUN pip install -r requirements.txt"}),   # unknown field
               deps(install=deps()["install"] | {"status": "building"}),
               deps(installed={"image": "latest", "packages": []}), deps(inputs_digest="x"),
-              deps(osv=deps()["osv"] | {"source": "elsewhere"}), deps(osv={}), _big()]:
+              deps(osv=deps()["osv"] | {"source": "elsewhere"}), deps(osv={}), _big(),
+              deps(provenance={}), deps(provenance=deps()["provenance"] | {"source": "elsewhere"}),
+              deps(provenance=deps()["provenance"] | {"hashes": 0}),
+              deps(provenance=deps()["provenance"] | {"pins": True}),
+              {k: v for k, v in deps().items() if k != "provenance"}]:
         assert not rg.valid_packet(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, d)), d
     assert rg.valid_packet(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, deps()))
     old = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)
@@ -1701,6 +1698,8 @@ def test_deps_host_refusals(keys, policy):
         ({"d": deps(), "requirements": {"running": RUNNING_LOCK, "release": f"a==1.1 {H}\n"}}, "host's own clone"),
         ({"d": deps(), "requirements": {"running": "a==0.8\n", "release": LOCK}}, "host's own clone"),
         ({"d": deps(), "requirements": None}, "cannot read the lock"),
+        ({"d": deps(provenance=deps()["provenance"] | {"hashes": 3})}, "provenance check counted other"),
+        ({"d": deps(provenance=deps()["provenance"] | {"pins": 2})}, "provenance check counted other"),
         ({"d": deps(), "requirements": {"running": RUNNING_LOCK, "release": RUNNING_LOCK.replace("0.9", "1.0")}},
          "without --hash"),                                                       # option C: release lock unhashed
         ({"d": deps(pins_changed=[]), "reviewed": deps()}, "another diff, commit or nonce"),   # changed after review

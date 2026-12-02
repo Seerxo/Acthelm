@@ -92,19 +92,20 @@ public source → CI runner → artifact → release gateway → production host
     with evidence and review; `.pyc`, links, unrecorded files and `.pth` are refused; installed set == lock.
     Removing it needs the host to fetch each wheel and compare (new machinery). Control: CODEOWNERS on
     `/Dockerfile`; `tests/test_release_host.py::test_inventory_verifies_every_file_against_its_record`.
-  - *R2 Rebuilds without a recipe change are not measured* (apt packages, desk stage). Bound: Python packages
-    cannot change (hashed lock, `--require-hashes --only-binary=:all:`), the base image is pinned by digest, desk
-    uses its npm lockfile. Removing it needs inventory on every build or an apt snapshot mirror (scope change).
+  - *R2 Rebuilds without a recipe change are not measured* (apt packages, desk stage). Bound: the base image is pinned
+    by digest and desk uses its npm lockfile; Python packages are `==` pins, and once the lock is hash-pinned and
+    installed with `--require-hashes --only-binary=:all:` (the next recipe change) a rebuild can only install the
+    same artifacts. Removing it needs inventory on every build or an apt snapshot mirror (scope change).
     Control: every release diff is reviewed; `dependency-scan.yml`.
-  - *R3 Lock hash provenance is not re-checked per release by the gateway.* Bound: a lock edit is a recipe change
-    (hashes required on every pin, host re-read, OSV, review); pip installs only bytes matching a listed hash.
-    Removing it needs a per-release PyPI query in the gateway (new evidence source). Control:
-    `scripts/verify-lock-hashes.py` when the lock is regenerated (2026-12-02: 51 pins, 1124 hashes, 0 problems);
-    `tests/test_verify_lock_hashes.py`.
+  - *R3 Lock hash provenance is checked against PyPI only when a release changes the recipe.* For those releases
+    the gateway requires every hash to be one PyPI publishes for the pinned release (`provenance`, refused
+    otherwise; the host recounts). Bound: a lock change is always a recipe change. What remains: PyPI's own answer
+    is trusted at query time. Control: `tests/test_verify_lock_hashes.py`,
+    `tests/test_release_gateway_service.py::test_deps_a_lock_hash_pypi_does_not_publish_is_refused_and_never_reviewed`.
   - *R4 A malicious artifact on PyPI with no published advisory.* Bound: exact versions and hashes; OSV reports
     only known advisories. Not removable by a lock. Control: one reviewed pin bump per release.
-  - *R5 The release that introduces dependency evidence is reviewed without it* (cutover: the running gateway
-    uses the old packet format). Bound: hash provenance checked by the script; a hash-checked, binary-only install
-    and `pip check` passed in a real Linux x86_64 api build, and `import app.main` succeeded in it (2026-12-02).
-    Removing it is not possible by design: the new verifier is installed only after that release applies.
-    Control: founder approval; the next recipe change is the first evidenced packet.
+  - *R5 The release that introduces dependency evidence carries none.* It changes no recipe file (its
+    requirements.txt and install line are the running ones), so it takes the unchanged path, reviewed with the
+    running packet format. The first recipe-changing release after it (the hashed lock) is the first evidenced
+    packet, with provenance. Control: `tests/test_release_gateway_service.py::
+    test_deps_simulated_113_carries_full_evidence_including_provenance` and the unchanged-recipe path tests.
