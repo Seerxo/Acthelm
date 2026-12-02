@@ -313,8 +313,9 @@ def test_pg_permit_close(engine, monkeypatch, order):
         signed = [hd for hd in sent if hd and hd.get(h.OPEN_SIG_HEADER)]
         if order == "close_first":
             assert "handoff.claim_permit" not in rows and "handoff.publish_permit" not in rows and signed == []
-        if order == "permit_first":
-            assert signed and signed[0][h.OPEN_PUBLISH_HEADER] == "b" * 32 and signed[0][h.OPEN_NONCE_HEADER] == "a" * 32
+        if order == "permit_first":   # the claim permit; no publication permit in the first delivery (AUTO_PUBLISH off)
+            assert signed and signed[0][h.OPEN_NONCE_HEADER] == "a" * 32 and signed[0][h.OPEN_PUBLISH_HEADER] == ""
+            assert "handoff.publish_permit" not in rows
 
 
 def test_pg_claim_wait(engine):

@@ -1836,6 +1836,9 @@ def test_withdraw_grant(w):
 
 
 CHANGE = "d" * 40
+# The first Desk delivery keeps automatic GitHub publication and PR cleanup OFF (stage_c_handoff.AUTO_PUBLISH): these
+# tests of the deferred feature are kept, skipped, and must pass again when R4a-2b turns it on.
+R4A2B = pytest.mark.skip(reason="R4a-2b: automatic GitHub publication and PR cleanup are off in the first delivery")
 
 
 def _permit(w, imp, wait=None):
@@ -1844,6 +1847,7 @@ def _permit(w, imp, wait=None):
         return h.publication_permit(s, s.get(models.Task, imp.id), CHANGE, wait or (lambda _: _poll_now(w)))
 
 
+@R4A2B
 def test_publish_permit(w, monkeypatch):
     """Every GitHub write of an import needs a publication permit production COMMITTED (audited) for exactly that task
     and commit, in a newer signed answer, used once. Production unreachable: no permit, nothing published."""
@@ -1875,18 +1879,51 @@ def test_delayed_answer(w):
     assert _open_now(w, old["id"], old["payload_sha256"], at, seq=int(hv["seq"]) + 1)
 
 
-def test_close_before_publish(w, monkeypatch):
-    """After a close commits, no publication permit is issued: the run's push is refused (fail closed)."""
+def test_publication_off(w):
+    """First delivery: Stage C never publishes an import (hard off, fail closed): no publication request is made,
+    and production never issues a publication permit, even when a report asks for one."""
     old, imp = _live(w)
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
     assert _claim(w, imp.key) is None
-    _close(w)
-    monkeypatch.setattr(h, "PERMIT_WAIT", timedelta(seconds=0.2))
-    assert _permit(w, imp, wait=lambda _: (_poll_now(w), __import__("time").sleep(0.05))) == \
-        "stage_c_publication_permit_missing"
+    assert _permit(w, imp, wait=lambda _: pytest.fail("never waits")) == h.PUBLICATION_DEFERRED
+    assert _hv(w, old["id"]).get("publish_request") is None
+    with Session(w.prod) as s:   # a report that asks for a permit anyway
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        snap = task.artifacts["remote_stage_c"]["snapshot"]
+        task.artifacts = {**task.artifacts, "remote_stage_c": {**task.artifacts["remote_stage_c"], "snapshot": {
+            **snap, "publish_request": {"nonce": "b" * 32, "change": CHANGE}}}}
+        s.commit()
+    sent = []
+    _poll_now(w, lambda m, p, b, hd=None: (sent.append(hd), w.transport(m, p, b, hd))[1])
+    assert sent and all(not hd.get(h.OPEN_PUBLISH_HEADER) for hd in sent)
     assert "publish_permit" not in w.prod_task().context["remote_stage_c"]
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    _hv(w, old["id"], publish_used=[{"kind": "pr", "outcome": "UNKNOWN", "change": CHANGE}])   # as if published
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.cleanup_withdrawn(s, lambda b: pytest.fail("never closes a PR")) == []
 
 
+def test_report_not_authority(w):
+    """A Stage C report is display and evidence only: its cleanup field never finalizes production's close (nor does
+    any report field grant a permit); production decides from its own committed state."""
+    old, imp = _live(w)
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    with Session(w.prod) as s:   # suppose a publication permit had been issued: production keeps it CLEANUP_PENDING
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        h._transition(s, task, publication_permitted=True, close_state="CLEANUP_PENDING")
+        task.status = enums.TaskStatus.WAITING_EXTERNAL
+        s.commit()
+    _hv(w, old["id"], cleanup="DONE")                                          # Stage C reports DONE
+    _poll_now(w)
+    task = w.prod_task()
+    assert task.context["remote_stage_c"]["close_state"] == "CLEANUP_PENDING"
+    assert task.status == enums.TaskStatus.WAITING_EXTERNAL
+    assert task.artifacts["remote_stage_c"]["snapshot"]["cleanup"] == "DONE"   # shown, not acted on
+
+
+@R4A2B
 @pytest.mark.parametrize("closer", ["ok", "fails", "unknown"])
 def test_close_after_publish(w, closer):
     """A close after a committed publication permit: the GitHub write authorized before it may complete, so the task
@@ -1919,7 +1956,7 @@ def test_close_after_publish(w, closer):
         assert r.status_code == 200 and w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL
 
 
-@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize("published", [False, pytest.param(True, marks=R4A2B)])
 def test_lease_expiry_close(w, published):
     """Stage C's authority also ends when the lease runs out with no withdrawal acknowledgement (production signs
     nothing while closing): the close is then applied, unless a publication permit was issued (CLEANUP_PENDING)."""
@@ -1942,19 +1979,35 @@ def test_lease_expiry_close(w, published):
         assert task.context["remote_stage_c"]["withdrawal"] == "PENDING"   # still retried until Stage C answers
 
 
-def test_withdrawn_merge_gate(w):
-    """A withdrawn import's PR never passes the merge gate (stage_c_ci._eligibility, used by scripts/merge-pr via
-    stage_c_merge_gate.authorize and by READY_TO_MERGE)."""
+@pytest.mark.parametrize("case", ["withdrawn", "lease_lapsed", "receiver_off", "grant_expired", "standing"])
+def test_withdrawn_merge_gate(w, case):
+    """An import's work passes the merge gate (stage_c_ci._eligibility, used by scripts/merge-pr via
+    stage_c_merge_gate.authorize and by READY_TO_MERGE) only while its handoff stands: withdrawn, a lapsed lease (a
+    close Stage C never heard of), the receiver off or an expired grant refuse it."""
     from app import stage_c_ci
     old, imp = _live(w)
-    _close(w)
-    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
-    with w.on("sc"), Session(w.sc) as s:
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None
+    now = datetime.now(timezone.utc)
+    if case == "withdrawn":
+        _close(w)
+        assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    elif case == "lease_lapsed":
+        _hv(w, old["id"], last_open_at=(now - h.OPEN_WINDOW - timedelta(seconds=1)).isoformat())
+    elif case == "grant_expired":
+        with Session(w.sc) as s:
+            grant = s.get(models.ControlState, control.PILOT_AUTHORIZATION)
+            grant.value = {**grant.value, "expires_at": (now - timedelta(seconds=1)).isoformat()}
+            s.commit()
+    env = {h.RECEIVER_FLAG: None} if case == "receiver_off" else {}
+    with w.on("sc", **env), Session(w.sc) as s:
         task = s.get(models.Task, imp.id)
         decision = stage_c_ci._eligibility(s, task, task.context or {}, {}, "seerxo/acthelm", "main", ())
-        assert not decision.eligible and "the production handoff of this task was withdrawn" in decision.reasons
+        handoff = [r for r in decision.reasons if "production handoff" in r]
+        assert (handoff == []) == (case == "standing"), (case, decision.reasons)
 
 
+@R4A2B
 def test_cleanup_unresolved(w):
     """Cleanup is DONE only when every permitted PR creation's outcome is explicitly known: never by elapsed time, and
     "no PR found" is never proof. A PR_FAILED run (outcome unknown) or a crashed run that recovery marked FAILED stays
@@ -1983,6 +2036,7 @@ def test_cleanup_unresolved(w):
     assert cleanup([9]) == "DONE"                                              # GitHub lists the PR, now closed
 
 
+@R4A2B
 @pytest.mark.parametrize("case", ["created", "push_only"])
 def test_cleanup_known(w, case):
     """A PR creation the run recorded (CREATED, number) is resolved only when GitHub lists that PR closed; a push
@@ -2007,6 +2061,7 @@ def test_cleanup_known(w, case):
             assert h.cleanup_withdrawn(s, lambda b: [7])[0]["cleanup"] == "DONE"
 
 
+@R4A2B
 def test_pr_closer(monkeypatch):
     """gh_pr_closer closes the branch's open PRs and returns all its PR numbers only when a re-read shows none open;
     any failure or a PR still open is unknown (None)."""
@@ -2024,6 +2079,7 @@ def test_pr_closer(monkeypatch):
 
 
 
+@R4A2B
 def test_permit_bound_to_run(w, monkeypatch):
     """A publication permit production issued for one run never carries over to another run (or grant, or lease)
     of the same commit: the request is bound to task, grant, run, lease and commit."""

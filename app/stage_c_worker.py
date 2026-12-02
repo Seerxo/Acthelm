@@ -426,6 +426,16 @@ def execute(db, task, spec, usable):
                             or task_context_files(task) != job.context
                             or task.objective != original_objective or task.success_criteria != job.success_criteria):
                         out = {"outcome": "WAITING_BEFORE_PUBLISH"}
+                    elif stage_c_handoff.imported(db, task) and not stage_c_handoff.AUTO_PUBLISH:
+                        # First delivery: an import is never published from Stage C. The reviewed change and its
+                        # evidence are the delivery; the founder opens the PR separately (R4a-2b turns this on).
+                        imp_now = (task.context or {}).get("improvement") or {}
+                        out = {"outcome": "DELIVERY_READY", "evidence": {
+                            "branch": f"task/{task.key}", "base": base, "worktree": str(worktree),
+                            "fingerprint": (imp_now.get("approval") or {}).get("fingerprint"),
+                            "review_audit_id": (imp_now.get("approval") or {}).get("audit_id"),
+                            "tests": next((h.get("evidence") for h in reversed(imp_now.get("history", []))
+                                           if h.get("stage") == "TESTING"), None)}}
                     else:
                         # Authoritative PR state is re-read before any push or PR update: a merge or
                         # takeover during the review must stop the publication, never extend the PR.
@@ -561,6 +571,12 @@ def execute(db, task, spec, usable):
         run.status = enums.AgentRunStatus.FAILED
         run.error = out["reason"]
         run.tool_calls = {**run.tool_calls, "attempts": [{"health": "DISABLED"}], "capacity_failure": True}
+    elif outcome == "DELIVERY_READY":
+        if owns_attempt:   # the reviewed, tested change waits for the founder's own PR: never pushed from here
+            task.status = enums.TaskStatus.REVIEW
+            task.result = "Stage C change reviewed and tested; publication deferred: the founder opens the PR"
+            task.artifacts = {**(task.artifacts or {}), "delivery": out["evidence"], "run_id": run.id}
+        run.status = enums.AgentRunStatus.SUCCEEDED
     elif outcome in ("WAITING_FOR_INDEPENDENT_PROVIDER", "WAITING_BEFORE_PUBLISH", "LEASE_BUSY"):
         if owns_attempt:
             task.status = enums.TaskStatus.READY

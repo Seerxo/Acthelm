@@ -2315,3 +2315,27 @@ def test_b5_lease_before_push(monkeypatch, tmp_path):
     worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
     db.refresh(task)
     assert task.context["improvement"]["stage"] == "PR_OPEN", (task.status, task.error)
+
+
+def test_b5_import_never_published(monkeypatch, tmp_path):
+    """First Desk delivery: an imported task's approved change is never pushed or opened as a PR from Stage C (hard
+    off, stage_c_handoff.AUTO_PUBLISH). The run ends DELIVERY_READY with its evidence; the founder opens the PR."""
+    from app import stage_c_handoff
+    remote = pipeline(monkeypatch, tmp_path)
+    for name in ("imported", "runnable_import"):
+        monkeypatch.setattr(stage_c_handoff, name, lambda db, task, *a, **k: True)
+    monkeypatch.setattr(stage_c_handoff, "run_denial", lambda db, t: None)
+    monkeypatch.setattr(control, "consume_write_authorization", lambda *a, **k: None)
+    monkeypatch.setattr(stage_c_runner, "publish", lambda *a, **k: pytest.fail("an import must never be published"))
+    monkeypatch.setattr(stage_c_runner, "gh_pr_opener", lambda *a, **k: pytest.fail("no PR is ever created"))
+    monkeypatch.setattr(stage_c_runner, "gh_pr_closer", lambda *a, **k: pytest.fail("no PR is ever closed"))
+    db = _db()
+    task = write_task(db)
+    out = worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
+    db.refresh(task)
+    assert out["verdict"] == "DELIVERY_READY" and task.status == enums.TaskStatus.REVIEW, out
+    evidence = task.artifacts["delivery"]
+    assert evidence["branch"] == f"task/{task.key}" and evidence["fingerprint"] and evidence["base"]
+    pushed = subprocess.run(["git", "--git-dir", str(remote), "rev-parse", "--verify", f"refs/heads/task/{task.key}"],
+                            capture_output=True)
+    assert pushed.returncode != 0                                                # nothing reached GitHub

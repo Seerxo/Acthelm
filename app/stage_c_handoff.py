@@ -75,6 +75,11 @@ REQUEST_NONCE_HEADER = "x-acthelm-handoff-request"   # a fresh nonce per request
 _MAC_LABEL = b"acthelm-b5-response-mac-v2"
 KEY_PREFIX = "handoff:"              # + handoff id: Stage C's record of one import
 ORIGIN_PREFIX = "handoff-origin:"    # + production task key: the one import a production task may have
+# First Desk delivery (founder decision, option B): Stage C never publishes an import to GitHub (no push, no PR
+# creation, no PR close). It prepares, tests and reviews the change and reports the evidence; the founder opens the PR
+# separately. A constant, not configuration: turning it on is R4a-2b (required before R5), with its acceptance
+# criteria (R105_SCOPE_AUDIT.md section 7). Every publication and cleanup path checks it and fails closed.
+AUTO_PUBLISH = False
 CAPACITY_KEY = "handoff-capacity"   # production: the row every release locks to count live releases atomically
 TASK_PREFIX = "handoff-task:"        # + Stage C task key: the durable mark that a task is an import
 API_PREFIX = "/stage-c/handoff-api/"
@@ -363,7 +368,9 @@ class _PublishRequest(_Strict):
 
 
 class Snapshot(_Strict):
-    """Stage C's report for the Desk. Shown, never acted on: no production state changes because of it."""
+    """Stage C's report for the Desk: display and evidence only. Production never finalizes, grants or closes anything
+    from its fields; it decides from its own committed state. The one value it carries back is the grant's claim nonce,
+    a correlation id that production echoes only while ITS state says the release stands (_answer)."""
     version: Literal[1]
     id: str = Field(pattern=UUID_RE)
     payload_sha256: str = Field(pattern=_SHA64)
@@ -1085,8 +1092,7 @@ def _authority_ended(remote: dict, now: datetime) -> bool:
     return remote.get("withdrawal") == "CONFIRMED" or last is None or now - last > OPEN_WINDOW + CLOCK_SKEW
 
 
-def _finalize(db: Session, task: models.Task, remote: dict, now: datetime, *, authority_ended: bool = False,
-              cleanup: str | None = None) -> None:
+def _finalize(db: Session, task: models.Task, remote: dict, now: datetime, *, authority_ended: bool = False) -> None:
     """The close lifecycle after CLOSING: once Stage C's authority has ended, the founder's close is applied (CLOSED)
     unless a publication permit was ever issued and Stage C has not reported its cleanup DONE. Then the task stays
     CLEANUP_PENDING (visible, audited) until it does: a GitHub operation authorized before the close may complete
@@ -1094,7 +1100,7 @@ def _finalize(db: Session, task: models.Task, remote: dict, now: datetime, *, au
     if remote.get("withdrawal") not in ("PENDING", "CONFIRMED") or remote.get("close_state") == "CLOSED" or not (
             authority_ended or _authority_ended(remote, now)):
         return
-    cleanup = cleanup or remote.get("cleanup") or "NONE"
+    cleanup = remote.get("cleanup") or "NONE"   # production's own record only; never a Stage C report field
     if remote.get("publication_permitted") and cleanup != "DONE":
         if remote.get("close_state") != "CLEANUP_PENDING" or remote.get("cleanup") != cleanup:
             _transition(db, task, "handoff.cleanup_pending", after_extra={"cleanup": cleanup},
@@ -1218,7 +1224,7 @@ def _answer(db: Session, task: models.Task, remote: dict, sent: str) -> dict:
     if claim and (remote.get("claim_permit") or {}).get("nonce") != claim:
         remote = _transition(db, task, "handoff.claim_permit", after_extra={"nonce": claim, "seq": seq},
                              claim_permit={"nonce": claim, "seq": seq})
-    if req and (remote.get("publish_permit") or {}).get("nonce") != req["nonce"]:
+    if AUTO_PUBLISH and req and (remote.get("publish_permit") or {}).get("nonce") != req["nonce"]:
         remote = _transition(db, task, "handoff.publish_permit", after_extra={**req, "seq": seq},
                              publish_permit={**req, "seq": seq}, publication_permitted=True)
     remote = _transition(db, task, seq=seq, last_signed_at=sent)
@@ -1244,9 +1250,9 @@ def _observe(db, task, snap: Snapshot, now: datetime) -> dict:
         _transition(db, task, **{**fresh, "last_error_code": "STALE_REPORT"})
         db.commit()
         return {"task": task.key, "kind": "poll", "outcome": "STALE"}
-    remote = _transition(db, task, **fresh, last_success_at=now.isoformat())
-    if remote.get("withdrawal") == "CONFIRMED":   # CLEANUP_PENDING: Stage C's report of what it withdrew
-        _finalize(db, task, remote, now, authority_ended=True, cleanup=snap.cleanup)
+    # A report is display and evidence only: it never finalizes a close (nor grants anything); production decides from
+    # its own committed state (_finalize, _answer).
+    _transition(db, task, **fresh, last_success_at=now.isoformat())
     dumped = snap.model_dump(mode="json")
     changed = {k: v for k, v in dumped.items() if k != "generated_at"} != {
         k: v for k, v in (stored.get("snapshot") or {}).items() if k != "generated_at"}
@@ -1675,6 +1681,7 @@ def _import_denial(db: Session, task, hv: dict, now: datetime) -> str | None:
     return None
 
 
+PUBLICATION_DEFERRED = "stage_c_publication_deferred_r4a2b"
 PERMIT_WAIT = 3 * POLL_EVERY + timedelta(seconds=DEADLINE_S)   # two polls of production's renewal loop, and slack
 PERMIT_STEP_S = 5.0
 
@@ -1689,6 +1696,8 @@ def publication_permit(db: Session, task, change: str, wait: Callable[[float], N
     rec = import_record(db, task)
     if rec is None:
         return None
+    if not AUTO_PUBLISH:
+        return PUBLICATION_DEFERRED   # first delivery: never published from Stage C (fail closed)
     hid = rec[0]
     if not isinstance(change, str) or not re.fullmatch(_SHA40, change):
         return "stage_c_publication_change_invalid"
@@ -1769,6 +1778,8 @@ def cleanup_withdrawn(db: Session, close_prs: Callable[[str], list[int] | None])
     returns the numbers of ALL the branch's PRs, every one now confirmed not open; None when GitHub could not be read
     or a close failed. A PENDING cleanup is persisted on the import, survives restarts and outages, is retried on the
     next pass, and never turns into DONE by itself."""
+    if not AUTO_PUBLISH:
+        return []   # first delivery: nothing was published from Stage C, so nothing is closed (R4a-2b)
     out = []
     rows = db.scalars(select(models.ControlState).where(models.ControlState.key.like(KEY_PREFIX + "%"))).all()
     pending = [(r.key, dict(r.value)) for r in rows if isinstance(r.value, dict) and r.value.get("withdrawn_at")
@@ -1790,6 +1801,24 @@ def cleanup_withdrawn(db: Session, close_prs: Callable[[str], list[int] | None])
         db.commit()
         out.append({"import": key, "cleanup": state})
     return out
+
+
+def merge_denial(db: Session, task, now: datetime | None = None) -> str | None:
+    """The merge gate for an import (stage_c_ci._eligibility): its handoff must still stand on Stage C's own state:
+    receiver on, not withdrawn, production's lease current (a close stops it, acknowledged or not), its consumed grant
+    this import's, not revoked, not expired and of the current lease. Anything else refuses the merge. None for a
+    native task."""
+    rec = import_record(db, task)
+    if rec is None:
+        return None
+    if denial := run_denial(db, task):
+        return denial
+    grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
+    gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
+    expires = _utc(gv.get("expires_at"))
+    if expires is None or _now(now) >= expires:
+        return "stage_c_authorization_expired"
+    return None
 
 
 def run_denial(db: Session, task) -> str | None:
