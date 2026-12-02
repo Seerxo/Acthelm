@@ -37,6 +37,8 @@ MERGE_NOT_RECORDED = "Merge not recorded: "
 # B5: an import merged on GitHub after its handoff authority ended (stage_c_handoff.merge_after_authority): recorded as
 # MERGED, never as authorized, and flagged for the founder (Desk failure category MERGE_AFTER_AUTHORITY).
 MERGE_AFTER_AUTHORITY = "Merge after authority: "
+# The same, before the task was ever READY_TO_MERGE: never recorded (BLOCKED for the founder), and said so.
+LATE_BEFORE_READY = "merged after the handoff's authority ended, before READY_TO_MERGE"
 MAX_REPAIRS = 2
 FAILED = {"failure", "timed_out", "startup_failure"}
 # A fork PR's workflow run that waits for the founder's "Approve and run workflows" has not run: it is pending, never a
@@ -243,11 +245,17 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
                   recovered_block=None) -> dict:
     login = facts.get("merged_by")
     problems = _merge_problems(stage, facts, base, founder_login, tracked_branch)
+    from app import stage_c_handoff   # late: stage_c_handoff imports modules that import this one
+    late = stage_c_handoff.merge_after_authority(db, task, facts.get("merged_at"))
+    if late and stage != "READY_TO_MERGE":   # say why: the authority ended before the task was ever ready to merge
+        problems = [LATE_BEFORE_READY + f" ({late})"] + [p for p in problems if not p.startswith("merged at ")]
     if problems:
         # Never recorded as MERGED: a human decides what this merge was.
         _block(db, task, MERGE_NOT_RECORDED + "; ".join(problems),
                {"merge_problems": problems, "stage": stage, "merged_by": login,
                 "merge_commit": facts.get("merge_commit"), "pr_number": base.get("pr_number")})
+        if late:
+            _late_audit(db, task, base, facts, login, late)
         return {"outcome": "MERGE_UNVERIFIED", "problems": problems}
     approval = ((task.context or {}).get("improvement") or {}).get("approval") or {}
     published_pr = _evidence(task, "PR_OPEN").get("pr", "")
@@ -256,8 +264,6 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
         models.AuditLog.action == "improvement.merge_authorized",
         models.AuditLog.entity_key == task.key,
         models.AuditLog.task_id == task.id).order_by(models.AuditLog.id.desc())))
-    from app import stage_c_handoff   # late: stage_c_handoff imports modules that import this one
-    late = stage_c_handoff.merge_after_authority(db, task, facts.get("merged_at"))
     authorization = None if late else next((event for event in authorizations if (
         event.actor == "scripts/merge-pr" and event.entity_type == "task"
         and (event.after or {}).get("repository") == repository
@@ -290,13 +296,17 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
                             "merge_commit": facts["merge_commit"]})
     if late:   # a fact, recorded; never shown as an authorized merge
         task.error = MERGE_AFTER_AUTHORITY + late
-        audit.record(db, actor=ACTOR, action="improvement.merge_after_authority", entity_type="task",
-                     entity_key=task.key, task_id=task.id, reason=late,
-                     after={"pr_number": base.get("pr_number"), "head_sha": base.get("commit"),
-                            "merge_commit": facts["merge_commit"], "merged_at": facts.get("merged_at"),
-                            "merged_by": login, "reason": late})
+        _late_audit(db, task, base, facts, login, late)
         return {"outcome": "MERGED", "merge_after_authority": late}
     return {"outcome": "MERGED"}
+
+
+def _late_audit(db: Session, task: models.Task, base: dict, facts: dict, login, late: str) -> None:
+    audit.record(db, actor=ACTOR, action="improvement.merge_after_authority", entity_type="task",
+                 entity_key=task.key, task_id=task.id, reason=late,
+                 after={"pr_number": base.get("pr_number"), "head_sha": base.get("commit"),
+                        "merge_commit": facts.get("merge_commit"), "merged_at": facts.get("merged_at"),
+                        "merged_by": login, "reason": late})
 
 
 def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_REPAIRS, *,

@@ -157,6 +157,10 @@ if "merge-authorize" in args:
     pr_number = json.loads(os.environ.get("FAKE_AUTHORIZATION_PR_NUMBER", "7"))
     print(json.dumps({"authorization_id": authorization_id, "pr_number": pr_number,
                       "head_sha": os.environ["FAKE_HEAD"]}))
+elif "merge-complete" in args and os.environ.get("FAKE_SSH_COMPLETE_LATE"):
+    print("ValueError: merged after the production handoff's authority ended (withdrawn): not completed",
+          file=sys.stderr)
+    sys.exit(1)
 elif "merge-complete" in args:
     print(json.dumps({"completed": True, "authorization_id": 71, "head_sha": os.environ["FAKE_HEAD"],
                       "merge_commit": "d" * 40, "merged_by": "semihbugrasezer"}))
@@ -575,7 +579,10 @@ def test_merge_call_bound_matches_the_gate_margin():
     text = SCRIPT.read_text()
     assert "MERGE_CALL_TIMEOUT=${MERGE_PR_CALL_TIMEOUT:-%d}" % h.MERGE_CALL_TIMEOUT.total_seconds() in text
     assert "RECHECK_TIMEOUT=%d\n" % h.MERGE_RECHECK_TIMEOUT.total_seconds() in text
-    assert h.MERGE_LEASE_MARGIN >= h.CLOCK_SKEW + h.MERGE_RECHECK_TIMEOUT + h.MERGE_CALL_TIMEOUT
+    assert "KILL_GRACE=%d\n" % h.MERGE_KILL_GRACE.total_seconds() in text
+    assert text.count('timeout -k "$KILL_GRACE"') == 2   # the re-check and the merge call
+    assert h.MERGE_LEASE_MARGIN >= (h.CLOCK_SKEW + h.MERGE_RECHECK_TIMEOUT + h.MERGE_CALL_TIMEOUT
+                                    + 2 * h.MERGE_KILL_GRACE)
 
 
 def test_authority_recheck_cannot_read_the_terminal(env, tmp_path):
@@ -584,6 +591,14 @@ def test_authority_recheck_cannot_read_the_terminal(env, tmp_path):
     res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_SSH_TTY_LOG": str(tty)})
     assert res.returncode == 0, res.stderr
     assert tty.read_text().splitlines()[-1] == "no-tty"
+
+
+def test_a_late_merge_is_reported_with_its_real_reason(env):
+    """A merge made after the handoff's authority ended is never completed under the old authorization; merge-pr says
+    so instead of a generic audit failure."""
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_SSH_COMPLETE_LATE": "1"})
+    assert res.returncode != 0 and "merged after the Stage C handoff's authority ended" in res.stderr
+    assert "MERGE_AFTER_AUTHORITY" in res.stderr and "audit verification failed" not in res.stderr
 
 
 def test_a_slow_authority_recheck_refuses_the_merge(env):

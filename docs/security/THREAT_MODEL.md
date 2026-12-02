@@ -91,12 +91,12 @@ public source → CI runner → artifact → release gateway → production host
   (`scripts/merge-pr` re-authorizes after the typed confirmation).
   - *Merge bound:*
     - The merge gate passes only while the lease has MERGE_LEASE_MARGIN left: CLOCK_SKEW 60 s + MERGE_RECHECK_TIMEOUT
-      20 s + MERGE_CALL_TIMEOUT 30 s + 10 s = 120 s. At the last check, production's last signed "open" is therefore
-      at most 180 s old by Stage C's clock, and at most 240 s by production's.
-    - `scripts/merge-pr` runs that check last, after the prompt and every GitHub read. Its answer arrives within
-      20 s, and only a local receipt comparison separates it from the merge call, which is bounded to 30 s. The call
-      ends at most 290 s after that "open". Production applies a close only after 360 s (OPEN_WINDOW + CLOCK_SKEW),
-      which leaves at least 70 s.
+      20 s + MERGE_CALL_TIMEOUT 30 s + 2 x MERGE_KILL_GRACE 2 s + 6 s = 120 s. At the last check, production's last
+      signed "open" is therefore at most 180 s old by Stage C's clock, and at most 240 s by production's.
+    - `scripts/merge-pr` runs that check last, after the prompt and every GitHub read. Both the re-check and the merge
+      call run under `timeout -k 2`: the re-check's answer arrives within 22 s and the merge call ends within 32 s,
+      and only a local receipt comparison separates them. The local call ends at most 294 s after that "open".
+      Production applies a close only after 360 s (OPEN_WINDOW + CLOCK_SKEW), which leaves at least 66 s.
     - Remaining case: GitHub completes a call that timed out, after the timeout. This is detected and resolved, not
       prevented:
       - merge-pr re-reads the PR state a bounded number of times. If it is still not merged, it exits UNKNOWN (code 3)
@@ -106,10 +106,17 @@ public source → CI runner → artifact → release gateway → production host
         evidence commit (`merge_denial(recording=True)` in `complete`, `ingest` and the MERGE_NOT_RECORDED recovery).
         A withdrawal, close or lease lapse after the merge never leaves it unrecorded.
       - A re-run never merges a PR GitHub already merged; it only verifies and records it.
-      - A merge GitHub made after the authority ended (withdrawal, revocation or lease end, compared with GitHub's
-        `merged_at` less CLOCK_SKEW) is recorded as MERGED but flagged: MERGE_AFTER_AUTHORITY on the Desk, an
-        `improvement.merge_after_authority` audit, no merge authorization id, `merge-complete` refuses it, and it never
-        gets a READY_TO_MERGE after the fact.
+      - A merge GitHub made outside the authority is late. That covers a merge after a withdrawal, a revocation or the
+        lease end, and a merge before the current lease began (a lapse a later renewal covered). Each is compared with
+        GitHub's `merged_at`, allowing CLOCK_SKEW; an unknown merge time is late too.
+      - A late merge is never shown as authorized:
+        - It carries no merge authorization id and gets an `improvement.merge_after_authority` audit.
+        - The Desk shows MERGE_AFTER_AUTHORITY.
+        - `merge-complete` refuses it, and merge-pr says why.
+      - Where it ends depends on whether the task was ever ready to merge:
+        - Merged at READY_TO_MERGE: recorded as MERGED, flagged.
+        - Merged earlier: no READY_TO_MERGE is written after the fact. It stays BLOCKED
+          (`Merge not recorded: merged after the handoff's authority ended, before READY_TO_MERGE`) for the founder.
   - *Push and PR-creation bound:*
     - The authority check runs last, after the privacy re-checks and the remote-head lookup, immediately before the
       push. It runs again immediately before the PR creation.
@@ -151,7 +158,9 @@ public source → CI runner → artifact → release gateway → production host
 - **B5 handoff: a delivery can be sent just after a close or expiry.** `_deliver` re-checks the release under the task
   lock (`delivery_denial`) and then sends. A close or release expiry committed after that check is linearized after
   the send.
-  - *Bound:* the send itself, at most DEADLINE_S (15 s) after the check.
+  - *Bound:* the local deadline (DEADLINE_S, 15 s) stops waiting for the reply. It does not hard-bound name resolution,
+    connect or TLS setup, so the request can leave production later than 15 s after the check. It is not a strict time
+    bound; it is one request per attempt.
   - *Why it stays:* the check and the HTTP request cannot be one transaction.
   - *Compensating control:* the close queues a signed withdrawal, which Stage C applies to the import (it is never run
     without a fresh grant and a current "open"), and production never sends "open" for a closed task.

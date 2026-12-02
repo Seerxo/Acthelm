@@ -2257,7 +2257,7 @@ def _stages(w, key):
 @pytest.mark.parametrize("case", ["merge", "other_head", "revoked", "withdrawn", "private", "revoke_mid",
                                   "publish_first", "unrecorded", "reset_head", "revoke_after_push",
                                   "recover_revoked", "merged_withdrawn", "blocked_withdrawn", "late_ui",
-                                  "late_rerun", "late_before_ready"])
+                                  "late_rerun", "late_before_ready", "lapse_renewed"])
 def test_first_desk_chain(w, tmp_path, case):
     """The whole first-Desk chain, nothing written by hand past the founder's own acts (no direct PR_OPEN, no stage
     advance): Desk release -> signed import on Stage C -> founder coding grant (confirmed by production) -> claim and
@@ -2272,7 +2272,8 @@ def test_first_desk_chain(w, tmp_path, case):
     (revoke_after_push), also when an already pushed commit is recovered (recover_revoked). A lapse of production's
     lease while CI is green only waits, then merges once renewed (merge). A merge GitHub made after the withdrawal is
     recorded but flagged, never under the earlier authorization (late_ui, late_rerun), and never gets a READY_TO_MERGE
-    after the fact (late_before_ready). A merge GitHub completed (after a timed-out
+    after the fact (late_before_ready); a merge inside a lease lapse a later renewal covered is flagged too
+    (lapse_renewed). A merge GitHub completed (after a timed-out
     call) is recorded even after the founder closed the task: authority causes merges, it never blocks recording one
     (merged_withdrawn)."""
     from app import repo_guardian_github, stage_c_ci, stage_c_merge_gate, stage_c_runner, stage_c_state
@@ -2422,8 +2423,12 @@ def test_first_desk_chain(w, tmp_path, case):
                                     head_repository=fork)
             assert out["outcome"] == "MERGE_UNVERIFIED", out   # no READY_TO_MERGE after the fact: the founder decides
             assert "READY_TO_MERGE" not in _stages(w, imp.key) and task.status == enums.TaskStatus.BLOCKED
+            assert task.error == stage_c_ci.MERGE_NOT_RECORDED + stage_c_ci.LATE_BEFORE_READY + " (withdrawn)"
+            assert stage_c_state._failure(task) == "MERGE_AFTER_AUTHORITY"   # the truth, on the Desk
+            assert s.scalars(select(models.AuditLog).where(
+                models.AuditLog.action == "improvement.merge_after_authority")).one().reason == "withdrawn"
             return
-        if case not in ("merge", "merged_withdrawn", "blocked_withdrawn", "late_ui", "late_rerun"):
+        if case not in ("merge", "merged_withdrawn", "blocked_withdrawn", "late_ui", "late_rerun", "lapse_renewed"):
             reason = {"other_head": "stage_c_handoff_merge_commit_mismatch", "revoked": "stage_c_authorization_revoked",
                       "withdrawn": "stage_c_handoff_withdrawn"}[case]
             with pytest.raises(ValueError, match=f"production handoff of this task does not stand: {reason}"):
@@ -2442,7 +2447,14 @@ def test_first_desk_chain(w, tmp_path, case):
         on_time = datetime.now(timezone.utc).isoformat()   # GitHub's merge time, while the authority stands
         merged = {**facts, "state": "closed", "merged": True, "merged_by": stage_c_merge_gate.FOUNDER,
                   "merge_commit": MERGE, "merged_at": on_time}
-        if case != "merge":   # the founder closes the task in production; Stage C's import is withdrawn
+        if case == "lapse_renewed":   # the lease lapsed, GitHub merged, then a renewal began a new lease
+            merged["merged_at"] = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat()
+            _hv(w, hid, lease_since=datetime.now(timezone.utc).isoformat())
+            with pytest.raises(ValueError, match="merged after the production handoff's authority ended"):
+                stage_c_merge_gate.complete(s, task, 999, commit, receipt["authorization_id"], merged)
+            s.rollback()
+            task = stage_c_merge_gate.task_for_pr(s, 999, merged)
+        elif case != "merge":   # the founder closes the task in production; Stage C's import is withdrawn
             s.commit()
             _withdraw_now(w)
             s.expire_all()
@@ -2478,13 +2490,14 @@ def test_first_desk_chain(w, tmp_path, case):
                                 head_repository=fork)
         s.commit()
         merged_ev = next(x["evidence"] for x in reversed(task.context["improvement"]["history"]) if x["stage"] == "MERGED")
-        if case in ("late_ui", "late_rerun"):   # recorded, flagged, never as authorized
-            assert out == {"outcome": "MERGED", "merge_after_authority": "withdrawn"}, out
-            assert merged_ev["merge_after_authority"] == "withdrawn" and merged_ev["merge_authorization_id"] is None
+        if case in ("late_ui", "late_rerun", "lapse_renewed"):   # recorded, flagged, never as authorized
+            why = "lease_lapsed" if case == "lapse_renewed" else "withdrawn"
+            assert out == {"outcome": "MERGED", "merge_after_authority": why}, out
+            assert merged_ev["merge_after_authority"] == why and merged_ev["merge_authorization_id"] is None
             assert task.error.startswith(stage_c_ci.MERGE_AFTER_AUTHORITY)
             assert stage_c_state._failure(task) == "MERGE_AFTER_AUTHORITY"   # on the Desk
             assert s.scalars(select(models.AuditLog).where(
-                models.AuditLog.action == "improvement.merge_after_authority")).one().reason == "withdrawn"
+                models.AuditLog.action == "improvement.merge_after_authority")).one().reason == why
         else:
             assert out == {"outcome": "MERGED"} and task.status == enums.TaskStatus.REVIEW and not task.error, out
             assert merged_ev["merge_authorization_id"] == receipt["authorization_id"]

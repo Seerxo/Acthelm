@@ -34,6 +34,7 @@ OUTCOMES = {"LEASE_BUSY", "CODER_FAILED", "REJECTED", "CHECKS_FAILED", "CHECKS_R
 # task.error prefix -> fixed failure code (order matters: first match wins).
 ERROR_PREFIXES = (
     (stage_c_worker.REPAIR_INTERRUPTED, "REPAIR_INTERRUPTED"), (stage_c_worker.JOB_UNFINISHED, "JOB_UNFINISHED"),
+    (stage_c_ci.MERGE_NOT_RECORDED + stage_c_ci.LATE_BEFORE_READY, "MERGE_AFTER_AUTHORITY"),
     (stage_c_ci.MERGE_NOT_RECORDED, "MERGE_NOT_RECORDED"), (stage_c_worker.PR_CLOSED, "PR_CLOSED"),
     (stage_c_ci.MERGE_AFTER_AUTHORITY, "MERGE_AFTER_AUTHORITY"),
     ("CHECKS_REPEATED", "CHECKS_REPEATED"), ("LAUNCHER_REFUSED", "LAUNCHER_REFUSED"),

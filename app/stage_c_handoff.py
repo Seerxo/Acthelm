@@ -103,7 +103,9 @@ OPEN_WINDOW = timedelta(minutes=5)
 # the merge call starts.
 MERGE_CALL_TIMEOUT = timedelta(seconds=30)
 MERGE_RECHECK_TIMEOUT = timedelta(seconds=20)
-MERGE_LEASE_MARGIN = CLOCK_SKEW + MERGE_RECHECK_TIMEOUT + MERGE_CALL_TIMEOUT + timedelta(seconds=10)   # 120 s
+MERGE_KILL_GRACE = timedelta(seconds=2)   # timeout -k: a call that ignores TERM is killed this much later
+MERGE_LEASE_MARGIN = (CLOCK_SKEW + MERGE_RECHECK_TIMEOUT + MERGE_CALL_TIMEOUT + 2 * MERGE_KILL_GRACE
+                      + timedelta(seconds=6))   # 120 s
 OPEN_AT_HEADER, OPEN_SIG_HEADER = "x-acthelm-handoff-open-at", "x-acthelm-handoff-open-signature"
 # The newest Stage C grant's claim nonce, echoed in the signed "open": production confirms that very grant (claim).
 OPEN_NONCE_HEADER = "x-acthelm-handoff-open-nonce"
@@ -1718,9 +1720,9 @@ def merge_after_authority(db: Session, task, merged_at) -> str | None:
     recording), but a late one is never shown as authorized: stage_c_ci records it MERGED and flagged, without the
     earlier merge authorization. Authority ended at the first of: production's withdrawal, a revocation of this task's
     grant (or of the delivery's grant nonce) after the newest delivery evidence, and the lease end (last signed "open"
-    + OPEN_WINDOW). Only a merge whose time, less CLOCK_SKEW, is at or after that end counts as late. An unknown merge
-    time is late (fail closed). ponytail: the lease end is the newest one; a lapse that a later renewal covered is not
-    visible here (the merge gate refused merges during it)."""
+    + OPEN_WINDOW). Only a merge whose time, less CLOCK_SKEW, is at or after that end counts as late. A merge before
+    the current lease began (lease_since: a lapse a later renewal covered) or at an unknown time is late too (fail
+    closed: it cannot be shown to fall inside a lease)."""
     rec = import_record(db, task)
     if rec is None:
         return None
@@ -1728,6 +1730,9 @@ def merge_after_authority(db: Session, task, merged_at) -> str | None:
     if at is None:
         return "merged_at_unknown"
     hv = rec[1]
+    since = _utc(hv.get("lease_since"))
+    if since is None or at + CLOCK_SKEW < since:
+        return "lease_lapsed"
     ends = [("withdrawn", _utc(hv.get("withdrawn_at")))]
     last = _utc(hv.get("last_open_at"))
     ends.append(("lease_ended", last + OPEN_WINDOW if last else datetime.min.replace(tzinfo=timezone.utc)))
