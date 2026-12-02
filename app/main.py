@@ -786,9 +786,9 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     if refusal := stage_c_handoff.status_refusal(db, task, body.status):
         db.rollback()
         raise HTTPException(409, f"{task.key}: {refusal}")
-    stage_c_handoff.closed(task, body.status)   # DONE/CANCELLED: its import is withdrawn on Stage C (signed, retried)
-
-    before = redact_data(audit.snapshot(task))
+    before = redact_data(audit.snapshot(task))   # before any change, the handoff's withdrawal included
+    # DONE/CANCELLED: the import is withdrawn on Stage C (signed, retried); audited as its own transition.
+    stage_c_handoff.closed(db, task, body.status, who.id)
     previous = task.status
     task.status = body.status
     if body.result:

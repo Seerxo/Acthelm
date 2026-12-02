@@ -118,8 +118,13 @@ class World:
         return self.last
 
     def sync(self, transport=None, **kw):
+        """One worker tick (withdrawals, deliveries); when it had nothing to send, one renewal pass (polls) instead.
+        In the worker the renewal runs on its own thread (start_renewal); test_renewal_* drive it directly."""
         with self.on("prod"), Session(self.prod) as s:
-            return h.sync(s, transport or self.transport, **kw)
+            out = h.sync(s, transport or self.transport, **kw)
+            if out.get("requests") == []:
+                out["requests"] = h.renew(s, transport or self.transport, now=kw.get("now"))["requests"]
+            return out
 
     def prod_task(self):
         with Session(self.prod) as s:
@@ -379,11 +384,14 @@ def test_reverify(w, change):
         code = {"edited": "TASK_CHANGED", "expired": "RELEASE_EXPIRED", "retitled_audit": "RELEASE_NOT_AUTHORIZED"}[change]
     now = datetime.now(timezone.utc) + (timedelta(hours=25) if change == "expired" else timedelta(0))
     out = w.sync(now=now)["requests"]
+    if code == "RELEASE_NOT_AUTHORIZED":   # not the founder's audited release (_remote): never a release, never sent
+        with Session(w.prod) as s:
+            assert out == [] and w.calls == [] and not h.released(s, w.prod_task())
+        return
     # An expired release is probed first (a read-only GET by id): Stage C may hold an import whose receipt was lost.
-    # Not found: that id is withdrawn (signed PUT) before the release is refused for renewal (test_renew_race).
     assert out[0]["outcome"] == code and w.sc_tasks() == []
     path = h.API_PREFIX + w.prod_task().context["remote_stage_c"]["id"]
-    assert w.calls == ([("GET", path), ("PUT", path)] if change == "expired" else [])
+    assert w.calls == ([("GET", path)] if change == "expired" else [])
     assert w.prod_task().context["remote_stage_c"]["delivery"] == "REFUSED"
     assert w.sync(now=now)["requests"] == []                                 # a refusal is not retried
 
@@ -571,7 +579,7 @@ def test_reports(w):
     assert out["requests"][0]["outcome"] == "STALE"                          # an exact replay is not fresh evidence
     with Session(w.prod) as s:
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
-        assert h.desk_view(task, later + timedelta(hours=1))["freshness"] == "UNKNOWN"
+        assert h.desk_view(s, task, later + timedelta(hours=1))["freshness"] == "UNKNOWN"
 
 
 def test_backoff(w):
@@ -648,7 +656,8 @@ def test_no_lock(w):
         def probe(method, path, body, headers=None):
             seen.append(s.in_transaction())
             return w.transport(method, path, body, headers)
-        assert [h.sync(s, probe)["requests"][0]["outcome"] for _ in range(2)] == ["IMPORTED", "OBSERVED"]
+        assert [h.sync(s, probe)["requests"][0]["outcome"], h.renew(s, probe)["requests"][0]["outcome"]] == [
+            "IMPORTED", "OBSERVED"]
     assert seen == [False] * 2
 
 
@@ -1062,12 +1071,12 @@ def test_desk_fresh(w):
     old, imp = _live(w)
     with Session(w.prod) as s:
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
-        assert h.desk_view(task)["freshness"] == "FRESH"
+        assert h.desk_view(s, task)["freshness"] == "FRESH"
         stored = task.artifacts["remote_stage_c"]
         for bad in ({**stored["snapshot"], "id": str(uuid.uuid4())}, {**stored["snapshot"], "payload_sha256": "0" * 64},
                     {**stored["snapshot"], "extra": 1}):
             task.artifacts = {**task.artifacts, "remote_stage_c": {**stored, "snapshot": bad}}
-            view = h.desk_view(task)
+            view = h.desk_view(s, task)
             assert view["freshness"] == "UNKNOWN" and view["snapshot"] is None, bad
     with Session(w.prod) as s:   # a released task never shows a report from before its release
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
@@ -1118,13 +1127,13 @@ def test_withdraw(w):
     assert w.sync(lambda m, p, b, hd=None: (0, b"", None), now=t0)["requests"][0]["outcome"] == "UNREACHABLE"
     with Session(w.prod) as s:   # not confirmed by Stage C: never shown as cancelled/safe
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
-        assert h.desk_view(task)["withdrawal"] == "PENDING" and "autonomous" not in task.context
+        assert h.desk_view(s, task)["withdrawal"] == "PENDING" and "autonomous" not in task.context
     assert w.sync(now=t0)["requests"] == []                                    # backs off
     assert _try_claim(w, imp.key) is None                                      # Stage C has not heard yet
     assert w.sync(now=t0 + timedelta(hours=1))["requests"][0]["outcome"] == "WITHDRAWN"
     with Session(w.prod) as s:
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
-        assert h.desk_view(task)["withdrawal"] == "CONFIRMED" and task.context["autonomous"] is True
+        assert h.desk_view(s, task)["withdrawal"] == "CONFIRMED" and task.context["autonomous"] is True
     assert _try_claim(w, imp.key) == "stage_c_handoff_withdrawn" and auth().status_code == 422
     with w.on("sc"), Session(w.sc) as s:
         assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_withdrawn"
@@ -1214,32 +1223,6 @@ def test_damaged_mark(w):
     assert _try_claim(w, imp.key) is not None
 
 
-@pytest.mark.parametrize("imported", [True, False])
-def test_expired(w, imported):
-    """A release that expired before production recorded a receipt: production asks Stage C by id first. A lost
-    receipt is recovered (the import is tracked). Never imported: REFUSED, and the founder's retry is a NEW release
-    (new id, expiry, audit row) of the task as shown now, which is then delivered."""
-    old = w.release().json()
-    lost = lambda m, p, b, hd=None: (w.transport(m, p, b, hd), (0, b"", None))[1] if imported else (0, b"", None)  # noqa: E731
-    t0 = datetime.now(timezone.utc)
-    assert w.sync(lost, now=t0)["requests"][0]["outcome"] == "UNREACHABLE"
-    out = w.sync(now=t0 + timedelta(hours=25))["requests"][0]
-    remote = w.prod_task().context["remote_stage_c"]
-    if imported:
-        assert out["outcome"] == "IMPORTED" and remote["delivery"] == "DELIVERED"
-        assert remote["remote_task_key"] == w.sc_tasks()[0].key
-        return
-    assert out["outcome"] == "RELEASE_EXPIRED" and remote["delivery"] == "REFUSED" and w.sc_tasks() == []
-    new = w.release().json()
-    assert new["id"] != old["id"] and new["payload_sha256"] != old["payload_sha256"] and new["delivery"] == "PENDING"
-    with Session(w.prod) as s:
-        rows = s.scalars(select(models.AuditLog).where(models.AuditLog.action == "handoff.release")
-                         .order_by(models.AuditLog.id)).all()
-        assert len(rows) == 2 and rows[1].before["replaces"] == old["id"] and rows[1].after["id"] == new["id"]
-    assert w.sync()["requests"][0]["outcome"] == "IMPORTED"
-    assert [t.context["remote_stage_c"]["id"] for t in w.sc_tasks()] == [new["id"]]
-
-
 def test_bad_mac_header(w):
     """A non-ASCII (or otherwise malformed) MAC header is a mismatch, never an exception; and any exception in a
     delivery still advances its failure counter, so it is SUSPENDED at the limit like any other failure."""
@@ -1257,8 +1240,8 @@ def test_bad_mac_header(w):
 
 
 def test_desk_host_needs_client_id(w):
-    """Fail closed: on the Desk hostname the machine routes are off unless the handoff's Access client id is
-    configured; the bearer alone is accepted only off the Desk hostname (and an assertion sent there must verify)."""
+    """Fail closed on every host: the machine routes are off unless the handoff's Access client id is configured,
+    and the bearer alone is never accepted, whatever the Host header (r4a2l: no Host-based exemption)."""
     hid = w.release().json()["id"]
     path, bearer = h.API_PREFIX + hid, {"authorization": f"Bearer {TOKEN}"}
     with w.on("sc"):
@@ -1266,8 +1249,12 @@ def test_desk_host_needs_client_id(w):
         for headers in (bearer, {**bearer, **w.headers}):
             assert w.client().get(path, headers=headers).status_code == 401          # Desk host: off
         internal = w.client(host="api.example.invalid")
-        assert internal.get(path, headers=bearer).status_code == 404                 # internal host: bearer alone
-        assert internal.get(path, headers={**bearer, **w.headers}).status_code == 401   # unverifiable assertion
+        assert internal.get(path, headers=bearer).status_code == 401                 # any host: bearer alone refused
+        assert internal.get(path, headers={**bearer, **w.headers}).status_code == 401   # not configured: closed
+        w.mp.setenv("STAGE_C_HANDOFF_ACCESS_CLIENT_ID", "client-id")
+        assert internal.get(path, headers=bearer).status_code == 401
+        assert internal.get(path, headers={**bearer, "cf-access-jwt-assertion": "forged"}).status_code == 401
+        assert internal.get(path, headers={**bearer, **w.headers}).status_code == 404   # the legitimate service path
 
 
 def test_changed_before_put(w):
@@ -1282,35 +1269,6 @@ def test_changed_before_put(w):
     assert w.sync()["requests"][0]["outcome"] == "CHANGED" and w.calls == []
 
 
-def test_forged_withdraw(w):
-    """A task whose caller-written context names a real import (POST /tasks takes status and context) never makes the
-    worker sign a withdrawal: only the founder's audited release and close of that very task do."""
-    old, imp = _live(w)
-    forged = {"id": old["id"], "payload_sha256": old["payload_sha256"], "withdrawal": "PENDING",
-              "released_by": FID, "delivery": "DELIVERED", "packet": {"id": old["id"]}}
-    with w.on("prod"):   # the trust boundary: callers never write handoff state (an admin bearer, not the founder)
-        r = w.client(host="api.example.invalid").post("/tasks", headers={"authorization": f"Bearer {ADMIN}"}, json={
-            "title": "x", "success_criteria": "not founder's", "status": "CANCELLED",
-            "context": {"remote_stage_c": forged}})
-    assert r.status_code == 422, r.text
-    with Session(w.prod) as s:   # a row from before the boundary is still never signed for; a non-UUID id is ignored
-        s.add(models.Task(key="TASK-0300", title="x", success_criteria="s", status=enums.TaskStatus.CANCELLED,
-                          context={"remote_stage_c": forged}))
-        s.add(models.Task(key="TASK-0301", title="x", success_criteria="s", status=enums.TaskStatus.WAITING_EXTERNAL,
-                          context={"remote_stage_c": {**forged, "id": "../stage-c/state"}}))
-        s.commit()
-        assert not h.released(s, s.scalar(select(models.Task).where(models.Task.key == "TASK-0301")))
-        s.add(models.Task(key="TASK-0302", title="x", success_criteria="s", status=enums.TaskStatus.BACKLOG,
-                          context={"remote_stage_c": {"id": str(uuid.uuid4())}}))   # legacy: a UUID alone
-        s.commit()
-        assert not h.released(s, s.scalar(select(models.Task).where(models.Task.key == "TASK-0302")))
-    before = len(w.calls)
-    outcomes = [x["outcome"] for x in w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=61))["requests"]]
-    assert "RELEASE_NOT_AUTHORIZED" in outcomes and ("PUT", h.API_PREFIX + old["id"]) not in w.calls[before:]
-    assert not _hv(w, old["id"]).get("withdrawn_at")
-    assert all(x["kind"] != "withdraw" for x in w.sync(now=datetime.now(timezone.utc) + timedelta(hours=1))["requests"])
-
-
 def test_closed_stays(w):
     """A closed task stays closed until its withdrawal is delivered, and no "open" is signed meanwhile."""
     old, imp = _live(w)
@@ -1322,22 +1280,11 @@ def test_closed_stays(w):
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
         task.status = enums.TaskStatus.WAITING_EXTERNAL
         s.commit()
-        assert h._release_denial(s, task, h._remote(task)) == "RELEASE_WITHDRAWN"
+        assert h._release_denial(s, task, h._remote(s, task)) == "RELEASE_WITHDRAWN"
     seen = []
     w.sync(lambda m, p, b, hd=None: (seen.append(hd), (0, b"", None))[1],
            now=datetime.now(timezone.utc) + timedelta(seconds=61))
     assert seen == [None]
-
-
-def test_run_lease(w):
-    """A run already going stops once production's signed "open" lease is stale (not only at grant and claim)."""
-    old, imp = _live(w)
-    with w.on("sc"), Session(w.sc) as s:
-        assert h.run_denial(s, s.get(models.Task, imp.id)) is None
-    stale = datetime.now(timezone.utc) - h.OPEN_WINDOW - timedelta(seconds=1)
-    _hv(w, old["id"], last_open_at=stale.isoformat())
-    with w.on("sc"), Session(w.sc) as s:
-        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_open_stale"
 
 
 def test_withdraw_race(w, monkeypatch):
@@ -1374,20 +1321,6 @@ def test_errored_late(w, monkeypatch):
     assert remote["delivery"] == "DELIVERED" and remote["attempts"] == 0 and remote["remote_task_key"]
 
 
-def test_poll_slot(w):
-    """Due withdrawals never starve the lease renewal: one slot per tick is kept for the oldest due poll."""
-    _live(w)
-    with Session(w.prod) as s:
-        for n in range(h.REQUESTS_PER_TICK):
-            s.add(models.Task(key=f"TASK-03{n:02d}", title="t", success_criteria="s",
-                              status=enums.TaskStatus.CANCELLED, context={"remote_stage_c": {
-                                  "id": (i := str(uuid.uuid4())), "payload_sha256": "0" * 64, "withdrawal": "PENDING",
-                                  "packet": {"id": i}, "released_by": FID}}))
-        s.commit()
-    out = w.sync(now=datetime.now(timezone.utc) + timedelta(seconds=61))["requests"]
-    assert [x["kind"] for x in out].count("poll") == 1 and len(out) == h.REQUESTS_PER_TICK
-
-
 def test_expired_unauthorized(w):
     """An import never authorized before it expired can never be: Stage C reports it EXPIRED (not NONE), so the
     production Desk shows why; the founder closes that task and releases a new one."""
@@ -1405,34 +1338,6 @@ def _wait(cond, limit=10.0):
         import time
         time.sleep(0.02)
     return cond()
-
-
-def test_renewal(w, monkeypatch):
-    """A production worker call longer than the lease: renewing() keeps Stage C's lease current meanwhile, so the
-    run goes on without a new founder grant. A failed renewal, or the founder's close, still stops it."""
-    monkeypatch.setattr(h, "RENEW_EVERY", timedelta(seconds=0.05))
-    monkeypatch.setattr(h, "POLL_EVERY", timedelta(0))   # every renewal tick polls (production: 60 s, lease 5 min)
-    old, imp = _live(w)
-    stale = (datetime.now(timezone.utc) - h.OPEN_WINDOW - timedelta(seconds=1)).isoformat()
-
-    def denial():
-        with w.on("sc"), Session(w.sc) as s:
-            return h.run_denial(s, s.get(models.Task, imp.id))
-    # While the renewer runs, the main thread only reads Stage C rows directly (no app or environment switch: the
-    # renewer's transport switches them).
-    renewed = lambda: _hv(w, old["id"]).get("last_open_at") != stale   # noqa: E731
-    _hv(w, old["id"], last_open_at=stale)            # the call has run past the lease
-    with w.on("prod"), h.renewing(w.prod, transport=w.transport):
-        assert _wait(renewed)                        # renewed during the call: no re-authorization needed
-    assert denial() is None
-    _hv(w, old["id"], last_open_at=stale)
-    with w.on("prod"), h.renewing(w.prod, transport=lambda m, p, b, hd=None: (0, b"", None)):
-        _wait(lambda: False, 0.3)                    # renewal attempts fail: nothing renewed, the run stops
-    assert denial() == "stage_c_handoff_open_stale"
-    _close(w)                                        # the founder closes during the call: the renewer withdraws
-    with w.on("prod"), h.renewing(w.prod, transport=w.transport):
-        assert _wait(lambda: bool(_hv(w, old["id"]).get("withdrawn_at")))
-    assert denial() == "stage_c_handoff_withdrawn"
 
 
 def test_repo(w):
@@ -1466,26 +1371,6 @@ def test_text(w, field, value):
     assert w.prod_task().status == enums.TaskStatus.BACKLOG and "remote_stage_c" not in w.prod_task().context
 
 
-def test_renew_race(w):
-    """An import that commits after Stage C answered NOT_FOUND for the expired release: production withdraws that
-    id before renewing, so the late import is withdrawn (never runs), and the renewal still imports."""
-    old = w.release().json()
-    sent = {}
-    w.sync(lambda m, p, b, hd=None: (sent.setdefault("body", b), (0, b"", None))[1])   # the PUT is in flight
-
-    def late(m, p, b, hd=None):
-        out = w.transport(m, p, b, hd)
-        if m == "GET":   # Stage C said NOT_FOUND; the in-flight import (decided before expiry) commits now
-            with w.on("sc"), Session(w.sc) as s:
-                h.import_packet(s, old["id"], json.loads(sent["body"]), now=datetime.now(timezone.utc))
-        return out
-    out = w.sync(late, now=datetime.now(timezone.utc) + timedelta(hours=25))["requests"][0]
-    assert out["outcome"] == "RELEASE_EXPIRED" and _hv(w, old["id"]).get("withdrawn_at")
-    new = w.release().json()
-    assert new["id"] != old["id"] and w.sync()["requests"][0]["outcome"] == "IMPORTED"
-    assert sorted(t.context["remote_stage_c"]["id"] for t in w.sc_tasks()) == sorted([old["id"], new["id"]])
-
-
 @pytest.mark.parametrize("held", ["agent", "unit"])
 def test_gate(w, held):
     """Production's own admission gate (dispatch.skip_reason) holds the handoff too: a disabled developer or a
@@ -1510,22 +1395,6 @@ def test_gate(w, held):
     assert w.release().status_code == 201
     hold(True)
     assert w.sync()["requests"][0]["outcome"] == "GATE_HELD" and w.sc_tasks() == []
-
-
-def test_lost_withdraw_ack(w):
-    """The expiry withdrawal committed on Stage C but its acknowledgement was lost: production never probes that id
-    again (a withdrawn import is never recorded DELIVERED); it resends the idempotent withdrawal, reaches REFUSED
-    and the renewal imports."""
-    old = w.release().json()
-    t0 = datetime.now(timezone.utc)
-    w.sync(lambda m, p, b, hd=None: (0, b"", None), now=t0)
-    lose = lambda m, p, b, hd=None: (w.transport(m, p, b, hd), (0, b"", None) if m == "PUT" else w.last)[1]  # noqa: E731
-    assert w.sync(lose, now=t0 + timedelta(hours=25))["requests"][0]["outcome"] == "UNREACHABLE"
-    assert _hv(w, old["id"]).get("withdrawn_at") and w.prod_task().context["remote_stage_c"]["delivery"] == "PENDING"
-    before = len(w.calls)
-    assert w.sync(now=t0 + timedelta(hours=26))["requests"][0]["outcome"] == "RELEASE_EXPIRED"
-    assert [m for m, _ in w.calls[before:]] == ["PUT"]                    # no GET of the withdrawn id
-    assert w.release().json()["id"] != old["id"] and w.sync()["requests"][0]["outcome"] == "IMPORTED"
 
 
 def test_read_only_reconcile(w):
@@ -1575,32 +1444,220 @@ def test_revoke_in_flight(w):
         assert value["revoked_at"] and value["consumed_by_run_id"]
         assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_authorization_revoked"
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 422
+    with Session(w.sc) as s:   # the run ends: the revoked grant still never re-activates
+        for run in s.scalars(select(models.AgentRun)):
+            run.status = enums.AgentRunStatus.FAILED
+        s.commit()
+    assert _try_claim(w, imp.key) == "stage_c_authorization_revoked"
+
+
+def _copy(w, key):
+    """Another production developer code task like TASK-0001 (same text and scope), BACKLOG."""
+    with Session(w.prod) as s:
+        src = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        s.add(models.Task(key=key, title=src.title, objective=src.objective, success_criteria=src.success_criteria,
+                          status=enums.TaskStatus.BACKLOG, assigned_agent_id=src.assigned_agent_id,
+                          context={"write": True, "stage_c": {"paths": BODY["paths"]}}))
+        s.commit()
+
+
+def _open_now(w, hid, sha, at):
+    """Stage C receives production's signed "open" statement sent at `at`."""
+    with w.on("sc"), Session(w.sc) as s:
+        sig = KEY.sign(h._statement("open", id=hid, payload_sha256=sha, sent_at=at.isoformat())).hex()
+        return h.confirm_open(s, hid, at.isoformat(), sig, now=at)
+
+
+@pytest.mark.parametrize("imported", [True, False])
+def test_expired(w, imported):
+    """A release that expired before production recorded a receipt: production asks Stage C by id first. A lost
+    receipt is recovered (the import is tracked). Never imported: REFUSED; a repeat release returns that same record
+    (renewal is R4a-2b), and the founder's close withdraws that id on Stage C."""
+    old = w.release().json()
+    lost = lambda m, p, b, hd=None: (w.transport(m, p, b, hd), (0, b"", None))[1] if imported else (0, b"", None)  # noqa: E731
+    t0 = datetime.now(timezone.utc)
+    assert w.sync(lost, now=t0)["requests"][0]["outcome"] == "UNREACHABLE"
+    out = w.sync(now=t0 + timedelta(hours=25))["requests"][0]
+    remote = w.prod_task().context["remote_stage_c"]
+    if imported:
+        assert out["outcome"] == "IMPORTED" and remote["delivery"] == "DELIVERED"
+        assert remote["remote_task_key"] == w.sc_tasks()[0].key
+        return
+    assert out["outcome"] == "RELEASE_EXPIRED" and remote["delivery"] == "REFUSED" and w.sc_tasks() == []
+    assert w.release().json() == {"id": old["id"], "payload_sha256": old["payload_sha256"], "delivery": "REFUSED"}
+    _close(w)
+    assert w.sync(now=t0 + timedelta(hours=26))["requests"][0]["outcome"] == "WITHDRAWN"
+    assert _hv(w, old["id"])["withdrawn_at"]   # stored even for an id never imported: a late PUT can never import
+
+
+def test_recreate(w):
+    """Interim close-and-recreate (until R4a-2b): the old import is withdrawn and its grant stays unusable; the new
+    task is a new import that the old grant never covers."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    _copy(w, "TASK-0002")
+    new = w.release(key="TASK-0002").json()
+    assert w.sync()["requests"][0]["outcome"] == "IMPORTED"
+    imp2 = next(t for t in w.sc_tasks() if t.id != imp.id)
+    assert _try_claim(w, imp.key) == "stage_c_handoff_withdrawn"
+    assert _try_claim(w, imp2.key) is not None                                 # the old grant names the old import
+    assert _authorize(w, imp2.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 422
+    assert new["id"] != old["id"]
+
+
+def test_forged_withdraw(w):
+    """Caller-written handoff state is refused at the boundary, and a legacy row (written before it) is not a release
+    (_remote: no founder release audit): it is never scheduled, signed for or withdrawn."""
+    old, imp = _live(w)
+    forged = {"id": old["id"], "payload_sha256": old["payload_sha256"], "withdrawal": "PENDING",
+              "released_by": FID, "delivery": "DELIVERED", "packet": {"id": old["id"]}}
+    with w.on("prod"):
+        r = w.client(host="api.example.invalid").post("/tasks", headers={"authorization": f"Bearer {ADMIN}"}, json={
+            "title": "x", "success_criteria": "not founder's", "status": "CANCELLED",
+            "context": {"remote_stage_c": forged}})
+    assert r.status_code == 422, r.text
+    with Session(w.prod) as s:
+        for key, ctx in (("TASK-0300", forged), ("TASK-0301", {**forged, "id": "../stage-c/state"}),
+                         ("TASK-0302", {"id": str(uuid.uuid4())})):
+            s.add(models.Task(key=key, title="x", success_criteria="s", status=enums.TaskStatus.CANCELLED,
+                              context={"remote_stage_c": ctx}))
+        s.commit()
+        assert not any(h.released(s, t) for t in s.scalars(select(models.Task).where(models.Task.key >= "TASK-0300")))
+    before = len(w.calls)
+    w.sync(now=datetime.now(timezone.utc) + timedelta(hours=1))
+    assert all(m != "PUT" for m, _ in w.calls[before:]) and not _hv(w, old["id"]).get("withdrawn_at")
+
+
+def test_run_lease(w):
+    """A run stops once production's lease is stale, and a lapsed lease is never revived for it: a later "open"
+    starts a NEW lease that neither the run's consumed grant nor a grant issued before the lapse can use."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.run_denial(s, s.get(models.Task, imp.id)) is None
+    since = _hv(w, old["id"])["lease_since"]
+    stale = datetime.now(timezone.utc) - h.OPEN_WINDOW - timedelta(seconds=1)
+    _hv(w, old["id"], last_open_at=stale.isoformat())
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_open_stale"
+    assert _open_now(w, old["id"], old["payload_sha256"], datetime.now(timezone.utc))   # production is back
+    assert _hv(w, old["id"])["lease_since"] != since
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_lease_lapsed"
+
+
+def test_lease_epoch_grant(w):
+    """A grant issued under one lease is refused after the lease lapsed and a new one began (a worker crash and a
+    restart beyond OPEN_WINDOW); a restart within the window keeps the same lease and the grant."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    t = datetime.now(timezone.utc)
+    assert _open_now(w, old["id"], old["payload_sha256"], t + timedelta(minutes=2))      # within the window
+    assert _try_claim(w, imp.key, at=t + timedelta(minutes=2)) is None
+    _open_now(w, old["id"], old["payload_sha256"], t + timedelta(minutes=10))            # after a lapse
+    assert _try_claim(w, imp.key, at=t + timedelta(minutes=10)) == "stage_c_handoff_lease_lapsed"
+
+
+def test_renewal_budget(w):
+    """Lease renewals have their own budget: one renew() pass polls every live release (more than REQUESTS_PER_TICK),
+    while the tick sends only withdrawals and deliveries; release() keeps at most MAX_POLLS releases live."""
+    keys = [f"TASK-00{n:02d}" for n in range(2, h.MAX_POLLS + 1)]
+    for key in keys:
+        _copy(w, key)
+    assert w.release().status_code == 201
+    for key in keys:
+        assert w.release(key=key).status_code == 201
+    with w.on("prod"), Session(w.prod) as s:
+        while any(x["kind"] == "deliver" for x in h.sync(s, w.transport)["requests"]):
+            pass
+        later = datetime.now(timezone.utc) + timedelta(seconds=61)
+        assert all(x["kind"] != "poll" for x in h.sync(s, w.transport, now=later)["requests"])
+        out = h.renew(s, w.transport, now=later)["requests"]
+    assert len(out) == h.MAX_POLLS > h.REQUESTS_PER_TICK and {x["outcome"] for x in out} == {"OBSERVED"}
+    _copy(w, "TASK-0099")
+    assert w.release(key="TASK-0099").status_code == 409                       # HANDOFF_CAPACITY
+
+
+def _wait(cond, limit=10.0):
+    import time
+    end = time.monotonic() + limit
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.02)
+    return cond()
+
+
+def test_renewal_thread(w, monkeypatch):
+    """The worker's renewal thread keeps the lease current while the tick is blocked (a model call longer than the
+    lease); it stops renewing a closed task; a crash stops it (the lease runs out) and a restart after a lapse starts
+    a new lease. While it runs the main thread reads Stage C rows only (the transport switches app and env)."""
+    import time
+    monkeypatch.setattr(h, "RENEW_EVERY", timedelta(seconds=0.05))
+    monkeypatch.setattr(h, "POLL_EVERY", timedelta(0))
+    old, imp = _live(w)
+    stale = (datetime.now(timezone.utc) - h.OPEN_WINDOW - timedelta(seconds=1)).isoformat()
+    _hv(w, old["id"], last_open_at=stale)
+    since = _hv(w, old["id"])["lease_since"]
+    with w.on("prod"):
+        stop = h.start_renewal(w.prod, transport=w.transport)
+    time.sleep(0.3)                                  # the tick is blocked in a long call; renewal goes on
+    assert _wait(lambda: _hv(w, old["id"])["last_open_at"] != stale)
+    stop.set()                                       # the worker crashed
+    time.sleep(0.2)
+    assert _hv(w, old["id"])["lease_since"] != since  # renewed after a lapse: a new lease, nothing revived
+    _close(w)                                        # closed: renew() never polls it again
+    with w.on("prod"), Session(w.prod) as s:
+        assert h.renew(s, w.transport)["requests"] == []
 
 
 def test_released_needs_audit(w):
-    """A record of the release's exact shape without the founder's release audit is not a release: it holds no task
-    (scheduling or status), even with the handoff off."""
-    w.mp.delenv(h.SENDER_FLAG)
+    """A record of a release's shape without the founder's release audit is not a release: it holds no task, the
+    status route ignores it, and a release replaces it with an audited one (never a KeyError)."""
     hid = str(uuid.uuid4())
     with Session(w.prod) as s:
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
         task.context = {**task.context, "remote_stage_c": {"id": hid, "packet": {"id": hid}, "released_by": FID,
                                                            "delivery": "DELIVERED", "withdrawal": "NONE"}}
         s.commit()
-        assert h._remote(task) is not None and not h.released(s, task)
+        assert h._record(task) is not None and h._remote(s, task) is None and not h.released(s, task)
         assert h.status_refusal(s, task, enums.TaskStatus.READY) is None
+    r = w.release()
+    assert r.status_code == 201 and r.json()["id"] != hid
+    with Session(w.prod) as s:
+        assert h.released(s, s.scalar(select(models.Task).where(models.Task.key == "TASK-0001")))
 
 
-def test_renew_clears_expiry_withdrawal(w):
-    """The renewal clears expiry_withdrawal: a replacement import whose receipt is lost is recovered at its own
-    expiry (probe by id), never withdrawn unprobed."""
-    old = w.release().json()
+def test_close_audit(w):
+    """The close is audited correctly: the status row's before-image is taken before any change (withdrawal NONE),
+    and the handoff's own transition row records NONE -> PENDING."""
+    _live(w)
+    _close(w)
+    with Session(w.prod) as s:
+        rows = {a: e for e in s.scalars(select(models.AuditLog).order_by(models.AuditLog.id))
+                for a in [e.action]}
+        assert rows["task.status"].before["context"]["remote_stage_c"]["withdrawal"] == "NONE"
+        assert (rows["handoff.close"].before["withdrawal"], rows["handoff.close"].after["withdrawal"]) == (
+            "NONE", "PENDING")
+
+
+def test_transition_atomic(w):
+    """A state change and its audit row commit or roll back together, and a re-executed delivery (lost reply) yields
+    one import and one delivery transition."""
+    w.release()
+    with Session(w.prod) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        n = s.scalar(select(func.count()).select_from(models.AuditLog))
+        h._transition(s, task, delivery="SUSPENDED")
+        s.rollback()                                                           # half done: neither survives
+        assert s.scalar(select(func.count()).select_from(models.AuditLog)) == n
+        assert w.prod_task().context["remote_stage_c"]["delivery"] == "PENDING"
     t0 = datetime.now(timezone.utc)
-    w.sync(lambda m, p, b, hd=None: (0, b"", None), now=t0)
-    assert w.sync(now=t0 + timedelta(hours=25))["requests"][0]["outcome"] == "RELEASE_EXPIRED"
-    new = w.release().json()
-    assert new["id"] != old["id"] and not w.prod_task().context["remote_stage_c"].get("expiry_withdrawal")
     lost = lambda m, p, b, hd=None: (w.transport(m, p, b, hd), (0, b"", None))[1]  # noqa: E731
-    assert w.sync(lost)["requests"][0]["outcome"] == "UNREACHABLE"            # imported, receipt lost
-    out = w.sync(now=datetime.now(timezone.utc) + timedelta(hours=25))["requests"][0]
-    assert out["outcome"] == "IMPORTED" and not _hv(w, new["id"]).get("withdrawn_at")
+    assert w.sync(lost, now=t0)["requests"][0]["outcome"] == "UNREACHABLE"     # imported, reply lost
+    assert w.sync(now=t0 + timedelta(minutes=5))["requests"][0]["outcome"] == "IMPORTED"   # replay: 200
+    with Session(w.prod) as s:
+        rows = s.scalars(select(models.AuditLog).where(models.AuditLog.action == "handoff.delivery")).all()
+        assert len(rows) == 1 and (rows[0].before["delivery"], rows[0].after["delivery"]) == ("PENDING", "DELIVERED")
+    assert len(w.sc_tasks()) == 1

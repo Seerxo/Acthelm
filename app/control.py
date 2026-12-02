@@ -152,6 +152,8 @@ def _authorization_denial(db: Session, row, task_key: str, sha: str, now: dateti
             or not (timedelta(0) < expires - issued <= AUTH_MAX_TTL) or issued > now + timedelta(minutes=1)
             or not _issue_audited(db, value)):
         return "stage_c_authorization_invalid"
+    if value.get("revoked_at"):
+        return "stage_c_authorization_revoked"   # a revoked grant (kept for its in-flight run) never re-activates
     if value.get("consumed_at") is not None:
         return "stage_c_authorization_consumed"
     if now >= expires:
