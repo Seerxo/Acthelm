@@ -659,6 +659,37 @@ def test_osv_advisory_detail_fails_closed(bad):
     assert svc.osv_evidence(facts, NOW, fetch(mixed))["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
 
 
+def test_ignored_semver_and_git_ranges_never_turn_osv_into_a_pass(tmp_path):
+    """rev9 (prompt aligned with _osv_fixed): ignoring SEMVER/GIT ranges can never produce a pass. Which versions are
+    vulnerable comes from the fail-closed batch query alone; an advisory whose PyPI entry has only SEMVER/GIT ranges
+    (no ECOSYSTEM range with `introduced`) is no evidence; ECOSYSTEM + GIT still reports the vulnerability, with fixed
+    versions from ECOSYSTEM only (the GIT `fixed` commit is not a version)."""
+    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+             "pins_changed": [["a", "0.9", "1.0"]]}
+    eco = {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}
+    git = {"type": "GIT", "repo": "https://example.invalid/a", "events": [{"introduced": "0"}, {"fixed": "c0ffee"}]}
+    semver = {"type": "SEMVER", "events": [{"introduced": "0.0.0"}, {"fixed": "1.0.0"}]}
+
+    def fetch(*ranges):
+        advisory = {"id": "GHSA-x", "affected": [PYPI_A | {"ranges": list(ranges)}]}
+        return lambda path, body=None: json.dumps(
+            {"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]} if path == "querybatch" else advisory).encode()
+    for ranges in ([git], [semver], [git, semver], [{"type": "SEMVER", "events": [{"fixed": "1.0.0"}]}]):
+        with pytest.raises(ValueError):                           # no ECOSYSTEM range: no evidence at all
+            svc.osv_evidence(facts, NOW, fetch(*ranges))
+    for ranges, fixed in (([eco, git], ["1.0"]), ([git, eco, semver], ["1.0"]),
+                          ([{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}, git], [])):
+        out = svc.osv_evidence(facts, NOW, fetch(*ranges))
+        assert out["vulnerable"] == {"a==0.9": ["GHSA-x"]}         # presence: the batch query, never the ranges
+        assert out["fixed"] == {"GHSA-x": {"a": fixed}} and "c0ffee" not in json.dumps(out)
+    # End to end: an advisory with only GIT/SEMVER ranges is counted infrastructure; the reviewer is never asked.
+    w = World(tmp_path)
+    running_lock(w)
+    bump(w)
+    w.osv = lambda f, now: svc.osv_evidence(f, now, fetch(git, semver))
+    assert w.tick()["outcome"] == "RETRY_LATER" and w.review_calls == [] and not w.cfg.founder_queue.exists()
+
+
 def test_deps_old_signer_400_is_bounded_and_stops(w):
     """Partial switch: a new gateway sends a recipe-changing packet (with evidence) to a signer still on the old
     format, which answers 400 every time. That is counted infrastructure: MAX_ATTEMPTS retries, then GIVEN_UP for

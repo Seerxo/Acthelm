@@ -118,9 +118,11 @@ path or a migration, because the host re-classifies the change from its own diff
    OSV fails closed: only `{}` (the API's empty answer) or `{"vulns": [...]}` of `{id, modified}` entries count;
    an error, unexpected field, page token or missing entry is counted infrastructure, never "no vulnerabilities".
    Each advisory detail (`vulns/{id}`) must be that id and name the PyPI package it was reported for; every PyPI
-   entry needs an ECOSYSTEM range with `introduced`, ranges only of type ECOSYSTEM/SEMVER/GIT, and every event
-   exactly one `introduced`/`fixed`/`last_affected`/`limit` string. Fixed versions come only from ECOSYSTEM ranges.
-   Anything else is infrastructure, never "no fixed versions".
+   entry needs an ECOSYSTEM range, every ECOSYSTEM range needs `introduced`, other ranges may only be SEMVER or GIT
+   (ignored for fixed versions: a GIT `fixed` is a commit), and every event in any range is exactly one
+   `introduced`/`fixed`/`last_affected`/`limit` string. Fixed versions come only from ECOSYSTEM ranges; which
+   versions are vulnerable comes from the fail-closed batch query alone. Anything else is infrastructure, never
+   "no fixed versions".
    Invariants of the dependency evidence (each backed by a fail-closed check and a test): (I1) every claim in the
    review prompt and here is enforced by the gateway or host, or stated as not measured; (I2) no OSV answer the
    gateway does not fully understand yields "no vulnerability" or "no fix"; (I3) every file in the api image's
