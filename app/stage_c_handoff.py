@@ -651,7 +651,9 @@ def closed(db: Session, task: models.Task, status: enums.TaskStatus, actor: str,
     if remote.get("withdrawal") == "CONFIRMED":   # CLEANUP_PENDING stays pending; CLOSED is closed already
         return remote.get("close_state") == "CLEANUP_PENDING"
     if remote.get("withdrawal") != "PENDING":
-        evidence = {k: v for k, v in (evidence or {}).items() if isinstance(v, str) and v}   # result/evidence/reason
+        # result/evidence/reason: caller-supplied text, through the same redaction as every audit snapshot before it is
+        # stored in the task context or any audit row (it is applied to task.result later, also redacted).
+        evidence = {k: redact(v) for k, v in (evidence or {}).items() if isinstance(v, str) and v}
         _transition(db, task, "handoff.close", actor=actor, after_extra={"close_to": status.value, **evidence},
                     withdrawal="PENDING", close_to=status.value, close_evidence=evidence, withdraw_next_at=None)
     return True
@@ -1803,7 +1805,7 @@ def cleanup_withdrawn(db: Session, close_prs: Callable[[str], list[int] | None])
     return out
 
 
-def merge_denial(db: Session, task, now: datetime | None = None) -> str | None:
+def merge_denial(db: Session, task, now: datetime | None = None, head: str | None = None) -> str | None:
     """The merge gate for an import (stage_c_ci._eligibility): its handoff must still stand on Stage C's own state:
     receiver on, not withdrawn, production's lease current (a close stops it, acknowledged or not), its consumed grant
     this import's, not revoked, not expired and of the current lease. Anything else refuses the merge. None for a
@@ -1818,7 +1820,31 @@ def merge_denial(db: Session, task, now: datetime | None = None) -> str | None:
     expires = _utc(gv.get("expires_at"))
     if expires is None or _now(now) >= expires:
         return "stage_c_authorization_expired"
+    # Only the grant the reviewed run actually consumed (recorded at the claim, after production confirmed its nonce):
+    # never a replacement, an unused grant or another run's; and only the reviewed run's own commit.
+    consumed = rec[1].get("consumed") if isinstance(rec[1].get("consumed"), dict) else {}
+    artifacts = task.artifacts if isinstance(task.artifacts, dict) else {}
+    if (not consumed.get("run") or gv.get("consumed_by_run_id") != consumed["run"]
+            or not consumed.get("nonce") or gv.get("claim_nonce") != consumed["nonce"]
+            or artifacts.get("run_id") != consumed["run"]):
+        return "stage_c_handoff_merge_grant_mismatch"
+    if head is not None and artifacts.get("commit") not in (None, head):
+        return "stage_c_handoff_merge_commit_mismatch"
     return None
+
+
+def record_consumption(db: Session, task, run_id: int) -> None:
+    """Under the claim's locks (task -> grant -> handoff row): the run that consumed this import's grant, and the
+    grant's claim nonce production confirmed (grant_denial required it). The merge gate accepts only this grant for
+    this run (merge_denial). Caller commits with the claim."""
+    rec = import_record(db, task, lock=True)
+    grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
+    gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
+    if rec is None or not rec[0]:
+        return
+    row = _row(db, rec[0], lock=True)
+    if row is not None and isinstance(row.value, dict):
+        row.value = {**row.value, "consumed": {"run": run_id, "nonce": gv.get("claim_nonce")}}
 
 
 def run_denial(db: Session, task) -> str | None:

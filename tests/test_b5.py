@@ -738,6 +738,8 @@ def test_drift(w, drift):
         else:
             task.context = {**task.context, drift: True if drift == "autonomous" else "other/repo"}
         s.commit()
+    with Session(w.sc) as s:   # the probe claim above rolled back: the grant is still unused, so the claim below
+        assert s.get(models.ControlState, control.PILOT_AUTHORIZATION).value["consumed_at"] is None   # reaches the check
     denial = _try_claim(w, imp.key)
     assert denial in ("stage_c_handoff_content_changed", "stage_c_handoff_authorization_mismatch"), denial
     with w.on("sc"), Session(w.sc) as s:
@@ -1988,6 +1990,7 @@ def test_withdrawn_merge_gate(w, case):
     old, imp = _live(w)
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
     assert _claim(w, imp.key) is None
+    _reviewed(w, imp)
     now = datetime.now(timezone.utc)
     if case == "withdrawn":
         _close(w)
@@ -2134,3 +2137,56 @@ def test_done_evidence(w):
     with Session(w.prod) as s:
         done = s.scalars(select(models.AuditLog).where(models.AuditLog.action == "handoff.closed")).one()
         assert done.after["result"] == "merged as PR 7" and done.after["evidence"] and done.after["status"] == "DONE"
+
+
+def _reviewed(w, imp, run_id=None, commit=None):
+    """The reviewed run's record on the Stage C task (DELIVERY_READY or PR_OPEN writes artifacts.run_id/commit)."""
+    with Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        run = run_id or s.scalars(select(models.AgentRun).where(models.AgentRun.task_id == imp.id)
+                                  .order_by(models.AgentRun.id.desc())).first().id
+        task.artifacts = {**(task.artifacts or {}), "run_id": run, **({"commit": commit} if commit else {})}
+        s.commit()
+
+
+@pytest.mark.parametrize("case", ["reviewed", "replacement", "other_run", "other_commit"])
+def test_merge_binding(w, case):
+    """The merge gate accepts only the grant the reviewed run consumed (production-confirmed nonce), for that run's
+    commit: a replacement or unused grant, another run's grant or another commit is refused."""
+    from app import stage_c_ci
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None
+    _reviewed(w, imp, commit=HEAD)
+    if case == "replacement":   # the reviewed run ended; a new (unused) grant replaced the consumed one
+        with Session(w.sc) as s:
+            for run in s.scalars(select(models.AgentRun)):
+                run.status = enums.AgentRunStatus.SUCCEEDED
+            s.commit()
+        assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    elif case == "other_run":
+        _reviewed(w, imp, run_id=10_000)
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        facts = {"head_sha": MERGE if case == "other_commit" else HEAD}
+        decision = stage_c_ci._eligibility(s, task, task.context or {}, facts, "seerxo/acthelm", "main", ())
+        handoff = [r for r in decision.reasons if "production handoff" in r]
+    assert (handoff == []) == (case == "reviewed"), (case, decision.reasons)
+
+
+def test_close_evidence_redacted(w):
+    """The founder's close reason, result and evidence pass the audit redaction before they are stored in the task
+    context, the close audit events or the task result: a credential typed into them never persists."""
+    secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    _live(w)
+    with w.on("prod"):
+        r = w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
+            "status": "DONE", "actor": "founder", "result": f"done; token {secret}", "evidence": f"log {secret}",
+            "reason": f"why {secret}"})
+    assert r.status_code == 200
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    task = w.prod_task()
+    assert task.status == enums.TaskStatus.DONE and secret not in json.dumps(task.context) and secret not in task.result
+    with Session(w.prod) as s:
+        rows = s.scalars(select(models.AuditLog)).all()
+        assert rows and all(secret not in json.dumps([a.before, a.after, a.reason], default=str) for a in rows)
