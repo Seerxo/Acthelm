@@ -243,7 +243,7 @@ def test_pg_withdraw_claim(engine):
         task = s.scalar(select(models.Task).where(models.Task.key == key))
         if out["claim"] is None:   # the claim won: its grant is kept revoked and the run is stopped
             assert grant is not None and grant.value["revoked_at"] and grant.value["consumed_by_run_id"]
-            assert h.run_denial(s, task) == "stage_c_handoff_withdrawn"
+            assert h.run_denial(s, task, grant.value["consumed_by_run_id"]) == "stage_c_handoff_withdrawn"
         else:                      # the withdrawal won: the unused grant is gone and the claim was refused
             assert grant is None and out["claim"] in ("stage_c_handoff_withdrawn", "stage_c_authorization_missing")
         assert h._row(s, p["id"]).value["withdrawn_at"]
@@ -251,7 +251,7 @@ def test_pg_withdraw_claim(engine):
 
 def _prod_released(engine, monkeypatch, key):
     """Production side on the same PostgreSQL: a released, delivered task whose stored Stage C report asks for a
-    claim and a publication permit."""
+    claim (and, invalidly, a publication permit, which production never issues)."""
     for k, v in {h.SENDER_FLAG: "true", h.URL_ENV: "https://stagec.example.invalid", h.RELEASE_KEY_ENV: "00" * 32,
                  h.ACCESS_ID_ENV: "id", h.ACCESS_SECRET_ENV: "secret"}.items():
         monkeypatch.setenv(k, v)
@@ -276,8 +276,8 @@ def _prod_released(engine, monkeypatch, key):
 
 @pytest.mark.parametrize("order", ["close_first", "permit_first", "concurrent"])
 def test_pg_permit_close(engine, monkeypatch, order):
-    """Claim/publication permits and the founder's close are linearized on production's task row: after a close
-    commits, no claim or publication permit is ever recorded or signed (any permit's audit row precedes the close)."""
+    """Claim permits and the founder's close are linearized on production's task row: after a close commits, no claim
+    permit is ever recorded or signed (any permit's audit row precedes the close). No publication permit ever is."""
     task_id = _prod_released(engine, monkeypatch, "TASK-0101")
     sent, start = [], threading.Barrier(2)
 
@@ -308,14 +308,14 @@ def test_pg_permit_close(engine, monkeypatch, order):
     with Session(engine) as s:
         rows = {a.action: a.id for a in s.scalars(select(models.AuditLog).order_by(models.AuditLog.id))}
         close_id = rows["handoff.close"]
-        for action in ("handoff.claim_permit", "handoff.publish_permit"):
-            assert rows.get(action, 0) < close_id, (order, action)
+        assert rows.get("handoff.claim_permit", 0) < close_id, order
+        assert "handoff.publish_permit" not in rows
         signed = [hd for hd in sent if hd and hd.get(h.OPEN_SIG_HEADER)]
+        assert not [k for hd in signed for k in hd if "publish" in k or "change" in k]
         if order == "close_first":
-            assert "handoff.claim_permit" not in rows and "handoff.publish_permit" not in rows and signed == []
-        if order == "permit_first":   # the claim permit; no publication permit in the first delivery (AUTO_PUBLISH off)
-            assert signed and signed[0][h.OPEN_NONCE_HEADER] == "a" * 32 and signed[0][h.OPEN_PUBLISH_HEADER] == ""
-            assert "handoff.publish_permit" not in rows
+            assert "handoff.claim_permit" not in rows and signed == []
+        if order == "permit_first":   # the claim permit only: there is no publication permit in the first delivery
+            assert signed and signed[0][h.OPEN_NONCE_HEADER] == "a" * 32
 
 
 def test_pg_claim_wait(engine):

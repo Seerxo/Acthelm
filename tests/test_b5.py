@@ -210,6 +210,13 @@ def _claim(w, key):
     return _try_claim(w, key, keep=True)
 
 
+def _rid(w, imp):
+    """The newest run of the Stage C task (after _claim: the run that consumed its grant), or None."""
+    with Session(w.sc) as s:
+        return s.scalars(select(models.AgentRun.id).where(models.AgentRun.task_id == imp.id)
+                         .order_by(models.AgentRun.id.desc())).first()
+
+
 def _pipeline(w, key, upto="MERGED"):
     """Fake coder/reviewer/CI/founder merge: the recorded lifecycle the real pipeline writes."""
     evidence = {"TESTING": {"checks_passed": True}, "PR_OPEN": {"pr": "https://github.com/seerxo/acthelm/pull/7",
@@ -355,7 +362,7 @@ def test_e2e(w):
     snap = row["handoff"]["snapshot"]
     assert row["handoff"]["freshness"] == "FRESH" and detail["snapshot"] == snap
     assert set(snap) == {"version", "id", "payload_sha256", "task_key", "generated_at", "authorization", "task",
-                         "production_open", "claim_nonce", "publish_request", "cleanup"} and \
+                         "production_open", "claim_nonce"} and \
         snap["production_open"] == "CURRENT"
     assert snap["authorization"] == {"status": "CONSUMED", "expires_at": None}   # a status code, no internals
     assert snap["task"]["stage"] == "MERGED" and snap["task"]["pr"] == {"number": 7, "head_sha": HEAD}
@@ -706,7 +713,7 @@ def test_receiver_off(w):
     assert _try_claim(w, imp.key) is None
     with w.on("sc", **{h.RECEIVER_FLAG: None}), Session(w.sc) as s:
         task = s.get(models.Task, imp.id)
-        assert not h.runnable_import(s, task) and h.run_denial(s, task) == "stage_c_handoff_receiver_off"
+        assert not h.runnable_import(s, task) and h.run_denial(s, task, _rid(w, imp)) == "stage_c_handoff_receiver_off"
     w.mp.setitem(SIDES["sc"], h.RECEIVER_FLAG, None)
     assert _try_claim(w, imp.key) == "stage_c_handoff_receiver_off"
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 422
@@ -743,7 +750,7 @@ def test_drift(w, drift):
     denial = _try_claim(w, imp.key)
     assert denial in ("stage_c_handoff_content_changed", "stage_c_handoff_authorization_mismatch"), denial
     with w.on("sc"), Session(w.sc) as s:
-        assert h.run_denial(s, s.get(models.Task, imp.id)) is not None
+        assert h.run_denial(s, s.get(models.Task, imp.id), _rid(w, imp)) is not None
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 422
 
 
@@ -1175,7 +1182,7 @@ def test_withdraw(w):
         assert s.get(models.ControlState, control.PILOT_AUTHORIZATION) is None
     assert _try_claim(w, imp.key) == "stage_c_authorization_missing" and auth().status_code == 422
     with w.on("sc"), Session(w.sc) as s:
-        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_withdrawn"
+        assert h.run_denial(s, s.get(models.Task, imp.id), _rid(w, imp)) == "stage_c_handoff_withdrawn"
         at = datetime.now(timezone.utc)   # a later (even validly signed) "open" statement changes nothing
         sig = KEY.sign(h._statement("open", id=old["id"], payload_sha256=old["payload_sha256"],
                                     sent_at=at.isoformat(), nonce="")).hex()
@@ -1183,7 +1190,7 @@ def test_withdraw(w):
         hv = h._row(s, old["id"]).value   # a NEWER, higher-sequence, validly signed answer confirming the old grant
         nonce, seq, later = hv.get("claim_nonce"), int(hv.get("seq") or 0) + 5, at + timedelta(seconds=1)
         sig = KEY.sign(h._statement("open", id=old["id"], payload_sha256=old["payload_sha256"],
-                                    sent_at=later.isoformat(), nonce=nonce, seq=seq, publish="", change="")).hex()
+                                    sent_at=later.isoformat(), nonce=nonce, seq=seq)).hex()
         assert h.confirm_open(s, old["id"], later.isoformat(), sig, nonce=nonce, seq=seq) is False   # terminal
         assert h._row(s, old["id"]).value.get("open_nonce") != nonce
     assert _try_claim(w, imp.key) == "stage_c_authorization_missing"
@@ -1494,7 +1501,7 @@ def test_revoke_in_flight(w):
         assert control.revoke_pilot_authorization(s, actor=FID)
         value = s.get(models.ControlState, control.PILOT_AUTHORIZATION).value
         assert value["revoked_at"] and value["consumed_by_run_id"]
-        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_authorization_revoked"
+        assert h.run_denial(s, s.get(models.Task, imp.id), _rid(w, imp)) == "stage_c_authorization_revoked"
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 422
     with Session(w.sc) as s:   # the run ends: the revoked grant still never re-activates
         for run in s.scalars(select(models.AgentRun)):
@@ -1513,16 +1520,15 @@ def _copy(w, key):
         s.commit()
 
 
-def _open_now(w, hid, sha, at, nonce=None, seq=None, publish="", change=""):
+def _open_now(w, hid, sha, at, nonce=None, seq=None):
     """Stage C receives production's signed answer sent at `at` (next sequence), echoing the current grant's nonce."""
     hv = _hv(w, hid)
     nonce = hv.get("claim_nonce") or "" if nonce is None else nonce
     seq = int(hv.get("seq") or 0) + 1 if seq is None else seq
     with w.on("sc"), Session(w.sc) as s:
-        sig = KEY.sign(h._statement("open", id=hid, payload_sha256=sha, sent_at=at.isoformat(), nonce=nonce, seq=seq,
-                                    publish=publish, change=change)).hex()
-        return h.confirm_open(s, hid, at.isoformat(), sig, now=at, nonce=nonce, seq=seq, publish=publish,
-                              change=change)
+        sig = KEY.sign(h._statement("open", id=hid, payload_sha256=sha, sent_at=at.isoformat(), nonce=nonce,
+                                    seq=seq)).hex()
+        return h.confirm_open(s, hid, at.isoformat(), sig, now=at, nonce=nonce, seq=seq)
 
 
 @pytest.mark.parametrize("imported", [True, False])
@@ -1597,16 +1603,16 @@ def test_run_lease(w):
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
     assert _claim(w, imp.key) is None
     with w.on("sc"), Session(w.sc) as s:
-        assert h.run_denial(s, s.get(models.Task, imp.id)) is None
+        assert h.run_denial(s, s.get(models.Task, imp.id), _rid(w, imp)) is None
     since = _hv(w, old["id"])["lease_since"]
     stale = datetime.now(timezone.utc) - h.OPEN_WINDOW - timedelta(seconds=1)
     _hv(w, old["id"], last_open_at=stale.isoformat())
     with w.on("sc"), Session(w.sc) as s:
-        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_open_stale"
+        assert h.run_denial(s, s.get(models.Task, imp.id), _rid(w, imp)) == "stage_c_handoff_open_stale"
     assert _open_now(w, old["id"], old["payload_sha256"], datetime.now(timezone.utc))   # production is back
     assert _hv(w, old["id"])["lease_since"] != since
     with w.on("sc"), Session(w.sc) as s:
-        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_lease_lapsed"
+        assert h.run_denial(s, s.get(models.Task, imp.id), _rid(w, imp)) == "stage_c_handoff_lease_lapsed"
 
 
 def test_lease_epoch_grant(w):
@@ -1831,42 +1837,10 @@ def test_withdraw_grant(w):
     with w.on("sc"), Session(w.sc) as s:
         value = s.get(models.ControlState, control.PILOT_AUTHORIZATION).value
         assert value["revoked_at"] and value["consumed_by_run_id"]
-        assert h.run_denial(s, s.get(models.Task, imp.id)) == "stage_c_handoff_withdrawn"
+        assert h.run_denial(s, s.get(models.Task, imp.id), _rid(w, imp)) == "stage_c_handoff_withdrawn"
         rows = s.scalars(select(models.AuditLog).where(models.AuditLog.action == "stage-c.authorization.revoke")).all()
         assert len(rows) == 1 and rows[0].after["revoked_at"]
     assert _try_claim(w, imp.key) == "stage_c_authorization_revoked"
-
-
-CHANGE = "d" * 40
-# The first Desk delivery keeps automatic GitHub publication and PR cleanup OFF (stage_c_handoff.AUTO_PUBLISH): these
-# tests of the deferred feature are kept, skipped, and must pass again when R4a-2b turns it on.
-R4A2B = pytest.mark.skip(reason="R4a-2b: automatic GitHub publication and PR cleanup are off in the first delivery")
-
-
-def _permit(w, imp, wait=None):
-    """Stage C's publication permit for a PR creation of CHANGE; `wait` stands for production's renewal loop."""
-    with w.on("sc"), Session(w.sc) as s:
-        return h.publication_permit(s, s.get(models.Task, imp.id), CHANGE, wait or (lambda _: _poll_now(w)))
-
-
-@R4A2B
-def test_publish_permit(w, monkeypatch):
-    """Every GitHub write of an import needs a publication permit production COMMITTED (audited) for exactly that task
-    and commit, in a newer signed answer, used once. Production unreachable: no permit, nothing published."""
-    old, imp = _live(w)
-    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
-    assert _claim(w, imp.key) is None
-    assert _permit(w, imp) is None
-    remote = w.prod_task().context["remote_stage_c"]
-    assert remote["publish_permit"]["change"] == CHANGE and remote["publication_permitted"] is True
-    with Session(w.prod) as s:
-        assert s.scalars(select(models.AuditLog).where(models.AuditLog.action == "handoff.publish_permit")).all()
-    monkeypatch.setattr(h, "PERMIT_WAIT", timedelta(0))
-    assert _permit(w, imp, wait=lambda _: None) == "stage_c_publication_permit_missing"   # reuse refused; outage
-    with w.on("sc"), Session(w.sc) as s:
-        hv = h._row(s, old["id"]).value
-        used = [u["nonce"] for u in hv["publish_used"]]
-        assert hv["open_publish"]["nonce"] in used and hv["publish_request"]["nonce"] not in used
 
 
 def test_delayed_answer(w):
@@ -1875,97 +1849,50 @@ def test_delayed_answer(w):
     hv = _hv(w, old["id"])
     at = datetime.now(timezone.utc)
     assert not _open_now(w, old["id"], old["payload_sha256"], at, seq=int(hv["seq"]))                # replay
-    assert not _open_now(w, old["id"], old["payload_sha256"], at, seq=int(hv["seq"]) - 1,
-                         publish="e" * 32, change=CHANGE)                                             # older
-    assert _hv(w, old["id"]).get("open_publish") is None
+    assert not _open_now(w, old["id"], old["payload_sha256"], at, seq=int(hv["seq"]) - 1)            # older
     assert _open_now(w, old["id"], old["payload_sha256"], at, seq=int(hv["seq"]) + 1)
 
 
 def test_publication_off(w):
-    """First delivery: Stage C never publishes an import (hard off, fail closed): no publication request is made,
-    and production never issues a publication permit, even when a report asks for one."""
+    """First delivery: Stage C has no automatic GitHub publication or PR cleanup code at all (R4a-2b): nothing to turn
+    on by accident. Production issues no publication permit and its signed answer carries none, even when a stored
+    report asks for one; a Stage C report carrying a publication request or a cleanup state is invalid (never shown,
+    never acted on)."""
+    from pydantic import ValidationError
+    from app import stage_c_runner, stage_c_worker, worker
+    for module, names in ((h, ("AUTO_PUBLISH", "publication_permit", "record_publication", "cleanup_withdrawn",
+                               "_cleanup_state", "OPEN_PUBLISH_HEADER", "OPEN_CHANGE_HEADER", "_PublishRequest")),
+                          (stage_c_runner, ("gh_pr_closer",)), (stage_c_worker, ("pr_closer",))):
+        assert not [n for n in names if hasattr(module, n)], module
+    assert "cleanup_withdrawn" not in open(worker.__file__).read()
     old, imp = _live(w)
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
     assert _claim(w, imp.key) is None
-    assert _permit(w, imp, wait=lambda _: pytest.fail("never waits")) == h.PUBLICATION_DEFERRED
-    assert _hv(w, old["id"]).get("publish_request") is None
-    with Session(w.prod) as s:   # a report that asks for a permit anyway
+    with Session(w.prod) as s:   # a stored report that asks for a permit anyway
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
         snap = task.artifacts["remote_stage_c"]["snapshot"]
+        for extra in ({"publish_request": {"nonce": "b" * 32, "change": "d" * 40}}, {"cleanup": "DONE"}):
+            with pytest.raises(ValidationError):
+                h.Snapshot.model_validate({**snap, **extra})
         task.artifacts = {**task.artifacts, "remote_stage_c": {**task.artifacts["remote_stage_c"], "snapshot": {
-            **snap, "publish_request": {"nonce": "b" * 32, "change": CHANGE}}}}
+            **snap, "publish_request": {"nonce": "b" * 32, "change": "d" * 40}}}}
         s.commit()
     sent = []
     _poll_now(w, lambda m, p, b, hd=None: (sent.append(hd), w.transport(m, p, b, hd))[1])
-    assert sent and all(not hd.get(h.OPEN_PUBLISH_HEADER) for hd in sent)
-    assert "publish_permit" not in w.prod_task().context["remote_stage_c"]
+    signed = [hd for hd in sent if hd and h.OPEN_SIG_HEADER in hd]
+    assert signed and not [k for hd in signed for k in hd if "publish" in k or "change" in k]
+    remote = w.prod_task().context["remote_stage_c"]
+    assert not {"publish_permit", "publication_permitted"} & set(remote)
     _close(w)
     assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
-    _hv(w, old["id"], publish_used=[{"kind": "pr", "outcome": "UNKNOWN", "change": CHANGE}])   # as if published
-    with w.on("sc"), Session(w.sc) as s:
-        assert h.cleanup_withdrawn(s, lambda b: pytest.fail("never closes a PR")) == []
+    task = w.prod_task()   # nothing published, nothing to clean up: the close is applied at once
+    assert task.status == enums.TaskStatus.CANCELLED and task.context["remote_stage_c"]["close_state"] == "CLOSED"
 
 
-def test_report_not_authority(w):
-    """A Stage C report is display and evidence only: its cleanup field never finalizes production's close (nor does
-    any report field grant a permit); production decides from its own committed state."""
-    old, imp = _live(w)
-    _close(w)
-    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
-    with Session(w.prod) as s:   # suppose a publication permit had been issued: production keeps it CLEANUP_PENDING
-        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
-        h._transition(s, task, publication_permitted=True, close_state="CLEANUP_PENDING")
-        task.status = enums.TaskStatus.WAITING_EXTERNAL
-        s.commit()
-    _hv(w, old["id"], cleanup="DONE")                                          # Stage C reports DONE
-    _poll_now(w)
-    task = w.prod_task()
-    assert task.context["remote_stage_c"]["close_state"] == "CLEANUP_PENDING"
-    assert task.status == enums.TaskStatus.WAITING_EXTERNAL
-    assert task.artifacts["remote_stage_c"]["snapshot"]["cleanup"] == "DONE"   # shown, not acted on
-
-
-@R4A2B
-@pytest.mark.parametrize("closer", ["ok", "fails", "unknown"])
-def test_close_after_publish(w, closer):
-    """A close after a committed publication permit: the GitHub write authorized before it may complete, so the task
-    is CLEANUP_PENDING until Stage C reports the PR withdrawn (closed); a failed or unknown close stays pending,
-    visible, never counted as cleaned up."""
-    old, imp = _live(w)
-    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
-    assert _claim(w, imp.key) is None and _permit(w, imp) is None   # the PR may now be opened
-    _close(w)
-    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
-    task = w.prod_task()
-    assert task.status == enums.TaskStatus.WAITING_EXTERNAL and task.context["remote_stage_c"]["close_state"] == \
-        "CLEANUP_PENDING"
-    branches = []
-    result = {"ok": [7], "fails": None, "unknown": None}[closer]   # ok: GitHub lists the branch's PR, now closed
-    with w.on("sc"), Session(w.sc) as s:
-        out = h.cleanup_withdrawn(s, lambda b: (branches.append(b), result)[1])
-    assert branches == [f"task/{imp.key}"] and out[0]["cleanup"] == ("DONE" if closer == "ok" else "PENDING")
-    _poll_now(w)
-    task = w.prod_task()
-    with Session(w.prod) as s:
-        view = h.desk_view(s, s.get(models.Task, task.id))
-    if closer == "ok":
-        assert task.status == enums.TaskStatus.CANCELLED and view["close_state"] == "CLOSED"
-    else:
-        assert task.status == enums.TaskStatus.WAITING_EXTERNAL and view["close_state"] == "CLEANUP_PENDING"
-        with w.on("prod"):   # the founder cannot short-cut a pending cleanup
-            r = w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
-                "status": "CANCELLED", "actor": "founder", "evidence": "x"})
-        assert r.status_code == 200 and w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL
-
-
-@pytest.mark.parametrize("published", [False, pytest.param(True, marks=R4A2B)])
-def test_lease_expiry_close(w, published):
+def test_lease_expiry_close(w):
     """Stage C's authority also ends when the lease runs out with no withdrawal acknowledgement (production signs
-    nothing while closing): the close is then applied, unless a publication permit was issued (CLEANUP_PENDING)."""
-    old, imp = _live(w)
-    if published:
-        assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
-        assert _claim(w, imp.key) is None and _permit(w, imp) is None
+    nothing while closing): the close is then applied."""
+    _live(w)
     _close(w)
     down = lambda m, p, b, hd=None: (0, b"", None)  # noqa: E731
     t = datetime.now(timezone.utc)
@@ -1973,12 +1900,8 @@ def test_lease_expiry_close(w, published):
     assert w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL   # within the lease: still CLOSING
     w.sync(down, now=t + h.OPEN_WINDOW + h.CLOCK_SKEW + timedelta(seconds=5))
     task = w.prod_task()
-    if published:
-        assert task.status == enums.TaskStatus.WAITING_EXTERNAL
-        assert task.context["remote_stage_c"]["close_state"] == "CLEANUP_PENDING"
-    else:
-        assert task.status == enums.TaskStatus.CANCELLED and task.context["remote_stage_c"]["close_state"] == "CLOSED"
-        assert task.context["remote_stage_c"]["withdrawal"] == "PENDING"   # still retried until Stage C answers
+    assert task.status == enums.TaskStatus.CANCELLED and task.context["remote_stage_c"]["close_state"] == "CLOSED"
+    assert task.context["remote_stage_c"]["withdrawal"] == "PENDING"   # still retried until Stage C answers
 
 
 @pytest.mark.parametrize("case", ["withdrawn", "lease_lapsed", "receiver_off", "grant_expired", "standing"])
@@ -1990,7 +1913,7 @@ def test_withdrawn_merge_gate(w, case):
     old, imp = _live(w)
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
     assert _claim(w, imp.key) is None
-    _reviewed(w, imp)
+    _reviewed(w, imp, commit=HEAD)
     now = datetime.now(timezone.utc)
     if case == "withdrawn":
         _close(w)
@@ -2005,102 +1928,10 @@ def test_withdrawn_merge_gate(w, case):
     env = {h.RECEIVER_FLAG: None} if case == "receiver_off" else {}
     with w.on("sc", **env), Session(w.sc) as s:
         task = s.get(models.Task, imp.id)
-        decision = stage_c_ci._eligibility(s, task, task.context or {}, {}, "seerxo/acthelm", "main", ())
+        decision = stage_c_ci._eligibility(s, task, task.context or {}, {"head_sha": HEAD}, "seerxo/acthelm", "main",
+                                           ())
         handoff = [r for r in decision.reasons if "production handoff" in r]
         assert (handoff == []) == (case == "standing"), (case, decision.reasons)
-
-
-@R4A2B
-def test_cleanup_unresolved(w):
-    """Cleanup is DONE only when every permitted PR creation's outcome is explicitly known: never by elapsed time, and
-    "no PR found" is never proof. A PR_FAILED run (outcome unknown) or a crashed run that recovery marked FAILED stays
-    CLEANUP_PENDING across restarts and outages, until GitHub lists the PR (now closed)."""
-    old, imp = _live(w)
-    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
-    assert _claim(w, imp.key) is None and _permit(w, imp) is None             # a PR creation was permitted
-    with Session(w.sc) as s:   # the run ended PR_FAILED (or crashed and recovery marked it FAILED): outcome unknown
-        for run in s.scalars(select(models.AgentRun)):
-            run.status = enums.AgentRunStatus.FAILED
-        s.commit()
-    _close(w)
-    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
-
-    def cleanup(found):
-        with w.on("sc"), Session(w.sc) as s:   # a fresh session per pass: a worker restart
-            return h.cleanup_withdrawn(s, lambda b: found)[0]["cleanup"]
-    far = datetime.now(timezone.utc) + timedelta(days=30)   # however much time passes
-    _hv(w, old["id"], **{"publish_used": [{**u, "at": (far - timedelta(days=60)).isoformat()}
-                                          for u in _hv(w, old["id"])["publish_used"]]})
-    assert cleanup([]) == "PENDING"                                            # no PR found: not proof
-    assert cleanup(None) == "PENDING"                                          # GitHub unreachable (outage)
-    assert _hv(w, old["id"])["cleanup"] == "PENDING"                           # persisted, never lost
-    _poll_now(w)
-    assert w.prod_task().context["remote_stage_c"]["close_state"] == "CLEANUP_PENDING"
-    assert cleanup([9]) == "DONE"                                              # GitHub lists the PR, now closed
-
-
-@R4A2B
-@pytest.mark.parametrize("case", ["created", "push_only"])
-def test_cleanup_known(w, case):
-    """A PR creation the run recorded (CREATED, number) is resolved only when GitHub lists that PR closed; a push
-    alone creates no PR."""
-    old, imp = _live(w)
-    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
-    assert _claim(w, imp.key) is None
-    with w.on("sc"), Session(w.sc) as s:
-        task = s.get(models.Task, imp.id)
-        assert h.publication_permit(s, task, CHANGE, lambda _: _poll_now(w),
-                                    "push" if case == "push_only" else "pr") is None
-        if case == "created":
-            h.record_publication(s, task, CHANGE, "https://github.com/seerxo/acthelm/pull/7")
-            s.commit()
-    _close(w)
-    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
-    with w.on("sc"), Session(w.sc) as s:
-        first = h.cleanup_withdrawn(s, lambda b: [])[0]["cleanup"]
-    assert first == ("DONE" if case == "push_only" else "PENDING")             # PR 7 not listed: not proof
-    if case == "created":
-        with w.on("sc"), Session(w.sc) as s:
-            assert h.cleanup_withdrawn(s, lambda b: [7])[0]["cleanup"] == "DONE"
-
-
-@R4A2B
-def test_pr_closer(monkeypatch):
-    """gh_pr_closer closes the branch's open PRs and returns all its PR numbers only when a re-read shows none open;
-    any failure or a PR still open is unknown (None)."""
-    import subprocess
-    from app import repo_guardian_github, stage_c_runner
-    pages = [[{"number": 7, "state": "open"}, {"number": 5, "state": "closed"}],
-             [{"number": 7, "state": "closed"}, {"number": 5, "state": "closed"}]]
-    monkeypatch.setattr(repo_guardian_github, "api", lambda path, expr: pages.pop(0))
-    calls = []
-    monkeypatch.setattr(subprocess, "run", lambda argv, **k: (calls.append(argv), subprocess.CompletedProcess(argv, 0))[1])
-    close = stage_c_runner.gh_pr_closer("seerxo/acthelm", "main", "seerxo-agent/acthelm")
-    assert close("task/TASK-0001") == [5, 7] and len(calls) == 1 and "repos/seerxo/acthelm/pulls/7" in calls[0]
-    pages[:] = [[{"number": 7, "state": "open"}], [{"number": 7, "state": "open"}]]
-    assert close("task/TASK-0001") is None                                     # still open after the close
-
-
-
-@R4A2B
-def test_permit_bound_to_run(w, monkeypatch):
-    """A publication permit production issued for one run never carries over to another run (or grant, or lease)
-    of the same commit: the request is bound to task, grant, run, lease and commit."""
-    old, imp = _live(w)
-    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
-    assert _claim(w, imp.key) is None
-    monkeypatch.setattr(h, "PERMIT_WAIT", timedelta(0))
-    assert _permit(w, imp, wait=lambda _: None) == "stage_c_publication_permit_missing"   # request recorded
-    _poll_now(w)
-    _poll_now(w)                                                               # production answered it
-    hv = _hv(w, old["id"])
-    assert hv["open_publish"]["nonce"] == hv["publish_request"]["nonce"]
-    with Session(w.sc) as s:                                                   # another run took over
-        grant = s.get(models.ControlState, control.PILOT_AUTHORIZATION)
-        grant.value = {**grant.value, "consumed_by_run_id": grant.value["consumed_by_run_id"] + 1000}
-        s.commit()
-    assert _permit(w, imp, wait=lambda _: None) == "stage_c_publication_permit_missing"
-    assert _hv(w, old["id"])["publish_request"]["nonce"] != hv["publish_request"]["nonce"]
 
 
 def test_deliver_close_race(w, monkeypatch):
@@ -2140,24 +1971,31 @@ def test_done_evidence(w):
 
 
 def _reviewed(w, imp, run_id=None, commit=None):
-    """The reviewed run's record on the Stage C task (DELIVERY_READY or PR_OPEN writes artifacts.run_id/commit)."""
+    """The reviewed run's record, as DELIVERY_READY writes it: artifacts.run_id/commit on the Stage C task and the
+    delivery commit on the handoff's consumed-grant record (record_delivery, only for the run that consumed it)."""
     with Session(w.sc) as s:
         task = s.get(models.Task, imp.id)
         run = run_id or s.scalars(select(models.AgentRun).where(models.AgentRun.task_id == imp.id)
                                   .order_by(models.AgentRun.id.desc())).first().id
         task.artifacts = {**(task.artifacts or {}), "run_id": run, **({"commit": commit} if commit else {})}
+        if commit:
+            h.record_delivery(s, task, run, commit)
         s.commit()
 
 
-@pytest.mark.parametrize("case", ["reviewed", "replacement", "other_run", "other_commit"])
+@pytest.mark.parametrize("case", ["reviewed", "replacement", "other_run", "other_commit", "no_commit", "no_head",
+                                  "commit_unbound"])
 def test_merge_binding(w, case):
     """The merge gate accepts only the grant the reviewed run consumed (production-confirmed nonce), for that run's
-    commit: a replacement or unused grant, another run's grant or another commit is refused."""
+    delivery commit as the PR head: a replacement or unused grant, another run's grant, another commit, a missing
+    commit record (task or handoff) or a missing head is refused (fail closed)."""
     from app import stage_c_ci
     old, imp = _live(w)
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
     assert _claim(w, imp.key) is None
-    _reviewed(w, imp, commit=HEAD)
+    _reviewed(w, imp, commit=None if case == "no_commit" else HEAD)
+    if case == "commit_unbound":   # the task names the commit, but the run's consumed-grant record does not
+        _hv(w, old["id"], consumed={k: v for k, v in _hv(w, old["id"])["consumed"].items() if k != "commit"})
     if case == "replacement":   # the reviewed run ended; a new (unused) grant replaced the consumed one
         with Session(w.sc) as s:
             for run in s.scalars(select(models.AgentRun)):
@@ -2168,7 +2006,7 @@ def test_merge_binding(w, case):
         _reviewed(w, imp, run_id=10_000)
     with w.on("sc"), Session(w.sc) as s:
         task = s.get(models.Task, imp.id)
-        facts = {"head_sha": MERGE if case == "other_commit" else HEAD}
+        facts = {"head_sha": MERGE if case == "other_commit" else HEAD} if case != "no_head" else {}
         decision = stage_c_ci._eligibility(s, task, task.context or {}, facts, "seerxo/acthelm", "main", ())
         handoff = [r for r in decision.reasons if "production handoff" in r]
     assert (handoff == []) == (case == "reviewed"), (case, decision.reasons)
@@ -2190,3 +2028,24 @@ def test_close_evidence_redacted(w):
     with Session(w.prod) as s:
         rows = s.scalars(select(models.AuditLog)).all()
         assert rows and all(secret not in json.dumps([a.before, a.after, a.reason], default=str) for a in rows)
+
+
+@pytest.mark.parametrize("case", ["consumed", "other_run", "replacement", "unrecorded", "no_run"])
+def test_run_grant(w, case):
+    """A running import's every step (run_denial, also the merge gate's) needs the grant that run actually consumed:
+    the pilot grant consumed by this run with the claim nonce recorded at its claim. A later-created unused grant,
+    another run's grant, a grant with no recorded consumption or no run is refused."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None
+    run = _rid(w, imp)
+    if case == "replacement":   # the run is still going; a new, unused grant was issued after it ended elsewhere
+        with Session(w.sc) as s:
+            s.get(models.AgentRun, run).status = enums.AgentRunStatus.SUCCEEDED
+            s.commit()
+        assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    elif case == "unrecorded":
+        _hv(w, old["id"], consumed=None)
+    with w.on("sc"), Session(w.sc) as s:
+        got = h.run_denial(s, s.get(models.Task, imp.id), {"other_run": run + 1000, "no_run": None}.get(case, run))
+    assert got == (None if case == "consumed" else "stage_c_handoff_run_grant_mismatch"), (case, got)
