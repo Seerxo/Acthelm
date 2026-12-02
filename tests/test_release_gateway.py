@@ -1669,7 +1669,7 @@ def test_deps_signer_takes_the_running_gateways_request(keys, tmp_path):
 
     def ask(body):
         asked.append(body)
-        return {"provider": "codex", "health": "AVAILABLE", "output": {
+        return {"provider": review_signer.REVIEW_PROVIDER, "health": "AVAILABLE", "output": {
             "verdict": "APPROVE", "fingerprint": old["fingerprint"], "findings": []}}
     signer = review_signer.Signer(str(key), keys["gateway"][1], ask=ask, clock=lambda: NOW)
     old = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)
@@ -1775,9 +1775,9 @@ def _running_verifier():
 
 def test_transition_recipe_release_reviewed_by_the_running_gateway(keys, policy):
     """r-ev finding: the release that introduces dependency evidence is reviewed by the RUNNING gateway, so its
-    review has none. In the ordered delivery (after #110) it changes no recipe file (see
-    test_the_evidence_release_after_110_passes_the_new_verifier_too); this test covers the fail-closed case of
-    applying it straight on a Dockerfile it changes. Install order (existing installers only):
+    review has none. It changes no recipe file (test_the_evidence_release_passes_the_new_verifier_too); this test
+    covers the fail-closed case of an evidence-free release that does change one. Install order (existing installers
+    only):
       1. the running host verifier applies it: it checks the old-format review and has no dependency check;
       2. scripts/install-release-bundle.py then installs the new host and gateway bundles, and it refuses any SHA
          that is not already applied (tests/test_install_release_bundle.py::test_pending_or_wrong_sha...), so the
@@ -1797,10 +1797,10 @@ def test_transition_recipe_release_reviewed_by_the_running_gateway(keys, policy)
     assert out["sha"] == SHA                                   # step 1: the running verifier applies it
 
 
-def test_the_evidence_release_after_110_passes_the_new_verifier_too(keys, policy):
-    """rev17 finding: re-verifying or re-applying the evidence release must not need the old verifier. After #110
-    (same Dockerfile) its host-computed changes hold no recipe path, so the NEW verifier accepts its evidence-free,
-    running-format review as well."""
+def test_the_evidence_release_passes_the_new_verifier_too(keys, policy):
+    """rev17/rev18 findings: re-verifying or re-applying the evidence release must not need the old verifier. Its
+    Dockerfile, requirements.txt and requirements.in are production's, so its host-computed changes hold no recipe
+    path and the NEW verifier accepts its evidence-free, running-format review as well."""
     old_review = signed_review(diff=DIFF)
     m = manifest(changed_paths=["app/release_gateway.py"], approver="founder")
     m["evidence"]["review"] = old_review

@@ -104,11 +104,10 @@ public source → CI runner → artifact → release gateway → production host
     `tests/test_release_gateway_service.py::test_deps_a_lock_hash_pypi_does_not_publish_is_refused_and_never_reviewed`.
   - *R4 A malicious artifact on PyPI with no published advisory.* Bound: exact versions and hashes; OSV reports
     only known advisories. Not removable by a lock. Control: one reviewed pin bump per release.
-  - *R5 The release that introduces dependency evidence carries none.* Its requirements.txt and install line are
-    production's; against 6f6bd9a its Dockerfile differs only in the signer stage's COPY of `app/redact.py`, which
-    the release ordered before it (#110) brings byte-identically. Applied after #110 it changes no recipe file and
-    takes the unchanged path under the old or new verifier; applied directly on 6f6bd9a the new verifier would refuse
-    it (fail closed; recovery: apply #110 first). It is reviewed with the running packet format. The first
-    recipe-changing release after it (the hashed lock) is the first evidenced packet, with provenance. Control:
-    `tests/test_release_gateway_service.py::test_deps_simulated_113_carries_full_evidence_including_provenance` and
-    the unchanged-recipe path tests.
+  - *R5 The release that introduces dependency evidence carries none.* It changes no recipe file (Dockerfile,
+    requirements.txt and requirements.in are production's), so it takes the unchanged path under the old and the new
+    verifier and is reviewed in the running packet format. The first recipe-changing release after it (the hashed
+    lock) is the first evidenced packet, with provenance; rolling that back is a new reviewed, fully evidenced recipe
+    change (`docs/security/RELEASE_GATEWAY.md`). Control:
+    `tests/test_release_gateway_service.py::test_deps_simulated_113_carries_full_evidence_including_provenance`,
+    `tests/test_release_gateway.py::test_the_evidence_release_passes_the_new_verifier_too`.

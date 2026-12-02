@@ -125,20 +125,21 @@ path or a migration, because the host re-classifies the change from its own diff
    the new packet shape and the full prompt. An old signer answers 400 to it (retried as infrastructure), and the
    verifier derives the expected prompt from the packet it rebuilds, so a downgraded attestation is refused. Upgrading
    the lagging component recovers; nothing passes silently.
-   Install order for the release that introduces this. Its requirements.txt and install line are production's; its
-   only Dockerfile change against 6f6bd9a is the signer stage's COPY of `app/redact.py`, byte-identical to the
-   release before it (#110). Applied after #110, as ordered, it changes no recipe file, so it needs no evidence under
-   the old or the new verifier, and re-verifying or re-applying it later passes the new verifier too. Applied
-   directly on 6f6bd9a it would be a recipe change without evidence: the old verifier would apply it, the new one
-   refuses it (fail closed; recovery is to apply #110 first). Then: (1) the running host verifier applies it
-   (old-format review, no dependency check); (2) `scripts/install-release-bundle.py` installs the new host and
-   gateway bundles, and it refuses any SHA that is not already applied, so the new verifier is never in place first;
-   (3) the founder rebuilds the signer at any time (it accepts both formats). The new verifier never accepts a recipe
-   change without evidence. A new gateway facing an old signer gets 400, counted as infrastructure: MAX_ATTEMPTS
-   retries, then GIVEN_UP.
-   Reviewer identity: `review_signer.REVIEWER_ID = "codex"` aligns this repository with the signer production already
-   runs (built from b90b008) and with policy v6, which enrols only `codex` (read-only host checks 2026-12-01). It is
-   not an identity change and needs no policy change; a test pins it to the policy template's enrolled reviewer.
+   Install order for the release that introduces this. It changes no recipe file: its Dockerfile, requirements.txt
+   and requirements.in are byte-identical to production 6f6bd9a, so it carries no dependency evidence, is reviewed in
+   the running packet format, and both the old and the new verifier accept it (also when it is re-verified later).
+   Then: (1) the running host verifier applies it (old-format review, no dependency check); (2)
+   `scripts/install-release-bundle.py` installs the new host and gateway bundles, and it refuses any SHA that is not
+   already applied, so the new verifier is never in place first; (3) the founder rebuilds the signer at any time (it
+   accepts both formats). The new verifier never accepts a recipe change without evidence. A new gateway facing an
+   old signer gets 400, counted as infrastructure: MAX_ATTEMPTS retries, then GIVEN_UP.
+   Rolling back a recipe-changing release (for example the hashed lock) follows the existing rule: a new reviewed
+   commit that descends from the applied release. Because it changes Dockerfile or requirements.txt it is itself a
+   recipe change and must carry full evidence: a lock hashed on every pin with PyPI-published hashes (older versions
+   are re-pinned in hashed form, not restored as the old unhashed lock), an install that writes no bytecode (a .pyc
+   is refused), installed == lock and OSV. Restoring the pre-hash recipe byte for byte is therefore refused. There is
+   no emergency bypass: the anchored rollback images only restore the previous release's images when an apply is
+   interrupted or fails (journalled phases, founder recovery of the ledger); they do not undo an applied release.
    OSV fails closed: only `{}` (the API's empty answer) or `{"vulns": [...]}` of `{id, modified}` entries count;
    an error, unexpected field, page token or missing entry is counted infrastructure, never "no vulnerabilities".
    Each advisory detail (`vulns/{id}`) must be that id and name the PyPI package it was reported for; every PyPI
