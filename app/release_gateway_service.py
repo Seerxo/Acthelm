@@ -158,13 +158,17 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
     evidence except OSV (rg.valid_dependencies), or a reason to WAIT. Raises Refused when this commit can never be
     evidenced: the Dockerfile lacks rg.INSTALL_LINE, the lock is not all `==` pins, or the host-measured image
     inventory is not exactly the lock plus the base image's own packages."""
-    stage, installs = None, False
+    stage, installs, bases = None, False, []
     for line in _blob(cfg, sha, "Dockerfile").splitlines():       # only the api stage counts (worker is FROM api)
         if line.startswith("FROM "):
             stage = line.split()[-1] if len(line.split()) == 4 and line.split()[2] == "AS" else None
+            if stage == "api":
+                bases.append(line.split()[1])
         installs = installs or (stage == "api" and line == rg.INSTALL_LINE)
     if not installs:
         raise rg.Refused(f"the Dockerfile does not install the lock with `{rg.INSTALL_LINE}`: no dependency evidence")
+    if bases != [rg.API_BASE]:   # the facts (CPython 3.12.15, pip 25.0.1) are this base's: anything else refused
+        raise rg.Refused(f"the api stage is not built FROM {rg.API_BASE}: the dependency facts would not apply")
     pins = rg.parse_pins(_blob(cfg, sha, "requirements.txt"))
     old = rg.parse_pins(_blob(cfg, running, "requirements.txt"))
     record, problem = read_build_record(cfg.builds, inputs)

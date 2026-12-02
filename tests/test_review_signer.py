@@ -448,3 +448,13 @@ def test_concurrent_records_never_cut_each_other(k, tmp_path, monkeypatch):
     assert results == {"a": 502, "b": 200}
     lines = log.read_text().splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["nonce"] == "cd" * 16   # whole, and not cut by the failure
+
+
+def test_signer_identity_is_aligned_with_production_and_the_enrolled_reviewer():
+    """Alignment, not a change: production's signer (built from b90b008) already signs as REVIEWER_ID = "codex",
+    and the host's signed policy v6 enrols only `codex` with coders ['claude'] (read-only host checks 2026-12-01,
+    artifacts 90-reviewer-identity-readonly.out and 91-reviewer-model-readonly.out). This repository's signer had
+    drifted to claude-reviewer; it now matches what runs. The policy template must enrol exactly this identity."""
+    policy = json.loads((ROOT / "agents/release_policy.json").read_text())
+    assert (rs.REVIEW_PROVIDER, rs.REVIEWER_ID) == ("codex", "codex")
+    assert list(policy["reviewer_keys"]) == [rs.REVIEWER_ID] and rs.REVIEWER_ID not in policy["coders"]

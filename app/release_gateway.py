@@ -558,6 +558,10 @@ INSTALL_LINE = "RUN pip install --no-cache-dir --no-deps -r requirements.txt && 
 # pinned base) itself has in /usr/local/lib/python3.12/site-packages: its layers (amd64 e360d85f…, arm64 50a64a4c…)
 # hold one dist-info, pip-25.0.1. A base digest change must update this, or every inventory is refused.
 BASE_PACKAGES = {"pip": "25.0.1"}
+# The base those facts (BASE_PACKAGES, and MARKER_TARGETS' CPython 3.12.15) belong to. A recipe-changing release
+# must build its api stage FROM exactly this digest, or it is refused: a different base would be judged against
+# another image's interpreter and packages. The digest content-addresses the image, so it pins the interpreter too.
+API_BASE = "python:3.12-slim@sha256:02108f5d322dd89f1c9e552442c25acb0543dfdbc455693a5599624f20d9155d"
 OSV_SOURCE = "api.osv.dev"
 MAX_DEPENDENCIES = 256 * 1024
 DEPENDENCY_FIELDS = {"sha", "inputs_digest", "install", "installed", "pins", "pins_changed", "osv"}

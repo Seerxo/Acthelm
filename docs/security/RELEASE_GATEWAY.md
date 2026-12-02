@@ -106,6 +106,11 @@ path or a migration, because the host re-classifies the change from its own diff
    that is not already applied, so the new verifier is never in place first; (3) the founder rebuilds the signer at
    any time (it accepts both formats). The new verifier never accepts a recipe change without evidence. A new
    gateway facing an old signer gets 400, counted as infrastructure: MAX_ATTEMPTS retries, then GIVEN_UP.
+   Base image: a recipe-changing release must build its api stage FROM exactly `rg.API_BASE` (the digest the
+   CPython 3.12.15 / pip 25.0.1 facts were read from); any other base is refused by the gateway.
+   Reviewer identity: `review_signer.REVIEWER_ID = "codex"` aligns this repository with the signer production already
+   runs (built from b90b008) and with policy v6, which enrols only `codex` (read-only host checks 2026-12-01). It is
+   not an identity change and needs no policy change; a test pins it to the policy template's enrolled reviewer.
 5. `release_transaction` on the host, under one exclusive lock: refuse unless bootstrapped and production runs
    exactly the ledger's release (BLOCKED, nothing written); load the founder-signed policy (no older than the
    newest applied), `verify_release` against the host's own fetch (`git_changed_paths`: `--no-renames -z`, so a

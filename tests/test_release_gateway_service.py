@@ -483,7 +483,7 @@ def test_gateway_state_is_fsynced_with_its_directory(w, monkeypatch):
 
 # --------------------------------------------------------------------------- dependency evidence (R-ev)
 
-DOCKERFILE = f"FROM python AS api\n{rg.INSTALL_LINE}\n"
+DOCKERFILE = f"FROM {rg.API_BASE} AS api\n{rg.INSTALL_LINE}\n"
 
 
 def running_lock(w):
@@ -542,6 +542,9 @@ def test_deps_refused(tmp_path):
     for i, (kw, why) in enumerate([
             ({"dockerfile": "FROM python AS api\nRUN pip install -r requirements.txt\n"}, "does not install the lock"),
             ({"dockerfile": f"FROM python AS api\nFROM api AS x\n{rg.INSTALL_LINE}\n"}, "does not install the lock"),
+            ({"dockerfile": f"FROM python:3.13-slim AS api\n{rg.INSTALL_LINE}\n"}, "not built FROM"),
+            ({"dockerfile": f"FROM {rg.API_BASE[:-1]}0 AS api\n{rg.INSTALL_LINE}\n"}, "not built FROM"),
+            ({"dockerfile": f"FROM {rg.API_BASE} AS api\nFROM python AS api\n{rg.INSTALL_LINE}\n"}, "not built FROM"),
             ({"lock": "a>=1.0\n"}, "not an exact == pin"),
             ({"packages": (("a", "1.0"), ("pip", "25.0.1"), ("evil", "1"))}, "not exactly the lock"),
             ({"packages": (("a", "1.0"),)}, "not exactly the lock")]):

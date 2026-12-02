@@ -1704,3 +1704,12 @@ def test_transition_recipe_release_reviewed_by_the_running_gateway(keys, policy)
     out = old.verify_release(raw, old.sign(raw, keys["founder"][0], old.NS_RELEASE), policy=policy,
                              founder_key=keys["founder"][1], host_facts=host, state=STATE, now=NOW)
     assert out["sha"] == SHA                                   # step 1: the running verifier applies it
+
+
+def test_the_api_stage_is_built_from_the_base_the_dependency_facts_describe():
+    """rev3 finding: the pinned facts (CPython 3.12.15, pip 25.0.1) belong to rg.API_BASE; the repository's own api
+    stage uses exactly it (the gateway refuses any other base for a recipe-changing release:
+    test_release_gateway_service.py::test_deps_refused)."""
+    lines = [line for line in (ROOT / "Dockerfile").read_text().splitlines() if line.endswith(" AS api")]
+    assert lines == [f"FROM {rg.API_BASE} AS api"]
+    assert rg.MARKER_TARGETS[0]["python_full_version"] == "3.12.15" and rg.BASE_PACKAGES == {"pip": "25.0.1"}
