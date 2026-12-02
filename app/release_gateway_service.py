@@ -177,7 +177,7 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
     installed = record.get("installed")
     if not rg.inventory_ok(installed) or not rg.images_ok(record.get("images")) \
             or installed["image"] != record["images"]["api"]:
-        return None, "the build record has no api image inventory: the founder must run prepare --retry"
+        return None, "the build record has no api image inventory yet: the host re-measures it (bounded)"
     problem = rg.inventory_problem(installed["packages"], pins)
     if problem:
         raise rg.Refused(f"the built api image is not exactly the lock: {problem}")
@@ -196,6 +196,17 @@ def _osv_fetch(path: str, body: dict | None = None) -> bytes:
     return raw
 
 
+def _osv_result_ok(r) -> bool:
+    """One querybatch result, exactly as api.osv.dev documents it: `{}` when nothing affects the version (the API
+    omits an empty list), or `{"vulns": [...]}` of `{"id", "modified"}` entries. Anything else (an error, another
+    field, a page token, a non-list or an entry without a string id) is not a clean answer."""
+    if not isinstance(r, dict) or set(r) - {"vulns"}:
+        return False
+    vulns = r.get("vulns", [])
+    return isinstance(vulns, list) and all(isinstance(v, dict) and set(v) <= {"id", "modified"}
+                                           and isinstance(v.get("id"), str) for v in vulns)
+
+
 def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch) -> dict:
     """The gateway's own OSV answer for every installed and pinned version and each changed pin's old version:
     which advisories affect which name==version, and each advisory's fixed versions. Any error raises (the caller
@@ -204,9 +215,12 @@ def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch) -> dict:
                      | {(n, o.split(" ; ")[0]) for n, o, _ in facts["pins_changed"] if o})
     raws = [fetch("querybatch", {"queries": [{"package": {"name": n, "ecosystem": "PyPI"}, "version": v}
                                              for n, v in queries]})]
-    results = json.loads(raws[0])["results"]
-    if len(results) != len(queries) or any(r.get("next_page_token") for r in results):
-        raise ValueError("OSV answered a different or paginated batch")
+    answer = json.loads(raws[0])
+    results = answer.get("results") if isinstance(answer, dict) and set(answer) == {"results"} else None
+    if not isinstance(results, list) or len(results) != len(queries) or not all(map(_osv_result_ok, results)):
+        # Fail closed: an error, a malformed or paginated result, an unexpected field or a missing entry is missing
+        # evidence (counted infrastructure), never "no vulnerabilities".
+        raise ValueError("OSV answered a malformed, partial or paginated batch")
     vulnerable = {f"{n}=={v}": sorted({x["id"] for x in r["vulns"]}) for (n, v), r in zip(queries, results)
                   if r.get("vulns")}
     ids = sorted({i for found in vulnerable.values() for i in found})

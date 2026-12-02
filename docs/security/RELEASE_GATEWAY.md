@@ -111,6 +111,12 @@ path or a migration, because the host re-classifies the change from its own diff
    Reviewer identity: `review_signer.REVIEWER_ID = "codex"` aligns this repository with the signer production already
    runs (built from b90b008) and with policy v6, which enrols only `codex` (read-only host checks 2026-12-01). It is
    not an identity change and needs no policy change; a test pins it to the policy template's enrolled reviewer.
+   OSV fails closed: only `{}` (the API's empty answer) or `{"vulns": [...]}` of `{id, modified}` entries count;
+   an error, unexpected field, page token or missing entry is counted infrastructure, never "no vulnerabilities".
+   Inventory: measured only for recipe-changing releases (only they carry dependency evidence). A Docker failure
+   (create/cp/rm exit, cp timeout, transport) is RetryLater: the built record stays ready without an inventory,
+   the gateway waits uncounted, and the next prepare or timer tick re-measures it without a rebuild, at most
+   INVENTORY_ATTEMPTS (3) times; a content refusal (.pth, egg, bad METADATA) still fails the record.
 5. `release_transaction` on the host, under one exclusive lock: refuse unless bootstrapped and production runs
    exactly the ledger's release (BLOCKED, nothing written); load the founder-signed policy (no older than the
    newest applied), `verify_release` against the host's own fetch (`git_changed_paths`: `--no-renames -z`, so a

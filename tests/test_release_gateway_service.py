@@ -612,3 +612,21 @@ def test_deps_cutover_interrupted_then_completed_recovers(w):
     w.review_error = None                                     # the founder rebuilds the signer: cutover completes
     assert w.tick()["outcome"] == "FOUNDER_REQUIRED"          # a recipe change: reviewed, queued for the founder
     assert "dependencies" in w.packets[-1] and len(w.review_calls) == 2 and any(w.cfg.founder_queue.iterdir())
+
+
+@pytest.mark.parametrize("bad", [
+    {"error": "rate limited"}, {"results": [{}, {}, {}], "error": "x"},            # an error, beside or instead
+    {"results": [{"error": "timeout"}, {}, {}]}, {"results": [{"vulns": None}, {}, {}]},
+    {"results": [{"vulns": [{"id": "GHSA-x", "extra": 1}]}, {}, {}]}, {"results": [{"vulns": [{}]}, {}, {}]},
+    {"results": [{}, {}]}, {"results": [{}, {}, "clean"]}, [], {"results": None},
+], ids=["err", "errbeside", "rowerr", "vnull", "vfield", "noid", "missing", "notobj", "list", "null"])
+def test_osv_fails_closed_on_anything_but_a_clean_well_formed_answer(bad):
+    """rev4 finding: a result without a truthy `vulns` used to read as clean. Now only `{}` (the API's documented
+    empty answer) or `{"vulns": []}` is clean; anything else raises, which the gateway counts as infrastructure."""
+    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+             "pins_changed": [["a", "0.9", "1.0"]]}
+    with pytest.raises(ValueError):
+        svc.osv_evidence(facts, NOW, lambda path, body=None: json.dumps(bad).encode())
+    clean = svc.osv_evidence(facts, NOW, lambda path, body=None: json.dumps(
+        {"results": [{}, {"vulns": []}, {}]}).encode())
+    assert clean["vulnerable"] == {} and clean["fixed"] == {}

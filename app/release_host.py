@@ -344,6 +344,7 @@ def observe_bound(docker=subprocess.run) -> dict | None:
 
 SITE_PACKAGES = "/usr/local/lib/python3.12/site-packages"    # python:3.12-slim's; a Python bump must change it
 MAX_SITE_PACKAGES, MAX_METADATA, COPY_TIMEOUT_S = 1 << 30, 1 << 20, 300
+INVENTORY_ATTEMPTS = 3   # transient Docker failures re-measured (no rebuild) at most this often, then the founder
 _DIST_NAME, _DIST_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*"), re.compile(r"[A-Za-z0-9.!+-]+")
 
 
@@ -367,16 +368,20 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
     COPY_TIMEOUT_S, never buffered whole) and only *.dist-info/METADATA headers parsed, so no candidate code runs as
     root. This is the dist-info metadata in that one directory, not proof of what code Python loads. Refused on
     anything unexpected: an egg, a .pth (it could put unmeasured directories on sys.path), a dist-info without one
-    regular, bounded, well-formed METADATA, a duplicate name, or a container that could not be removed."""
+    regular, bounded, well-formed METADATA, a duplicate name. Docker itself failing (create, cp or rm exiting
+    non-zero, a cp timeout) is RetryLater: infrastructure, re-measured without a rebuild, never a verdict."""
     made = _bounded_call(docker, ["create", "--network", "none", image_id])
     ctr = made.stdout.strip()
-    if made.returncode != 0 or not re.fullmatch(r"[0-9a-f]{64}", ctr):
+    if made.returncode != 0:
+        raise RetryLater(f"docker create exited {made.returncode}")
+    if not re.fullmatch(r"[0-9a-f]{64}", ctr):
         raise rg.Refused("could not create a stopped container from the api image")
     found, dists = {}, set()
     try:
         proc = popen(["docker", "cp", f"{ctr}:{SITE_PACKAGES}", "-"], stdout=subprocess.PIPE,
                      stderr=subprocess.DEVNULL)
-        timer = threading.Timer(COPY_TIMEOUT_S, proc.kill)
+        timed_out, stream_error = threading.Event(), None
+        timer = threading.Timer(COPY_TIMEOUT_S, lambda: (timed_out.set(), proc.kill()))
         timer.start()
         try:
             stream = _Capped(proc.stdout, MAX_SITE_PACKAGES)
@@ -397,20 +402,25 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
                 pass
         except rg.Refused:
             raise
-        except (tarfile.TarError, UnicodeError, ValueError, OSError) as error:
+        except (UnicodeError, ValueError) as error:          # the metadata itself: a content refusal
             raise rg.Refused(f"the api image's site-packages is unreadable ({type(error).__name__})") from None
+        except (tarfile.TarError, OSError) as error:          # decided below: docker failing, or a bad tar
+            stream_error = error
         finally:
             timer.cancel()
-            if proc.poll() is None:
+            ours = proc.poll() is None                        # still running: we stop it, its exit says nothing
+            if ours:
                 proc.kill()
             proc.wait()
-        if proc.returncode != 0:
-            raise rg.Refused(f"docker cp of the api image's site-packages exited {proc.returncode}")
+        if timed_out.is_set() or (proc.returncode != 0 and not ours):
+            raise RetryLater(f"docker cp of the api image's site-packages failed (exit {proc.returncode})")
+        if stream_error is not None:
+            raise rg.Refused(f"the api image's site-packages is unreadable ({type(stream_error).__name__})")
     finally:
         removed = _bounded_call(docker, ["rm", ctr])
         if removed.returncode != 0:       # fail closed: the record must not be ready while a container lingers
             print(f"release-host: docker rm {ctr} exited {removed.returncode}", file=sys.stderr)
-            raise rg.Refused(f"could not remove the inventory container {ctr[:12]}")
+            raise RetryLater(f"could not remove the inventory container {ctr[:12]}")
     rows = sorted([rg.pep503(n), v] for n, v in found.values())
     if set(found) != dists or not rows or len({r[0] for r in rows}) != len(rows) \
             or not all(_DIST_NAME.fullmatch(n) and _DIST_VERSION.fullmatch(v) for n, v in rows):
@@ -740,6 +750,10 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
         previous, previous_problem = read_build_record(digest)
         if previous_problem or not isinstance(previous, dict):
             raise rg.Refused(f"BLOCKED: {previous_problem or 'the existing build record is unreadable'}")
+        if not retry and _recipe_changed(cfg, state["last_sha"], sha):
+            done = _complete_inventory(path, previous, docker)   # built, inventory pending: measure, no rebuild
+            if done is not None:
+                return done
         if not retry:
             raise rg.Refused(f"a build record already exists for these image inputs (attempt {previous['attempt']}); "
                              "the founder may run prepare --retry")
@@ -781,14 +795,39 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
     if not images_present(images, docker):
         rg._write_atomic(path, {**base, "status": "failed"})
         raise rg.Refused("a built image is not present locally")
-    try:                                              # the measured inventory the dependency evidence relies on
-        installed = api_inventory(images["api"], docker)
+    ready = {**base, "status": "ready", "images": images}
+    rg._write_atomic(path, ready)                     # the images are built and bound whatever the inventory does
+    if not _recipe_changed(cfg, state["last_sha"], sha):
+        # No inventory: only a recipe-changing release carries dependency evidence (the gateway's dependency_facts
+        # and the host's _check_dependencies read `installed` only then), so an unchanged-recipe release, which is
+        # all the automatic timer builds, never depends on Docker reads beyond the build itself.
+        return {"outcome": "PREPARED", "inputs_digest": digest, "images": images, "attempt": attempt}
+    return _complete_inventory(path, ready, docker)
+
+
+def _complete_inventory(path: Path, record: dict, docker) -> dict | None:
+    """Measure the api inventory of a built, ready record that lacks one (recipe-changing releases only), without a
+    rebuild. A transient Docker failure keeps the record ready-without-inventory (the gateway waits, uncounted) and
+    is retried by the next prepare or timer tick, at most INVENTORY_ATTEMPTS times; a content refusal fails the
+    record. None when there is nothing to measure."""
+    if record.get("status") != "ready" or "installed" in record or not rg.images_ok(record.get("images")):
+        return None
+    tries = record.get("inventory_attempts", 0)
+    if not rg._int(tries) or tries >= INVENTORY_ATTEMPTS:
+        raise rg.Refused(f"the api image inventory failed {INVENTORY_ATTEMPTS} times: the founder may run "
+                         "prepare --retry")
+    try:
+        installed = api_inventory(record["images"]["api"], docker)
+    except RetryLater as error:
+        rg._write_atomic(path, {**record, "inventory_attempts": tries + 1})
+        raise RetryLater(f"the api image inventory will be retried ({tries + 1}/{INVENTORY_ATTEMPTS}): "
+                         f"{error}") from None
     except rg.Refused as error:
-        rg._write_atomic(path, {**base, "status": "failed"})
+        rg._write_atomic(path, {**record, "status": "failed"})
         raise rg.Refused(f"the api image inventory failed: {error}") from None
-    ready = {**base, "status": "ready", "images": images, "installed": installed}
-    rg._write_atomic(path, ready)
-    return {"outcome": "PREPARED", "inputs_digest": digest, "images": images, "attempt": attempt}
+    rg._write_atomic(path, {**record, "installed": installed})
+    return {"outcome": "PREPARED", "inputs_digest": record["inputs_digest"], "images": record["images"],
+            "attempt": record["attempt"]}
 
 
 def _auto_prepare(cfg: Config, *, now: datetime, run, docker) -> None:
@@ -801,7 +840,13 @@ def _auto_prepare(cfg: Config, *, now: datetime, run, docker) -> None:
         _git(cfg, "fetch", "--no-tags", "--quiet", cfg.fetch_url,
              f"+refs/heads/{cfg.branch}:refs/remotes/origin/{cfg.branch}")
         sha = _git(cfg, "rev-parse", f"refs/remotes/origin/{cfg.branch}^{{commit}}").strip()
-        if sha == rg.chain_parent(state) or _recipe_changed(cfg, state["last_sha"], sha):
+        if sha == rg.chain_parent(state):
+            return
+        if _recipe_changed(cfg, state["last_sha"], sha):   # never built here; a pending inventory is re-measured
+            digest = rg.inputs_digest(rg.release_archive(cfg.clone, sha))
+            record, problem = read_build_record(digest)
+            if not problem and isinstance(record, dict):
+                _complete_inventory(_build_record_path(digest), record, docker)
             return
         _prepare_locked(cfg, sha, founder=False, retry=False, bootstrap=False, now=now, run=run, docker=docker)
     except (rg.Refused, RetryLater, OSError, subprocess.SubprocessError, ValueError):

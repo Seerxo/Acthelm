@@ -1806,13 +1806,14 @@ def test_inventory_refused():
                 b"not a tar"]:
         with pytest.raises(rg.Refused):
             inventory(tar)
-    with pytest.raises(rg.Refused, match="stopped container"):
+    # Docker itself failing is infrastructure (rev4 finding): retried without a rebuild, never a verdict.
+    with pytest.raises(host.RetryLater, match="docker create exited 1"):
         inventory(b"", create=1)
     good = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n"})
-    with pytest.raises(rg.Refused, match="exited 1"):
+    with pytest.raises(host.RetryLater, match="exit 1"):
         inventory(good, cp=1)
-    with pytest.raises(rg.Refused, match="could not remove"):
-        inventory(good, rm=1)                                                  # a lingering container fails closed
+    with pytest.raises(host.RetryLater, match="could not remove"):
+        inventory(good, rm=1)                                                  # a lingering container: not ready
 
 
 def test_inventory_bounded(monkeypatch):
@@ -1822,3 +1823,109 @@ def test_inventory_bounded(monkeypatch):
     with pytest.raises(rg.Refused, match="exceeds"):
         inventory(tar)
     assert inventory.copies[0].killed and inventory.copies[0].stdout.tell() <= 20_001
+
+
+def test_inventory_docker_commands_and_transient_failures(monkeypatch):
+    """The real argv at the subprocess boundary (create without network, cp of site-packages to stdout, rm), and
+    each Docker failure mode classified: transport errors, non-zero exits and a cp timeout are RetryLater."""
+    import time
+    seen = []
+
+    def docker(argv, **kw):
+        seen.append(argv)
+        assert kw["timeout"] == 30 and kw["capture_output"] is True
+        return subprocess.CompletedProcess(argv, 0, stdout=CTR + "\n" if argv[1] == "create" else "", stderr="")
+
+    good = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n"})
+
+    def popen(argv, **kw):
+        seen.append(argv)
+        assert kw["stdout"] == subprocess.PIPE
+        return Copy(good)
+    assert host.api_inventory(API, docker, popen)["packages"] == [["pip", "25.0.1"]]
+    assert seen == [["docker", "create", "--network", "none", API],
+                    ["docker", "cp", f"{CTR}:{host.SITE_PACKAGES}", "-"], ["docker", "rm", CTR]]
+
+    def broken(argv, **kw):
+        raise OSError("daemon gone")
+    with pytest.raises(host.RetryLater, match="docker create failed"):
+        host.api_inventory(API, broken, popen)
+
+    class Slow(Copy):
+        def __init__(self):
+            super().__init__(good)
+            self.stdout = self
+
+        def read(self, n=-1):
+            time.sleep(0.3)
+            return b""
+
+        def poll(self):
+            return -9 if self.killed else None
+    monkeypatch.setattr(host, "COPY_TIMEOUT_S", 0.05)
+    with pytest.raises(host.RetryLater, match="failed"):
+        host.api_inventory(API, docker, lambda argv, **kw: Slow())
+
+
+def _ready_record(tmp_path, **over):
+    path = tmp_path / ("ab" * 32 + ".json")
+    record = {"inputs_digest": "ab" * 32, "status": "ready", "attempt": 1,
+              "images": {n: "sha256:" + str(i) * 64 for i, n in enumerate(rg.BOUND, 1)}} | over
+    path.write_text(json.dumps(record))
+    return path, record
+
+
+def test_a_transient_inventory_failure_is_retried_without_a_rebuild_and_bounded(tmp_path, monkeypatch):
+    """rev4 finding: a Docker hiccup used to fail the build record for good (founder --retry, a rebuild). Now the
+    record stays ready-without-inventory (the gateway waits, uncounted), the next prepare or timer tick re-measures
+    the same images, at most INVENTORY_ATTEMPTS times; a content refusal still fails the record."""
+    path, record = _ready_record(tmp_path)
+    monkeypatch.setattr(host, "api_inventory", lambda image, docker: (_ for _ in ()).throw(host.RetryLater("x")))
+    for n in range(1, host.INVENTORY_ATTEMPTS + 1):
+        with pytest.raises(host.RetryLater, match=f"{n}/{host.INVENTORY_ATTEMPTS}"):
+            host._complete_inventory(path, json.loads(path.read_text()), None)
+        assert json.loads(path.read_text())["status"] == "ready" and "installed" not in json.loads(path.read_text())
+    with pytest.raises(rg.Refused, match="prepare --retry"):
+        host._complete_inventory(path, json.loads(path.read_text()), None)
+    path, record = _ready_record(tmp_path)
+    monkeypatch.setattr(host, "api_inventory", lambda image, docker: {"image": image, "packages": [["pip", "25.0.1"]]})
+    assert host._complete_inventory(path, record, None)["outcome"] == "PREPARED"
+    assert json.loads(path.read_text())["installed"]["image"] == record["images"]["api"]
+    assert host._complete_inventory(path, json.loads(path.read_text()), None) is None      # nothing left to do
+    path, record = _ready_record(tmp_path)
+    monkeypatch.setattr(host, "api_inventory", lambda image, docker: (_ for _ in ()).throw(rg.Refused(".pth")))
+    with pytest.raises(rg.Refused, match="inventory failed"):
+        host._complete_inventory(path, record, None)
+    assert json.loads(path.read_text())["status"] == "failed"
+
+
+@pytest.mark.parametrize("recipe", [False, True], ids=["same", "changed"])
+def test_prepare_measures_the_inventory_only_for_a_recipe_change(tmp_path, monkeypatch, recipe):
+    """Only a recipe-changing release carries dependency evidence, so only it needs the inventory: an
+    unchanged-recipe build (all the timer builds) is ready without one and never waits on Docker reads."""
+    digest = "ab" * 32
+    images = {n: "sha256:" + str(i) * 64 for i, n in enumerate(rg.BOUND, 1)}
+    monkeypatch.setattr(host, "bundle_problem", lambda **k: None)
+    monkeypatch.setattr(rg, "read_ledger", lambda path: {"last_sha": "1" * 40})
+    monkeypatch.setattr(rg, "chain_parent", lambda state: None)
+    monkeypatch.setattr(host, "_recipe_changed", lambda cfg, a, b: recipe)
+    monkeypatch.setattr(host, "_git", lambda *a: "")
+    monkeypatch.setattr(host.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
+    monkeypatch.setattr(rg, "release_archive", lambda clone, sha: b"tar")
+    monkeypatch.setattr(rg, "inputs_digest", lambda tar: digest)
+    monkeypatch.setattr(host, "_build_record_path", lambda d: tmp_path / f"{d}.json")
+    monkeypatch.setattr(host, "build_release", lambda cfg, sha, d: None)
+    monkeypatch.setattr(host, "_bounds_line", lambda out: {"inputs": digest, **images})
+    monkeypatch.setattr(host, "images_present", lambda ids, docker: True)
+    monkeypatch.setattr(host, "api_inventory", lambda image, docker: (_ for _ in ()).throw(host.RetryLater("x")))
+    cfg = type("C", (), {"run_root": tmp_path / "run", "clone": tmp_path, "fetch_url": "x", "branch": "main",
+                         "ledger": None, "repository": "seerxo/os"})()
+    call = lambda: host._prepare_locked(cfg, "2" * 40, founder=True, retry=False, bootstrap=False, now=NOW,  # noqa: E731
+                                        run=lambda env, script: (0, ""), docker=None)
+    if recipe:
+        with pytest.raises(host.RetryLater, match="1/"):
+            call()
+    else:
+        assert call()["outcome"] == "PREPARED"
+    record = json.loads((tmp_path / f"{digest}.json").read_text())
+    assert record["status"] == "ready" and record["images"] == images and "installed" not in record
