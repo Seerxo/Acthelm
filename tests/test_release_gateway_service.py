@@ -483,7 +483,8 @@ def test_gateway_state_is_fsynced_with_its_directory(w, monkeypatch):
 
 # --------------------------------------------------------------------------- dependency evidence (R-ev)
 
-DOCKERFILE = "FROM python:3.12-slim AS api\nRUN pip install --no-compile -r requirements.txt\n"
+DOCKERFILE = "FROM python:3.12-slim AS api\nRUN pip install --no-compile --require-hashes -r requirements.txt\n"
+HASH = " \\\n    --hash=sha256:" + "ab" * 32                  # a release lock must be hash-pinned (rg.parse_pins)
 
 
 def running_lock(w):
@@ -497,7 +498,7 @@ def running_lock(w):
     return sha
 
 
-def bump(w, lock="a==1.0\n", dockerfile=DOCKERFILE, packages=(("a", "1.0"), ("pip", "25.0.1"))):
+def bump(w, lock=f"a==1.0{HASH}\n", dockerfile=DOCKERFILE, packages=(("a", "1.0"), ("pip", "25.0.1"))):
     """A candidate that changes the lock; root measured `packages` in its api image (None: an old-bundle record)."""
     sha = w.commit("bump", **{"requirements.txt": lock, "Dockerfile": dockerfile})
     w.push()
@@ -541,6 +542,7 @@ def test_deps_refused(tmp_path):
     """No install line, a non-pin lock line, an extra package, or the base image's pip missing: refused, unchecked."""
     for i, (kw, why) in enumerate([
             ({"lock": "a>=1.0\n"}, "not an exact == pin"),
+            ({"lock": "a==1.0\n"}, "without --hash"),                         # option C: the lock is hash-pinned
             ({"packages": (("a", "1.0"), ("pip", "25.0.1"), ("evil", "1"))}, "not exactly the lock"),
             ({"packages": (("a", "1.0"),)}, "not exactly the lock")]):
         (tmp_path / str(i)).mkdir()

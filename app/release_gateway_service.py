@@ -158,7 +158,7 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
     evidence except OSV (rg.valid_dependencies), or a reason to WAIT. Raises Refused when this commit can never be
     evidenced: the lock is not all `==` pins, or the host-measured image inventory is not exactly the lock plus the
     base image's own packages. The Dockerfile is not read: what is evidenced is measured in the built api image."""
-    pins = rg.parse_pins(_blob(cfg, sha, "requirements.txt"))
+    pins = rg.parse_pins(_blob(cfg, sha, "requirements.txt"), hashed=True)
     old = rg.parse_pins(_blob(cfg, running, "requirements.txt"))
     record, problem = read_build_record(cfg.builds, inputs)
     if problem or not isinstance(record, dict) or record.get("status") != "ready":

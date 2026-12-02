@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1500,7 +1501,9 @@ def test_a_reconcile_statement_already_in_history_is_refused_even_if_the_ledger_
 
 # --------------------------------------------------------------------------- dependency evidence (R-ev)
 
-LOCK = "# lock\na==1.0\nb_x==2.0 ; sys_platform == 'win32'  # win only\nc==3 ; python_version < '3.14'\n"
+H = "--hash=sha256:" + "ab" * 32
+LOCK = (f"# lock\na==1.0 \\\n    {H} \\\n    {H.replace('ab', 'cd')}\n"          # uv's hashed format
+        f"b_x==2.0 ; sys_platform == 'win32' {H}\nc==3 ; python_version < '3.14' \\\n    {H}\n")
 RUNNING_LOCK = "a==0.9\nb_x==2.0 ; sys_platform == 'win32'\nc==3 ; python_version < '3.14'\n"
 GOOD = [["a", "1.0"], ["c", "3"], ["pip", "25.0.1"]]
 PINS = rg.parse_pins(LOCK)
@@ -1535,7 +1538,82 @@ def test_deps_pins():
         ["b-x", "2.0 ; sys_platform == 'win32'", None], ["c", "3 ; python_version < '3.14'", "3"]]
     for text in ("a>=1\n", "a==1\n-r x.txt\n", "-e .\n", "a[x]==1\n", "a==1\nA==2\n", "# c\n", "a==1 junk\n",
                  "a==1 \\\n"):
-        refused("not an exact == pin|pins a name twice", rg.parse_pins, text)
+        refused("not an exact == pin|pins a name twice|ends inside", rg.parse_pins, text)
+
+
+def test_parse_pins_reads_the_hashed_lock_and_nothing_else():
+    """Option C: the lock is uv's hash-pinned format (continuation lines of --hash=sha256 options, markers). The
+    gateway and host read it as the same [name, version, marker] rows; every other option, a malformed hash, a
+    comment or blank line inside a continuation, or a dangling continuation is refused; a release lock must carry a
+    hash on every pin (hashed=True)."""
+    assert rg.parse_pins(LOCK, hashed=True) == PINS == rg.parse_pins(LOCK.replace(" \\\n    ", " "))
+    assert PINS[0] == ["a", "1.0", ""] and PINS[2] == ["c", "3", "python_version < '3.14'"]
+    real = (ROOT / "requirements.txt").read_text()
+    pins = rg.parse_pins(real, hashed=True)
+    assert len(pins) == 51 and ["greenlet", "3.5.6"] == pins[[p[0] for p in pins].index("greenlet")][:2]
+    assert rg.marker_holds(pins[[p[0] for p in pins].index("greenlet")][2])    # installed on the Linux target
+    for text in (f"a==1 \\\n    --hash=md5:{'ab' * 16}\n", f"a==1 \\\n    --hash=sha256:{'ab' * 31}\n",
+                 f"a==1 {H} --index-url https://x\n", f"a==1 ; python_version >= '3' --index-url x {H}\n",
+                 f"a==1 \\\n    # c\n    {H}\n", f"a==1 \\\n\n    {H}\n", f"a==1 # c \\\n    {H}\n",
+                 f"a==1 \\\n    {H} \\\n", f"{H}\n", f"a==1 {H}\nA==2 {H}\n",
+                 f"a==1 {H}\nb==2 \\\n",                                           # a dangling last pin
+                 f"a==1 \\\n    ; python_version >= '3' # c\n"):                      # a comment in a continuation
+        refused("not an exact == pin|pins a name twice|continu", rg.parse_pins, text)
+    refused("without --hash", rg.parse_pins, f"a==1 {H}\nb==2\n", hashed=True)
+    assert rg.parse_pins(f"a==1 {H}\nb==2\n") == [["a", "1", ""], ["b", "2", ""]]     # the running lock may predate
+
+
+def _wheel(directory, name, version, requires=()):
+    """A minimal valid wheel built offline; returns its path and sha256."""
+    import base64
+    import hashlib
+    import zipfile
+    meta = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+    meta += "".join(f"Requires-Dist: {r}\n" for r in requires)
+    files = {f"{name}/__init__.py": b"", f"{name}-{version}.dist-info/METADATA": meta.encode(),
+             f"{name}-{version}.dist-info/WHEEL": b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\n"
+                                                    b"Tag: py3-none-any\n"}
+    def digest(d):
+        return base64.urlsafe_b64encode(hashlib.sha256(d).digest()).rstrip(b"=").decode()
+    record = "".join(f"{n},sha256={digest(d)},{len(d)}\n" for n, d in files.items())
+    record += f"{name}-{version}.dist-info/RECORD,,\n"
+    path = directory / f"{name}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(path, "w") as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+        z.writestr(f"{name}-{version}.dist-info/RECORD", record)
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_pip_hash_checking_refuses_a_changed_artifact_and_an_unlocked_dependency(tmp_path):
+    """Option C, what pip itself enforces with the install line's options (offline, local wheels): the locked
+    artifact installs; one whose bytes differ from the locked hash is refused; a dependency the lock does not pin
+    (with a hash) is refused instead of being resolved."""
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    _, good = _wheel(wheels, "alpha", "1.0")
+    _, beta = _wheel(wheels, "beta", "1.0", requires=["gamma==1.0"])
+    _wheel(wheels, "gamma", "1.0")
+
+    def install(lock):
+        (tmp_path / "req.txt").write_text(lock)
+        return subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--find-links", str(wheels),
+                               "--disable-pip-version-check", "--no-cache-dir", "--no-compile", "--require-hashes",
+                               "--only-binary=:all:", "--target", str(tmp_path / f"t{len(lock)}"), "-r",
+                               str(tmp_path / "req.txt")], capture_output=True, text=True, timeout=120)
+    assert install(f"alpha==1.0 \\\n    --hash=sha256:{good}\n").returncode == 0
+    bad = install(f"alpha==1.0 \\\n    --hash=sha256:{'0' * 64}\n")
+    assert bad.returncode != 0 and "DO NOT MATCH THE HASHES" in bad.stderr.upper()
+    unlocked = install(f"beta==1.0 \\\n    --hash=sha256:{beta}\n")
+    assert unlocked.returncode != 0 and "gamma" in unlocked.stderr.lower()
+    assert rg.parse_pins(f"alpha==1.0 --hash=sha256:{good}\n", hashed=True) == [["alpha", "1.0", ""]]
+
+
+def test_the_install_takes_only_the_hashed_lock_as_wheels():
+    """Option C: the api install (the worker is FROM api) is hash-checked and binary-only, and the lock is hashed."""
+    lines = [line for line in (ROOT / "Dockerfile").read_text().splitlines() if "pip install" in line]
+    assert lines == ["RUN pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: "
+                     "-r requirements.txt && pip check"]
 
 
 def test_deps_inventory():
@@ -1620,9 +1698,11 @@ def test_deps_host_refusals(keys, policy):
         ({"d": deps(installed={"image": bound(SHA)["api"], "packages": GOOD})},
          "another api image"),
         ({"d": deps(installed=deps()["installed"] | {"packages": GOOD + [["evil", "1"]]})}, "not exactly the lock"),
-        ({"d": deps(), "requirements": {"running": RUNNING_LOCK, "release": "a==1.1\n"}}, "host's own clone"),
+        ({"d": deps(), "requirements": {"running": RUNNING_LOCK, "release": f"a==1.1 {H}\n"}}, "host's own clone"),
         ({"d": deps(), "requirements": {"running": "a==0.8\n", "release": LOCK}}, "host's own clone"),
         ({"d": deps(), "requirements": None}, "cannot read the lock"),
+        ({"d": deps(), "requirements": {"running": RUNNING_LOCK, "release": RUNNING_LOCK.replace("0.9", "1.0")}},
+         "without --hash"),                                                       # option C: release lock unhashed
         ({"d": deps(pins_changed=[]), "reviewed": deps()}, "another diff, commit or nonce"),   # changed after review
         ({"d": None, "reviewed": deps()}, "another diff, commit or nonce"),                    # stripped after review
     ]:

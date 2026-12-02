@@ -500,7 +500,13 @@ and list concrete findings with their reasons.
 The packet's "dependencies" field, when not null, was assembled by the release gateway and the production host, not
 by the code under review. What each part shows, and what it does not: "pins" is this commit's requirements.txt as
 parsed, and "pins_changed" its difference from the running release, environment markers included; the host re-reads
-both from its own clone and refuses any difference. "installed" is the name and version each *.dist-info/METADATA
+both from its own clone and refuses any difference. That requirements.txt must carry a sha256 --hash on every pin
+(gateway and host refuse otherwise), and pip refuses, at install from it, any artifact whose bytes match none of a
+pin's hashes and any dependency the file does not pin. The hashes prove only that what pip downloaded is
+byte-identical to an artifact the lock names; they do not prove that it is free of vulnerabilities, that files were
+not changed after the install, or that the image was installed from this file (the Dockerfile is not measured).
+"pins" and "pins_changed" leave hashes out: a hash-only change is visible in the diff alone. "installed" is the name
+and version each *.dist-info/METADATA
 states in /usr/local/lib/python3.12/site-packages of the api image built from this commit's inputs (its image ID is
 the one the manifest binds), read by the host without running the image. The host also hashed every file in that
 directory: each must match the sha256 and size of one row of a pip RECORD in the same image, and any bytecode file
@@ -584,6 +590,7 @@ MARKER_TARGETS = tuple({"python_version": "3.12", "python_full_version": "3.12.1
                        for m in ("x86_64", "aarch64"))
 _MARKER_TOKEN = re.compile(r"\s*(?:(\(|\)|==|!=|<=|>=|<|>)|'([^']*)'|\"([^\"]*)\"|([a-z_]+))")
 _PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9.!+-]+)(?:\s*;\s*(\S.*))?")
+_HASHES = re.compile(r"(\S.*?)((?:\s+--hash=sha256:[0-9a-f]{64})*)")
 
 
 def pep503(name: str) -> str:
@@ -666,18 +673,38 @@ def pins_changed(old: list, new: list) -> list[list]:
     return [[n, a.get(n), b.get(n)] for n in sorted(a.keys() | b.keys()) if a.get(n) != b.get(n)]
 
 
-def parse_pins(text: str) -> list[list[str]]:
-    """requirements.txt as [name, version, marker] rows. Refused unless every non-comment line is one exact `==` pin
-    (no extras, ranges, options, URLs or includes) and each name appears once: anything else is not a lock."""
-    pins = []
+def parse_pins(text: str, hashed: bool = False) -> list[list[str]]:
+    """requirements.txt as [name, version, marker] rows. Refused unless every logical line is one exact `==` pin (no
+    extras, ranges, URLs or includes), optionally followed by `--hash=sha256:<64 hex>` options and nothing else, and
+    each name appears once: anything else is not a lock. A line ending in `\\` continues on the next; a comment or
+    blank line inside a continuation, or a file ending in one, is refused (not guessed). `hashed`: every pin must
+    carry at least one hash (pip's hash-checking mode then requires them all at install)."""
+    pins, buf = [], None
     for raw in text.splitlines():
-        line = re.split(r"(?:^|\s)#", raw, maxsplit=1)[0].strip()
+        cont = raw.rstrip().endswith("\\")
+        body = raw.rstrip()[:-1] if cont else raw
+        if buf is not None:
+            if "#" in raw or not raw.strip():
+                raise Refused("requirements.txt has a comment or blank line inside a continued line")
+            buf += " " + body.strip()
+        elif cont and "#" in raw:
+            raise Refused("requirements.txt continues a line that has a comment")
+        else:
+            buf = re.split(r"(?:^|\s)#", body, maxsplit=1)[0].strip()
+        if cont:
+            continue
+        line, buf = buf, None
         if not line:
             continue
-        m = _PIN.fullmatch(line)
-        if not m:
+        spec, hashes = _HASHES.fullmatch(line).groups()
+        m = _PIN.fullmatch(spec)
+        if not m or "--" in spec:
             raise Refused(f"requirements.txt line is not an exact == pin: {line[:80]}")
+        if hashed and not hashes:
+            raise Refused(f"requirements.txt pins {m[1][:80]} without --hash: the lock is not hash-pinned")
         pins.append([pep503(m[1]), m[2], (m[3] or "").strip()])
+    if buf is not None:
+        raise Refused("requirements.txt ends inside a continued line")
     if not pins or len({p[0] for p in pins}) != len(pins):
         raise Refused("requirements.txt is empty or pins a name twice")
     return pins
@@ -858,7 +885,8 @@ def _check_dependencies(m: dict, host_facts: dict) -> None:
         raise Refused("dependency evidence measured another api image than the manifest binds")
     lock = host_facts.get("requirements") or {}
     try:                                            # the host's own reading of the lock, never the gateway's
-        pins, running = parse_pins(lock.get("release") or ""), parse_pins(lock.get("running") or "")
+        pins = parse_pins(lock.get("release") or "", hashed=True)
+        running = parse_pins(lock.get("running") or "")
     except Refused as refused:
         raise Refused(f"the host cannot read the lock from its own clone: {refused}") from None
     if pins != deps["pins"] or pins_changed(running, pins) != deps["pins_changed"]:

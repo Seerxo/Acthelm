@@ -78,9 +78,20 @@ path or a migration, because the host re-classifies the change from its own diff
    Dependency evidence (a release that changes `Dockerfile` or `requirements.txt`; the packet field `dependencies`,
    null otherwise, also copied to `manifest.evidence.dependencies`, bound by the attestation's `packet_sha256`).
    What each part proves, and what it does not:
-   - `pins` / `pins_changed`: the commit's `requirements.txt`, every line one `==` pin, and its difference from the
-     running release (version or environment marker). The host re-parses both blobs from its own clone and refuses
-     any difference.
+   - `pins` / `pins_changed`: the commit's `requirements.txt`, every logical line one `==` pin with optional
+     `--hash=sha256:` options (uv's `--generate-hashes` format; anything else refused), and its difference from the
+     running release (version or environment marker; hashes are left out, a hash-only change shows in the diff). The
+     host re-parses both blobs from its own clone and refuses any difference. The release's lock must carry a hash on
+     every pin (`parse_pins(hashed=True)`, gateway and host). The api install (`--require-hashes
+     --only-binary=:all:`, Dockerfile text, not measured) then takes only those exact wheels and fails on any
+     dependency the lock does not pin. Hashes prove that downloaded artifacts are byte-identical to locked ones; not
+     the absence of vulnerabilities (that is `osv`), not post-install integrity (`installed` is in-image consistency
+     only), and they are not whole-image evidence.
+     Rebuilds without a recipe change (rev14 finding): the lock, the Dockerfile and its pinned base digest are
+     unchanged (a change to either file is a recipe change and carries evidence), so a rebuild's pip can install only
+     the same hashed artifacts the evidenced release reviewed and cannot add an unlocked dependency. What the rebuild
+     installs is therefore what was evidenced, as far as the hashes reach; the Dockerfile's other instructions remain
+     diff text.
    - `installed`: the name and version each `*.dist-info/METADATA` states in the bound api image's
      `/usr/local/lib/python3.12/site-packages`, read by root in `prepare` or the timer
      (`release_host.api_inventory`: `docker create`, a streamed and size-bounded
