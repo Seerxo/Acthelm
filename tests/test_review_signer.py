@@ -606,3 +606,56 @@ def test_no_clone_configured_keeps_the_single_stage_signer():
     assert "/var/lib/release-gateway/clone.git:/run/review-source/clone.git:ro" in sig["volumes"]
     assert sig["environment"]["REVIEW_SOURCE_CLONE"] == "/run/review-source/clone.git"
     assert "openssh-client git" in DOCKERFILE
+
+
+# --------------------------------------------------------------------------- capacity: whole input or no review
+
+def test_capacity_counts_code_points_and_keeps_the_body_limit_separate(monkeypatch):
+    """The Codex limit is in characters (code points), the reasoner limit in request bytes: two checks."""
+    monkeypatch.setattr(rs, "REASONER_MAX_BODY", 10**9)
+    at = {"prompt": "é" * rs.MAX_PROMPT_CHARS}                       # 2 UTF-8 bytes each: still within, by chars
+    assert len(at["prompt"].encode()) == 2 * rs.MAX_PROMPT_CHARS and rs.capacity_problem(at) is None
+    assert "characters" in rs.capacity_problem({"prompt": "é" * (rs.MAX_PROMPT_CHARS + 1)})
+    monkeypatch.setattr(rs, "REASONER_MAX_BODY", 1000)
+    assert "bytes" in rs.capacity_problem({"prompt": "é" * 200})     # 200 chars, but é x200 > 1000 bytes
+    assert rs.MAX_PROMPT_CHARS == 1_048_576 - rs.CODEX_INPUT_MARGIN < 1_048_576
+
+
+@pytest.mark.parametrize("delta,asked", [(1, True), (0, True), (-1, False)], ids=["below", "at", "above"])
+def test_stage_one_over_the_codex_input_limit_is_refused_not_sent(k, monkeypatch, delta, asked):
+    p = packet()
+    size = len(rg.RELEASE_REVIEW_PROMPT + json.dumps(p))
+    monkeypatch.setattr(rs, "MAX_PROMPT_CHARS", size + delta)   # +1 below, 0 at, -1 above
+    reasoner = Reasoner("REJECT")
+    status, answer = signer(k, reasoner).handle(request(k, p))
+    assert bool(reasoner.calls) == asked
+    if asked:
+        assert status == 200
+    else:
+        assert status == 413 and "capacity" in answer["error"] and "attestation" not in answer
+
+
+@pytest.mark.parametrize("delta,asked", [(1, True), (0, True), (-1, False)], ids=["below", "at", "above"])
+def test_stage_two_is_whole_or_not_sent_and_never_approves_partially(k, tmp_path, monkeypatch, delta, asked):
+    """Stage 2's complete prompt (instructions, packet, prior findings, every changed file, JSON overhead) must fit;
+    one character over is an explicit capacity status and the stage-1 REJECT is signed, never a partial review."""
+    status, _, probe, _, _ = _two_stage(k, tmp_path / "probe", "REJECT", "REJECT")
+    size = len(probe.calls[1]["prompt"])
+    monkeypatch.setattr(rs, "MAX_PROMPT_CHARS", size + delta)   # +1 below, 0 at, -1 above
+    log = tmp_path / "log" / "findings.jsonl"
+    log.parent.mkdir(mode=0o700)
+    status, answer, reasoner, _, _ = _two_stage(k, tmp_path / "run", "REJECT", "APPROVE", log=str(log))
+    entry = json.loads(log.read_text())
+    assert status == 200 and (len(reasoner.calls) == 2) == asked
+    assert answer["attestation"]["verdict"] == ("APPROVE" if asked else "REJECT")
+    if not asked:
+        assert entry["stage2"]["status"].startswith("capacity:") and entry["verdict"] == "REJECT"
+
+
+def test_a_changed_file_that_cannot_fit_is_a_capacity_failure_not_an_omission(k, tmp_path, monkeypatch):
+    monkeypatch.setattr(rs, "MAX_SOURCE_OBJECT", 3)                  # app/x.py (6 bytes) no longer fits whole
+    log = tmp_path / "log" / "findings.jsonl"
+    log.parent.mkdir(mode=0o700)
+    status, answer, reasoner, _, _ = _two_stage(k, tmp_path, "REJECT", "APPROVE", log=str(log))
+    assert status == 200 and answer["attestation"]["verdict"] == "REJECT" and len(reasoner.calls) == 1
+    assert json.loads(log.read_text())["stage2"]["status"].startswith("capacity: changed file")

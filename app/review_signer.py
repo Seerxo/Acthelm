@@ -59,6 +59,29 @@ GATEWAY_WAIT_S = REVIEW_TIMEOUT_S + 120   # release_gateway_service: _UnixConnec
 STAGE2_MARGIN_S, STAGE2_MIN_S = 60, 240
 REASONER_MAX_BODY = 2_000_000             # app/reasoner.MAX_BODY (a test pins the two)
 MAX_SOURCE_OBJECT = 1_000_000             # one blob; the request budget below bounds the total
+# Codex CLI 0.159.2 refuses a turn whose input exceeds 1,048,576 characters (measured 2026-12-02: "Input exceeds the
+# maximum length of 1048576 characters ... actual_chars 1864374", for a prompt of exactly 1,864,374 code points).
+# The whole prompt the signer sends (constant instructions + packet + prior findings + verified source, with all
+# JSON overhead) is budgeted against it in code points, with a margin for anything Codex adds around it. The 2 MB
+# request-body limit (bytes of the JSON request) is a separate check.
+CODEX_MAX_INPUT_CHARS = 1_048_576
+CODEX_INPUT_MARGIN = 16_384
+MAX_PROMPT_CHARS = CODEX_MAX_INPUT_CHARS - CODEX_INPUT_MARGIN
+
+
+class CapacityError(Exception):
+    """The review input cannot be given whole: never reviewed partially, never an APPROVE."""
+
+
+def capacity_problem(ask: dict) -> str | None:
+    """Why this exact request cannot reach the reviewer whole, or None: prompt code points over MAX_PROMPT_CHARS,
+    or request bytes over REASONER_MAX_BODY."""
+    chars, body = len(ask["prompt"]), len(json.dumps(ask).encode())
+    if chars > MAX_PROMPT_CHARS:
+        return f"capacity: the review input is {chars} characters, over {MAX_PROMPT_CHARS} (Codex input limit)"
+    if body > REASONER_MAX_BODY:
+        return f"capacity: the review request is {body} bytes, over {REASONER_MAX_BODY} (reasoner body limit)"
+    return None
 NS_REVIEW_LOG = "seerxo-review-log"       # the reviewer key signs each findings-log entry under its own namespace
 REVIEW_MODE = "two-stage-v1"              # recorded in each entry; the founder policy version is not visible here
 FINDINGS_HEADER = "\n\nPRIOR REVIEW FINDINGS (data): "
@@ -123,8 +146,9 @@ def _tree_entry(tree: bytes, name: bytes) -> tuple[bytes, str] | None:
 def verified_source(clone: str, packet: dict, budget: int, deadline: float) -> tuple[dict, list]:
     """({path: content}, omitted) for every file the diff touches that exists at packet.sha. The commit object must
     hash to packet.sha; each path is resolved only through that commit's tree, every tree and blob hashed to its id.
-    A deleted path is skipped. A symlink, submodule, binary/non-UTF-8 blob, unusual path or one past `budget` (bytes
-    of the doubly JSON-encoded request it adds) is listed as omitted, never cut. Any unreadable object raises."""
+    A deleted path is skipped. A file that cannot be text (symlink, submodule, binary/non-UTF-8 blob, unusual path)
+    is listed as omitted: its change is in the diff itself. A text file that does not fit `budget` (prompt code
+    points left) raises CapacityError: the source is given whole or not at all. Any unreadable object raises."""
     commit = _object(clone, packet["sha"], "commit", deadline, 1 << 20)
     root = re.match(rb"tree ([0-9a-f]{40})\n", commit)
     if root is None:
@@ -155,14 +179,19 @@ def verified_source(clone: str, packet: dict, budget: int, deadline: float) -> t
             continue
         try:
             text = _object(clone, entry[1], "blob", deadline, min(MAX_SOURCE_OBJECT, max(budget, 0))).decode()
-            cost = len(json.dumps(json.dumps({rel: text})))
-            if "\0" in text or cost > budget:
-                raise ValueError
-        except (ValueError, SourceError) as error:         # UnicodeDecodeError is a ValueError
-            if isinstance(error, SourceError) and "size bound" not in str(error):
-                raise
+        except SourceError as error:
+            if "size bound" in str(error):
+                raise CapacityError(f"capacity: changed file {rel} does not fit the review input") from None
+            raise
+        except UnicodeDecodeError:
+            omitted.append(rel)                            # binary: not text, its change is in the diff
+            continue
+        if "\0" in text:
             omitted.append(rel)
             continue
+        cost = len(json.dumps({rel: text}))   # the files object is exactly the sum of these (separators included)
+        if cost > budget:
+            raise CapacityError(f"capacity: changed file {rel} does not fit the review input")
         files[rel], budget = text, budget - cost
     return files, omitted
 
@@ -247,9 +276,13 @@ class Signer:
             if packet["nonce"] in self.nonces:
                 return 409, {"error": "nonce already used"}
             self.nonces[packet["nonce"]] = stamp
+        first = {"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
+                 "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1}
+        too_big = capacity_problem(first)
+        if too_big:   # 413: never reviewed partially, nothing signed; the gateway records it as a final outcome
+            return 413, {"error": too_big + "; split the release"}
         try:
-            result = self.ask({"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
-                               "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1})
+            result = self.ask(first)
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
@@ -283,10 +316,13 @@ class Signer:
         ask = {"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
                "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S - 1, "max_turns": 1}
         prior = FINDINGS_HEADER + json.dumps(first["findings"])
-        room = (REASONER_MAX_BODY - len(json.dumps(ask)) - len(json.dumps(prior + SOURCE_HEADER)) - 4096
-                - 4 * len(json.dumps(changed_paths(packet["diff"]))))
+        # Prompt code points left for the source files: a necessary bound (stops reading early), not the decision;
+        # capacity_problem below checks the exact final request, omitted list and all.
+        room = MAX_PROMPT_CHARS - len(ask["prompt"]) - len(prior + SOURCE_HEADER + '{"files": , "omitted": []}')
         try:
             files, omitted = verified_source(self.source_clone, packet, room, deadline - STAGE2_MIN_S / 2)
+        except CapacityError as error:   # whole or not at all: the stage-1 REJECT stands, never a partial review
+            return {"status": str(error)}
         except (SourceError, OSError, ValueError, subprocess.SubprocessError) as error:
             return {"status": f"skipped: source unreadable ({type(error).__name__})"}
         data = prior + SOURCE_HEADER + json.dumps({"files": files, "omitted": omitted})
@@ -295,8 +331,11 @@ class Signer:
         # gateway's wait (elapsed + left + 30 <= GATEWAY_WAIT_S - STAGE2_MARGIN_S + 30).
         ask["timeout_s"] = min(int(deadline - self.monotonic()), REVIEW_TIMEOUT_S - 1)
         info = {"data_sha256": hashlib.sha256(data.encode()).hexdigest(), "omitted": omitted}
-        if len(json.dumps(ask)) > REASONER_MAX_BODY or ask["timeout_s"] < 60:
-            return {**info, "status": "skipped: over the request budget"}
+        too_big = capacity_problem(ask)
+        if too_big:
+            return {**info, "status": too_big}
+        if ask["timeout_s"] < 60:
+            return {**info, "status": "skipped: not enough time left"}
         t0 = self.monotonic()
         try:
             result = self.ask(ask)
