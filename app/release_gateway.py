@@ -500,17 +500,21 @@ and list concrete findings with their reasons.
 The packet's "dependencies" field, when not null, was assembled by the release gateway and the production host, not
 by the code under review. What each part shows, and what it does not: "pins" is this commit's requirements.txt as
 parsed, and "pins_changed" its difference from the running release, environment markers included; the host re-reads
-both from its own clone and refuses any difference. "installed" is the name and version in each *.dist-info/METADATA
-in the site-packages directory of the api image built from this commit (its image ID included), read by the host
-without running the image. The host also hashed every file there: each must match the sha256 and size its
-distribution's pip RECORD declares, and any bytecode file (.pyc), link, unrecorded file or top-level .pth is refused
-(bytecode a RECORD lists may only be absent). That proves site-packages holds exactly the files the installed wheels
-declared, not that those wheels are PyPI's own (the lock has no hashes). The release is refused unless "installed"
-is exactly the pins whose markers hold on CPython 3.12.15 Linux plus pip 25.0.1 of the pinned base image.
+both from its own clone and refuses any difference. "installed" is the name and version each *.dist-info/METADATA
+states in /usr/local/lib/python3.12/site-packages of the api image built from this commit's inputs (its image ID is
+the one the manifest binds), read by the host without running the image. The host also hashed every file in that
+directory: each must match the sha256 and size of one row of a pip RECORD in the same image, and any bytecode file
+(.pyc), link, unrecorded file, egg or top-level .pth is refused (bytecode a RECORD lists may only be absent). That
+proves only consistency inside the image: the RECORDs and METADATA are read from the same image and are not
+authenticated against the wheels or PyPI, so a build step can change a package's files together with its RECORD
+and METADATA. The release is refused unless "installed" is exactly the pins whose markers hold on CPython 3.12.15
+Linux plus pip 25.0.1.
 Not measured, and no guarantee is given about it: the Dockerfile (how the image was built, its base image and
-interpreter, its other instructions), everything outside site-packages in the api image (the standard library,
-console scripts, /app), and the worker and other images. Those are diff text you must judge yourself. "install" is
-the host's record that the build of these inputs succeeded, nothing more. "osv" is the gateway's own query of
+interpreter, its other instructions), whether the image's interpreter uses that directory, whether the installed
+code is PyPI's code for the pinned versions, everything outside site-packages in the api image (the standard
+library, console scripts, /app), and the worker and other images. Those are diff text you must judge yourself.
+"install" is the gateway's copy of the build record's status, recipe, attempt and times; the host verifier
+re-checks only that record's inputs digest and inventory. "osv" is the gateway's own query of
 api.osv.dev for these versions, at the time it states: "fixed" lists the fixed versions from each advisory's PyPI
 ECOSYSTEM ranges; which versions are vulnerable comes from the batch query alone. Each PyPI entry needs an
 ECOSYSTEM range, every ECOSYSTEM range needs "introduced", and SEMVER and GIT ranges are ignored for "fixed" (a GIT

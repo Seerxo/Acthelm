@@ -81,22 +81,27 @@ path or a migration, because the host re-classifies the change from its own diff
    - `pins` / `pins_changed`: the commit's `requirements.txt`, every line one `==` pin, and its difference from the
      running release (version or environment marker). The host re-parses both blobs from its own clone and refuses
      any difference.
-   - `installed`: the name and version in each `*.dist-info/METADATA` in the bound api image's site-packages,
-     read by root in `prepare` (`release_host.api_inventory`: `docker create`, a streamed and size-bounded
+   - `installed`: the name and version each `*.dist-info/METADATA` states in the bound api image's
+     `/usr/local/lib/python3.12/site-packages`, read by root in `prepare` or the timer
+     (`release_host.api_inventory`: `docker create`, a streamed and size-bounded
      `docker cp`, `docker rm`; never started). Every file streamed is hashed: each must match the sha256 and size
-     in its distribution's pip `RECORD` (one claim per path; the RECORD itself and the base's `README.txt`,
-     pinned by hash, excepted). Any `.pyc`, link, unrecorded file, member outside site-packages or named twice, egg
-     or top-level `.pth` is refused (the lock installs none: measured); recorded bytecode may only be absent. The
-     Dockerfile installs with `--no-compile` after `PYTHONDONTWRITEBYTECODE=1` (not checked: a `.pyc` is refused
-     either way). This proves site-packages is exactly what the installed wheels declared, not that the wheels are
-     PyPI's (no lock hashes). It must be exactly the pins whose markers hold on the target
+     of one row of a pip `RECORD` in the same image (the RECORD itself and the base's `README.txt`, pinned by
+     hash, excepted). Any `.pyc`, link, unrecorded file, member outside site-packages or named twice, egg or
+     top-level `.pth` is refused (the current lock installs no `.pth`: observed 2026-12-02); recorded bytecode may
+     only be absent. The Dockerfile installs with `--no-compile` after `PYTHONDONTWRITEBYTECODE=1` (not checked: a
+     `.pyc` is refused either way). This proves only consistency inside the image: RECORDs and METADATA come from
+     the same image and are not authenticated against the wheels or PyPI, so a build step can change a package's
+     files together with its RECORD and METADATA. It must be exactly the pins whose markers hold on the target
      (CPython 3.12.15 Linux, x86_64 and aarch64 alike; an unknown marker is refused) plus `BASE_PACKAGES` (pip
-     25.0.1 of the pinned `python:3.12-slim` digest). A record without it waits (founder `prepare --retry` under
-     the new host bundle); a mismatch is refused before any attempt is counted.
-   - `install`: the build record says the build of these inputs succeeded; nothing more.
-   - Not measured, no guarantee: the Dockerfile (base image, interpreter, every instruction), everything outside
-     site-packages in the api image (standard library, console scripts, `/app`) and the worker and other images.
-     They are diff text for the reviewer. The gateway does not analyse the Dockerfile.
+     25.0.1, taken from the pinned `python:3.12-slim` digest). A record without it waits (the next prepare or
+     timer tick measures it, bounded); a mismatch is refused before any attempt is counted.
+   - `install`: the gateway's copy of the build record's status (must be `ready`), recipe, attempt and times; the
+     host verifier re-checks only that record's `inputs_digest` and `installed`, not these fields.
+   - Not measured, no guarantee: the Dockerfile (base image, interpreter, every instruction), whether the
+     interpreter uses that directory, whether the installed code is PyPI's code for the pinned versions (the lock
+     has no hashes and RECORDs are not authenticated), everything outside site-packages in the api image (standard
+     library, console scripts, `/app`) and the worker and other images. They are diff text for the reviewer. The
+     gateway does not analyse the Dockerfile.
    - `osv`: the gateway's own query of `api.osv.dev` (stdlib, bounded) at `queried_at`, after the checks pass; an
      error is a counted infrastructure retry and the reviewer is not asked.
    Cutover without a deadlock: a packet with no dependency evidence keeps the running format byte for byte (no
@@ -126,7 +131,8 @@ path or a migration, because the host re-classifies the change from its own diff
    Invariants of the dependency evidence (each backed by a fail-closed check and a test): (I1) every claim in the
    review prompt and here is enforced by the gateway or host, or stated as not measured; (I2) no OSV answer the
    gateway does not fully understand yields "no vulnerability" or "no fix"; (I3) every file in the api image's
-   site-packages is hash-verified against its RECORD, or the inventory is refused; (I4) the installed set is exactly
+   site-packages matches a RECORD in the same image (consistency only, not authenticity), or the inventory is
+   refused; (I4) the installed set is exactly
    the lock (markers for CPython 3.12.15 Linux) plus the base image's pip, or the release is refused.
    Inventory: measured only for recipe-changing releases (only they carry dependency evidence). A Docker failure
    (create/cp/rm exit, cp timeout, transport) is RetryLater: the built record stays ready without an inventory,

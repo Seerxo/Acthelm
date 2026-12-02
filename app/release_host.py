@@ -376,8 +376,9 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
     size (one RECORD per path; the RECORD itself and BASE_UNRECORDED excepted). Bytecode is refused outright: the
     Dockerfile installs with --no-compile (not checked: a .pyc is refused either way), and pip records
     bytecode without a hash; recorded bytecode may only be absent (the base image strips pip's). RECORD rows outside
-    site-packages (`../`, the console scripts) are not measured. So site-packages holds exactly the files its wheels
-    declared; it does not prove the wheels themselves are PyPI's (the lock has no hashes). Refused on anything
+    site-packages (`../`, the console scripts) are not measured. This proves consistency inside the image only: the
+    RECORDs come from the same image and are not authenticated, so a build step can change a file and its RECORD
+    together; nothing here proves the code is PyPI's (the lock has no hashes). Refused on anything
     unexpected: a member outside site-packages or named twice, a .pyc, a link or other non-regular member, an egg,
     a .pth (it could put unmeasured directories on
     sys.path), a dist-info without one regular, bounded, well-formed METADATA and RECORD, a duplicate name.
