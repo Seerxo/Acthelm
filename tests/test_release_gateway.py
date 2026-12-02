@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -44,9 +45,9 @@ def _keys(keys):
 
 
 def signed_review(*, reviewer="codex", key="reviewer", diff=DIFF, nonce=NONCE, sha=SHA, base=PARENT,
-                  output=None, issued=NOW, att_over=None):
+                  output=None, issued=NOW, att_over=None, deps=None):
     """What company-reasoner returns for one release review: an attestation signed with its reviewer key."""
-    packet = rg.review_packet("seerxo/os", base, sha, diff, nonce)
+    packet = rg.review_packet("seerxo/os", base, sha, diff, nonce, deps)
     out = output or {"verdict": "APPROVE", "fingerprint": packet["fingerprint"], "findings": []}
     att = rg.attestation(reviewer, packet, out, issued.isoformat()) | (att_over or {})
     return {"nonce": nonce, "attestation": att, "signature": rg.sign(rg.canonical(att), KEYS[key][0], rg.NS_REVIEW)}
@@ -832,7 +833,9 @@ def test_the_reviewer_is_told_to_judge_the_diff_not_its_category_or_its_approval
     assert "signature" in prompt and "never a reason to approve" in prompt
     assert rg.REVIEW_PROMPT_SHA256 == __import__("hashlib").sha256(rg.RELEASE_REVIEW_PROMPT.encode()).hexdigest()
     # The packet carries no approval or risk state the reviewer could lean on.
-    assert rg.PACKET_FIELDS == {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff"}
+    assert rg.PACKET_FIELDS == {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff", "dependencies"}
+    # Additive: the dependency evidence is named as gateway/host-produced; the diff's own text stays a claim.
+    assert '"dependencies" field' in rg.RELEASE_REVIEW_PROMPT and "remain claims" in rg.RELEASE_REVIEW_PROMPT
 
 
 def test_high_risk_with_founder_signature_and_reviewer_approve_is_accepted(keys, policy):
@@ -1494,3 +1497,317 @@ def test_a_reconcile_statement_already_in_history_is_refused_even_if_the_ledger_
     rg.reconcile(ledger, raw, sig, **args)
     ledger.write_text(json.dumps(pending))                                # the ledger write "was lost"
     refused("already in the release history", rg.reconcile, ledger, raw, sig, **args)
+
+
+# --------------------------------------------------------------------------- dependency evidence (R-ev)
+
+H = "--hash=sha256:" + "ab" * 32
+LOCK = (f"# lock\na==1.0 \\\n    {H} \\\n    {H.replace('ab', 'cd')}\n"          # uv's hashed format
+        f"b_x==2.0 ; sys_platform == 'win32' {H}\nc==3 ; python_version < '3.14' \\\n    {H}\n")
+RUNNING_LOCK = "a==0.9\nb_x==2.0 ; sys_platform == 'win32'\nc==3 ; python_version < '3.14'\n"
+GOOD = [["a", "1.0"], ["c", "3"], ["pip", "25.0.1"]]
+PINS = rg.parse_pins(LOCK)
+RECIPE = ["requirements.txt"]
+
+
+def deps(**over):
+    return {"sha": SHA, "inputs_digest": INPUTS,
+            "install": {"status": "ready", "recipe": "founder", "attempt": 1, "built_at": NOW.isoformat(),
+                        "built_from_sha": SHA},
+            "installed": {"image": bound(PARENT)["api"], "packages": GOOD},
+            "pins": PINS, "pins_changed": [["a", "0.9", "1.0"]],
+            "osv": {"source": "api.osv.dev", "queried_at": NOW.isoformat(), "response_sha256": "ab" * 32,
+                    "vulnerable": {"a==0.9": ["GHSA-x"]}, "fixed": {"GHSA-x": {"a": ["1.0"]}}},
+            "provenance": {"source": "pypi.org", "queried_at": NOW.isoformat(), "response_sha256": "cd" * 32,
+                           "pins": 3, "hashes": 4}} | over
+
+
+def dep_release(keys, policy, d, *, reviewed="same", paths=RECIPE, record=None, **host):
+    """A founder-signed release whose review saw `reviewed` (default: `d`) and whose manifest carries `d`."""
+    seen = d if reviewed == "same" else reviewed
+    m = manifest(changed_paths=paths, approver="founder")
+    m["evidence"] |= {"review": signed_review(deps=seen), "dependencies": d}
+    installed = (d or deps())["installed"]
+    rec = {"inputs_digest": INPUTS, "status": "ready", "installed": installed} if record is None else record
+    lock = {"running": RUNNING_LOCK, "release": LOCK}
+    return release(keys, policy, m, "founder",
+                   host=facts(changed_paths=paths, build_record=rec, requirements=lock) | host)
+
+
+def test_deps_pins():
+    assert PINS[:2] == [["a", "1.0", ""], ["b-x", "2.0", "sys_platform == 'win32'"]]
+    assert rg.pins_changed(PINS, rg.parse_pins("a==1.0\nc==3\n")) == [         # a marker-only edit is a change
+        ["b-x", "2.0 ; sys_platform == 'win32'", None], ["c", "3 ; python_version < '3.14'", "3"]]
+    for text in ("a>=1\n", "a==1\n-r x.txt\n", "-e .\n", "a[x]==1\n", "a==1\nA==2\n", "# c\n", "a==1 junk\n",
+                 "a==1 \\\n"):
+        refused("not an exact == pin|pins a name twice|ends inside", rg.parse_pins, text)
+
+
+def test_parse_pins_reads_the_hashed_lock_and_nothing_else():
+    """Option C: the lock is uv's hash-pinned format (continuation lines of --hash=sha256 options, markers). The
+    gateway and host read it as the same [name, version, marker] rows; every other option, a malformed hash, a
+    comment or blank line inside a continuation, or a dangling continuation is refused; a release lock must carry a
+    hash on every pin (hashed=True)."""
+    assert rg.parse_pins(LOCK, hashed=True) == PINS == rg.parse_pins(LOCK.replace(" \\\n    ", " "))
+    assert PINS[0] == ["a", "1.0", ""] and PINS[2] == ["c", "3", "python_version < '3.14'"]
+    assert [len(h) for _, h in rg.parse_lock(LOCK)] == [2, 1, 1]
+    assert len(rg.parse_pins((ROOT / "requirements.txt").read_text())) == 51     # the running format still reads
+    for text in (f"a==1 \\\n    --hash=md5:{'ab' * 16}\n", f"a==1 \\\n    --hash=sha256:{'ab' * 31}\n",
+                 f"a==1 {H} --index-url https://x\n", f"a==1 ; python_version >= '3' --index-url x {H}\n",
+                 f"a==1 \\\n    # c\n    {H}\n", f"a==1 \\\n\n    {H}\n", f"a==1 # c \\\n    {H}\n",
+                 f"a==1 \\\n    {H} \\\n", f"{H}\n", f"a==1 {H}\nA==2 {H}\n",
+                 f"a==1 {H}\nb==2 \\\n",                                           # a dangling last pin
+                 f"a==1 \\\n    ; python_version >= '3' # c\n"):                      # a comment in a continuation
+        refused("not an exact == pin|pins a name twice|continu", rg.parse_pins, text)
+    refused("without --hash", rg.parse_pins, f"a==1 {H}\nb==2\n", hashed=True)
+    assert rg.parse_pins(f"a==1 {H}\nb==2\n") == [["a", "1", ""], ["b", "2", ""]]     # the running lock may predate
+
+
+def _wheel(directory, name, version, requires=()):
+    """A minimal valid wheel built offline; returns its path and sha256."""
+    import base64
+    import hashlib
+    import zipfile
+    meta = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+    meta += "".join(f"Requires-Dist: {r}\n" for r in requires)
+    files = {f"{name}/__init__.py": b"", f"{name}-{version}.dist-info/METADATA": meta.encode(),
+             f"{name}-{version}.dist-info/WHEEL": b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\n"
+                                                    b"Tag: py3-none-any\n"}
+    def digest(d):
+        return base64.urlsafe_b64encode(hashlib.sha256(d).digest()).rstrip(b"=").decode()
+    record = "".join(f"{n},sha256={digest(d)},{len(d)}\n" for n, d in files.items())
+    record += f"{name}-{version}.dist-info/RECORD,,\n"
+    path = directory / f"{name}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(path, "w") as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+        z.writestr(f"{name}-{version}.dist-info/RECORD", record)
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_pip_hash_checking_refuses_a_changed_artifact_and_an_unlocked_dependency(tmp_path):
+    """Option C, what pip itself enforces with the install line's options (offline, local wheels): the locked
+    artifact installs; one whose bytes differ from the locked hash is refused; a dependency the lock does not pin
+    (with a hash) is refused instead of being resolved."""
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    _, good = _wheel(wheels, "alpha", "1.0")
+    _, beta = _wheel(wheels, "beta", "1.0", requires=["gamma==1.0"])
+    _wheel(wheels, "gamma", "1.0")
+
+    def install(lock):
+        (tmp_path / "req.txt").write_text(lock)
+        return subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--find-links", str(wheels),
+                               "--disable-pip-version-check", "--no-cache-dir", "--no-compile", "--require-hashes",
+                               "--only-binary=:all:", "--target", str(tmp_path / f"t{len(lock)}"), "-r",
+                               str(tmp_path / "req.txt")], capture_output=True, text=True, timeout=120)
+    assert install(f"alpha==1.0 \\\n    --hash=sha256:{good}\n").returncode == 0
+    bad = install(f"alpha==1.0 \\\n    --hash=sha256:{'0' * 64}\n")
+    assert bad.returncode != 0 and "DO NOT MATCH THE HASHES" in bad.stderr.upper()
+    unlocked = install(f"beta==1.0 \\\n    --hash=sha256:{beta}\n")
+    assert unlocked.returncode != 0 and "gamma" in unlocked.stderr.lower()
+    assert rg.parse_pins(f"alpha==1.0 --hash=sha256:{good}\n", hashed=True) == [["alpha", "1.0", ""]]
+
+
+def test_deps_inventory():
+    """Exactly the pins whose markers hold on the target plus the base image's own packages, nothing else."""
+    for packages, ok in [(GOOD, True),
+                         (GOOD + [["b-x", "2.0"]], False),                   # its marker is false: not installed
+                         ([["a", "1.0"], ["pip", "25.0.1"]], False),          # its marker is true: must be there
+                         (GOOD + [["evil", "1"]], False), ([["a", "1.1"], ["c", "3"], ["pip", "25.0.1"]], False),
+                         ([["a", "1.0"], ["c", "3"]], False), ([["a", "1.0"], ["c", "3"], ["pip", "24.0"]], False)]:
+        assert (rg.inventory_problem(packages, PINS) is None) is ok, packages
+    for marker in ("python_version in '3.12'", "extra == 'x'", "platform_machine == 'x86_64'", "os_name == 'posix' and",
+                   "(os_name == 'posix'", "sys_platform < 'linux'", "python_version < '3.x'", "'linux' == sys_platform"):
+        refused("environment marker", rg.inventory_problem, GOOD, rg.parse_pins(f"a==1.0 ; {marker}\n"))
+    assert rg.marker_holds("(python_full_version < '3.14' and platform_machine == 'AMD64') or (python_full_version "
+                           "< '3.14' and platform_machine == 'x86_64') or (python_full_version < '3.14' and "
+                           "platform_machine == 'aarch64')")
+    assert not rg.marker_holds("platform_python_implementation != 'PyPy' and sys_platform == 'cygwin'")
+
+
+def _big():
+    return deps(osv=deps()["osv"] | {"vulnerable": {"x": ["y" * (rg.MAX_DEPENDENCIES + 1)]}})
+
+
+def test_a_false_marker_never_drops_a_base_package():
+    """rev11 finding 1: a lock pin of a base package (pip) with a marker false on the target used to remove the base's
+    pip from the expected set, so an image without pip passed. The base packages are always expected."""
+    pins = [["a", "1.0", ""], ["pip", "99", "sys_platform == 'win32'"]]
+    assert rg.inventory_problem([["a", "1.0"]], pins) is not None                          # no pip: refused
+    assert rg.inventory_problem([["a", "1.0"], ["pip", "99"]], pins) is not None           # the false pin: refused
+    assert rg.inventory_problem([["a", "1.0"], ["pip", "25.0.1"]], pins) is None
+    assert rg.inventory_problem([["a", "1.0"], ["pip", "26.0"]], [["a", "1.0", ""], ["pip", "26.0", ""]]) is None
+
+
+def test_deps_packet():
+    for d in [deps(sha=OTHER), deps() | {"extra": 1}, {k: v for k, v in deps().items() if k != "osv"},
+              deps(pins="a==1"), deps(pins=[]), deps(pins_changed=[["a", 1, "2"]]),
+              deps(install=deps()["install"] | {"command": "RUN pip install -r requirements.txt"}),   # unknown field
+              deps(install=deps()["install"] | {"status": "building"}),
+              deps(installed={"image": "latest", "packages": []}), deps(inputs_digest="x"),
+              deps(osv=deps()["osv"] | {"source": "elsewhere"}), deps(osv={}), _big(),
+              deps(provenance={}), deps(provenance=deps()["provenance"] | {"source": "elsewhere"}),
+              deps(provenance=deps()["provenance"] | {"hashes": 0}),
+              deps(provenance=deps()["provenance"] | {"pins": True}),
+              {k: v for k, v in deps().items() if k != "provenance"}]:
+        assert not rg.valid_packet(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, d)), d
+    assert rg.valid_packet(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, deps()))
+    old = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)
+    # Evidence-free: the running (pre-dependency) shape stays valid; an explicit null is neither format.
+    assert rg.valid_packet(old) and set(old) == rg.PACKET_FIELDS_V1 and not rg.valid_packet(old | {"dependencies": None})
+
+
+def test_deps_signer_takes_the_running_gateways_request(keys, tmp_path):
+    """Transition: the NEW signer answers the RUNNING gateway's old-format request with the running instructions, so
+    its attestation carries the running prompt digest an old host verifier expects (cutover note)."""
+    from app import review_signer
+    key = tmp_path / "key"
+    key.write_bytes(keys["reviewer"][0].read_bytes())
+    key.chmod(0o600)
+    asked = []
+
+    def ask(body):
+        asked.append(body)
+        return {"provider": review_signer.REVIEW_PROVIDER, "health": "AVAILABLE", "output": {
+            "verdict": "APPROVE", "fingerprint": old["fingerprint"], "findings": []}}
+    signer = review_signer.Signer(str(key), keys["gateway"][1], ask=ask, clock=lambda: NOW)
+    old = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)
+    sig = rg.sign(rg.review_request(old, NOW.isoformat()), keys["gateway"][0], rg.NS_REVIEW_REQUEST)
+    status, answer = signer.handle({"packet": old, "issued_at": NOW.isoformat(), "request_signature": sig})
+    assert status == 200 and asked[0]["prompt"] == rg.RELEASE_REVIEW_PROMPT_V1 + json.dumps(old)
+    assert answer["attestation"]["prompt_sha256"] == PROD_PROMPT_SHA256
+
+
+def test_deps_host_ok(keys, policy):
+    assert dep_release(keys, policy, deps())["sha"] == SHA
+
+
+def test_deps_host_refusals(keys, policy):
+    for kw, why in [
+        ({"d": None}, "no dependency evidence"),
+        ({"d": deps(), "paths": HIGH}, "does not change the image recipe"),
+        ({"d": deps(sha=OTHER)}, "malformed or about another commit"),
+        ({"d": deps(inputs_digest="ee" * 32), "record": {"inputs_digest": "ee" * 32, "installed": deps()["installed"]}},
+         "other image inputs"),
+        ({"d": deps(), "record": {"inputs_digest": INPUTS, "installed": None}}, "build record inventory"),
+        ({"d": deps(), "build_record": None}, "build record inventory"),
+        ({"d": deps(installed={"image": bound(SHA)["api"], "packages": GOOD})},
+         "another api image"),
+        ({"d": deps(installed=deps()["installed"] | {"packages": GOOD + [["evil", "1"]]})}, "not exactly the lock"),
+        ({"d": deps(), "requirements": {"running": RUNNING_LOCK, "release": f"a==1.1 {H}\n"}}, "host's own clone"),
+        ({"d": deps(), "requirements": {"running": "a==0.8\n", "release": LOCK}}, "host's own clone"),
+        ({"d": deps(), "requirements": None}, "cannot read the lock"),
+        ({"d": deps(provenance=deps()["provenance"] | {"hashes": 3})}, "provenance check counted other"),
+        ({"d": deps(provenance=deps()["provenance"] | {"pins": 2})}, "provenance check counted other"),
+        ({"d": deps(), "requirements": {"running": RUNNING_LOCK, "release": RUNNING_LOCK.replace("0.9", "1.0")}},
+         "without --hash"),                                                       # option C: release lock unhashed
+        ({"d": deps(pins_changed=[]), "reviewed": deps()}, "another diff, commit or nonce"),   # changed after review
+        ({"d": None, "reviewed": deps()}, "another diff, commit or nonce"),                    # stripped after review
+    ]:
+        refused(why, dep_release, keys, policy, **kw)
+
+
+PROD_PROMPT_SHA256 = "ce99da189a9dcf20331a3d1fb068e65366441cf22a8d9881fd9aad8d4732598d"   # running signer/verifier
+
+
+def _signed(packet, prompt_sha256, keys):
+    """An APPROVE attestation as a signer built it, with the given prompt digest (old signer: PROD_PROMPT_SHA256)."""
+    att = {"version": 1, "reviewer": "codex", "packet_sha256": __import__("hashlib").sha256(
+        rg.canonical(packet)).hexdigest(), "prompt_sha256": prompt_sha256, "verdict": "APPROVE",
+        "fingerprint": packet["fingerprint"], "issued_at": NOW.isoformat()}
+    return {"nonce": packet["nonce"], "attestation": att,
+            "signature": rg.sign(rg.canonical(att), keys["reviewer"][0], rg.NS_REVIEW)}
+
+
+def test_deps_cutover_old_to_new_transition(keys, policy):
+    """r-ev finding: the packet/prompt switch must not deadlock. An evidence-free packet keeps the running format
+    byte for byte (old fields, old instructions ce99da18…), so (1) this transition release, reviewed by the running
+    gateway and signer, passes the NEW verifier, and (2) the NEW signer's attestation is exactly what the OLD
+    verifier recomputes (old-shape packet hash, old prompt digest)."""
+    assert __import__("hashlib").sha256(rg.RELEASE_REVIEW_PROMPT_V1.encode()).hexdigest() == PROD_PROMPT_SHA256
+    old_packet = {"kind": "release", "repository": "seerxo/os", "base": PARENT, "sha": SHA, "nonce": NONCE,
+                  "fingerprint": __import__("hashlib").sha256(DIFF.encode()).hexdigest(), "diff": DIFF}
+    assert rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE) == old_packet and rg.valid_packet(old_packet)
+    m = manifest()
+    m["evidence"]["review"] = _signed(old_packet, PROD_PROMPT_SHA256, keys)       # old gateway + old signer
+    release(keys, policy, m)                                                       # new host verifier: accepted
+    att = rg.attestation("codex", old_packet, {"verdict": "APPROVE", "fingerprint": old_packet["fingerprint"]},
+                         NOW.isoformat())                                          # new signer, old-format request
+    assert att == _signed(old_packet, PROD_PROMPT_SHA256, keys)["attestation"]     # what an old verifier expects
+
+
+def test_deps_cutover_partial_switch_fails_closed_and_recovers(keys, policy):
+    """A packet WITH dependency evidence is the new format: an old signer refuses it (its field set), a forged
+    downgrade to the old instructions is refused by the verifier, and once the signer is new the same packet is
+    reviewed with the full prompt and verifies. Nothing passes silently; switching the lagging part recovers."""
+    new_packet = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, deps())
+    assert rg.valid_packet(new_packet) and set(new_packet) != rg.PACKET_FIELDS_V1   # old signer: HTTP 400, retried
+    downgraded = {"nonce": NONCE, **{k: v for k, v in _signed(new_packet, PROD_PROMPT_SHA256, keys).items()
+                                      if k != "nonce"}}
+    refused("review used other instructions", rg.verify_review, downgraded, new_packet, policy, NOW)
+    assert rg.review_prompt(new_packet) == rg.RELEASE_REVIEW_PROMPT                 # new signer: full prompt
+    rg.verify_review(_signed(new_packet, rg.REVIEW_PROMPT_SHA256, keys), new_packet, policy, NOW)
+    stripped = dict(new_packet, dependencies=None)                                   # null is not the old shape
+    assert not rg.valid_packet(stripped)
+
+
+def test_python_version_markers_normalize_trailing_zeros():
+    """r-ev finding: '3.12' and '3.12.0' are the same version (PEP 440 zero padding)."""
+    env = rg.MARKER_TARGETS[0]
+    assert rg._marker("python_version == '3.12.0'", env) and rg._marker("python_version == '3.12'", env)
+    assert not rg._marker("python_version != '3.12.0'", env)
+    assert rg._marker("python_full_version == '3.12.15.0'", env) and rg._marker("python_version < '3.12.1'", env)
+    assert rg._marker("python_version >= '3.12.0'", env) and not rg._marker("python_version > '3.12.0'", env)
+
+
+def _running_verifier():
+    """app/release_gateway.py as production runs it (6f6bd9a), loaded from git history (CI: fetch-depth 0)."""
+    import types
+    out = subprocess.run(["git", "-C", str(ROOT), "show", "6f6bd9a:app/release_gateway.py"], capture_output=True,
+                         text=True)
+    if out.returncode != 0:
+        pytest.skip("the running verifier's source (6f6bd9a) is not in this clone")
+    mod = types.ModuleType("running_release_gateway")
+    exec(compile(out.stdout, "running_release_gateway.py", "exec"), mod.__dict__)
+    return mod
+
+
+def test_transition_recipe_release_reviewed_by_the_running_gateway(keys, policy):
+    """r-ev finding: the release that introduces dependency evidence is reviewed by the RUNNING gateway, so its
+    review has none. It changes no recipe file (test_the_evidence_release_passes_the_new_verifier_too); this test
+    covers the fail-closed case of an evidence-free release that does change one. Install order (existing installers
+    only):
+      1. the running host verifier applies it: it checks the old-format review and has no dependency check;
+      2. scripts/install-release-bundle.py then installs the new host and gateway bundles, and it refuses any SHA
+         that is not already applied (tests/test_install_release_bundle.py::test_pending_or_wrong_sha...), so the
+         new verifier can never be in place before this release is applied;
+      3. the signer is rebuilt by the founder at any time: it accepts both formats (test_deps_signer_takes_...).
+    The NEW verifier never accepts a recipe change without evidence, including this manifest."""
+    old_review = signed_review(diff=DIFF)                      # evidence-free: the running gateway's packet
+    assert old_review["attestation"]["prompt_sha256"] == PROD_PROMPT_SHA256
+    m = manifest(changed_paths=["Dockerfile"], approver="founder")
+    m["evidence"]["review"] = old_review
+    host = facts(changed_paths=["Dockerfile"])
+    refused("no dependency evidence", release, keys, policy, m, "founder", host=host)   # new verifier: never
+    old = _running_verifier()
+    raw = old.canonical(m)
+    out = old.verify_release(raw, old.sign(raw, keys["founder"][0], old.NS_RELEASE), policy=policy,
+                             founder_key=keys["founder"][1], host_facts=host, state=STATE, now=NOW)
+    assert out["sha"] == SHA                                   # step 1: the running verifier applies it
+
+
+def test_the_evidence_release_passes_the_new_verifier_too(keys, policy):
+    """rev17/rev18 findings: re-verifying or re-applying the evidence release must not need the old verifier. Its
+    Dockerfile, requirements.txt and requirements.in are production's, so its host-computed changes hold no recipe
+    path and the NEW verifier accepts its evidence-free, running-format review as well."""
+    old_review = signed_review(diff=DIFF)
+    m = manifest(changed_paths=["app/release_gateway.py"], approver="founder")
+    m["evidence"]["review"] = old_review
+    assert release(keys, policy, m, "founder", host=facts(changed_paths=["app/release_gateway.py"]))["sha"] == SHA
+
+
+def test_the_dependency_facts_are_the_pinned_targets():
+    """The installed set is judged for CPython 3.12.15 Linux plus the base image's pip 25.0.1 (the interpreter itself
+    is not measured; the prompt says so)."""
+    assert rg.MARKER_TARGETS[0]["python_full_version"] == "3.12.15" and rg.BASE_PACKAGES == {"pip": "25.0.1"}

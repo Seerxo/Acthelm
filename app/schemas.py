@@ -303,6 +303,8 @@ class StageCAuthorize(BaseModel):
     payload_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     # The SHA the founder was shown; a mismatch with the deployed source is a 409, never a silent rebind.
     expected_source_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    # Imports only: the founder authorizes publishing exactly this delivery commit (its PR), not coding.
+    publish_commit: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
 
 
 class HandoffRelease(BaseModel):

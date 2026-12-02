@@ -85,3 +85,126 @@ public source → CI runner → artifact → release gateway → production host
   driver leaves the release `pending` until the owner reconciles it (fail-closed, but not self-healing).
 - **Model review is not a proof.** Independent review lowers, but does not remove, the risk of a
   harmful change in a scoped path.
+- **B5 handoff: an external write that has already started can outlive its authority.** Authority means a current
+  handoff lease, no withdrawal and no revocation. It is re-checked immediately before each external write for an
+  import: the push and PR creation (`stage_c_runner.publish`, `before_publish`) and the GitHub merge call
+  (`scripts/merge-pr` re-authorizes after the typed confirmation).
+  - *Merge bound:*
+    - The merge gate passes only while the lease has MERGE_LEASE_MARGIN left: CLOCK_SKEW 60 s + MERGE_RECHECK_TIMEOUT
+      20 s + MERGE_CALL_TIMEOUT 30 s + 2 x MERGE_KILL_GRACE 2 s + 6 s = 120 s. At the last check, production's last
+      signed "open" is therefore at most 180 s old by Stage C's clock, and at most 240 s by production's.
+    - `scripts/merge-pr` runs that check last, after the prompt and every GitHub read. Both the re-check and the merge
+      call run under `timeout -k 2`: the re-check's answer arrives within 22 s and the merge call ends within 32 s,
+      and only a local receipt comparison separates them. The local call ends at most 294 s after that "open".
+      Production applies a close only after 360 s (OPEN_WINDOW + CLOCK_SKEW), which leaves at least 66 s.
+    - Remaining case: GitHub completes a call that timed out, after the timeout. This is detected and resolved, not
+      prevented:
+      - merge-pr re-reads the PR state a bounded number of times. If it is still not merged, it exits UNKNOWN (code 3)
+        and records nothing either way.
+      - The Stage C reconcile records the merge when GitHub completes it.
+      - Recording a merge needs no current authority, only the immutable binding: the merged head is the delivery
+        evidence commit (`merge_denial(recording=True)` in `complete`, `ingest` and the MERGE_NOT_RECORDED recovery).
+        A withdrawal, close or lease lapse after the merge never leaves it unrecorded.
+      - A re-run never merges a PR GitHub already merged; it only verifies and records it.
+      - A merge GitHub made outside the authority is late. That covers a merge after a withdrawal, a revocation or the
+        lease end, and a merge before the current lease began (a lapse a later renewal covered). Each is compared with
+        GitHub's `merged_at`, allowing CLOCK_SKEW; an unknown merge time is late too.
+      - A late merge is never shown as authorized:
+        - It carries no merge authorization id and gets an `improvement.merge_after_authority` audit.
+        - The Desk shows MERGE_AFTER_AUTHORITY.
+        - `merge-complete` refuses it, and merge-pr says why.
+      - Where it ends depends on whether the task was ever ready to merge:
+        - Merged at READY_TO_MERGE: recorded as MERGED, flagged.
+        - Merged earlier: no READY_TO_MERGE is written after the fact. It stays BLOCKED
+          (`Merge not recorded: merged after the handoff's authority ended, before READY_TO_MERGE`) for the founder.
+  - *Push and PR-creation bound:*
+    - The authority check runs last, after the privacy re-checks and the remote-head lookup, immediately before the
+      push. It runs again immediately before the PR creation.
+    - A check passes while the last "open" is at most 300 s old by Stage C's clock, or 360 s by production's.
+    - The local call is bounded: the push by the 120 s `_git` timeout, the PR creation by 60 s. The remote write is not
+      bounded the same way. A push or PR creation GitHub accepted may still complete after the local timeout (the
+      server or a credential helper still in flight). The local call can end up to 120 s (push) or 60 s (PR creation)
+      after production's earliest close; a write GitHub completes after the local timeout can come later still.
+    - That late completion is detected and resolved, not prevented. The next publication attempt's recovery path finds
+      the remote branch at the recorded commit and looks the PR up (`find_pr`, `pr_absent`); an unresolved state stays
+      BLOCKED with PR_FAILED for the founder. A PR created without authority cannot merge (merge gate).
+  - *Why it stays:* there is no atomic transaction across the Stage C database, production's clock and GitHub.
+  - *Compensating control:*
+    - Pushes go only to the fork's `task/<KEY>` branch, with a read-only upstream token.
+    - A PR without authority cannot merge: the merge gate runs at authorize, again before the merge call, and at
+      completion.
+    - Withdrawal and revocation are append-only.
+  - *Evidence:*
+    - `tests/test_b5.py::test_first_desk_chain` (`revoke_mid`, `revoke_after_push`, `recover_revoked`, `withdrawn`,
+      `revoked`; the short-lease refusal in `merge`).
+    - `tests/test_merge_pr.py` (`test_stage_c_merge_reauthorizes_right_before_the_merge_call`,
+      `test_merge_timeout_then_remote_success_is_verified_and_completed`,
+      `test_merge_timeout_with_remote_not_merged_stays_unknown`,
+      `test_unknown_merge_that_completed_later_is_never_merged_again`,
+      `test_merge_call_bound_matches_the_gate_margin`, `test_authority_recheck_immediately_precedes_the_merge_call`,
+      `test_a_slow_authority_recheck_refuses_the_merge`).
+    - `test_first_desk_chain[merged_withdrawn, blocked_withdrawn]`: a merge is recorded after the founder's close;
+      `[merge]` checks the call order (check, then push; check, then PR creation).
+- **B5 handoff: a green import PR waits while production's lease is stale or short.**
+  - *Bound:* after a renewal outage, until the next successful renewal. Failed renewals back off up to MAX_BACKOFF
+    (15 min), so a green PR can wait about that long after the outage ends, plus one reconcile tick. While production
+    withholds its "open" (the task changed, dependencies open, project not active, gate held, or agents paused), the PR
+    waits indefinitely until the founder acts.
+  - *Why it stays:* intended and fail-safe. A stale lease may mean production closed or changed the task.
+  - *Compensating control:* `stage_c_ci.ingest` waits (`LEASE_WAIT`, which names the lease as the reason) instead of
+    blocking, and the merge gate refuses while the lease is stale or short. The specific production-side reason is on
+    production's Desk, not on Stage C.
+  - *Evidence:* `test_first_desk_chain[merge]`, the lease-lapse and short-lease steps.
+- **B5 handoff: a delivery can be sent just after a close or expiry.** `_deliver` re-checks the release under the task
+  lock (`delivery_denial`) and then sends. A close or release expiry committed after that check is linearized after
+  the send.
+  - *Bound:* the local deadline (DEADLINE_S, 15 s) stops waiting for the reply. It does not hard-bound name resolution,
+    connect or TLS setup, so the request can leave production later than 15 s after the check. It is not a strict time
+    bound; it is one request per attempt.
+  - *Why it stays:* the check and the HTTP request cannot be one transaction.
+  - *Compensating control:* the close queues a signed withdrawal, which Stage C applies to the import (it is never run
+    without a fresh grant and a current "open"), and production never sends "open" for a closed task.
+  - *Evidence:* `test_deliver_expiry_race`, `test_deliver_close_race`.
+- **B5 handoff: a CI repair of an imported task is not published.**
+  - *Bound:* a state, not a time window. The task ends BLOCKED (PR_FAILED, recovery mismatch) or waits in REVIEW, and
+    nothing is pushed.
+  - *Why it stays:* repair publication of an import is automatic publication, which is R4a-2b scope.
+  - *Compensating control:* the founder closes the PR and the task or re-releases it, and the Desk shows the block.
+  - *Evidence:* `stage_c_runner.publish` recovery path requires the remote head to equal the recorded commit.
+- **B5 handoff: privacy scan coverage.** Private task text can pass the scan if it is disguised (homoglyphs,
+  encodings, rewording, translation) or split into fragments under 8 words or 64 characters.
+  - *Bound:* the documented heuristic ceiling in `stage_c_runner`.
+  - *Compensating control:* the founder reviews the PR before merging, and the credential pattern scan also runs.
+  - *Evidence:* `tests/test_stage_c_privacy_gate.py`, `test_first_desk_chain[private]`.
+- **B5 handoff: re-delivery under a new founder coding grant.** Another founder coding grant writes new delivery
+  evidence for the same local commit; `delivery_commit` is idempotent.
+  - *Bound:* one explicit founder action per grant.
+  - *Why it is not removed:* it is a founder decision, not a bypass. `merge_denial` binds to the newest evidence and
+    refuses after any later revocation of this task's grant.
+  - *Evidence:* `test_merge_binding`, `test_first_desk_chain[revoked]`.
+- **Dependency evidence limits** (recipe-changing releases; `docs/security/RELEASE_GATEWAY.md`, evidence
+  `dependencies`). Each item is stated to the reviewer as not measured.
+  - *R1 In-image consistency, not wheel authenticity.* A build step after the install could change a package's
+    files together with its RECORD and METADATA. Bound: such a step is a Dockerfile change, hence a recipe change
+    with evidence and review; `.pyc`, links, unrecorded files and `.pth` are refused; installed set == lock.
+    Removing it needs the host to fetch each wheel and compare (new machinery). Control: CODEOWNERS on
+    `/Dockerfile`; `tests/test_release_host.py::test_inventory_verifies_every_file_against_its_record`.
+  - *R2 Rebuilds without a recipe change are not measured* (apt packages, desk stage). Bound: the base image is pinned
+    by digest and desk uses its npm lockfile; Python packages are `==` pins, and once the lock is hash-pinned and
+    installed with `--require-hashes --only-binary=:all:` (the next recipe change) a rebuild can only install the
+    same artifacts. Removing it needs inventory on every build or an apt snapshot mirror (scope change).
+    Control: every release diff is reviewed; `dependency-scan.yml`.
+  - *R3 Lock hash provenance is checked against PyPI only when a release changes the recipe.* For those releases
+    the gateway requires every hash to be one PyPI publishes for the pinned release (`provenance`, refused
+    otherwise; the host recounts). Bound: a lock change is always a recipe change. What remains: PyPI's own answer
+    is trusted at query time. Control: `tests/test_verify_lock_hashes.py`,
+    `tests/test_release_gateway_service.py::test_deps_a_lock_hash_pypi_does_not_publish_is_refused_and_never_reviewed`.
+  - *R4 A malicious artifact on PyPI with no published advisory.* Bound: exact versions and hashes; OSV reports
+    only known advisories. Not removable by a lock. Control: one reviewed pin bump per release.
+  - *R5 The release that introduces dependency evidence carries none.* It changes no recipe file (Dockerfile,
+    requirements.txt and requirements.in are production's), so it takes the unchanged path under the old and the new
+    verifier and is reviewed in the running packet format. The first recipe-changing release after it (the hashed
+    lock) is the first evidenced packet, with provenance; rolling that back is a new reviewed, fully evidenced recipe
+    change (`docs/security/RELEASE_GATEWAY.md`). Control:
+    `tests/test_release_gateway_service.py::test_deps_simulated_113_carries_full_evidence_including_provenance`,
+    `tests/test_release_gateway.py::test_the_evidence_release_passes_the_new_verifier_too`.
