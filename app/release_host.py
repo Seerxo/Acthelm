@@ -18,10 +18,13 @@ before every command, so a half-copied install can never run an old driver under
 """
 import fcntl
 import gzip
+import base64
+import csv
 import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -343,7 +346,10 @@ def observe_bound(docker=subprocess.run) -> dict | None:
 
 
 SITE_PACKAGES = "/usr/local/lib/python3.12/site-packages"    # python:3.12-slim's; a Python bump must change it
-MAX_SITE_PACKAGES, MAX_METADATA, COPY_TIMEOUT_S = 1 << 30, 1 << 20, 300
+MAX_SITE_PACKAGES, MAX_METADATA, MAX_RECORD, COPY_TIMEOUT_S = 1 << 30, 1 << 20, 4 << 20, 300
+# The one unrecorded file python:3.12-slim@sha256:02108f5d… itself ships in site-packages (CPython's `make install`
+# README, not importable), pinned by content: anything else unrecorded is refused.
+BASE_UNRECORDED = {"README.txt": "sha256=y6j-zo9iw2MGuiehKPEkoldxDkH8YZMB7pe-k1hpF8s"}
 INVENTORY_ATTEMPTS = 3   # transient Docker failures re-measured (no rebuild) at most this often, then the founder
 _DIST_NAME, _DIST_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*"), re.compile(r"[A-Za-z0-9.!+-]+")
 
@@ -366,17 +372,24 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
     """Every Python distribution in a built api image, read statically (rg.inventory_ok shape): the image is only
     created, never started, its site-packages streamed out by `docker cp` (killed past MAX_SITE_PACKAGES or
     COPY_TIMEOUT_S, never buffered whole) and only *.dist-info/METADATA headers parsed, so no candidate code runs as
-    root. This is the dist-info metadata in that one directory, not proof of what code Python loads. Refused on
-    anything unexpected: an egg, a .pth (it could put unmeasured directories on sys.path), a dist-info without one
-    regular, bounded, well-formed METADATA, a duplicate name. Docker itself failing (create, cp or rm exiting
-    non-zero, a cp timeout) is RetryLater: infrastructure, re-measured without a rebuild, never a verdict."""
+    root. Every regular file in site-packages must be claimed by a dist-info's pip RECORD with the same sha256 and
+    size (one RECORD per path; the RECORD itself and BASE_UNRECORDED excepted). `__pycache__` bytecode is the one
+    exception to hashing: pip records it without a hash (the packaging spec allows it) and it may be absent (the
+    base image strips pip's); it is compiled by the measured install from the verified sources next to it, and no
+    later Dockerfile line may write there (rg.POST_INSTALL_LINES). RECORD rows outside site-packages (`../`, the
+    console scripts) are not measured. So no source, extension or data file in site-packages differs from what its
+    wheel declared; it does not prove the wheels themselves are PyPI's (the lock has no hashes). Refused on anything
+    unexpected: a link or other non-regular member, an egg, a .pth (it could put unmeasured directories on
+    sys.path), a dist-info without one regular, bounded, well-formed METADATA and RECORD, a duplicate name.
+    Docker itself failing (create, cp or rm exiting non-zero, a cp timeout) is RetryLater: infrastructure,
+    re-measured without a rebuild, never a verdict."""
     made = _bounded_call(docker, ["create", "--network", "none", image_id])
     ctr = made.stdout.strip()
     if made.returncode != 0:
         raise RetryLater(f"docker create exited {made.returncode}")
     if not re.fullmatch(r"[0-9a-f]{64}", ctr):
         raise rg.Refused("could not create a stopped container from the api image")
-    found, dists = {}, set()
+    found, dists, files, records = {}, set(), {}, {}
     try:
         proc = popen(["docker", "cp", f"{ctr}:{SITE_PACKAGES}", "-"], stdout=subprocess.PIPE,
                      stderr=subprocess.DEVNULL)
@@ -390,14 +403,31 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
                     parts = member.name.split("/")
                     if len(parts) > 1 and parts[1].endswith((".egg-info", ".egg", ".egg-link", ".pth")):
                         raise rg.Refused(f"unexpected egg or .pth in the api image: {parts[1][:80]}")
+                    if not (member.isdir() or member.isfile()):
+                        raise rg.Refused(f"a link or special file in the api image's site-packages: "
+                                         f"{member.name[:80]}")
                     if len(parts) > 1 and parts[1].endswith(".dist-info"):
                         dists.add(parts[1])
-                        if parts[2:] == ["METADATA"]:
-                            if not member.isfile() or member.size > MAX_METADATA:
-                                raise rg.Refused(f"{parts[1][:80]}/METADATA is not a bounded regular file")
-                            head = HeaderParser().parsestr(tar.extractfile(member).read().decode("utf-8"))
-                            found[parts[1]] = [str(head.get("Name") or "").strip(),
-                                               str(head.get("Version") or "").strip()]
+                    if not member.isfile() or len(parts) < 2:
+                        continue
+                    kind = parts[2] if len(parts) == 3 and parts[1].endswith(".dist-info") else None
+                    limit = {"METADATA": MAX_METADATA, "RECORD": MAX_RECORD}.get(kind)
+                    if limit is not None and member.size > limit:
+                        raise rg.Refused(f"{parts[1][:80]}/{kind} is not a bounded regular file")
+                    digest, size, kept, fileobj = hashlib.sha256(), 0, [], tar.extractfile(member)
+                    while chunk := fileobj.read(1 << 16):     # every file hashed while streaming, never kept whole
+                        digest.update(chunk)
+                        size += len(chunk)
+                        if limit is not None:
+                            kept.append(chunk)
+                    files["/".join(parts[1:])] = (
+                        "sha256=" + base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode(), size)
+                    if kind == "METADATA":
+                        head = HeaderParser().parsestr(b"".join(kept).decode("utf-8"))
+                        found[parts[1]] = [str(head.get("Name") or "").strip(),
+                                           str(head.get("Version") or "").strip()]
+                    elif kind == "RECORD":
+                        records[parts[1]] = b"".join(kept).decode("utf-8")
             while stream.read(1 << 16):     # drain the tar's padding so docker cp exits on its own, still bounded
                 pass
         except rg.Refused:
@@ -422,10 +452,47 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
             print(f"release-host: docker rm {ctr} exited {removed.returncode}", file=sys.stderr)
             raise RetryLater(f"could not remove the inventory container {ctr[:12]}")
     rows = sorted([rg.pep503(n), v] for n, v in found.values())
-    if set(found) != dists or not rows or len({r[0] for r in rows}) != len(rows) \
+    if set(found) != dists or set(records) != dists or not rows or len({r[0] for r in rows}) != len(rows) \
             or not all(_DIST_NAME.fullmatch(n) and _DIST_VERSION.fullmatch(v) for n, v in rows):
         raise rg.Refused("the api image's package metadata is missing, malformed or duplicated")
+    problem = _record_problem(files, records)
+    if problem:
+        raise rg.Refused(f"the api image's site-packages is not what its RECORDs declare: {problem}")
     return {"image": image_id, "packages": rows}
+
+
+def _record_problem(files: dict, records: dict) -> str | None:
+    """None only if every file present ({path: (sha256=..., size)}) is claimed by exactly one RECORD row with that
+    hash and size (each dist-info's own RECORD and BASE_UNRECORDED excepted; `__pycache__/*.pyc` may be recorded
+    without a hash, as pip does), and every recorded path inside site-packages is present unless it is
+    `__pycache__/*.pyc`."""
+    def bytecode(path):
+        return path.endswith(".pyc") and "/__pycache__/" in f"/{path}"
+
+    claimed = {}
+    for dist, text in records.items():
+        try:
+            rows = list(csv.reader(io.StringIO(text)))
+        except csv.Error:
+            return f"{dist}/RECORD is not CSV"
+        for row in rows:
+            if len(row) != 3 or not row[0]:
+                return f"{dist}/RECORD has a malformed row"
+            path = posixpath.normpath(row[0])
+            if path.startswith(("../", "/")) or path == "..":
+                continue                           # outside site-packages (console scripts): not measured here
+            if path in claimed:
+                return f"{path[:80]} is claimed twice"
+            claimed[path] = None if path == f"{dist}/RECORD" else (row[1], row[2])
+    for path, (digest, size) in sorted(files.items()):
+        if path in claimed:
+            want = claimed.pop(path)
+            if want is not None and want != (digest, str(size)) and not (want == ("", "") and bytecode(path)):
+                return f"{path[:80]} differs from its RECORD"
+        elif BASE_UNRECORDED.get(path) != digest:
+            return f"{path[:80]} is not in any RECORD"
+    absent = sorted(p for p, want in claimed.items() if want is not None and not bytecode(p))
+    return f"{absent[0][:80]} is recorded but absent" if absent else None
 
 
 def images_present(ids: dict, docker=subprocess.run) -> bool:

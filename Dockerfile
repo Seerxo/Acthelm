@@ -22,10 +22,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+# Set before the install: pip and pip check then write no bytecode for pip itself, so every file in site-packages
+# is one its pip RECORD declares (release_host.api_inventory verifies each sha256; installed packages' bytecode is
+# compiled and recorded by pip regardless).
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 COPY requirements.txt .
 # The lock is the whole set: --no-deps installs exactly its `==` pins and nothing the resolver would add, and pip check
 # proves they are mutually compatible. The release gateway requires this exact line for dependency evidence
-# (app/release_gateway.py INSTALL_LINE) and the host measures the result (release_host.api_inventory).
+# (app/release_gateway.py INSTALL_LINE) and the host measures the result (release_host.api_inventory). Every line
+# after it in this stage and in stages FROM api must be one of rg.POST_INSTALL_LINES (nothing may write to the
+# interpreter's import paths after the measured install).
 RUN pip install --no-cache-dir --no-deps -r requirements.txt && pip check
 
 COPY alembic.ini .
@@ -40,7 +46,6 @@ COPY skills ./skills
 COPY docs/PERMANENT_FACTS.md ./docs/PERMANENT_FACTS.md
 RUN chmod +x scripts/*.sh
 
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 EXPOSE 8000
 
 # No host port is published in compose — §109, internal only.

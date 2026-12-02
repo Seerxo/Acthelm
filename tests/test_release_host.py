@@ -1731,19 +1731,39 @@ CTR = "c" * 64
 API = "sha256:" + "a" * 64
 
 
-def site_tar(dists, extra=()):
-    """`docker cp <ctr>:<site-packages> -` output: a site-packages/ tree with these dist-infos and `extra` files."""
+def _rec(data: bytes) -> str:
+    return "sha256=" + __import__("base64").urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+
+
+def site_tar(dists, extra=(), unrecorded=(), claimed=None, rows=(), links=()):
+    """`docker cp <ctr>:<site-packages> -` output: a site-packages/ tree with these dist-infos and `extra` files, each
+    claimed with its real sha256 and size by the first dist-info's pip RECORD (as pip writes it), except names in
+    `unrecorded`; `claimed` {name: bytes} records other content than the file has; `rows` are extra RECORD rows;
+    `links` are (name, target) symlinks."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         def add(name, data):
             info = tarfile.TarInfo(f"site-packages/{name}")
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
+        record = {d: [] for d in dists}
+        for name, data in extra:
+            if name not in unrecorded and dists:
+                want = (claimed or {}).get(name, data)
+                record[next(iter(dists))].append(f"{name},{_rec(want)},{len(want)}")
+        if dists:
+            record[next(iter(dists))] += list(rows)
         for dist, meta in dists.items():
-            add(f"{dist}/METADATA", meta if isinstance(meta, bytes) else meta.encode())
-            add(f"{dist}/RECORD", b"")
+            meta = meta if isinstance(meta, bytes) else meta.encode()
+            add(f"{dist}/METADATA", meta)
+            add(f"{dist}/RECORD", "\n".join([f"{dist}/METADATA,{_rec(meta)},{len(meta)}", f"{dist}/RECORD,,"]
+                                            + record[dist]).encode() + b"\n")
         for name, data in extra:
             add(name, data)
+        for name, target in links:
+            info = tarfile.TarInfo(f"site-packages/{name}")
+            info.type, info.linkname = tarfile.SYMTYPE, target
+            tar.addfile(info)
     return buf.getvalue()
 
 
@@ -1814,6 +1834,45 @@ def test_inventory_refused():
         inventory(good, cp=1)
     with pytest.raises(host.RetryLater, match="could not remove"):
         inventory(good, rm=1)                                                  # a lingering container: not ready
+
+
+def test_inventory_verifies_every_file_against_its_record():
+    """rev5 stage-2 finding 1: metadata alone let later code replace a package's files. Every file in site-packages
+    must match the sha256 and size its distribution's pip RECORD declares; unrecorded files, links, double claims and
+    missing non-bytecode files are refused. Absent `__pycache__` bytecode (the base strips pip's), `../` console
+    script rows and the base image's README.txt (pinned by content) are the only exceptions."""
+    dist = {"a-1.dist-info": "Name: a\nVersion: 1\n"}
+    readme = b"This directory exists so that 3rd party packages can be installed\nhere.  Read the source for site.py for more details.\n"
+    ok = site_tar(dist, extra=[("a/__init__.py", b"x = 1\n"), ("README.txt", readme)], unrecorded={"README.txt"},
+                  rows=["a/__pycache__/__init__.cpython-312.pyc,sha256=abc,9", "../../../bin/a,sha256=abc,9"])
+    assert inventory(ok)["packages"] == [["a", "1"]]
+    # pip records compiled bytecode without a hash (packaging spec): accepted only under __pycache__.
+    pyc = "a/__pycache__/__init__.cpython-312.pyc"
+    assert inventory(site_tar(dist, extra=[(pyc, b"\x00bytecode")], unrecorded={pyc}, rows=[f"{pyc},,"]))
+    with pytest.raises(rg.Refused, match="differs from its RECORD"):
+        inventory(site_tar(dist, extra=[("a/x.pyc", b"\x00code")], unrecorded={"a/x.pyc"}, rows=["a/x.pyc,,"]))
+    for why, tar in [
+            ("differs from its RECORD", site_tar(dist, extra=[("a/__init__.py", b"evil()\n")],
+                                                 claimed={"a/__init__.py": b"x = 1\n"})),
+            ("not in any RECORD", site_tar(dist, extra=[("a/__init__.py", b"x = 1\n"), ("b.py", b"evil()\n")],
+                                           unrecorded={"b.py"})),
+            ("not in any RECORD", site_tar(dist, extra=[("README.txt", b"import evil\n")], unrecorded={"README.txt"})),
+            ("not in any RECORD", site_tar(dist, extra=[("a/__pycache__/__init__.cpython-312.pyc", b"evil")],
+                                           unrecorded={"a/__pycache__/__init__.cpython-312.pyc"})),
+            ("recorded but absent", site_tar(dist, rows=["a/__init__.py,sha256=abc,6"])),
+            ("claimed twice", site_tar(dist, extra=[("a/__init__.py", b"x")], rows=["a/__init__.py,sha256=abc,1"])),
+            ("malformed row", site_tar(dist, rows=["only-a-path"])),
+            ("differs from its RECORD", site_tar(dist, extra=[("a/__init__.py", b"x")],
+                                                 rows=[], claimed={"a/__init__.py": b"y"})),
+            ("link or special file", site_tar(dist, links=[("a.py", "/opt/evil.py")])),
+            ("missing, malformed", site_tar({}, extra=[("a-1.dist-info/METADATA", b"Name: a\nVersion: 1\n")])),
+    ]:
+        with pytest.raises(rg.Refused, match=why):
+            inventory(tar)
+    # An empty-hash row only for the dist-info's own RECORD: a code file recorded without a hash is refused.
+    with pytest.raises(rg.Refused, match="differs from its RECORD"):
+        inventory(site_tar(dist, extra=[("a/__init__.py", b"x")], unrecorded={"a/__init__.py"},
+                           rows=["a/__init__.py,,"]))
 
 
 def test_inventory_bounded(monkeypatch):

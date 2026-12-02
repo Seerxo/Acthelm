@@ -557,6 +557,36 @@ def test_deps_refused(tmp_path):
         assert w.check_calls == [] and w.review_calls == []
 
 
+@pytest.mark.parametrize("after", [
+    "run pip install evil",                                        # instructions are case-insensitive
+    "RUN chmod +x scripts/*.sh \\\n    && pip install evil",         # a continuation of an allowed line
+    "ENV PYTHONPATH=/opt/x",
+    "COPY x /usr/local/lib/python3.12/site-packages/",
+    "COPY <<EOF ./sitecustomize.py\nimport evil\nEOF",
+    "WORKDIR /usr/local/lib/python3.12",
+    "FROM api AS worker\nRUN pip install evil",                    # a stage built FROM api is covered too
+    "FROM python AS other\nRUN true\nFROM api AS worker\nRUN pip install evil",
+])
+def test_deps_refuses_writes_after_the_measured_install(tmp_path, after):
+    """rev5 stage-2 finding 1: the install line was checked as text, so a later line could replace package code or
+    add code on another import path. After INSTALL_LINE (api stage and stages FROM api) only rg.POST_INSTALL_LINES."""
+    w = World(tmp_path)
+    running_lock(w)
+    bump(w, dockerfile=f"FROM {rg.API_BASE} AS api\n{rg.INSTALL_LINE}\nCOPY app ./app\n{after}\n")
+    out = w.tick()
+    assert out["outcome"] == "REFUSED" and "after the measured install" in out["detail"], out
+    assert w.check_calls == [] and w.review_calls == []
+
+
+def test_deps_repository_dockerfile_passes_the_post_install_allow_list(w):
+    """This repository's own Dockerfile (api, worker and the stages not built FROM api) is evidenced as is."""
+    running_lock(w)
+    real = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text()
+    assert rg.INSTALL_LINE in real.splitlines()
+    bump(w, dockerfile=real)
+    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"
+
+
 def test_deps_osv_infra(w):
     """An OSV failure is counted, bounded infrastructure, and the reviewer is never asked."""
     running_lock(w)
@@ -577,7 +607,7 @@ def test_deps_osv():
         if path == "querybatch":
             assert [q["version"] for q in body["queries"]] == ["0.9", "1.0", "25.0.1"]
             return json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]}).encode()
-        return json.dumps({"affected": [{"package": {"name": "A", "ecosystem": "PyPI"},
+        return json.dumps({"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosystem": "PyPI"},
                                          "ranges": [{"events": [{"introduced": "0"}, {"fixed": "1.0"}]}]},
                                         {"package": {"name": "a", "ecosystem": "npm"}}]}).encode()
     out = svc.osv_evidence(facts, NOW, fetch)
@@ -587,6 +617,35 @@ def test_deps_osv():
                    {"results": [{"vulns": [{"id": "../x"}]}] * 3}):
         with pytest.raises(ValueError):
             svc.osv_evidence(facts, NOW, lambda path, body=None, a=answer: json.dumps(a).encode())
+
+
+GOOD_ADVISORY = {"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosystem": "PyPI"},
+                                               "ranges": [{"events": [{"introduced": "0"}, {"fixed": "1.0"}]}]}]}
+
+
+@pytest.mark.parametrize("bad", [
+    {"error": "not found"}, {"code": 5, "message": "not found"}, GOOD_ADVISORY | {"error": "x"},
+    {"id": "GHSA-x"}, GOOD_ADVISORY | {"affected": []}, GOOD_ADVISORY | {"affected": None},
+    GOOD_ADVISORY | {"id": "GHSA-y"}, GOOD_ADVISORY | {"affected": ["x"]},
+    GOOD_ADVISORY | {"affected": [{"package": {"ecosystem": "PyPI"}}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": None}]}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "b", "ecosystem": "PyPI"}}]},      # not the reported package
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "npm"}}]}, [], "x",
+], ids=["err", "grpc", "errbeside", "noaffected", "empty", "null", "otherid", "notobj", "noname", "eventsnull",
+        "otherpkg", "nopypi", "list", "str"])
+def test_osv_advisory_detail_fails_closed(bad):
+    """rev5 stage-2 finding 2: {"error": ...} used to read as an advisory with no fixed versions (a missing
+    `affected` defaulted to []). An advisory detail is validated like the batch: anything else raises
+    (counted infrastructure), never "no fixed versions"."""
+    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+             "pins_changed": [["a", "0.9", "1.0"]]}
+
+    def fetch(answer):
+        return lambda path, body=None: json.dumps(
+            {"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]} if path == "querybatch" else answer).encode()
+    with pytest.raises(ValueError):
+        svc.osv_evidence(facts, NOW, fetch(bad))
+    assert svc.osv_evidence(facts, NOW, fetch(GOOD_ADVISORY))["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
 
 
 def test_deps_old_signer_400_is_bounded_and_stops(w):

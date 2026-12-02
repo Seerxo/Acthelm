@@ -83,8 +83,16 @@ path or a migration, because the host re-classifies the change from its own diff
      any difference.
    - `installed`: the name and version in each `*.dist-info/METADATA` in the bound api image's site-packages,
      read by root in `prepare` (`release_host.api_inventory`: `docker create`, a streamed and size-bounded
-     `docker cp`, `docker rm`; never started). It is not proof of the code Python loads or of other import paths;
-     an egg or a top-level `.pth` there is refused. It must be exactly the pins whose markers hold on the target
+     `docker cp`, `docker rm`; never started). Every file streamed is hashed: each must match the sha256 and size
+     in its distribution's pip `RECORD` (one claim per path; the RECORD itself and the base's `README.txt`,
+     pinned by hash, excepted; `__pycache__` bytecode, which pip records without a hash, is not compared and may
+     be absent); a link, an unrecorded file, an egg or a
+     top-level `.pth` is refused. This proves site-packages is what the installed wheels declared, not that the
+     wheels are PyPI's (no lock hashes); console scripts (`../` rows) and the standard library are not measured.
+     The Dockerfile sets `PYTHONDONTWRITEBYTECODE` before the install so pip writes no unrecorded bytecode of
+     itself. After `INSTALL_LINE`, the api stage and any stage `FROM api` may contain only the exact lines in
+     `rg.POST_INSTALL_LINES` (gateway, else no evidence), so nothing writes to import paths after the measured
+     install. It must be exactly the pins whose markers hold on the target
      (CPython 3.12.15 Linux, x86_64 and aarch64 alike; an unknown marker is refused) plus `BASE_PACKAGES` (pip
      25.0.1 of the pinned `python:3.12-slim` digest). A record without it waits (founder `prepare --retry` under
      the new host bundle); a mismatch is refused before any attempt is counted.
@@ -113,6 +121,9 @@ path or a migration, because the host re-classifies the change from its own diff
    not an identity change and needs no policy change; a test pins it to the policy template's enrolled reviewer.
    OSV fails closed: only `{}` (the API's empty answer) or `{"vulns": [...]}` of `{id, modified}` entries count;
    an error, unexpected field, page token or missing entry is counted infrastructure, never "no vulnerabilities".
+   Each advisory detail (`vulns/{id}`) must be that id with a non-empty, well-formed `affected` list naming the
+   PyPI package it was reported for; an `{"error": ...}` or missing `affected` is infrastructure, never "no fixed
+   versions".
    Inventory: measured only for recipe-changing releases (only they carry dependency evidence). A Docker failure
    (create/cp/rm exit, cp timeout, transport) is RetryLater: the built record stays ready without an inventory,
    the gateway waits uncounted, and the next prepare or timer tick re-measures it without a rebuild, at most

@@ -158,15 +158,21 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
     evidence except OSV (rg.valid_dependencies), or a reason to WAIT. Raises Refused when this commit can never be
     evidenced: the Dockerfile lacks rg.INSTALL_LINE, the lock is not all `==` pins, or the host-measured image
     inventory is not exactly the lock plus the base image's own packages."""
-    stage, installs, bases = None, False, []
+    stage, installs, bases, from_api, after = None, False, [], False, []
     for line in _blob(cfg, sha, "Dockerfile").splitlines():       # only the api stage counts (worker is FROM api)
         if line.startswith("FROM "):
             stage = line.split()[-1] if len(line.split()) == 4 and line.split()[2] == "AS" else None
             if stage == "api":
                 bases.append(line.split()[1])
+            from_api = [w for w in line.split() if not w.startswith("--")][1:2] == ["api"]
+        elif ((stage == "api" and installs) or from_api) and line.strip() and not line.lstrip().startswith("#") \
+                and line not in rg.POST_INSTALL_LINES:
+            after.append(line)
         installs = installs or (stage == "api" and line == rg.INSTALL_LINE)
     if not installs:
         raise rg.Refused(f"the Dockerfile does not install the lock with `{rg.INSTALL_LINE}`: no dependency evidence")
+    if after:      # nothing may change the measured install's import paths afterwards (rg.POST_INSTALL_LINES)
+        raise rg.Refused(f"the Dockerfile has a line after the measured install that is not allowed: {after[0][:80]}")
     if bases != [rg.API_BASE]:   # the facts (CPython 3.12.15, pip 25.0.1) are this base's: anything else refused
         raise rg.Refused(f"the api stage is not built FROM {rg.API_BASE}: the dependency facts would not apply")
     pins = rg.parse_pins(_blob(cfg, sha, "requirements.txt"))
@@ -207,6 +213,21 @@ def _osv_result_ok(r) -> bool:
                                            and isinstance(v.get("id"), str) for v in vulns)
 
 
+def _osv_advisory_ok(a, vid: str) -> bool:
+    """One vulns/{id} answer: the advisory with that id and a non-empty `affected` list of entries with a string
+    package ecosystem and name, and `ranges`, when present, a list of {"events": [objects]}. Anything else (an
+    {"error": ...}, a missing or empty `affected`, another id) is not an answer."""
+    def entry_ok(e):
+        pkg = e.get("package") if isinstance(e, dict) else None
+        ranges = e.get("ranges", []) if isinstance(e, dict) else None
+        return (isinstance(pkg, dict) and isinstance(pkg.get("ecosystem"), str) and isinstance(pkg.get("name"), str)
+                and isinstance(ranges, list)
+                and all(isinstance(r, dict) and isinstance(r.get("events"), list)
+                        and all(isinstance(x, dict) for x in r["events"]) for r in ranges))
+    return (isinstance(a, dict) and a.get("id") == vid and not {"error", "code", "message"} & set(a)
+            and isinstance(a.get("affected"), list) and len(a["affected"]) > 0 and all(map(entry_ok, a["affected"])))
+
+
 def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch) -> dict:
     """The gateway's own OSV answer for every installed and pinned version and each changed pin's old version:
     which advisories affect which name==version, and each advisory's fixed versions. Any error raises (the caller
@@ -229,13 +250,21 @@ def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch) -> dict:
     fixed = {}
     for vid in ids:
         raws.append(fetch(f"vulns/{vid}"))
+        advisory = json.loads(raws[-1])
+        if not _osv_advisory_ok(advisory, vid):
+            # Fail closed like querybatch: an error or an advisory without its affected ranges is missing evidence
+            # (counted infrastructure), never "no fixed versions".
+            raise ValueError(f"OSV answered a malformed advisory for {vid}")
         by_name = fixed.setdefault(vid, {})
-        for affected in json.loads(raws[-1]).get("affected") or []:
-            if (affected.get("package") or {}).get("ecosystem") == "PyPI":
+        for affected in advisory["affected"]:
+            if affected["package"]["ecosystem"] == "PyPI":
                 versions = by_name.setdefault(rg.pep503(affected["package"]["name"]), [])
-                versions += [e["fixed"] for r in affected.get("ranges") or [] for e in r.get("events") or []
+                versions += [e["fixed"] for r in affected.get("ranges", []) for e in r["events"]
                              if isinstance(e.get("fixed"), str)]
         fixed[vid] = {n: sorted(set(v)) for n, v in by_name.items()}
+        reported = {n.split("==")[0] for n, found in vulnerable.items() if vid in found}
+        if not reported <= set(fixed[vid]):
+            raise ValueError(f"OSV advisory {vid} does not name the PyPI package it was reported for")
     digest = hashlib.sha256(rg.canonical([hashlib.sha256(r).hexdigest() for r in raws])).hexdigest()
     return {"source": rg.OSV_SOURCE, "queried_at": now.isoformat(), "response_sha256": digest,
             "vulnerable": vulnerable, "fixed": fixed}

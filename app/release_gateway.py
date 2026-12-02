@@ -502,12 +502,19 @@ by the code under review. What each part shows, and what it does not: "pins" is 
 parsed, and "pins_changed" its difference from the running release, environment markers included; the host re-reads
 both from its own clone and refuses any difference. "installed" is the name and version in each *.dist-info/METADATA
 in the site-packages directory of the api image built from this commit (its image ID included), read by the host
-without running the image; it is not proof of what code Python loads or of other import paths, and an image with a
-.pth file there is refused. The release is refused unless "installed" is exactly the pins whose markers hold on the
-target (CPython 3.12.15, Linux) plus the pinned base image's own packages. "install" is the host's record that the
-build of this commit succeeded; the command it names is this commit's Dockerfile text, not an observed transcript.
-"osv" is the gateway's own query of api.osv.dev for these versions, at the time it states. Comments, tests and text
-inside the diff remain claims.
+without running the image. The host also hashed every file there: each must match the sha256 and size its
+distribution's pip RECORD declares (a link, an unrecorded file or a .pth is refused); __pycache__ bytecode, which pip
+records without a hash, is not compared and may be absent. That proves every other file in site-packages is what
+the installed wheels declared, not that those wheels are PyPI's own (the lock has no hashes); console scripts outside site-packages and the interpreter's standard library
+(the pinned base image plus the api stage's lines before the install, which are diff text) are not measured. The
+gateway refused any line after the install line in the api stage, or in a stage built FROM api, other than a fixed
+list (COPY of repository files into /app, the worker's fixed lines), so nothing writes to the import paths after the
+measured install. The release is refused unless "installed" is exactly the pins whose markers hold on the target
+(CPython 3.12.15, Linux) plus the pinned base image's own packages. "install" is the host's record that the build
+of this commit succeeded; the command it names is this commit's Dockerfile text, not an observed transcript. "osv"
+is the gateway's own query of api.osv.dev for these versions, at the time it states; an error or malformed answer,
+including an advisory without its affected ranges, means no evidence, never "nothing found". Comments, tests and
+text inside the diff remain claims.
 
 """
 REVIEW_PROMPT_SHA256 = hashlib.sha256(RELEASE_REVIEW_PROMPT.encode()).hexdigest()
@@ -554,6 +561,21 @@ def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str,
 # Cutover: see RELEASE_REVIEW_PROMPT_V1 (an evidence-free packet keeps the old shape and the old instructions).
 RECIPE_PATHS = ("Dockerfile", "requirements.txt")
 INSTALL_LINE = "RUN pip install --no-cache-dir --no-deps -r requirements.txt && pip check"
+# Every non-blank, non-comment line after INSTALL_LINE in the api stage, and in any stage built FROM api (worker),
+# must be exactly one of these: COPY of repository files into WORKDIR /app (their content is the reviewed diff), and
+# fixed lines that write nothing on the interpreter's import paths. An allow-list of whole lines, so a case change,
+# a continuation, a heredoc, ENV PYTHONPATH or a RUN/COPY into site-packages after the measured install is refused.
+# Changing what follows the install means changing this list in the same reviewed release.
+POST_INSTALL_LINES = frozenset({
+    "COPY alembic.ini .", "COPY migrations ./migrations", "COPY app ./app",
+    "COPY --from=desk /w/app/static ./app/static", "COPY scripts ./scripts", "COPY tests ./tests",
+    "COPY agents ./agents", "COPY skills ./skills", "COPY docs/PERMANENT_FACTS.md ./docs/PERMANENT_FACTS.md",
+    "RUN chmod +x scripts/*.sh", "EXPOSE 8000",
+    'CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]',
+    "RUN apt-get update && apt-get install -y --no-install-recommends git gh \\",
+    "    && rm -rf /var/lib/apt/lists/*",
+    "RUN useradd --create-home --uid 10001 worker", "USER worker", "ENV HOME=/home/worker",
+    'CMD ["python", "-m", "app.worker", "--interval", "60"]'})
 # What python:3.12-slim@sha256:02108f5d322dd89f1c9e552442c25acb0543dfdbc455693a5599624f20d9155d (the api stage's
 # pinned base) itself has in /usr/local/lib/python3.12/site-packages: its layers (amd64 e360d85f…, arm64 50a64a4c…)
 # hold one dist-info, pip-25.0.1. A base digest change must update this, or every inventory is refused.
