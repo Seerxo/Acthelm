@@ -581,14 +581,20 @@ def execute(db, task, spec, usable):
         run.error = out["reason"]
         run.tool_calls = {**run.tool_calls, "attempts": [{"health": "DISABLED"}], "capacity_failure": True}
     elif outcome == "DELIVERY_READY":
-        if owns_attempt:   # the reviewed, tested change waits for the founder's own PR: never pushed from here
+        # The delivery evidence (append-only, the merge gate's only record) is written only while this run still holds
+        # the grant it consumed; else the run is refused like any step and the task goes back to READY.
+        denial = stage_c_handoff.record_delivery(db, task, run.id, out["commit"], out["evidence"]) \
+            if owns_attempt else None
+        if owns_attempt and denial is None:   # the reviewed, tested change waits for the founder's own PR
             task.status = enums.TaskStatus.REVIEW
             task.result = "Stage C change reviewed and tested; publication deferred: the founder opens the PR"
-            # The reviewed run, the grant it consumed and its delivery commit, bound for the merge gate (merge_denial).
             task.artifacts = {**(task.artifacts or {}), "delivery": out["evidence"], "commit": out["commit"],
                               "run_id": run.id}
-            stage_c_handoff.record_delivery(db, task, run.id, out["commit"])
-        run.status = enums.AgentRunStatus.SUCCEEDED
+            run.status = enums.AgentRunStatus.SUCCEEDED
+        elif owns_attempt:
+            task.status, run.status, run.error = enums.TaskStatus.READY, enums.AgentRunStatus.FAILED, denial
+        else:
+            run.status = enums.AgentRunStatus.SUCCEEDED
     elif outcome in ("WAITING_FOR_INDEPENDENT_PROVIDER", "WAITING_BEFORE_PUBLISH", "LEASE_BUSY"):
         if owns_attempt:
             task.status = enums.TaskStatus.READY

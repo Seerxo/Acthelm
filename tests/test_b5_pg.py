@@ -318,9 +318,11 @@ def test_pg_permit_close(engine, monkeypatch, order):
             assert signed and signed[0][h.OPEN_NONCE_HEADER] == "a" * 32
 
 
-def test_pg_claim_wait(engine):
+def test_pg_claim_wait(engine, monkeypatch):
     """Class B on the claim: a claim that waited on the handoff row lock past its grant's expiry is refused, because
-    every check (grant expiry included) uses the time read after the last lock."""
+    every check (grant expiry included) uses the time read after the last lock. (A grant this short is below the
+    import minimum, MIN_GRANT_TTL: lifted here only to make the lock wait outlast it.)"""
+    monkeypatch.setattr(h, "MIN_GRANT_TTL", timedelta(0))
     p = _packet(datetime.now(timezone.utc))
     with Session(engine) as s:
         _, receipt = h.import_packet(s, p["id"], p)

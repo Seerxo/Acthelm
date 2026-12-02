@@ -185,6 +185,9 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
         raise PermissionError("only a verified founder identity may issue a Stage C authorization")
     if not _TASK_KEY.match(task_key) or not _SHA.match(sha) or not (timedelta(0) < ttl <= AUTH_MAX_TTL):
         raise ValueError("authorization needs a task key, a 40-hex source SHA and a ttl up to one hour")
+    if handoff_id is not None and ttl < stage_c_handoff.MIN_GRANT_TTL:   # claimable only after production confirms it
+        raise ValueError(f"an imported task's authorization needs at least {stage_c_handoff.MIN_GRANT_TTL} to be "
+                         "confirmed by production and claimed")
     # Lock order task -> grant -> handoff row, the same as a claim (consume_write_authorization).
     task = db.scalar(select(models.Task).where(models.Task.key == task_key).with_for_update()
                      .execution_options(populate_existing=True))

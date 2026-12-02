@@ -2305,7 +2305,7 @@ def test_b5_import_never_published(monkeypatch, tmp_path):
         monkeypatch.setattr(stage_c_handoff, name, lambda db, task, *a, **k: True)
     asked, delivered = [], []   # the worker checks and binds exactly its own run (finding 2, finding 1)
     monkeypatch.setattr(stage_c_handoff, "run_denial", lambda db, t, run_id: asked.append(run_id))
-    monkeypatch.setattr(stage_c_handoff, "record_delivery", lambda db, t, run_id, commit: delivered.append(
+    monkeypatch.setattr(stage_c_handoff, "record_delivery", lambda db, t, run_id, commit, evidence: delivered.append(
         (run_id, commit)))
     monkeypatch.setattr(control, "consume_write_authorization", lambda *a, **k: None)
     monkeypatch.setattr(stage_c_runner, "publish", lambda *a, **k: pytest.fail("an import must never be published"))
@@ -2350,6 +2350,25 @@ def test_b5_delivery_needs_run_grant(monkeypatch, tmp_path):
     db.refresh(task)
     assert out["verdict"] == "PUBLISHED_PR_REFUSED" and task.status == enums.TaskStatus.READY, out
     assert "delivery" not in (task.artifacts or {}) and "commit" not in (task.artifacts or {})
+
+
+def test_b5_delivery_evidence_refused(monkeypatch, tmp_path):
+    """B5: when the delivery evidence cannot be written (the run no longer holds its grant at the final, locked
+    check), the run is refused: no REVIEW, no delivery artifacts, the task goes back to READY."""
+    from app import stage_c_handoff
+    pipeline(monkeypatch, tmp_path)
+    for name in ("imported", "runnable_import"):
+        monkeypatch.setattr(stage_c_handoff, name, lambda db, task, *a, **k: True)
+    monkeypatch.setattr(stage_c_handoff, "run_denial", lambda db, t, run_id: None)
+    monkeypatch.setattr(stage_c_handoff, "record_delivery", lambda *a: "stage_c_authorization_revoked")
+    monkeypatch.setattr(control, "consume_write_authorization", lambda *a, **k: None)
+    db = _db()
+    task = write_task(db)
+    worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
+    db.refresh(task)
+    run = db.query(models.AgentRun).filter_by(task_id=task.id).order_by(models.AgentRun.id.desc()).first()
+    assert task.status == enums.TaskStatus.READY and run.error == "stage_c_authorization_revoked"
+    assert "delivery" not in (task.artifacts or {})
 
 
 def run_id_of(db, task):

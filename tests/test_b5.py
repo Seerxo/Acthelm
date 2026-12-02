@@ -1918,12 +1918,13 @@ def test_lease_expiry_close(w):
 def test_withdrawn_merge_gate(w, case):
     """An import's work passes the merge gate (stage_c_ci._eligibility, used by scripts/merge-pr via
     stage_c_merge_gate.authorize and by READY_TO_MERGE) only while its handoff stands: withdrawn, a lapsed lease (a
-    close Stage C never heard of), the receiver off or an expired grant refuse it."""
+    close Stage C never heard of) or the receiver off refuse it. An expired grant does not: the delivery evidence was
+    made while the grant held (test_merge_binding)."""
     from app import stage_c_ci
     old, imp = _live(w)
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
     assert _claim(w, imp.key) is None
-    _reviewed(w, imp, commit=HEAD)
+    assert _reviewed(w, imp, commit=HEAD) is None
     now = datetime.now(timezone.utc)
     if case == "withdrawn":
         _close(w)
@@ -1941,7 +1942,7 @@ def test_withdrawn_merge_gate(w, case):
         decision = stage_c_ci._eligibility(s, task, task.context or {}, {"head_sha": HEAD}, "seerxo/acthelm", "main",
                                            ())
         handoff = [r for r in decision.reasons if "production handoff" in r]
-        assert (handoff == []) == (case == "standing"), (case, decision.reasons)
+        assert (handoff == []) == (case in ("standing", "grant_expired")), (case, decision.reasons)
 
 
 def test_deliver_close_race(w, monkeypatch):
@@ -1982,45 +1983,75 @@ def test_done_evidence(w):
 
 
 def _reviewed(w, imp, run_id=None, commit=None):
-    """The reviewed run's record, as DELIVERY_READY writes it: artifacts.run_id/commit on the Stage C task and the
-    delivery commit on the handoff's consumed-grant record (record_delivery, only for the run that consumed it)."""
-    with Session(w.sc) as s:
+    """DELIVERY_READY as the worker writes it: the immutable delivery evidence (record_delivery, written only while
+    the run holds the grant it consumed) and the task's artifacts. Returns record_delivery's denial."""
+    with w.on("sc"), Session(w.sc) as s:
         task = s.get(models.Task, imp.id)
         run = run_id or s.scalars(select(models.AgentRun).where(models.AgentRun.task_id == imp.id)
                                   .order_by(models.AgentRun.id.desc())).first().id
+        denial = h.record_delivery(s, task, run, commit, {"base": SHA, "fingerprint": "f" * 64}) if commit else None
         task.artifacts = {**(task.artifacts or {}), "run_id": run, **({"commit": commit} if commit else {})}
-        if commit:
-            h.record_delivery(s, task, run, commit)
+        s.commit()
+        return denial
+
+
+def _end_runs(w):
+    with Session(w.sc) as s:
+        for run in s.scalars(select(models.AgentRun)):
+            run.status = enums.AgentRunStatus.SUCCEEDED
         s.commit()
 
 
-@pytest.mark.parametrize("case", ["reviewed", "replacement", "other_run", "other_commit", "no_commit", "no_head",
-                                  "commit_unbound"])
+@pytest.mark.parametrize("case", ["reviewed", "grant_expired", "replacement", "other_task", "revoked", "withdrawn",
+                                  "other_run", "other_commit", "no_evidence", "no_head", "foreign_evidence"])
 def test_merge_binding(w, case):
-    """The merge gate accepts only the grant the reviewed run consumed (production-confirmed nonce), for that run's
-    delivery commit as the PR head: a replacement or unused grant, another run's grant, another commit, a missing
-    commit record (task or handoff) or a missing head is refused (fail closed)."""
+    """The merge gate reads the immutable delivery evidence written at DELIVERY_READY by the run that held its grant,
+    never the live singleton grant: the grant expiring, a replacement grant or another task's authorization later
+    change nothing. A revocation of that grant or a withdrawal after the delivery still refuses it (append-only
+    records), as do evidence never written (another run), another commit or a missing head."""
     from app import stage_c_ci
     old, imp = _live(w)
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
     assert _claim(w, imp.key) is None
-    _reviewed(w, imp, commit=None if case == "no_commit" else HEAD)
-    if case == "commit_unbound":   # the task names the commit, but the run's consumed-grant record does not
-        _hv(w, old["id"], consumed={k: v for k, v in _hv(w, old["id"])["consumed"].items() if k != "commit"})
-    if case == "replacement":   # the reviewed run ended; a new (unused) grant replaced the consumed one
+    if case == "other_run":
+        assert _reviewed(w, imp, run_id=10_000, commit=HEAD) == "stage_c_handoff_run_grant_mismatch"
+    else:
+        assert _reviewed(w, imp, commit=None if case == "no_evidence" else HEAD) is None
+    _end_runs(w)
+    if case == "grant_expired":
         with Session(w.sc) as s:
-            for run in s.scalars(select(models.AgentRun)):
-                run.status = enums.AgentRunStatus.SUCCEEDED
+            grant = s.get(models.ControlState, control.PILOT_AUTHORIZATION)
+            grant.value = {**grant.value, "expires_at": (datetime.now(timezone.utc) - timedelta(1)).isoformat()}
             s.commit()
+    elif case == "replacement":
         assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
-    elif case == "other_run":
-        _reviewed(w, imp, run_id=10_000)
+    elif case == "other_task":   # the singleton grant row is overwritten by another task's authorization
+        with w.on("sc"), Session(w.sc) as s:
+            s.add(models.Task(key="TASK-0900", title="other", objective="other", success_criteria="another task",
+                              status=enums.TaskStatus.READY))
+            s.commit()
+            control.authorize_pilot(s, "TASK-0900", SHA, founder=FID)
+    elif case == "revoked":
+        with w.on("sc"), Session(w.sc) as s:
+            assert control.revoke_pilot_authorization(s, actor=FID)
+    elif case == "withdrawn":
+        _close(w)
+        assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    elif case == "foreign_evidence":   # newest evidence for this task names another handoff (and repository)
+        from app import audit
+        with Session(w.sc) as s:
+            ev = s.scalars(select(models.AuditLog).where(models.AuditLog.action == h.DELIVERY_EVIDENCE)).one()
+            audit.record(s, actor="company-worker", action=h.DELIVERY_EVIDENCE, entity_type="task",
+                         entity_key=imp.key, task_id=imp.id, after={**ev.after, "handoff_id": str(uuid.uuid4()),
+                                                                    "repository": "other/repo"})
+            s.commit()
     with w.on("sc"), Session(w.sc) as s:
         task = s.get(models.Task, imp.id)
         facts = {"head_sha": MERGE if case == "other_commit" else HEAD} if case != "no_head" else {}
         decision = stage_c_ci._eligibility(s, task, task.context or {}, facts, "seerxo/acthelm", "main", ())
         handoff = [r for r in decision.reasons if "production handoff" in r]
-    assert (handoff == []) == (case == "reviewed"), (case, decision.reasons)
+    assert (handoff == []) == (case in ("reviewed", "grant_expired", "replacement", "other_task")), \
+        (case, decision.reasons)
 
 
 def test_close_evidence_redacted(w):
@@ -2130,3 +2161,22 @@ def test_deliver_expiry_race(w, monkeypatch):
     monkeypatch.setattr(h, "_now", lambda now: real_now(now) + (timedelta(days=3) if len(calls) >= 2 else timedelta()))
     out = w.sync()["requests"]
     assert out[0]["outcome"] == "CHANGED" and not [c for c in w.calls if c[0] == "PUT"] and w.sc_tasks() == []
+
+
+def test_grant_outlives_confirmation(w):
+    """Invariant: an import's grant is claimable on production's real renewal schedule, never only when tests force
+    polls. Its minimum lifetime (MIN_GRANT_TTL) covers the worst-case confirmation (two renewal gaps: one poll reads the
+    claim nonce, the next echoes it) plus OPEN_WINDOW to claim; a shorter grant is refused at authorization."""
+    gap = h.POLL_EVERY + h.RENEW_EVERY + h.MAX_POLLS * timedelta(seconds=h.DEADLINE_S)   # worst case between polls
+    assert h.MIN_GRANT_TTL >= 2 * gap + h.OPEN_WINDOW
+    old, imp = _live(w)
+    short = _authorize(w, imp.key, confirm=False, handoff_id=old["id"], payload_sha256=old["payload_sha256"],
+                       minutes=int(h.MIN_GRANT_TTL.total_seconds() // 60) - 1)
+    assert short.status_code == 422 and "at least" in short.text
+    assert _authorize(w, imp.key, confirm=False, handoff_id=old["id"], payload_sha256=old["payload_sha256"],
+                      minutes=int(h.MIN_GRANT_TTL.total_seconds() // 60)).status_code == 201
+    t = datetime.now(timezone.utc)
+    assert _open_now(w, old["id"], old["payload_sha256"], t + gap, nonce="")   # the next poll: reads the nonce only
+    confirmed = t + 2 * gap                                   # the one after echoes it: the worst case, no forcing
+    assert _open_now(w, old["id"], old["payload_sha256"], confirmed, nonce=_hv(w, old["id"])["claim_nonce"])
+    assert _try_claim(w, imp.key, at=confirmed + h.OPEN_WINDOW - timedelta(seconds=1)) is None

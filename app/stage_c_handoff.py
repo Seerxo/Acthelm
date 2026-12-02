@@ -817,6 +817,10 @@ def renew(db: Session, transport: Transport | None = None, *, now: datetime | No
 # wakes every RENEW_EVERY, and one pass (at most MAX_POLLS requests of at most DEADLINE_S) ends within its bound.
 RENEW_EVERY, MAX_POLLS = POLL_EVERY, 6
 assert POLL_EVERY + RENEW_EVERY + MAX_POLLS * timedelta(seconds=DEADLINE_S) < OPEN_WINDOW
+# An import's grant becomes claimable only after two renewal polls on that schedule (the first reads its claim nonce,
+# the next echoes it), so each gap is below OPEN_WINDOW (asserted above): the shortest grant outlives the confirmation
+# (2 x OPEN_WINDOW) and leaves the Stage C worker at least another OPEN_WINDOW to claim it (control.authorize_pilot).
+MIN_GRANT_TTL = 3 * OPEN_WINDOW
 
 
 def start_renewal(bind, transport: Transport | None = None) -> threading.Event | None:
@@ -1644,34 +1648,43 @@ def _import_denial(db: Session, task, hv: dict, now: datetime) -> str | None:
     return None
 
 
-def merge_denial(db: Session, task, now: datetime | None = None, head: str | None = None) -> str | None:
-    """The merge gate for an import (stage_c_ci._eligibility): its handoff must still stand on Stage C's own state,
-    with the same check a running step makes (run_denial) for the reviewed run (task.artifacts.run_id): the grant
-    that run consumed, still this import's, not revoked, of the current lease, and not expired. The PR head must be
-    that run's delivery commit, recorded on DELIVERY_READY (record_delivery): a missing head, a missing commit record
-    or any other commit is refused. None for a native task."""
+DELIVERY_EVIDENCE = "handoff.delivery_ready"   # audit action: the immutable delivery evidence of an import
+
+
+def merge_denial(db: Session, task, head: str | None = None) -> str | None:
+    """The merge gate for an import (stage_c_ci._eligibility), on records that are never rewritten, not on the live
+    (mutable, singleton) grant: the handoff still stands (_import_denial: receiver on, record intact, not withdrawn,
+    content as released, task not closed, production's signed lease current), the newest delivery evidence of this
+    task (record_delivery, append-only audit) names this handoff and repository and has the PR head as its commit,
+    and no revocation (append-only audit) names the grant that evidence was made under. A later authorization of
+    another task changes none of these. The founder's own merge approval stays required (stage_c_ci,
+    merge_authorization): a matching commit alone never authorizes a merge. None for a native task."""
     rec = import_record(db, task)
     if rec is None:
         return None
-    artifacts = task.artifacts if isinstance(task.artifacts, dict) else {}
-    if denial := run_denial(db, task, artifacts.get("run_id")):
+    hid, hv = rec
+    if denial := _import_denial(db, task, hv, _now(None)):
         return denial
-    grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
-    gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
-    expires = _utc(gv.get("expires_at"))
-    if expires is None or _now(now) >= expires:
-        return "stage_c_authorization_expired"
-    commit = (rec[1].get("consumed") or {}).get("commit")
-    if (not isinstance(head, str) or not re.fullmatch(_SHA40, head) or commit != head
-            or artifacts.get("commit") != head):
+    entry = db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == DELIVERY_EVIDENCE, models.AuditLog.entity_key == task.key,
+        models.AuditLog.task_id == task.id).order_by(models.AuditLog.id.desc()).limit(1)).first()
+    ev = entry.after if entry is not None and isinstance(entry.after, dict) else {}
+    if (not hid or ev.get("handoff_id") != hid or ev.get("payload_sha256") != hv.get("payload_sha256")
+            or ev.get("repository") != control.AUTH_REPOSITORY or not ev.get("grant_nonce")):
+        return "stage_c_handoff_delivery_unrecorded"
+    if not isinstance(head, str) or not re.fullmatch(_SHA40, head) or ev.get("commit") != head:
         return "stage_c_handoff_merge_commit_mismatch"
+    revoked = db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == "stage-c.authorization.revoke", models.AuditLog.id > entry.id)).all()
+    if any((r.before or {}).get("claim_nonce") == ev["grant_nonce"] for r in revoked):
+        return "stage_c_authorization_revoked"
     return None
 
 
 def record_consumption(db: Session, task, run_id: int) -> None:
     """Under the claim's locks (task -> grant -> handoff row): the run that consumed this import's grant, and the
-    grant's claim nonce production confirmed (grant_denial required it). Every later step of that run and the merge
-    gate accept only this grant for this run (run_denial). Caller commits with the claim."""
+    grant's claim nonce production confirmed (grant_denial required it). Every later step of that run accepts only
+    this grant for this run (run_denial). Caller commits with the claim."""
     rec = import_record(db, task, lock=True)
     grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
     gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
@@ -1682,20 +1695,28 @@ def record_consumption(db: Session, task, run_id: int) -> None:
         row.value = {**row.value, "consumed": {"run": run_id, "nonce": gv.get("claim_nonce")}}
 
 
-def record_delivery(db: Session, task, run_id: int, commit: str) -> None:
-    """Stage C worker, DELIVERY_READY (under the task lock, committed with the outcome): the delivery commit of the
-    run that consumed this import's grant. Recorded only for that run, so the reviewed run, its consumed grant and
-    its commit are bound together on Stage C's own record (merge_denial)."""
-    rec = import_record(db, task, lock=True)
-    row = _row(db, rec[0], lock=True) if rec is not None and rec[0] else None
-    consumed = row.value.get("consumed") if row is not None and isinstance(row.value, dict) else None
-    if isinstance(consumed, dict) and consumed.get("run") == run_id and re.fullmatch(_SHA40, commit or ""):
-        row.value = {**row.value, "consumed": {**consumed, "commit": commit}}
+def record_delivery(db: Session, task, run_id: int, commit: str, evidence: dict) -> str | None:
+    """Stage C worker, DELIVERY_READY, under the task lock and committed with the outcome: the delivery evidence,
+    written once as an append-only audit row and never rewritten, only while run `run_id` still holds the grant it
+    consumed (run_denial). It binds task, run, handoff, grant (claim nonce, issue time), repository and commit; the
+    merge gate reads only this record (merge_denial). Returns the denial (nothing written) or None."""
+    if import_record(db, task, lock=True) is None:
+        return None
+    if denial := run_denial(db, task, run_id):
+        return denial
+    hid, hv = import_record(db, task)
+    gv = db.get(models.ControlState, control.PILOT_AUTHORIZATION).value
+    audit.record(db, actor="company-worker", action=DELIVERY_EVIDENCE, entity_type="task", entity_key=task.key,
+                 task_id=task.id, after={"run_id": run_id, "handoff_id": hid, "payload_sha256": hv.get("payload_sha256"),
+                                         "grant_nonce": gv.get("claim_nonce"), "grant_issued_at": gv.get("issued_at"),
+                                         "repository": control.AUTH_REPOSITORY, "commit": commit,
+                                         "base": evidence.get("base"), "fingerprint": evidence.get("fingerprint")})
+    return None
 
 
 def run_denial(db: Session, task, run_id: int | None) -> str | None:
-    """For run `run_id` already going (stage_c_worker step checks, under the task lock) and for the merge gate (the
-    reviewed run): the grant and claim checks (_import_denial), plus the grant that run actually consumed: the pilot
+    """For run `run_id` already going (stage_c_worker step checks and its delivery evidence, under the task lock): the
+    grant and claim checks (_import_denial), plus the grant that run actually consumed: the pilot
     grant was consumed by that run, its claim nonce is the one recorded at that claim (record_consumption), and it is
     still this import's, not revoked, and issued under the lease that is current now. A later-created, unused or
     other run's grant is refused; a run whose lease lapsed, even briefly, never continues. None for a native task."""
