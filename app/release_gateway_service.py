@@ -196,10 +196,12 @@ def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch) -> dic
     locked = rg.parse_lock(lock_text, hashed=True)
     if len(locked) > MAX_PROVENANCE_PINS:
         raise rg.Refused(f"the lock has {len(locked)} pins, more than {MAX_PROVENANCE_PINS}")
-    raws = []
+    seen = []                                  # each answer's sha256 only: raw bytes are never kept (memory bound)
     for (name, version, _), hashes in locked:
-        raws.append(fetch(name, version))
-        answer = json.loads(raws[-1])
+        raw = fetch(name, version)
+        seen.append(hashlib.sha256(raw).hexdigest())
+        answer = json.loads(raw)
+        del raw
         files = answer.get("urls") if isinstance(answer, dict) else None
         if not isinstance(answer.get("info"), dict) or answer["info"].get("version") != version \
                 or not isinstance(files, list) or not files:
@@ -213,7 +215,7 @@ def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch) -> dic
         unknown = sorted(set(hashes) - published)
         if unknown:
             raise rg.Refused(f"the lock's hash sha256:{unknown[0]} for {name}=={version} is not published by PyPI")
-    digest = hashlib.sha256(rg.canonical([hashlib.sha256(r).hexdigest() for r in raws])).hexdigest()
+    digest = hashlib.sha256(rg.canonical(seen)).hexdigest()
     return {"source": rg.PROVENANCE_SOURCE, "queried_at": now.isoformat(), "response_sha256": digest,
             "pins": len(locked), "hashes": sum(len(h) for _, h in locked)}
 
@@ -284,9 +286,11 @@ def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch) -> dict:
     counts it as infrastructure and never asks the reviewer). response_sha256 covers every raw answer in order."""
     queries = sorted({(n, v) for n, v in facts["installed"]["packages"]} | {(n, v) for n, v, _ in facts["pins"]}
                      | {(n, o.split(" ; ")[0]) for n, o, _ in facts["pins_changed"] if o})
-    raws = [fetch("querybatch", {"queries": [{"package": {"name": n, "ecosystem": "PyPI"}, "version": v}
-                                             for n, v in queries]})]
-    answer = json.loads(raws[0])
+    raw = fetch("querybatch", {"queries": [{"package": {"name": n, "ecosystem": "PyPI"}, "version": v}
+                                           for n, v in queries]})
+    seen = [hashlib.sha256(raw).hexdigest()]   # each answer's sha256 only: raw bytes are never kept (memory bound)
+    answer = json.loads(raw)
+    del raw
     results = answer.get("results") if isinstance(answer, dict) and set(answer) == {"results"} else None
     if not isinstance(results, list) or len(results) != len(queries) or not all(map(_osv_result_ok, results)):
         # Fail closed: an error, a malformed or paginated result, an unexpected field or a missing entry is missing
@@ -299,15 +303,17 @@ def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch) -> dict:
         raise ValueError("OSV named too many or malformed advisories")
     fixed = {}
     for vid in ids:
-        raws.append(fetch(f"vulns/{vid}"))
-        by_name = _osv_fixed(json.loads(raws[-1]), vid)
+        raw = fetch(f"vulns/{vid}")
+        seen.append(hashlib.sha256(raw).hexdigest())
+        by_name = _osv_fixed(json.loads(raw), vid)
+        del raw
         reported = {n.split("==")[0] for n, found in vulnerable.items() if vid in found}
         if by_name is None or not reported <= set(by_name):
             # Fail closed like querybatch: an advisory not understood, or not about the package it was reported
             # for, is missing evidence (counted infrastructure), never "no fixed versions".
             raise ValueError(f"OSV answered an advisory for {vid} that is not understood")
         fixed[vid] = by_name
-    digest = hashlib.sha256(rg.canonical([hashlib.sha256(r).hexdigest() for r in raws])).hexdigest()
+    digest = hashlib.sha256(rg.canonical(seen)).hexdigest()
     return {"source": rg.OSV_SOURCE, "queried_at": now.isoformat(), "response_sha256": digest,
             "vulnerable": vulnerable, "fixed": fixed}
 

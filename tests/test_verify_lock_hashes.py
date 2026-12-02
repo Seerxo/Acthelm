@@ -52,3 +52,54 @@ def test_cli_exit_codes(tmp_path, capsys):
     assert vlh.main(["x", str(lock)], pypi()) == 0 and "problems: 0" in capsys.readouterr().out
     assert vlh.main(["x", str(lock)], pypi(digests=(A,))) == 1 and "not published" in capsys.readouterr().out
     assert vlh.main(["x", str(lock)], pypi(digests=())) == 2 and "unverified" in capsys.readouterr().out
+
+
+class _Live(bytes):
+    """A response whose lifetime is counted: CPython frees it as soon as nothing refers to it."""
+    alive = 0
+
+    def __del__(self):
+        type(self).alive -= 1
+
+
+def _counted(fetch):
+    peak = []
+
+    def wrapped(*args):
+        peak.append(_Live.alive)                     # answers still held when the next one is requested
+        raw = _Live(fetch(*args))
+        _Live.alive += 1
+        return raw
+    return wrapped, peak
+
+
+def test_answers_are_hashed_as_they_arrive_never_kept():
+    """rev19 finding: provenance_evidence (and osv_evidence) kept every raw answer until the end, up to ~4 GiB for
+    512 pins of 8 MiB. Each answer is hashed on arrival and dropped; the evidence digest is unchanged."""
+    import hashlib
+    lock = "".join(f"p{i}==1.0 --hash=sha256:{A}\n" for i in range(5))
+    raws = []
+
+    def fetch(name, version):
+        raws.append(pypi()(name, version))
+        return raws[-1]
+    wrapped, peak = _counted(fetch)
+    out = svc.provenance_evidence(lock, NOW, wrapped)
+    assert peak == [0] * 5 and _Live.alive == 0
+    assert out["response_sha256"] == hashlib.sha256(rg.canonical([hashlib.sha256(r).hexdigest() for r in raws])
+                                                    ).hexdigest()
+    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+             "pins_changed": [["a", "0.9", "1.0"]]}
+    advisory = {"id": "GHSA-x", "affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [
+        {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]}]}
+    osv_raws = []
+
+    def osv_fetch(path, body=None):
+        osv_raws.append(json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]} if path == "querybatch"
+                                   else advisory).encode())
+        return osv_raws[-1]
+    wrapped, peak = _counted(osv_fetch)
+    out = svc.osv_evidence(facts, NOW, wrapped)
+    assert peak == [0, 0] and _Live.alive == 0 and out["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
+    assert out["response_sha256"] == hashlib.sha256(rg.canonical([hashlib.sha256(r).hexdigest() for r in osv_raws])
+                                                    ).hexdigest()
