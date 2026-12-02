@@ -239,6 +239,12 @@ def _live(w):
     return r, imp
 
 
+def _expire(w):
+    """Production's clock past the lease (OPEN_WINDOW + CLOCK_SKEW after its last signed "open"): one tick then
+    applies a pending close (finalize_closing), the only way a close is applied."""
+    return w.sync(now=datetime.now(timezone.utc) + h.OPEN_WINDOW + h.CLOCK_SKEW + timedelta(seconds=5))
+
+
 def _hv(w, hid, **changes):
     with Session(w.sc) as s:
         row = s.get(models.ControlState, h.KEY_PREFIX + hid)
@@ -947,10 +953,11 @@ def test_dl(monkeypatch):
     assert len(called) == 1 and called[0].headers["cf-access-client-id"] == "client-id"   # really sent
     import threading
     for _ in range(50):   # not joined: the abandoned thread ends at its next chunk (deadline) on its own
-        if not [t for t in threading.enumerate() if t.name.startswith("ThreadPoolExecutor")]:
+        if h._HTTP_FREE._value == h.HTTP_SLOTS:   # its slot is released only when the request thread's call ended
             break
         time.sleep(0.05)
-    assert [t for t in threading.enumerate() if t.name.startswith("ThreadPoolExecutor")] == []
+    assert [t for t in threading.enumerate() if t.name.startswith("stage-c-handoff-http")]   # the real pool's threads
+    assert h._HTTP_FREE._value == h.HTTP_SLOTS                                            # and the request ended
 
 
 def test_dl_headers(monkeypatch):
@@ -1697,10 +1704,12 @@ def test_released_needs_audit(w):
 
 def test_close_audit(w):
     """The close is audited correctly: the founder's close is one transition (withdrawal NONE -> PENDING, close_to),
-    and the applied close is another (status WAITING_EXTERNAL -> CANCELLED, withdrawal PENDING -> CONFIRMED)."""
+    Stage C's acknowledgement another (withdrawal PENDING -> CONFIRMED), and the close applied at lease expiry a third
+    (status WAITING_EXTERNAL -> CANCELLED)."""
     _live(w)
     _close(w)
     assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    _expire(w)
     with Session(w.prod) as s:
         rows = {e.action: e for e in s.scalars(select(models.AuditLog).order_by(models.AuditLog.id))}
         close, ack, done = rows["handoff.close"], rows["handoff.withdrawn"], rows["handoff.closed"]
@@ -1885,7 +1894,8 @@ def test_publication_off(w):
     assert not {"publish_permit", "publication_permitted"} & set(remote)
     _close(w)
     assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
-    task = w.prod_task()   # nothing published, nothing to clean up: the close is applied at once
+    _expire(w)
+    task = w.prod_task()   # nothing published, nothing to clean up: the close is applied at lease expiry
     assert task.status == enums.TaskStatus.CANCELLED and task.context["remote_stage_c"]["close_state"] == "CLOSED"
 
 
@@ -1963,6 +1973,7 @@ def test_done_evidence(w):
             "status": "DONE", "actor": "founder", "result": "merged as PR 7", "evidence": "CI green on e" * 1})
     assert r.status_code == 200
     assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    _expire(w)
     task = w.prod_task()
     assert task.status == enums.TaskStatus.DONE and task.result == "merged as PR 7"
     with Session(w.prod) as s:
@@ -2023,6 +2034,7 @@ def test_close_evidence_redacted(w):
             "reason": f"why {secret}"})
     assert r.status_code == 200
     assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    _expire(w)
     task = w.prod_task()
     assert task.status == enums.TaskStatus.DONE and secret not in json.dumps(task.context) and secret not in task.result
     with Session(w.prod) as s:
@@ -2049,3 +2061,72 @@ def test_run_grant(w, case):
     with w.on("sc"), Session(w.sc) as s:
         got = h.run_denial(s, s.get(models.Task, imp.id), {"other_run": run + 1000, "no_run": None}.get(case, run))
     assert got == (None if case == "consumed" else "stage_c_handoff_run_grant_mismatch"), (case, got)
+
+
+# ---------------------------------------------------------------- handoff lifecycle invariants (r4a2r)
+def test_close_waits_for_lease(w):
+    """Invariant: production never marks a task closed while Stage C may still take an authorized step. Stage C's
+    (bearer-MAC'd) acknowledgement of the withdrawal only ends the retries; the close is applied only once production's
+    last signed "open" is older than OPEN_WINDOW + CLOCK_SKEW. Meanwhile the task is CLOSING: a second founder close is
+    not applied either, and any other status is refused."""
+    _live(w)
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    w.sync()
+    task = w.prod_task()
+    assert task.status == enums.TaskStatus.WAITING_EXTERNAL and task.context["remote_stage_c"]["withdrawal"] == \
+        "CONFIRMED" and task.context["remote_stage_c"].get("close_state") is None
+    with Session(w.prod) as s:
+        assert h.desk_view(s, s.get(models.Task, task.id))["close_state"] == "CLOSING"
+    _close(w)                                                                   # a second close: still closing
+    with w.on("prod"):
+        r = w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={"status": "DONE", "actor": "founder",
+                                                                           "evidence": "x"})
+    assert r.status_code == 409 and w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL
+    _expire(w)
+    task = w.prod_task()
+    assert task.status == enums.TaskStatus.CANCELLED and task.context["remote_stage_c"]["close_state"] == "CLOSED"
+
+
+@pytest.mark.parametrize("off", ["sender_off", "no_key", "no_access"])
+def test_close_offline(w, off):
+    """Invariant: every terminal state is reachable without network, key or credentials. A pending close is applied
+    locally at lease expiry even when the sender is disabled or lost its release key or Access credentials; nothing
+    is sent then."""
+    _live(w)
+    _close(w)
+    env = {"sender_off": {h.SENDER_FLAG: None}, "no_key": {h.RELEASE_KEY_ENV: None},
+           "no_access": {h.ACCESS_ID_ENV: None}}[off]
+    w.calls.clear()
+    with w.on("prod", **env), Session(w.prod) as s:
+        out = h.sync(s, w.transport, now=datetime.now(timezone.utc) + h.OPEN_WINDOW + h.CLOCK_SKEW
+                     + timedelta(seconds=5))
+    assert out.get("requests") is None and w.calls == []
+    assert w.prod_task().status == enums.TaskStatus.CANCELLED
+
+
+def test_receiver_sync_writes_nothing(w):
+    """The worker tick's sync on Stage C (receiver side, sender off) finalizes and writes nothing: an import record
+    (origin production) is never a release there."""
+    _live(w)
+    with Session(w.sc) as s:
+        before = s.scalar(select(func.count()).select_from(models.AuditLog))
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.sync(s, w.transport) == {"handoff": "disabled"}
+    with Session(w.sc) as s:
+        assert s.scalar(select(func.count()).select_from(models.AuditLog)) == before
+
+
+def test_deliver_expiry_race(w, monkeypatch):
+    """Invariant: nothing private leaves production after the release expired. The send decision re-checks expiry
+    under the task lock at a time read after it: a lock wait past the deadline sends no packet."""
+    w.release()
+    real_locked, real_now, calls = h._locked, h._now, []
+
+    def locked(db, task_id):
+        calls.append(task_id)
+        return real_locked(db, task_id)
+    monkeypatch.setattr(h, "_locked", locked)
+    monkeypatch.setattr(h, "_now", lambda now: real_now(now) + (timedelta(days=3) if len(calls) >= 2 else timedelta()))
+    out = w.sync()["requests"]
+    assert out[0]["outcome"] == "CHANGED" and not [c for c in w.calls if c[0] == "PUT"] and w.sc_tasks() == []

@@ -614,8 +614,8 @@ def status_refusal(db: Session, task: models.Task, status: enums.TaskStatus) -> 
     """What the founder's status route may not do to a handed-off task: production never runs it. The founder closes
     it by hand (DONE or CANCELLED): closed() then withdraws the import on Stage C."""
     remote = _remote(db, task) if released(db, task) else None
-    if remote is not None and remote.get("withdrawal") == "PENDING" and status.value != remote.get("close_to"):
-        return "the task is closing: it closes once Stage C confirms the withdrawal of its import"
+    if remote is not None and _closing(remote) and status.value != remote.get("close_to"):
+        return "the task is closing: it closes once Stage C's authority over its import has ended (lease expiry)"
     if remote is not None and status == enums.TaskStatus.WAITING_EXTERNAL and remote.get("withdrawal", "NONE") != "NONE":
         # Reopening would end the withdrawal's retries (sync reads only closed tasks for it) and restart "open".
         return "a closed task handed to Stage C stays closed: its import is withdrawn there for good"
@@ -625,18 +625,24 @@ def status_refusal(db: Session, task: models.Task, status: enums.TaskStatus) -> 
     return "a task handed to Stage C stays WAITING_EXTERNAL until the founder closes it (DONE or CANCELLED)"
 
 
+def _closing(remote: dict) -> bool:
+    """The founder closed the task (withdrawal PENDING or CONFIRMED) and production has not applied the close yet."""
+    return remote.get("withdrawal") in ("PENDING", "CONFIRMED") and remote.get("close_state") != "CLOSED"
+
+
 def closed(db: Session, task: models.Task, status: enums.TaskStatus, actor: str,
            evidence: dict | None = None) -> bool:
     """The founder closes a released task (DONE or CANCELLED; caller holds the lock and commits). It is CLOSING, not
-    closed: "open" statements and grant confirmations stop at once (withdrawal PENDING), the signed withdrawal is
-    retried until Stage C records it, and only then does the worker apply the close (_withdraw). So the task is closed
-    only after Stage C refuses its import for good: a closed task can never get a new claim. True when the caller must
-    not apply the status itself (closing, or already closing)."""
+    closed: "open" statements and grant confirmations stop at once (withdrawal PENDING) and the signed withdrawal is
+    retried until Stage C records it. The worker applies the close only once Stage C's authority has ended by
+    production's own clock: no signed "open" for OPEN_WINDOW + CLOCK_SKEW (_finalize). Stage C's acknowledgement of
+    the withdrawal ends the retries, never the close. True when the caller must not apply the status itself (closing,
+    or already closing)."""
     remote = _remote(db, task)
     if remote is None or status not in (enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED):
         return False
-    if remote.get("withdrawal") == "CONFIRMED":   # closed already
-        return False
+    if remote.get("withdrawal") == "CONFIRMED":   # closing until the lease runs out (_finalize), or closed already
+        return remote.get("close_state") != "CLOSED"
     if remote.get("withdrawal") != "PENDING":
         # result/evidence/reason: caller-supplied text, through the same redaction as every audit snapshot before it is
         # stored in the task context or any audit row (it is applied to task.result later, also redacted).
@@ -773,14 +779,15 @@ def sync(db: Session, transport: Transport | None = None, *, paused: bool = Fals
     first (the safe direction, sent even while paused, always leaving one slot for a due delivery), then deliveries.
     Lease renewals (status polls) are not here: renew() runs them on the worker's own renewal thread, on their own
     budget, so neither these items nor a model call in the tick can delay them. Each item re-checks its state under
-    its own row lock; no lock or transaction is held across a request."""
+    its own row lock; no lock or transaction is held across a request. A pending close is finalized first, locally,
+    whatever the sender's state: it needs no network, key or credentials (finalize_closing)."""
+    finalize_closing(db, now)
     if not sender_enabled():
         return {"handoff": "disabled"}
     if _signing_key() is None:   # only a process holding the release key sends anything (the release route refuses)
         return {"handoff": "no_signing_key"}
     if not access_credentials():   # the receiver requires the Access assertion: sending without it only fails
         return {"handoff": "no_access_credentials"}
-    finalize_closing(db, now)
     work, at = _work(db), _now(now)
     withdrawals = [t.id for t, r in work if r.get("withdrawal") == "PENDING"
                    and _due({"next_attempt_at": r.get("withdraw_next_at")}, at)]
@@ -948,7 +955,9 @@ def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | No
     # the send, and its signed withdrawal then covers the import.
     again = _locked(db, task_id)
     rec = _remote(db, again) if again is not None else None
-    stop = rec is None or rec.get("attempt") != token or _release_denial(db, again, rec) is not None
+    # delivery_denial: the release stands AND has not expired, at a time read after this lock (a lock wait can carry
+    # the send past the deadline: then nothing private leaves production).
+    stop = rec is None or rec.get("attempt") != token or delivery_denial(db, again, _now(now)) is not None
     db.commit()
     if stop:
         return {"task_id": task_id, "kind": "deliver", "outcome": "CHANGED"}
@@ -980,16 +989,6 @@ def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | No
                 last_success_at=at.isoformat(), next_attempt_at=None)
     db.commit()
     return {"task": task.key, "kind": "deliver", "outcome": "IMPORTED"}
-
-
-def _same_attempt(db: Session, task_id: int, token: str) -> tuple[models.Task | None, dict | None]:
-    """The delivery reply is applied to this attempt even if the founder closed meanwhile (never discarded)."""
-    task = _locked(db, task_id)
-    remote = _remote(db, task) if task is not None else None
-    if remote is None or remote.get("attempt") != token or remote.get("delivery") != "PENDING":
-        db.commit()
-        return None, None
-    return task, remote
 
 
 def _probe_expired(db: Session, task: models.Task, remote: dict, transport: Transport, now: datetime | None,
@@ -1031,7 +1030,9 @@ def _withdraw(db: Session, task_id: int, transport: Transport, now: datetime | N
     """The founder closed a released task: send the signed, idempotent withdrawal of its import (id and digest) on
     the import route. Stage C stores it for good and refuses grant, claim and a running step for that import. Until
     Stage C's reply is recorded the withdrawal stays PENDING (retried with back-off, shown as not confirmed). The
-    reply is authenticated like every reply (a MAC keyed from the shared bearer): it only ends the retries."""
+    reply is authenticated like every reply (a MAC keyed from the shared bearer), which proves only that the responder
+    holds the bearer: it ends the retries (CONFIRMED) and never applies the close (_finalize decides that by lease
+    expiry alone)."""
     task = _locked(db, task_id)
     remote = _remote(db, task) if task is not None else None
     at = _now(now)
@@ -1065,28 +1066,27 @@ def _withdraw(db: Session, task_id: int, transport: Transport, now: datetime | N
     data = _verified("PUT", path, status, bound, reply, sig) if status == 200 else None
     if data != {"id": hid, "withdrawn": True}:
         return _withdraw_failed(db, task, remote, _transport_code(status) if status != 200 else "BAD_MAC", at)
-    # Stage C refuses the import for good: its authority has ended. The close is applied once nothing it may have
-    # published is left unverified (_finalize).
-    remote = _transition(db, task, "handoff.withdrawn", after_extra={"payload_sha256": sha},
-                         withdrawal="CONFIRMED", withdraw_attempt=None, withdraw_next_at=None, last_error_code=None)
-    _finalize(db, task, remote, at, authority_ended=True)
+    # Stage C acknowledged the withdrawal: the retries end. The close is applied by lease expiry only (_finalize).
+    _transition(db, task, "handoff.withdrawn", after_extra={"payload_sha256": sha},
+                withdrawal="CONFIRMED", withdraw_attempt=None, withdraw_next_at=None, last_error_code=None)
     db.commit()
     return {"task": task.key, "kind": "withdraw", "outcome": "WITHDRAWN"}
 
 
 def _authority_ended(remote: dict, now: datetime) -> bool:
-    """Stage C can no longer act on this import: it confirmed the withdrawal, or production's last signed answer is
-    beyond OPEN_WINDOW (plus clock skew) old, and production signs none while closing."""
+    """Stage C can take no further authorized step on this import (grant, claim, run step, delivery commit, merge):
+    each needs a production-signed "open" no older than OPEN_WINDOW, production's last one (last_signed_at, recorded
+    under the task lock before it is sent) is older than OPEN_WINDOW plus clock skew, and production signs none while
+    closing (_release_denial). Production's own clock and signature decide; no Stage C reply does."""
     last = _utc(remote.get("last_signed_at"))
-    return remote.get("withdrawal") == "CONFIRMED" or last is None or now - last > OPEN_WINDOW + CLOCK_SKEW
+    return last is None or now - last > OPEN_WINDOW + CLOCK_SKEW
 
 
-def _finalize(db: Session, task: models.Task, remote: dict, now: datetime, *, authority_ended: bool = False) -> None:
-    """The close lifecycle after CLOSING: once Stage C's authority has ended, the founder's close is applied (CLOSED).
-    Stage C publishes nothing to GitHub in the first delivery, so nothing is left to clean up. Caller holds the task
-    lock and commits."""
-    if remote.get("withdrawal") not in ("PENDING", "CONFIRMED") or remote.get("close_state") == "CLOSED" or not (
-            authority_ended or _authority_ended(remote, now)):
+def _finalize(db: Session, task: models.Task, remote: dict, now: datetime) -> None:
+    """The close lifecycle after CLOSING: once Stage C's authority has ended (_authority_ended), the founder's close is
+    applied (CLOSED), locally, with no network, key or credentials. Stage C publishes nothing to GitHub in the first
+    delivery, so nothing is left to clean up. Caller holds the task lock and commits."""
+    if not _closing(remote) or not _authority_ended(remote, now):
         return
     previous = task.status
     evidence = remote.get("close_evidence") if isinstance(remote.get("close_evidence"), dict) else {}
@@ -1101,11 +1101,11 @@ def _finalize(db: Session, task: models.Task, remote: dict, now: datetime, *, au
 
 
 def finalize_closing(db: Session, now: datetime | None = None) -> list[str]:
-    """Worker tick: apply the close of CLOSING tasks whose Stage C authority ended by lease expiry (no withdrawal
-    acknowledgement needed for that). Returns the task keys closed."""
+    """Worker tick (first, whatever the sender's state): apply the close of CLOSING tasks whose Stage C authority ended
+    by lease expiry, the only way a close is applied. Returns the task keys closed."""
     out = []
     for task, remote in _work(db):
-        if remote.get("close_state") == "CLOSED" or remote.get("withdrawal") not in ("PENDING", "CONFIRMED"):
+        if not _closing(remote):
             continue
         task = _locked(db, task.id)
         remote = _remote(db, task) if task is not None else None
@@ -1151,7 +1151,7 @@ def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None,
     at = _now(now)
     if remote is None or remote.get("delivery") != "DELIVERED" or not _due(remote, at) \
             or task.status != enums.TaskStatus.WAITING_EXTERNAL \
-            or remote.get("withdrawal", "NONE") not in ("NONE", "CONFIRMED"):
+            or remote.get("withdrawal", "NONE") != "NONE":
         db.commit()
         return {"task_id": task_id, "kind": "poll", "outcome": "SKIPPED"}
     hid, sha = remote["id"], remote["payload_sha256"]
@@ -1272,8 +1272,8 @@ def desk_view(db: Session, task: models.Task, now: datetime | None = None) -> di
             # REFUSED: the withdrawal was not signed (no founder release/close audit): shown, never hidden as NONE.
             "withdrawal": remote.get("withdrawal") if remote.get("withdrawal") in ("PENDING", "CONFIRMED", "REFUSED")
             else "NONE",
-            # OPEN (None) -> CLOSING (withdrawal PENDING) -> CLOSED.
-            "close_state": remote.get("close_state") or ("CLOSING" if remote.get("withdrawal") == "PENDING" else None),
+            # OPEN (None) -> CLOSING (withdrawal PENDING or CONFIRMED, lease not yet expired) -> CLOSED.
+            "close_state": remote.get("close_state") or ("CLOSING" if _closing(remote) else None),
             "observed_at": stored.get("observed_at"), "snapshot": stored.get("snapshot")}
 
 
