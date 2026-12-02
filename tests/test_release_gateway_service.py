@@ -566,6 +566,12 @@ def test_deps_refused(tmp_path):
     "WORKDIR /usr/local/lib/python3.12",
     "FROM api AS worker\nRUN pip install evil",                    # a stage built FROM api is covered too
     "FROM python AS other\nRUN true\nFROM api AS worker\nRUN pip install evil",
+    # rev6: FROM/AS and stage names are case-insensitive, and a stage built on an api-based stage is api-based too
+    "FROM python AS other\nRUN true\nfrom api AS worker\nRUN pip install evil",
+    "FROM python AS other\nRUN true\nFROM api as worker\nRUN pip install evil",
+    "FROM python AS other\nRUN true\nFROM API AS Worker\nRUN pip install evil",
+    "FROM python AS other\nRUN true\n  From --platform=linux/amd64 api As worker\nRUN pip install evil",
+    "FROM python AS other\nFROM api AS worker\nFROM python AS x\nFROM worker AS w2\nRUN pip install evil",
 ])
 def test_deps_refuses_writes_after_the_measured_install(tmp_path, after):
     """rev5 stage-2 finding 1: the install line was checked as text, so a later line could replace package code or
@@ -631,8 +637,18 @@ GOOD_ADVISORY = {"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosyst
     GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": None}]}]},
     GOOD_ADVISORY | {"affected": [{"package": {"name": "b", "ecosystem": "PyPI"}}]},      # not the reported package
     GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "npm"}}]}, [], "x",
+    # rev6: a PyPI entry without usable ranges is missing evidence, never "no fixed versions"
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": []}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": []}]}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{}]}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": ["x"]}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": [{}]}]}]},
+    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"},
+                                   "ranges": [{"events": [{"fixed": 1}]}]}]},
 ], ids=["err", "grpc", "errbeside", "noaffected", "empty", "null", "otherid", "notobj", "noname", "eventsnull",
-        "otherpkg", "nopypi", "list", "str"])
+        "otherpkg", "nopypi", "list", "str", "noranges", "emptyranges", "emptyevents", "rangenoevents",
+        "rangenotobj", "emptyevent", "fixednotstr"])
 def test_osv_advisory_detail_fails_closed(bad):
     """rev5 stage-2 finding 2: {"error": ...} used to read as an advisory with no fixed versions (a missing
     `affected` defaulted to []). An advisory detail is validated like the batch: anything else raises
@@ -646,6 +662,9 @@ def test_osv_advisory_detail_fails_closed(bad):
     with pytest.raises(ValueError):
         svc.osv_evidence(facts, NOW, fetch(bad))
     assert svc.osv_evidence(facts, NOW, fetch(GOOD_ADVISORY))["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
+    unfixed = GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"},
+                                             "ranges": [{"events": [{"introduced": "0"}]}]}]}
+    assert svc.osv_evidence(facts, NOW, fetch(unfixed))["fixed"] == {"GHSA-x": {"a": []}}   # stated, not missing
 
 
 def test_deps_old_signer_400_is_bounded_and_stops(w):

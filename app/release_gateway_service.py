@@ -158,13 +158,16 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
     evidence except OSV (rg.valid_dependencies), or a reason to WAIT. Raises Refused when this commit can never be
     evidenced: the Dockerfile lacks rg.INSTALL_LINE, the lock is not all `==` pins, or the host-measured image
     inventory is not exactly the lock plus the base image's own packages."""
-    stage, installs, bases, from_api, after = None, False, [], False, []
+    stage, installs, bases, from_api, after, api_stages = None, False, [], False, [], {"api"}
     for line in _blob(cfg, sha, "Dockerfile").splitlines():       # only the api stage counts (worker is FROM api)
-        if line.startswith("FROM "):
-            stage = line.split()[-1] if len(line.split()) == 4 and line.split()[2] == "AS" else None
+        words = [w for w in line.split() if not w.startswith("--")]
+        if words[:1] and words[0].upper() == "FROM":   # instructions, AS and stage names are case-insensitive
+            stage = words[3].lower() if len(words) == 4 and words[2].upper() == "AS" else None
             if stage == "api":
-                bases.append(line.split()[1])
-            from_api = [w for w in line.split() if not w.startswith("--")][1:2] == ["api"]
+                bases.append(words[1])
+            from_api = words[1:2] != [] and words[1].lower() in api_stages    # FROM api, or FROM a stage built on it
+            if from_api and stage:
+                api_stages.add(stage)
         elif ((stage == "api" and installs) or from_api) and line.strip() and not line.lstrip().startswith("#") \
                 and line not in rg.POST_INSTALL_LINES:
             after.append(line)
@@ -216,14 +219,17 @@ def _osv_result_ok(r) -> bool:
 def _osv_advisory_ok(a, vid: str) -> bool:
     """One vulns/{id} answer: the advisory with that id and a non-empty `affected` list of entries with a string
     package ecosystem and name, and `ranges`, when present, a list of {"events": [objects]}. Anything else (an
-    {"error": ...}, a missing or empty `affected`, another id) is not an answer."""
+    {"error": ...}, a missing or empty `affected`, another id) is not an answer. A PyPI entry must carry a non-empty
+    `ranges` list, each with a non-empty `events` list of {kind: string} objects: missing ranges are missing evidence,
+    never "no fixed versions"."""
     def entry_ok(e):
         pkg = e.get("package") if isinstance(e, dict) else None
         ranges = e.get("ranges", []) if isinstance(e, dict) else None
         return (isinstance(pkg, dict) and isinstance(pkg.get("ecosystem"), str) and isinstance(pkg.get("name"), str)
-                and isinstance(ranges, list)
-                and all(isinstance(r, dict) and isinstance(r.get("events"), list)
-                        and all(isinstance(x, dict) for x in r["events"]) for r in ranges))
+                and isinstance(ranges, list) and (len(ranges) > 0 or pkg["ecosystem"] != "PyPI")
+                and all(isinstance(r, dict) and isinstance(r.get("events"), list) and len(r["events"]) > 0
+                        and all(isinstance(x, dict) and len(x) > 0 and all(isinstance(v, str) for v in x.values())
+                                for x in r["events"]) for r in ranges))
     return (isinstance(a, dict) and a.get("id") == vid and not {"error", "code", "message"} & set(a)
             and isinstance(a.get("affected"), list) and len(a["affected"]) > 0 and all(map(entry_ok, a["affected"])))
 

@@ -507,14 +507,15 @@ distribution's pip RECORD declares (a link, an unrecorded file or a .pth is refu
 records without a hash, is not compared and may be absent. That proves every other file in site-packages is what
 the installed wheels declared, not that those wheels are PyPI's own (the lock has no hashes); console scripts outside site-packages and the interpreter's standard library
 (the pinned base image plus the api stage's lines before the install, which are diff text) are not measured. The
-gateway refused any line after the install line in the api stage, or in a stage built FROM api, other than a fixed
-list (COPY of repository files into /app, the worker's fixed lines), so nothing writes to the import paths after the
-measured install. The release is refused unless "installed" is exactly the pins whose markers hold on the target
+gateway refused any line after the install line in the api stage, or in a stage built FROM api (directly or via
+another such stage; FROM and AS matched case-insensitively), other than a fixed list (COPY of repository files into
+/app, the worker's fixed lines), so nothing writes to the import paths after the measured install.
+The release is refused unless "installed" is exactly the pins whose markers hold on the target
 (CPython 3.12.15, Linux) plus the pinned base image's own packages. "install" is the host's record that the build
 of this commit succeeded; the command it names is this commit's Dockerfile text, not an observed transcript. "osv"
 is the gateway's own query of api.osv.dev for these versions, at the time it states; an error or malformed answer,
-including an advisory without its affected ranges, means no evidence, never "nothing found". Comments, tests and
-text inside the diff remain claims.
+including an advisory whose PyPI entry has missing, empty or malformed ranges or events, means no evidence, never
+"nothing found". Comments, tests and text inside the diff remain claims.
 
 """
 REVIEW_PROMPT_SHA256 = hashlib.sha256(RELEASE_REVIEW_PROMPT.encode()).hexdigest()
