@@ -132,7 +132,8 @@ def merge_recovery_block(db: Session, task: models.Task):
 
 def _eligibility(db: Session, task: models.Task, context: dict, facts: dict,
                  repository: str | None, tracked_branch: str | None, required_statuses: tuple[str, ...],
-                 *, allow_blocked_recovery: bool = False, head_repository: str | None = None):
+                 *, allow_blocked_recovery: bool = False, head_repository: str | None = None,
+                 recording: bool = False):
     decision = merge_authorization.evaluate(
         context=context, repository=repository or "", task_key=task.key,
         target_branch=tracked_branch or "", facts=facts,
@@ -142,7 +143,8 @@ def _eligibility(db: Session, task: models.Task, context: dict, facts: dict,
         decision.eligible = False
         decision.reasons.append("review approval does not match its task audit record")
     from app import stage_c_handoff   # late: stage_c_handoff imports modules that import this one
-    if denial := stage_c_handoff.merge_denial(db, task, head=facts.get("head_sha") if isinstance(facts, dict) else None):
+    if denial := stage_c_handoff.merge_denial(db, task, head=facts.get("head_sha") if isinstance(facts, dict) else None,
+                                              recording=recording):
         # B5: an import's work merges only while its handoff stands (stage_c_handoff.merge_denial): withdrawn
         # (acknowledged or not: the lease lapses), expired, revoked, receiver off or damaged never passes the merge gate
         # (scripts/merge-pr, stage_c_merge_gate.authorize) or READY_TO_MERGE.
@@ -329,7 +331,8 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
             premerge_facts = {**facts, "state": "open", "merged": False}
             decision = _eligibility(db, task, context, premerge_facts, repository, tracked_branch,
                                     required_statuses, allow_blocked_recovery=recovering,
-                                    head_repository=head_repository)
+                                    head_repository=head_repository,
+                                    recording=True)
             approval = context["improvement"].get("approval") or {}
             review = db.get(models.AuditLog, approval["audit_id"]) if decision.eligible else None
             reviewed_at = review.occurred_at if review else None
@@ -359,7 +362,8 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
             premerge_facts = {**facts, "state": "open", "merged": False}
             decision = _eligibility(db, task, task.context or {}, premerge_facts,
                                     repository, tracked_branch, required_statuses,
-                                    allow_blocked_recovery=True, head_repository=head_repository)
+                                    allow_blocked_recovery=True, head_repository=head_repository,
+                                    recording=True)
             if not decision.eligible:
                 return {"outcome": "WAITING", "reason": "pre-merge eligibility is not proven"}
         elif recovering and stage != "READY_TO_MERGE":
@@ -371,7 +375,8 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
             premerge_facts = {**facts, "state": "open", "merged": False}
             decision = _eligibility(db, task, task.context or {}, premerge_facts,
                                     repository, tracked_branch, required_statuses,
-                                    allow_blocked_recovery=recovering, head_repository=head_repository)
+                                    allow_blocked_recovery=recovering, head_repository=head_repository,
+                                    recording=True)
             if not decision.eligible:
                 why = MERGE_NOT_RECORDED + "eligibility was not proven: " + "; ".join(decision.reasons)
                 _block(db, task, why, {"merge_eligibility": "refused", "reasons": decision.reasons,

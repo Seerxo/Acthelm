@@ -2204,11 +2204,19 @@ def _chain_worker(w, tmp_path):
     w.mp.setattr(stage_c_runner, "_privacy_gate", scan)
     git = stage_c_runner._git
     def git_hooked(repo, *args, **kw):   # hooks["after_push"] acts right after the push returns
+        if args and args[0] in ("push", "ls-remote") or "push" in args:
+            hooks.setdefault("events", []).append("push" if "push" in args else "ls-remote")
         out = git(repo, *args, **kw)
         if "push" in args and hooks.get("after_push"):
             hooks["after_push"]()
         return out
     w.mp.setattr(stage_c_runner, "_git", git_hooked)
+    check = h.publication_denial
+    def checked(*a, **k):   # the import's authority check, in the order of external calls
+        hooks.setdefault("events", []).append("check")
+        return check(*a, **k)
+    w.mp.setattr(h, "publication_denial", checked)
+    hooks["during_open_pr"] = lambda db, task: hooks.setdefault("events", []).append("open_pr")
     # GitHub's PR lookup for a recovered publication: no PR exists yet for the branch.
     w.mp.setattr(stage_c_runner, "gh_pr_lookup", lambda *a: lambda branch, head: None)
     w.mp.setattr(stage_c_runner, "gh_pr_absent", lambda *a: lambda branch: True)
@@ -2248,7 +2256,7 @@ def _stages(w, key):
 
 @pytest.mark.parametrize("case", ["merge", "other_head", "revoked", "withdrawn", "private", "revoke_mid",
                                   "publish_first", "unrecorded", "reset_head", "revoke_after_push",
-                                  "recover_revoked"])
+                                  "recover_revoked", "merged_withdrawn", "blocked_withdrawn"])
 def test_first_desk_chain(w, tmp_path, case):
     """The whole first-Desk chain, nothing written by hand past the founder's own acts (no direct PR_OPEN, no stage
     advance): Desk release -> signed import on Stage C -> founder coding grant (confirmed by production) -> claim and
@@ -2261,7 +2269,9 @@ def test_first_desk_chain(w, tmp_path, case):
     (revoke_mid); a local commit without recorded delivery evidence is never published (unrecorded); a worktree reset
     to the base is never re-committed and pushed (reset_head); a revocation after the push stops the PR creation
     (revoke_after_push), also when an already pushed commit is recovered (recover_revoked). A lapse of production's
-    lease while CI is green only waits, then merges once renewed (merge)."""
+    lease while CI is green only waits, then merges once renewed (merge). A merge GitHub completed (after a timed-out
+    call) is recorded even after the founder closed the task: authority causes merges, it never blocks recording one
+    (merged_withdrawn)."""
     from app import repo_guardian_github, stage_c_ci, stage_c_merge_gate, stage_c_runner
     with Session(w.prod) as s:   # a Desk task whose write scope the local coder double edits
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
@@ -2367,6 +2377,8 @@ def test_first_desk_chain(w, tmp_path, case):
     assert ls() == [f"refs/heads/task/{imp.key} {commit}", ""]             # the delivery commit, never re-made
     assert [o[0] for o in hooks["opened"]] == [f"task/{imp.key}"] and hooks["opened"][0][3] == commit
     assert _stages(w, imp.key)[-1] == "PR_OPEN"
+    ev = hooks["events"]   # the authority check is the last step before the push and before the PR creation
+    assert ev[ev.index("push") - 1] == "check" and ev[ev.index("open_pr") - 1] == "check", ev
     # 7. CI on the exact head, then the merge gate (scripts/merge-pr) with the founder's merge.
     policy = stage_c_merge_gate._policy()
     _, contexts = repo_guardian_github.merge_statuses(policy)
@@ -2394,7 +2406,7 @@ def test_first_desk_chain(w, tmp_path, case):
     with w.on("sc"), Session(w.sc) as s:
         assert stage_c_merge_gate.identify_pr(s, 999) == {"stage_c": True, "pr_number": 999, "task_key": imp.key}
         task = stage_c_merge_gate.task_for_pr(s, 999, {**facts, "head_sha": head})
-        if case != "merge":
+        if case not in ("merge", "merged_withdrawn", "blocked_withdrawn"):
             reason = {"other_head": "stage_c_handoff_merge_commit_mismatch", "revoked": "stage_c_authorization_revoked",
                       "withdrawn": "stage_c_handoff_withdrawn"}[case]
             with pytest.raises(ValueError, match=f"production handoff of this task does not stand: {reason}"):
@@ -2412,7 +2424,40 @@ def test_first_desk_chain(w, tmp_path, case):
         receipt = stage_c_merge_gate.authorize(s, task, 999, commit, facts)
         merged = {**facts, "state": "closed", "merged": True, "merged_by": stage_c_merge_gate.FOUNDER,
                   "merge_commit": MERGE}
-        assert stage_c_merge_gate.complete(s, task, 999, commit, receipt["authorization_id"], merged)["completed"]
+        if case in ("merged_withdrawn", "blocked_withdrawn"):   # timed-out call, GitHub merged, then the founder closed
+            s.commit()
+            _close(w)
+            assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+            s.expire_all()
+            task = stage_c_merge_gate.task_for_pr(s, 999, merged)
+            # Authority is needed to cause a merge, not to record one: merge-pr's re-run (merge-authorize, then
+            # merge-complete, the companyctl path) only records it, and the reconcile records MERGED.
+            assert stage_c_merge_gate.authorize(s, task, 999, commit, merged) == receipt
+            with pytest.raises(ValueError, match="stage_c_handoff_withdrawn"):   # but a new merge is refused
+                stage_c_merge_gate.authorize(s, task, 999, commit, facts)
+            s.rollback()
+            task = stage_c_merge_gate.task_for_pr(s, 999, merged)
+        if case == "blocked_withdrawn":   # a task an earlier build left BLOCKED (MERGE_NOT_RECORDED) for that merge
+            now = datetime.now(timezone.utc)
+            merged = {**merged, "ci_completed_at": now.isoformat(), "merged_at": (now + timedelta(minutes=1)).isoformat()}
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(h, "merge_denial", lambda *a, **k: "stage_c_handoff_withdrawn")
+                assert stage_c_ci.ingest(s, task, merged, repository=stage_c_merge_gate.REPOSITORY,
+                                         tracked_branch="main", founder_login=stage_c_merge_gate.FOUNDER,
+                                         required_statuses=contexts, head_repository=fork)["outcome"] == "MERGE_UNVERIFIED"
+            assert task.status == enums.TaskStatus.BLOCKED and task.error.startswith(stage_c_ci.MERGE_NOT_RECORDED)
+        complete = lambda: stage_c_merge_gate.complete(s, task, 999, commit, receipt["authorization_id"],  # noqa: E731
+                                                       merged)["completed"]
+        if case != "blocked_withdrawn":   # merge-complete first; a BLOCKED task is recovered by the reconcile first
+            assert complete()
+        out = stage_c_ci.ingest(s, task, merged, repository=stage_c_merge_gate.REPOSITORY, tracked_branch="main",
+                                founder_login=stage_c_merge_gate.FOUNDER, required_statuses=contexts,
+                                head_repository=fork)
+        assert out == {"outcome": "MERGED"} and task.status == enums.TaskStatus.REVIEW and not task.error, out
+        if case == "blocked_withdrawn":
+            assert complete()
+        s.commit()
+        assert _stages(w, imp.key)[-1] == "MERGED"
 
 
 def test_publish_commit_bound(w):

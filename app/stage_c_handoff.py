@@ -99,8 +99,11 @@ OPEN_WINDOW = timedelta(minutes=5)
 # The merge gate needs more lease life than "current": the GitHub merge call (scripts/merge-pr MERGE_CALL_TIMEOUT, the
 # same value) plus the clock skew between Stage C and production plus a margin must still fit inside the lease, so the
 # call ends before production could apply a close (OPEN_WINDOW + CLOCK_SKEW after its last "open").
+# The last re-check (scripts/merge-pr RECHECK_TIMEOUT) also has to return in time: its answer is at most that old when
+# the merge call starts.
 MERGE_CALL_TIMEOUT = timedelta(seconds=30)
-MERGE_LEASE_MARGIN = CLOCK_SKEW + MERGE_CALL_TIMEOUT + timedelta(seconds=30)
+MERGE_RECHECK_TIMEOUT = timedelta(seconds=20)
+MERGE_LEASE_MARGIN = CLOCK_SKEW + MERGE_RECHECK_TIMEOUT + MERGE_CALL_TIMEOUT + timedelta(seconds=10)   # 120 s
 OPEN_AT_HEADER, OPEN_SIG_HEADER = "x-acthelm-handoff-open-at", "x-acthelm-handoff-open-signature"
 # The newest Stage C grant's claim nonce, echoed in the signed "open": production confirms that very grant (claim).
 OPEN_NONCE_HEADER = "x-acthelm-handoff-open-nonce"
@@ -1667,7 +1670,8 @@ def _import_denial(db: Session, task, hv: dict, now: datetime) -> str | None:
 DELIVERY_EVIDENCE = "handoff.delivery_ready"   # audit action: the immutable delivery evidence of an import
 
 
-def merge_denial(db: Session, task, head: str | None = None, margin: timedelta = MERGE_LEASE_MARGIN) -> str | None:
+def merge_denial(db: Session, task, head: str | None = None, margin: timedelta = MERGE_LEASE_MARGIN,
+                 recording: bool = False) -> str | None:
     """The merge gate for an import (stage_c_ci._eligibility), on records that are never rewritten, not on the live
     (mutable, singleton) grant: the handoff still stands (_import_denial: receiver on, record intact, not withdrawn,
     content as released, task not closed, production's signed lease current), the newest delivery evidence of this
@@ -1676,15 +1680,18 @@ def merge_denial(db: Session, task, head: str | None = None, margin: timedelta =
     publication grant) or the delivery's grant nonce. A later authorization of
     another task changes none of these. The founder's own merge approval stays required (stage_c_ci,
     merge_authorization): a matching commit alone never authorizes a merge. The lease must also have `margin` left
-    (MERGE_LEASE_MARGIN for a merge; publication_denial passes none). None for a native task."""
+    (MERGE_LEASE_MARGIN for a merge; publication_denial passes none). None for a native task.
+    `recording`: GitHub already merged the PR, so only the immutable binding is checked (the newest delivery evidence
+    names this handoff and repository, and its commit is the merged head). Authority (lease, withdrawal, close,
+    revocation) is needed to cause a merge, never to record one that happened."""
     rec = import_record(db, task)
     if rec is None:
         return None
     hid, hv = rec
     now = _now(None)
-    if denial := _import_denial(db, task, hv, now):
+    if not recording and (denial := _import_denial(db, task, hv, now)):
         return denial
-    if not open_current(hv, now + margin):
+    if not recording and not open_current(hv, now + margin):
         return "stage_c_handoff_lease_short"   # current, but too close to its end for the merge call to finish
     entry = db.scalars(select(models.AuditLog).where(
         models.AuditLog.action == DELIVERY_EVIDENCE, models.AuditLog.entity_key == task.key,
@@ -1695,6 +1702,8 @@ def merge_denial(db: Session, task, head: str | None = None, margin: timedelta =
         return "stage_c_handoff_delivery_unrecorded"
     if not isinstance(head, str) or not re.fullmatch(_SHA40, head) or ev.get("commit") != head:
         return "stage_c_handoff_merge_commit_mismatch"
+    if recording:
+        return None
     revoked = db.scalars(select(models.AuditLog).where(
         models.AuditLog.action == "stage-c.authorization.revoke", models.AuditLog.id > entry.id)).all()
     if any((r.before or {}).get("claim_nonce") == ev["grant_nonce"] or (r.before or {}).get("task_key") == task.key

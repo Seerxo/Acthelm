@@ -28,6 +28,9 @@ import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["GH_LOG"], "a") as log:
     log.write(json.dumps(args) + "\n")
+if os.environ.get("ORDER_LOG"):   # one log across gh and ssh: the order of external calls
+    with open(os.environ["ORDER_LOG"], "a") as log:
+        log.write("gh " + " ".join(args[:2]) + "\n")
 def count(name):
     path = os.environ["GH_LOG"]
     return sum(1 for line in open(path) if json.loads(line)[:2] == name)
@@ -114,6 +117,9 @@ import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["SSH_LOG"], "a") as log:
     log.write(json.dumps(args) + "\n")
+if os.environ.get("ORDER_LOG"):
+    with open(os.environ["ORDER_LOG"], "a") as log:
+        log.write("ssh " + next((a for a in args if a.startswith(("merge-", "identify-"))), "?") + "\n")
 if os.environ.get("FAKE_SSH_FAIL"):
     sys.exit(1)
 if "identify-pr" in args:
@@ -131,6 +137,13 @@ if "merge-complete" in args and os.environ.get("FAKE_SSH_FAIL_COMPLETE_ONCE"):
 if "merge-authorize" in args:
     if os.environ.get("FAKE_BRANCH") != "task/TASK-0070":
         sys.exit(1)
+    if os.environ.get("FAKE_SSH_RECHECK_SLEEP"):   # a slow last re-check: its answer would be too old
+        count_file = os.environ["SSH_LOG"] + ".slow-count"
+        count = int(open(count_file).read()) if os.path.exists(count_file) else 0
+        open(count_file, "w").write(str(count + 1))
+        if count == 1:
+            import time
+            time.sleep(float(os.environ["FAKE_SSH_RECHECK_SLEEP"]))
     if os.environ.get("FAKE_SSH_REFUSE_REAUTHORIZE"):   # authority lost while the prompt waited
         count_file = os.environ["SSH_LOG"] + ".authorize-count"
         count = int(open(count_file).read()) if os.path.exists(count_file) else 0
@@ -554,10 +567,30 @@ def test_unknown_merge_that_completed_later_is_never_merged_again(env):
 
 
 def test_merge_call_bound_matches_the_gate_margin():
-    """scripts/merge-pr bounds the merge call by the time the merge gate keeps in reserve (MERGE_CALL_TIMEOUT)."""
+    """scripts/merge-pr bounds the re-check and the merge call by the time the merge gate keeps in reserve."""
     from app import stage_c_handoff as h
-    assert "MERGE_CALL_TIMEOUT=${MERGE_PR_CALL_TIMEOUT:-%d}" % h.MERGE_CALL_TIMEOUT.total_seconds() in SCRIPT.read_text()
-    assert h.MERGE_LEASE_MARGIN >= h.CLOCK_SKEW + h.MERGE_CALL_TIMEOUT
+    text = SCRIPT.read_text()
+    assert "MERGE_CALL_TIMEOUT=${MERGE_PR_CALL_TIMEOUT:-%d}" % h.MERGE_CALL_TIMEOUT.total_seconds() in text
+    assert "RECHECK_TIMEOUT=%d\n" % h.MERGE_RECHECK_TIMEOUT.total_seconds() in text
+    assert h.MERGE_LEASE_MARGIN >= h.CLOCK_SKEW + h.MERGE_RECHECK_TIMEOUT + h.MERGE_CALL_TIMEOUT
+
+
+def test_a_slow_authority_recheck_refuses_the_merge(env):
+    """The last re-check is bounded too: an answer that arrives too late is never acted on."""
+    res = run(env, {**STAGE_C, "MERGE_PR_RECHECK_TIMEOUT": "1", "FAKE_SSH_RECHECK_SLEEP": "3"})
+    assert res.returncode != 0 and "no longer authorized" in res.stderr
+    assert not merged(env)
+
+
+def test_authority_recheck_immediately_precedes_the_merge_call(env, tmp_path):
+    """Nothing external runs between the last authority re-check and the merge call: the re-check is the call right
+    before it, after every GitHub read (the merged-state pre-check included)."""
+    order = tmp_path / "order.log"
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "ORDER_LOG": str(order)})
+    assert res.returncode == 0, res.stderr
+    calls = order.read_text().splitlines()
+    i = calls.index("gh pr merge")
+    assert calls[i - 1] == "ssh merge-authorize" and calls[i - 2] == "gh pr view", calls
 
 
 def test_stage_c_task_refuses_merge_when_control_plane_is_unavailable(env):
@@ -634,8 +667,9 @@ def test_stage_c_merge_completion_can_be_retried_after_github_merge(env):
     second = run(env, common)
     assert second.returncode == 0, second.stderr
     ssh_calls = [json.loads(line) for line in Path(env["base"]["SSH_LOG"]).read_text().splitlines()]
-    # Each run authorizes before the prompt and again right before the merge call.
-    assert sum("merge-authorize" in call for call in ssh_calls) == 4
+    # The first run authorizes before the prompt and again right before its merge call; the retry finds the PR merged,
+    # makes no merge call and so needs no re-check (recording a merge needs no current authority).
+    assert sum("merge-authorize" in call for call in ssh_calls) == 3
     assert sum("merge-complete" in call for call in ssh_calls) == 2
     assert "merge verified by the control plane" in second.stdout
 

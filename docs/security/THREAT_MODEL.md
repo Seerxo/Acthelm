@@ -90,22 +90,28 @@ public source → CI runner → artifact → release gateway → production host
   import: the push and PR creation (`stage_c_runner.publish`, `before_publish`) and the GitHub merge call
   (`scripts/merge-pr` re-authorizes after the typed confirmation).
   - *Merge bound:*
-    - The merge gate passes only while the lease has MERGE_LEASE_MARGIN left (CLOCK_SKEW 60 s + MERGE_CALL_TIMEOUT
-      30 s + 30 s = 120 s). That means production's last signed "open" is at most 180 s old by Stage C's clock, and at
-      most 240 s old by production's clock if Stage C lags by up to CLOCK_SKEW.
-    - The merge call is bounded to 30 s, so it ends at most 270 s after that "open". Production applies a close only
-      after 360 s (OPEN_WINDOW + CLOCK_SKEW), which leaves at least 90 s.
+    - The merge gate passes only while the lease has MERGE_LEASE_MARGIN left: CLOCK_SKEW 60 s + MERGE_RECHECK_TIMEOUT
+      20 s + MERGE_CALL_TIMEOUT 30 s + 10 s = 120 s. At the last check, production's last signed "open" is therefore
+      at most 180 s old by Stage C's clock, and at most 240 s by production's.
+    - `scripts/merge-pr` runs that check last, after the prompt and every GitHub read. Its answer arrives within
+      20 s, and only a local receipt comparison separates it from the merge call, which is bounded to 30 s. The call
+      ends at most 290 s after that "open". Production applies a close only after 360 s (OPEN_WINDOW + CLOCK_SKEW),
+      which leaves at least 70 s.
     - Remaining case: GitHub completes a call that timed out, after the timeout. This is detected and resolved, not
       prevented:
-      - merge-pr re-reads the PR state a bounded number of times.
-      - If the PR is still not merged, it exits UNKNOWN (code 3) and records nothing either way.
-      - The Stage C reconcile records the merge if GitHub completes it.
-      - A re-run never merges a PR GitHub already merged; it only verifies and records the completion.
+      - merge-pr re-reads the PR state a bounded number of times. If it is still not merged, it exits UNKNOWN (code 3)
+        and records nothing either way.
+      - The Stage C reconcile records the merge when GitHub completes it.
+      - Recording a merge needs no current authority, only the immutable binding: the merged head is the delivery
+        evidence commit (`merge_denial(recording=True)` in `complete`, `ingest` and the MERGE_NOT_RECORDED recovery).
+        A withdrawal, close or lease lapse after the merge never leaves it unrecorded.
+      - A re-run never merges a PR GitHub already merged; it only verifies and records it.
   - *Push and PR-creation bound:*
-    - There is no margin. A check passes while the last "open" is at most 300 s old by Stage C's clock, or 360 s by
-      production's.
-    - A push can therefore end up to 120 s (`_git` timeout) after production's earliest close, and a PR creation up to
-      60 s after it.
+    - The authority check runs last, after the privacy re-checks and the remote-head lookup, immediately before the
+      push. It runs again immediately before the PR creation.
+    - A check passes while the last "open" is at most 300 s old by Stage C's clock, or 360 s by production's.
+    - A push (bounded by the 120 s `_git` timeout) can therefore end up to 120 s after production's earliest close, and
+      a PR creation (bounded to 60 s) up to 60 s after it.
   - *Why it stays:* there is no atomic transaction across the Stage C database, production's clock and GitHub.
   - *Compensating control:*
     - Pushes go only to the fork's `task/<KEY>` branch, with a read-only upstream token.
@@ -119,7 +125,10 @@ public source → CI runner → artifact → release gateway → production host
       `test_merge_timeout_then_remote_success_is_verified_and_completed`,
       `test_merge_timeout_with_remote_not_merged_stays_unknown`,
       `test_unknown_merge_that_completed_later_is_never_merged_again`,
-      `test_merge_call_bound_matches_the_gate_margin`).
+      `test_merge_call_bound_matches_the_gate_margin`, `test_authority_recheck_immediately_precedes_the_merge_call`,
+      `test_a_slow_authority_recheck_refuses_the_merge`).
+    - `test_first_desk_chain[merged_withdrawn, blocked_withdrawn]`: a merge is recorded after the founder's close;
+      `[merge]` checks the call order (check, then push; check, then PR creation).
 - **B5 handoff: a green import PR waits while production's lease is stale.**
   - *Bound:* until the next successful renewal (60 s cadence) plus one reconcile tick. A lease that is current but has
     less than MERGE_LEASE_MARGIN left waits the same way.

@@ -975,8 +975,6 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             except Exception:
                 pass
             return blocked
-        if existing is not None:
-            before_publish()   # B5: the import's authority is re-checked right before its push
         if not stage_c.holds(db, job.repository, token):
             return _stop(db, "LEASE_LOST", "lease expired or was taken before the push")
         # The scan is bound to `commit`, which the push names by SHA; nothing may have moved since.
@@ -992,6 +990,9 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             except Exception:
                 pass
             return _stop(db, PRIVACY_ERROR, "the scanned commit changed before the push; not published")
+        if existing is not None:
+            # B5: the import's authority is re-checked last, after every probe: nothing but the push follows it.
+            before_publish()
         try:
             # The lease is checked atomically by the remote. First publish: an empty expected
             # value, so task/<KEY> is created only if it does not exist (even a fast-forward of

@@ -134,7 +134,7 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
     context = deepcopy(task.context or {})
     context.setdefault("improvement", {})["stage"] = "READY_TO_MERGE"
     decision = stage_c_ci._eligibility(db, task, context, premerge, REPOSITORY, branch, contexts,
-                                       head_repository=head_repository(policy))
+                                       head_repository=head_repository(policy), recording=True)
     if not decision.eligible:
         raise ValueError("merge no longer matches its authorization: " + "; ".join(decision.reasons))
 
