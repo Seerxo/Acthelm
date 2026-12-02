@@ -86,23 +86,17 @@ path or a migration, because the host re-classifies the change from its own diff
      `docker cp`, `docker rm`; never started). Every file streamed is hashed: each must match the sha256 and size
      in its distribution's pip `RECORD` (one claim per path; the RECORD itself and the base's `README.txt`,
      pinned by hash, excepted). Any `.pyc`, link, unrecorded file, member outside site-packages or named twice, egg
-     or top-level `.pth` is refused; recorded bytecode may only be absent. `INSTALL_LINE` has `--no-compile` and the
-     Dockerfile sets `PYTHONDONTWRITEBYTECODE=1` before it (not checked: any `.pyc` is refused either way).
-     This proves site-packages is exactly what the
-     installed wheels declared, not that the wheels are PyPI's (no lock hashes); console scripts (`../` rows) and
-     the standard library (base image plus the api stage's pre-install lines, diff text) are not measured.
-     Dockerfile (gateway, else no evidence): no heredoc or parser directive anywhere; after `INSTALL_LINE`, the api
-     stage and any stage built on it (`FROM`/`AS` in any case) contain only whole lines of `rg.POST_INSTALL_LINES`
-     and no continuation. Those add only repository files (diff content) to an import path; the worker also gets
-     Debian's git and gh (outside the interpreter's paths, not measured).
-     It must be exactly the pins whose markers hold on the target
+     or top-level `.pth` is refused (the lock installs none: measured); recorded bytecode may only be absent. The
+     Dockerfile installs with `--no-compile` after `PYTHONDONTWRITEBYTECODE=1` (not checked: a `.pyc` is refused
+     either way). This proves site-packages is exactly what the installed wheels declared, not that the wheels are
+     PyPI's (no lock hashes). It must be exactly the pins whose markers hold on the target
      (CPython 3.12.15 Linux, x86_64 and aarch64 alike; an unknown marker is refused) plus `BASE_PACKAGES` (pip
      25.0.1 of the pinned `python:3.12-slim` digest). A record without it waits (founder `prepare --retry` under
      the new host bundle); a mismatch is refused before any attempt is counted.
-   - `install`: the build record says the build of these inputs succeeded, and the gateway found `INSTALL_LINE`
-     (`pip install --no-compile --no-deps -r requirements.txt && pip check`) as an instruction of this commit's
-     api stage. That is Dockerfile text
-     plus a successful build, not an observed pip transcript.
+   - `install`: the build record says the build of these inputs succeeded; nothing more.
+   - Not measured, no guarantee: the Dockerfile (base image, interpreter, every instruction), everything outside
+     site-packages in the api image (standard library, console scripts, `/app`) and the worker and other images.
+     They are diff text for the reviewer. The gateway does not analyse the Dockerfile.
    - `osv`: the gateway's own query of `api.osv.dev` (stdlib, bounded) at `queried_at`, after the checks pass; an
      error is a counted infrastructure retry and the reviewer is not asked.
    Cutover without a deadlock: a packet with no dependency evidence keeps the running format byte for byte (no
@@ -118,8 +112,6 @@ path or a migration, because the host re-classifies the change from its own diff
    that is not already applied, so the new verifier is never in place first; (3) the founder rebuilds the signer at
    any time (it accepts both formats). The new verifier never accepts a recipe change without evidence. A new
    gateway facing an old signer gets 400, counted as infrastructure: MAX_ATTEMPTS retries, then GIVEN_UP.
-   Base image: a recipe-changing release must build its api stage FROM exactly `rg.API_BASE` (the digest the
-   CPython 3.12.15 / pip 25.0.1 facts were read from); any other base is refused by the gateway.
    Reviewer identity: `review_signer.REVIEWER_ID = "codex"` aligns this repository with the signer production already
    runs (built from b90b008) and with policy v6, which enrols only `codex` (read-only host checks 2026-12-01). It is
    not an identity change and needs no policy change; a test pins it to the policy template's enrolled reviewer.
@@ -132,9 +124,8 @@ path or a migration, because the host re-classifies the change from its own diff
    Invariants of the dependency evidence (each backed by a fail-closed check and a test): (I1) every claim in the
    review prompt and here is enforced by the gateway or host, or stated as not measured; (I2) no OSV answer the
    gateway does not fully understand yields "no vulnerability" or "no fix"; (I3) every file in the api image's
-   site-packages is hash-verified against its RECORD, or the inventory is refused; (I4) the Dockerfile checker reads
-   lines exactly as Docker splits instructions (no heredoc, directive or post-install continuation; `\n` only), so
-   no instruction after the install adds anything but diff content to an import path.
+   site-packages is hash-verified against its RECORD, or the inventory is refused; (I4) the installed set is exactly
+   the lock (markers for CPython 3.12.15 Linux) plus the base image's pip, or the release is refused.
    Inventory: measured only for recipe-changing releases (only they carry dependency evidence). A Docker failure
    (create/cp/rm exit, cp timeout, transport) is RetryLater: the built record stays ready without an inventory,
    the gateway waits uncounted, and the next prepare or timer tick re-measures it without a rebuild, at most

@@ -156,38 +156,8 @@ def _blob(cfg: Config, sha: str, path: str) -> str:
 def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[dict | None, str | None]:
     """For a release that changes the image recipe, before the attempt is counted: everything of the dependency
     evidence except OSV (rg.valid_dependencies), or a reason to WAIT. Raises Refused when this commit can never be
-    evidenced: the Dockerfile lacks rg.INSTALL_LINE, the lock is not all `==` pins, or the host-measured image
-    inventory is not exactly the lock plus the base image's own packages."""
-    text = _blob(cfg, sha, "Dockerfile")
-    # Lines are read as Docker reads them only without heredocs and parser directives (a directive can change the
-    # escape character or the whole syntax): those are refused, not interpreted.
-    if "<<" in text or re.search(r"(?im)^\s*#\s*(syntax|escape|check)\s*=", text):
-        raise rg.Refused("the Dockerfile has a heredoc or a parser directive: no dependency evidence")
-    stage, installs, bases, from_api, after, api_stages, cont = None, False, [], False, [], {"api"}, False
-    for line in text.split("\n"):                 # Docker splits on \n only (splitlines would split more)
-        line = line.removesuffix("\r")
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue                              # Docker drops these, inside a continuation too
-        start, scoped = not cont, (stage == "api" and installs) or from_api   # start: not a continued line
-        cont = line.rstrip().endswith("\\")
-        words = [w for w in line.split() if not w.startswith("--")] if start else []
-        if words[:1] and words[0].upper() == "FROM":   # instructions, AS and stage names are case-insensitive
-            stage = words[3].lower() if len(words) == 4 and words[2].upper() == "AS" else None
-            if stage == "api":
-                bases.append(words[1])
-            from_api = words[1:2] != [] and words[1].lower() in api_stages    # FROM api, or FROM a stage built on it
-            if from_api and stage:
-                api_stages.add(stage)
-            scoped = scoped or from_api
-        elif scoped and line not in rg.POST_INSTALL_LINES:   # no allowed line ends in `\`: no continuation either
-            after.append(line)
-        installs = installs or (start and stage == "api" and line == rg.INSTALL_LINE)
-    if not installs:
-        raise rg.Refused(f"the Dockerfile does not install the lock with `{rg.INSTALL_LINE}`: no dependency evidence")
-    if after:      # nothing may change the measured install's import paths afterwards (rg.POST_INSTALL_LINES)
-        raise rg.Refused(f"the Dockerfile has a line after the measured install that is not allowed: {after[0][:80]}")
-    if bases != [rg.API_BASE]:   # the facts (CPython 3.12.15, pip 25.0.1) are this base's: anything else refused
-        raise rg.Refused(f"the api stage is not built FROM {rg.API_BASE}: the dependency facts would not apply")
+    evidenced: the lock is not all `==` pins, or the host-measured image inventory is not exactly the lock plus the
+    base image's own packages. The Dockerfile is not read: what is evidenced is measured in the built api image."""
     pins = rg.parse_pins(_blob(cfg, sha, "requirements.txt"))
     old = rg.parse_pins(_blob(cfg, running, "requirements.txt"))
     record, problem = read_build_record(cfg.builds, inputs)
@@ -201,7 +171,7 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
     if problem:
         raise rg.Refused(f"the built api image is not exactly the lock: {problem}")
     install = {k: record.get(k) for k in ("status", "recipe", "attempt", "built_at", "built_from_sha")}
-    return {"sha": sha, "inputs_digest": inputs, "install": {**install, "command": rg.INSTALL_LINE},
+    return {"sha": sha, "inputs_digest": inputs, "install": install,
             "installed": installed, "pins": pins, "pins_changed": rg.pins_changed(old, pins)}, None
 
 

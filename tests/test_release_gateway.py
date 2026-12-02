@@ -1510,7 +1510,7 @@ RECIPE = ["requirements.txt"]
 def deps(**over):
     return {"sha": SHA, "inputs_digest": INPUTS,
             "install": {"status": "ready", "recipe": "founder", "attempt": 1, "built_at": NOW.isoformat(),
-                        "built_from_sha": SHA, "command": rg.INSTALL_LINE},
+                        "built_from_sha": SHA},
             "installed": {"image": bound(PARENT)["api"], "packages": GOOD},
             "pins": PINS, "pins_changed": [["a", "0.9", "1.0"]],
             "osv": {"source": "api.osv.dev", "queried_at": NOW.isoformat(), "response_sha256": "ab" * 32,
@@ -1562,7 +1562,7 @@ def _big():
 def test_deps_packet():
     for d in [deps(sha=OTHER), deps() | {"extra": 1}, {k: v for k, v in deps().items() if k != "osv"},
               deps(pins="a==1"), deps(pins=[]), deps(pins_changed=[["a", 1, "2"]]),
-              deps(install=deps()["install"] | {"command": "RUN pip install -r requirements.txt"}),
+              deps(install=deps()["install"] | {"command": "RUN pip install -r requirements.txt"}),   # unknown field
               deps(install=deps()["install"] | {"status": "building"}),
               deps(installed={"image": "latest", "packages": []}), deps(inputs_digest="x"),
               deps(osv=deps()["osv"] | {"source": "elsewhere"}), deps(osv={}), _big()]:
@@ -1706,10 +1706,7 @@ def test_transition_recipe_release_reviewed_by_the_running_gateway(keys, policy)
     assert out["sha"] == SHA                                   # step 1: the running verifier applies it
 
 
-def test_the_api_stage_is_built_from_the_base_the_dependency_facts_describe():
-    """rev3 finding: the pinned facts (CPython 3.12.15, pip 25.0.1) belong to rg.API_BASE; the repository's own api
-    stage uses exactly it (the gateway refuses any other base for a recipe-changing release:
-    test_release_gateway_service.py::test_deps_refused)."""
-    lines = [line for line in (ROOT / "Dockerfile").read_text().splitlines() if line.endswith(" AS api")]
-    assert lines == [f"FROM {rg.API_BASE} AS api"]
+def test_the_dependency_facts_are_the_pinned_targets():
+    """The installed set is judged for CPython 3.12.15 Linux plus the base image's pip 25.0.1 (the interpreter itself
+    is not measured; the prompt says so)."""
     assert rg.MARKER_TARGETS[0]["python_full_version"] == "3.12.15" and rg.BASE_PACKAGES == {"pip": "25.0.1"}

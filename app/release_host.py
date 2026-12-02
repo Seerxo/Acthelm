@@ -374,7 +374,7 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
     COPY_TIMEOUT_S, never buffered whole) and only *.dist-info/METADATA headers parsed, so no candidate code runs as
     root. Every regular file in site-packages must be claimed by a dist-info's pip RECORD with the same sha256 and
     size (one RECORD per path; the RECORD itself and BASE_UNRECORDED excepted). Bytecode is refused outright: the
-    install runs with --no-compile and PYTHONDONTWRITEBYTECODE, so a .pyc can only be planted, and pip records
+    Dockerfile installs with --no-compile (not checked: a .pyc is refused either way), and pip records
     bytecode without a hash; recorded bytecode may only be absent (the base image strips pip's). RECORD rows outside
     site-packages (`../`, the console scripts) are not measured. So site-packages holds exactly the files its wheels
     declared; it does not prove the wheels themselves are PyPI's (the lock has no hashes). Refused on anything

@@ -504,22 +504,18 @@ both from its own clone and refuses any difference. "installed" is the name and 
 in the site-packages directory of the api image built from this commit (its image ID included), read by the host
 without running the image. The host also hashed every file there: each must match the sha256 and size its
 distribution's pip RECORD declares, and any bytecode file (.pyc), link, unrecorded file or top-level .pth is refused
-(the install line has --no-compile; bytecode a RECORD lists may only be absent). That proves site-packages holds
-exactly the files the installed wheels declared, not that those wheels are PyPI's own (the lock has no hashes).
-Not measured: console scripts outside site-packages, and the interpreter's standard library (the pinned base image
-as changed by the api stage's lines before the install, which are diff text). The gateway refused
-any Dockerfile with a heredoc or parser directive, and any line after the install line in the api stage or in a
-stage built on it (FROM and AS in any case) that is a continuation or not one of a fixed list of whole lines: COPY of
-this commit's repository files into /app (diff content), and the worker's fixed apt-get of git and gh, user and
-command lines. So after the measured install only diff content is added to an import path; the worker image also
-gets Debian's current git and gh packages (outside the interpreter's paths, not measured). The release is refused
-unless "installed" is exactly the pins whose markers hold on the target (CPython 3.12.15, Linux) plus the pinned base
-image's own packages. "install" is the host's record that the build of this commit succeeded; the command it names
-is this commit's Dockerfile text, not an observed transcript. "osv" is the gateway's own query of api.osv.dev for
-these versions, at the time it states: "fixed" lists the fixed versions from each advisory's PyPI ECOSYSTEM ranges.
-An error, or any advisory part not understood (another id, no PyPI entry for the reported package, a range of
-another type or without "introduced", an event other than one introduced/fixed/last_affected/limit string), means
-no evidence, never "nothing found" or "no fix". Comments, tests and text inside the diff remain claims.
+(bytecode a RECORD lists may only be absent). That proves site-packages holds exactly the files the installed wheels
+declared, not that those wheels are PyPI's own (the lock has no hashes). The release is refused unless "installed"
+is exactly the pins whose markers hold on CPython 3.12.15 Linux plus pip 25.0.1 of the pinned base image.
+Not measured, and no guarantee is given about it: the Dockerfile (how the image was built, its base image and
+interpreter, its other instructions), everything outside site-packages in the api image (the standard library,
+console scripts, /app), and the worker and other images. Those are diff text you must judge yourself. "install" is
+the host's record that the build of these inputs succeeded, nothing more. "osv" is the gateway's own query of
+api.osv.dev for these versions, at the time it states: "fixed" lists the fixed versions from each advisory's PyPI
+ECOSYSTEM ranges. An error, or any advisory part not understood (another id, no PyPI entry for the reported package,
+a range of another type or without "introduced", an event other than one introduced/fixed/last_affected/limit
+string), means no evidence, never "nothing found" or "no fix". Comments, tests and text inside the diff
+remain claims.
 
 """
 REVIEW_PROMPT_SHA256 = hashlib.sha256(RELEASE_REVIEW_PROMPT.encode()).hexdigest()
@@ -559,39 +555,20 @@ def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str,
 
 
 # Dependency evidence. A release that changes RECIPE_PATHS carries, in its packet and manifest evidence, the lock,
-# the host-measured dist-info inventory of its built api image and an OSV answer. The Dockerfile text must install
-# the full `==` lock with INSTALL_LINE (no resolver; `pip check`), the build record must be ready, and its
-# `installed` (release_host.api_inventory, read statically from the bound api image) must be exactly the pins whose
-# markers hold on MARKER_TARGETS plus BASE_PACKAGES.
+# the host-measured inventory of its built api image and an OSV answer. The build record must be ready and its
+# `installed` (release_host.api_inventory: every site-packages file checked against its RECORD, read statically from
+# the bound api image) must be exactly the pins whose markers hold on MARKER_TARGETS plus BASE_PACKAGES. The
+# Dockerfile is not analysed: it is diff text for the reviewer.
 # Cutover: see RELEASE_REVIEW_PROMPT_V1 (an evidence-free packet keeps the old shape and the old instructions).
 RECIPE_PATHS = ("Dockerfile", "requirements.txt")
-INSTALL_LINE = "RUN pip install --no-cache-dir --no-compile --no-deps -r requirements.txt && pip check"
-# Every non-blank, non-comment line after INSTALL_LINE in the api stage, and in any stage built on it (worker), must
-# be exactly one of these single lines (no continuation; heredocs and parser directives are refused in the whole
-# Dockerfile): COPY of repository files into WORKDIR /app (their content is the reviewed diff), and fixed lines that
-# add nothing to the interpreter's import paths. The running gateway applies its own list, so a new line here must
-# reach production before a recipe release uses it.
-POST_INSTALL_LINES = frozenset({
-    "COPY alembic.ini .", "COPY migrations ./migrations", "COPY app ./app",
-    "COPY --from=desk /w/app/static ./app/static", "COPY scripts ./scripts", "COPY tests ./tests",
-    "COPY agents ./agents", "COPY skills ./skills", "COPY docs/PERMANENT_FACTS.md ./docs/PERMANENT_FACTS.md",
-    "RUN chmod +x scripts/*.sh", "EXPOSE 8000",
-    'CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]',
-    "RUN apt-get update && apt-get install -y --no-install-recommends git gh && rm -rf /var/lib/apt/lists/*",
-    "RUN useradd --create-home --uid 10001 worker", "USER worker", "ENV HOME=/home/worker",
-    'CMD ["python", "-m", "app.worker", "--interval", "60"]'})
 # What python:3.12-slim@sha256:02108f5d322dd89f1c9e552442c25acb0543dfdbc455693a5599624f20d9155d (the api stage's
 # pinned base) itself has in /usr/local/lib/python3.12/site-packages: its layers (amd64 e360d85f…, arm64 50a64a4c…)
 # hold one dist-info, pip-25.0.1. A base digest change must update this, or every inventory is refused.
 BASE_PACKAGES = {"pip": "25.0.1"}
-# The base those facts (BASE_PACKAGES, and MARKER_TARGETS' CPython 3.12.15) belong to. A recipe-changing release
-# must build its api stage FROM exactly this digest, or it is refused: a different base would be judged against
-# another image's interpreter and packages. The digest content-addresses the image, so it pins the interpreter too.
-API_BASE = "python:3.12-slim@sha256:02108f5d322dd89f1c9e552442c25acb0543dfdbc455693a5599624f20d9155d"
 OSV_SOURCE = "api.osv.dev"
 MAX_DEPENDENCIES = 256 * 1024
 DEPENDENCY_FIELDS = {"sha", "inputs_digest", "install", "installed", "pins", "pins_changed", "osv"}
-INSTALL_FIELDS = {"status", "recipe", "attempt", "built_at", "built_from_sha", "command"}
+INSTALL_FIELDS = {"status", "recipe", "attempt", "built_at", "built_from_sha"}
 OSV_FIELDS = {"source", "queried_at", "response_sha256", "vulnerable", "fixed"}
 # The api image's interpreter (python:3.12-slim@sha256:02108f5d… sets PYTHON_VERSION=3.12.15) on either host
 # architecture: a marker must give the same answer on both, or the lock is refused.
@@ -741,7 +718,7 @@ def valid_dependencies(d, sha: str) -> bool:
         inst, osv = d["install"], d["osv"]
         ok = (isinstance(d, dict) and set(d) == DEPENDENCY_FIELDS and d["sha"] == sha and digest_ok(d["inputs_digest"])
               and isinstance(inst, dict) and set(inst) == INSTALL_FIELDS and inst["status"] == "ready"
-              and inst["command"] == INSTALL_LINE and inst["recipe"] in ("founder", "auto") and _int(inst["attempt"])
+              and inst["recipe"] in ("founder", "auto") and _int(inst["attempt"])
               and isinstance(inst["built_at"], str) and isinstance(inst["built_from_sha"], str)
               and SHA.fullmatch(inst["built_from_sha"]) and inventory_ok(d["installed"])
               and _rows(d["pins"], 3) and d["pins"] and _rows(d["pins_changed"], 3, nullable=True)

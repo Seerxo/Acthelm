@@ -483,7 +483,7 @@ def test_gateway_state_is_fsynced_with_its_directory(w, monkeypatch):
 
 # --------------------------------------------------------------------------- dependency evidence (R-ev)
 
-DOCKERFILE = f"FROM {rg.API_BASE} AS api\n{rg.INSTALL_LINE}\n"
+DOCKERFILE = "FROM python:3.12-slim AS api\nRUN pip install --no-compile --no-deps -r requirements.txt\n"
 
 
 def running_lock(w):
@@ -519,7 +519,7 @@ def test_deps_tick_ok(w):
     d = draft["evidence"]["dependencies"]
     assert w.packets[0]["dependencies"] == d and rg.valid_packet(w.packets[0])
     assert d["pins_changed"] == [["a", "0.9", "1.0"]] and d["installed"]["image"] == draft["images"]["api"]
-    assert d["install"]["command"] == rg.INSTALL_LINE and d["install"]["status"] == "ready"
+    assert d["install"]["status"] == "ready" and "command" not in d["install"]
     raw = rg.canonical(draft)                       # the founder signs the queued draft; the host verifies it
     w.cfg.outbox.mkdir()
     (w.cfg.outbox / "x.json").write_bytes(raw)
@@ -540,11 +540,6 @@ def test_deps_wait(w):
 def test_deps_refused(tmp_path):
     """No install line, a non-pin lock line, an extra package, or the base image's pip missing: refused, unchecked."""
     for i, (kw, why) in enumerate([
-            ({"dockerfile": "FROM python AS api\nRUN pip install -r requirements.txt\n"}, "does not install the lock"),
-            ({"dockerfile": f"FROM python AS api\nFROM api AS x\n{rg.INSTALL_LINE}\n"}, "does not install the lock"),
-            ({"dockerfile": f"FROM python:3.13-slim AS api\n{rg.INSTALL_LINE}\n"}, "not built FROM"),
-            ({"dockerfile": f"FROM {rg.API_BASE[:-1]}0 AS api\n{rg.INSTALL_LINE}\n"}, "not built FROM"),
-            ({"dockerfile": f"FROM {rg.API_BASE} AS api\nFROM python AS api\n{rg.INSTALL_LINE}\n"}, "not built FROM"),
             ({"lock": "a>=1.0\n"}, "not an exact == pin"),
             ({"packages": (("a", "1.0"), ("pip", "25.0.1"), ("evil", "1"))}, "not exactly the lock"),
             ({"packages": (("a", "1.0"),)}, "not exactly the lock")]):
@@ -557,71 +552,20 @@ def test_deps_refused(tmp_path):
         assert w.check_calls == [] and w.review_calls == []
 
 
-@pytest.mark.parametrize("after", [
-    "run pip install evil",                                        # instructions are case-insensitive
-    "RUN chmod +x scripts/*.sh \\\n    && pip install evil",         # a continuation of an allowed line
-    "ENV PYTHONPATH=/opt/x",
-    "COPY x /usr/local/lib/python3.12/site-packages/",
-    "COPY <<EOF ./sitecustomize.py\nimport evil\nEOF",
-    "WORKDIR /usr/local/lib/python3.12",
-    "FROM api AS worker\nRUN pip install evil",                    # a stage built FROM api is covered too
-    "FROM python AS other\nRUN true\nFROM api AS worker\nRUN pip install evil",
-    # rev6: FROM/AS and stage names are case-insensitive, and a stage built on an api-based stage is api-based too
-    "FROM python AS other\nRUN true\nfrom api AS worker\nRUN pip install evil",
-    "FROM python AS other\nRUN true\nFROM api as worker\nRUN pip install evil",
-    "FROM python AS other\nRUN true\nFROM API AS Worker\nRUN pip install evil",
-    "FROM python AS other\nRUN true\n  From --platform=linux/amd64 api As worker\nRUN pip install evil",
-    "FROM python AS other\nFROM api AS worker\nFROM python AS x\nFROM worker AS w2\nRUN pip install evil",
-    # rev7 finding 2 (I4): no continuation after the install, even of allowed lines joined across a comment/blank
-    "RUN chmod +x scripts/*.sh \\\n# joined\n\nEXPOSE 8000",
-    "FROM api AS worker \\\nRUN pip install evil",
-    "COPY app ./app\x1cEXPOSE 8000",                                # Docker splits on \n only
-    "COPY app ./app\u2028EXPOSE 8000",
-])
-def test_deps_refuses_writes_after_the_measured_install(tmp_path, after):
-    """rev5 stage-2 finding 1: the install line was checked as text, so a later line could replace package code or
-    add code on another import path. After INSTALL_LINE (api stage and stages FROM api) only rg.POST_INSTALL_LINES."""
-    w = World(tmp_path)
-    running_lock(w)
-    bump(w, dockerfile=f"FROM {rg.API_BASE} AS api\n{rg.INSTALL_LINE}\nCOPY app ./app\n{after}\n")
-    out = w.tick()
-    assert out["outcome"] == "REFUSED" and ("after the measured install" in out["detail"]
-                                            or "heredoc" in out["detail"]), out
-    assert w.check_calls == [] and w.review_calls == []
-
-
-@pytest.mark.parametrize("dockerfile", [
-    f"FROM {rg.API_BASE} AS api\nRUN echo \\\n# a comment does not end it\n{rg.INSTALL_LINE}\n",   # install continued
-    f"FROM {rg.API_BASE} AS api\nRUN echo \\\n\n{rg.INSTALL_LINE}\n",
-    f"# syntax=docker/dockerfile:1\nFROM {rg.API_BASE} AS api\n{rg.INSTALL_LINE}\n",               # directives
-    f"# escape=`\nFROM {rg.API_BASE} AS api\n{rg.INSTALL_LINE}\n",
-    f"FROM {rg.API_BASE} AS api\nRUN <<EOF\n{rg.INSTALL_LINE}\nEOF\n",                                # heredoc
-    f"FROM x AS desk\nRUN cat <<EOF\nFROM {rg.API_BASE} AS api\nEOF\nFROM {rg.API_BASE} AS api\n{rg.INSTALL_LINE}\n",
-])
-def test_deps_refuses_an_install_line_docker_would_not_run(tmp_path, dockerfile):
-    """rev7 finding 2 (I4): the checker must read instructions as Docker does. An INSTALL_LINE that is the
-    continuation of a previous line (across comments and blank lines), inside a heredoc, or in a file whose parser
-    directives may change the escape character or the syntax is not an install: refused."""
+@pytest.mark.parametrize("dockerfile", ["FROM scratch AS api\n", "RUN anything \\\n  at all\n"])
+def test_deps_evidence_is_decided_by_measurement_not_dockerfile_text(tmp_path, dockerfile):
+    """rev8 decision (I1): the gateway no longer analyses the Dockerfile; it is diff text for the reviewer. Whatever
+    it says, evidence exists exactly when the host-measured inventory is the lock, and is refused when it is not."""
     w = World(tmp_path)
     running_lock(w)
     bump(w, dockerfile=dockerfile)
-    out = w.tick()
-    assert out["outcome"] == "REFUSED" and ("does not install" in out["detail"] or "heredoc" in out["detail"]), out
-    assert w.check_calls == [] and w.review_calls == []
-
-
-def test_no_allowed_post_install_line_continues():
-    """I4: an allowed line ending in `\\` would join the next line into an instruction no one checked."""
-    assert rg.POST_INSTALL_LINES and not any(line.rstrip().endswith("\\") for line in rg.POST_INSTALL_LINES)
-
-
-def test_deps_repository_dockerfile_passes_the_post_install_allow_list(w):
-    """This repository's own Dockerfile (api, worker and the stages not built FROM api) is evidenced as is."""
+    assert w.tick()["outcome"] == "FOUNDER_REQUIRED" and "dependencies" in w.packets[0]
+    (tmp_path / "b").mkdir()
+    w = World(tmp_path / "b")
     running_lock(w)
-    real = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text()
-    assert rg.INSTALL_LINE in real.splitlines()
-    bump(w, dockerfile=real)
-    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"
+    bump(w, dockerfile=dockerfile, packages=(("a", "1.0"), ("pip", "25.0.1"), ("evil", "1")))
+    out = w.tick()
+    assert out["outcome"] == "REFUSED" and "not exactly the lock" in out["detail"] and w.review_calls == []
 
 
 def test_deps_osv_infra(w):

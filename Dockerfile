@@ -22,15 +22,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-# Set before the install, with --no-compile below: no bytecode is written into site-packages at all, so every file
-# there is one its pip RECORD declares with a sha256 (release_host.api_inventory verifies each and refuses .pyc).
+# Set before the install, with --no-compile below: no bytecode is written into site-packages, so every file there
+# is one its pip RECORD declares with a sha256 (release_host.api_inventory verifies each and refuses any .pyc).
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 COPY requirements.txt .
 # The lock is the whole set: --no-deps installs exactly its `==` pins and nothing the resolver would add, and pip check
-# proves they are mutually compatible. The release gateway requires this exact line for dependency evidence
-# (app/release_gateway.py INSTALL_LINE) and the host measures the result (release_host.api_inventory). Every line
-# after it in this stage and in stages FROM api must be one of rg.POST_INSTALL_LINES (nothing may write to the
-# interpreter's import paths after the measured install).
+# proves they are mutually compatible. For dependency evidence the host measures the result in the built image
+# (release_host.api_inventory); the gateway does not analyse this file.
 RUN pip install --no-cache-dir --no-compile --no-deps -r requirements.txt && pip check
 
 COPY alembic.ini .
@@ -57,8 +55,8 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-pro
 # Stage C publishing. No model CLI: those run in company-reasoner (the `reasoner` stage), so
 # the container holding DATABASE_URL and the GitHub token cannot start a model at all.
 FROM api AS worker
-# One line: after the measured install no continuation is accepted (rg.POST_INSTALL_LINES).
-RUN apt-get update && apt-get install -y --no-install-recommends git gh && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends git gh \
+    && rm -rf /var/lib/apt/lists/*
 # Non-root: nothing in this container may touch the image or other containers.
 RUN useradd --create-home --uid 10001 worker
 USER worker
