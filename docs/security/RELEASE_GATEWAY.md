@@ -82,16 +82,7 @@ path or a migration, because the host re-classifies the change from its own diff
      `--hash=sha256:` options (uv's `--generate-hashes` format; anything else refused), and its difference from the
      running release (version or environment marker; hashes are left out, a hash-only change shows in the diff). The
      host re-parses both blobs from its own clone and refuses any difference. The release's lock must carry a hash on
-     every pin (`parse_pins(hashed=True)`, gateway and host). The api install (`--require-hashes
-     --only-binary=:all:`, Dockerfile text, not measured) then takes only those exact wheels and fails on any
-     dependency the lock does not pin. Hashes prove that downloaded artifacts are byte-identical to locked ones; not
-     the absence of vulnerabilities (that is `osv`), not post-install integrity (`installed` is in-image consistency
-     only), and they are not whole-image evidence.
-     Rebuilds without a recipe change (rev14 finding): the lock, the Dockerfile and its pinned base digest are
-     unchanged (a change to either file is a recipe change and carries evidence), so a rebuild's pip can install only
-     the same hashed artifacts the evidenced release reviewed and cannot add an unlocked dependency. What the rebuild
-     installs is therefore what was evidenced, as far as the hashes reach; the Dockerfile's other instructions remain
-     diff text.
+     every pin (`parse_pins(hashed=True)`, gateway and host).
    - `installed`: the name and version each `*.dist-info/METADATA` states in the bound api image's
      `/usr/local/lib/python3.12/site-packages`, read by root in `prepare` or the timer
      (`release_host.api_inventory`: `docker create`, a streamed and size-bounded
@@ -108,11 +99,17 @@ path or a migration, because the host re-classifies the change from its own diff
      timer tick measures it, bounded); a mismatch is refused before any attempt is counted.
    - `install`: the gateway's copy of the build record's status (must be `ready`), recipe, attempt and times; the
      host verifier re-checks only that record's `inputs_digest` and `installed`, not these fields.
-   - Not measured, no guarantee: the Dockerfile (base image, interpreter, every instruction), whether the
-     interpreter uses that directory, whether the installed code is PyPI's code for the pinned versions (the lock
-     has no hashes and RECORDs are not authenticated), everything outside site-packages in the api image (standard
-     library, console scripts, `/app`) and the worker and other images. They are diff text for the reviewer. The
-     gateway does not analyse the Dockerfile.
+   - MEASURED per release (gateway and host, each refused on failure): every pin hashed; site-packages RECORD
+     consistency (above); installed == lock + base pip; `osv` (below).
+     Checked outside the gateway: `scripts/verify-lock-hashes.py` checks every lock hash against PyPI's published
+     sha256 digests for that exact release (stdlib, bounded; run when the lock is regenerated; result for this lock:
+     51 pins, 1124 hashes, 0 problems, 2026-12-02). The gateway does not repeat it per release.
+   - NOT MEASURED, no guarantee (diff text for the reviewer): the Dockerfile (including whether the install uses
+     `--require-hashes --only-binary=:all:`, which it does as written), the base image, apt packages, the desk stage,
+     the interpreter and whether it uses that directory, everything outside site-packages in the api image
+     (standard library, console scripts, `/app`), the worker and other images, and any rebuild without a recipe
+     change. Where pip checks the hashes they prove only that downloaded artifacts are byte-identical to the locked
+     ones: not the absence of vulnerabilities, not post-install integrity, not whole-image evidence.
    - `osv`: the gateway's own query of `api.osv.dev` (stdlib, bounded) at `queried_at`, after the checks pass; an
      error is a counted infrastructure retry and the reviewer is not asked.
    Cutover without a deadlock: a packet with no dependency evidence keeps the running format byte for byte (no

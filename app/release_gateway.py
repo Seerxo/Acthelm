@@ -500,25 +500,23 @@ and list concrete findings with their reasons.
 The packet's "dependencies" field, when not null, was assembled by the release gateway and the production host, not
 by the code under review. What each part shows, and what it does not: "pins" is this commit's requirements.txt as
 parsed, and "pins_changed" its difference from the running release, environment markers included; the host re-reads
-both from its own clone and refuses any difference. That requirements.txt must carry a sha256 --hash on every pin
-(gateway and host refuse otherwise), and pip refuses, at install from it, any artifact whose bytes match none of a
-pin's hashes and any dependency the file does not pin. The hashes prove only that what pip downloaded is
-byte-identical to an artifact the lock names; they do not prove that it is free of vulnerabilities, that files were
-not changed after the install, or that the image was installed from this file (the Dockerfile is not measured).
-"pins" and "pins_changed" leave hashes out: a hash-only change is visible in the diff alone. "installed" is the name
-and version each *.dist-info/METADATA
-states in /usr/local/lib/python3.12/site-packages of the api image built from this commit's inputs (its image ID is
-the one the manifest binds), read by the host without running the image. The host also hashed every file in that
-directory: each must match the sha256 and size of one row of a pip RECORD in the same image, and any bytecode file
-(.pyc), link, unrecorded file, egg or top-level .pth is refused (bytecode a RECORD lists may only be absent). That
-proves only consistency inside the image: the RECORDs and METADATA are read from the same image and are not
-authenticated against the wheels or PyPI, so a build step can change a package's files together with its RECORD
-and METADATA. The release is refused unless "installed" is exactly the pins whose markers hold on CPython 3.12.15
-Linux plus pip 25.0.1.
-Not measured, and no guarantee is given about it: the Dockerfile (how the image was built, its base image and
-interpreter, its other instructions), whether the image's interpreter uses that directory, whether the installed
-code is PyPI's code for the pinned versions, everything outside site-packages in the api image (the standard
-library, console scripts, /app), and the worker and other images. Those are diff text you must judge yourself.
+both from its own clone and refuses any difference ("pins" leaves hashes out: a hash-only change shows in the diff
+alone). "installed" is the name and version each *.dist-info/METADATA states in /usr/local/lib/python3.12/site-packages
+of the api image built from this commit's inputs (its image ID is the one the manifest binds), read by the host
+without running the image.
+MEASURED by the gateway and host for this release, each refused when it fails: (1) the lock carries a sha256 --hash
+on every pin; (2) every file in that site-packages matches the sha256 and size of one row of a pip RECORD in the same
+image, with no bytecode (.pyc), link, unrecorded file, egg or top-level .pth (bytecode a RECORD lists may only be
+absent); this is consistency inside the image only, because RECORDs and METADATA come from the same image and a
+build step can change a package's files together with them; (3) "installed" is exactly the pins whose markers hold
+on CPython 3.12.15 Linux plus pip 25.0.1; (4) "osv", below.
+NOT MEASURED, and no guarantee is given about it: whether the lock's hashes are PyPI's published digests (the
+gateway does not check this; scripts/verify-lock-hashes.py does when it is run), whether the image was installed
+from the lock with hash checking (Dockerfile text), the Dockerfile and its base image, apt packages and the desk
+stage, the interpreter and whether it uses that directory, everything outside site-packages (standard library,
+console scripts, /app), the worker and other images, and any rebuild of an image without a recipe change. Hashes,
+where pip checks them, prove only that downloaded artifacts are byte-identical to the locked ones: not the absence
+of vulnerabilities, not post-install integrity, not the whole image. Those parts are diff text you must judge.
 "install" is the gateway's copy of the build record's status, recipe, attempt and times; the host verifier
 re-checks only that record's inputs digest and inventory. "osv" is the gateway's own query of
 api.osv.dev for these versions, at the time it states: "fixed" lists the fixed versions from each advisory's PyPI
