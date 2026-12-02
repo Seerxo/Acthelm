@@ -95,11 +95,12 @@ CMD ["python", "-m", "app.reasoner"]
 # The only holder of the release reviewer key (docs/security/RELEASE_GATEWAY.md, F1): no model CLI, no npm, its own
 # uid. It asks company-reasoner for the review itself and signs only a strictly valid answer for the gateway.
 FROM python:3.12-slim@sha256:02108f5d322dd89f1c9e552442c25acb0543dfdbc455693a5599624f20d9155d AS review-signer
-RUN apt-get update && apt-get install -y --no-install-recommends openssh-client \
+# git: stage 2 reads packet.sha's objects (`git cat-file`) from the gateway's clone, mounted read-only.
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-client git \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --no-create-home --uid 10002 signer
 WORKDIR /app
-COPY app/__init__.py app/release_gateway.py app/review_signer.py ./app/
+COPY app/__init__.py app/redact.py app/release_gateway.py app/review_signer.py ./app/
 USER signer
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 CMD ["python", "-m", "app.review_signer"]
