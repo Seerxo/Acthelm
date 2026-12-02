@@ -8,6 +8,7 @@ coder, launcher and reviewer are not exercised: stage_c.advance drives the pipel
 conftest byte budget)."""
 import asyncio
 import json
+import subprocess
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -2180,3 +2181,206 @@ def test_grant_outlives_confirmation(w):
     confirmed = t + 2 * gap                                   # the one after echoes it: the worst case, no forcing
     assert _open_now(w, old["id"], old["payload_sha256"], confirmed, nonce=_hv(w, old["id"])["claim_nonce"])
     assert _try_claim(w, imp.key, at=confirmed + h.OPEN_WINDOW - timedelta(seconds=1)) is None
+
+
+# ------------------------------------------------------------------------------- first Desk chain, end to end
+def _chain_worker(w, tmp_path):
+    """Stage C's real worker (stage_c_worker.execute, stage_c_runner.publish with its privacy scan) on the Stage C
+    database, against local git doubles: the mirror, the coder, the checks, the reviewers and a bare publish remote
+    (tests/test_stage_c_worker.pipeline). The grant, claim, delivery evidence and handoff checks are not mocked."""
+    from app import repo_guardian_github, stage_c_runner, stage_c_worker
+    from tests.test_stage_c_worker import pipeline
+    fork = repo_guardian_github.publish_repository(repo_guardian_github.load_policy(stage_c_worker.POLICY),
+                                                   stage_c_worker.REPOSITORY)
+    hooks = {"opened": []}
+    remote = pipeline(w.mp, tmp_path, hooks, mock_authorization=False, publish_repository=fork)
+    w.mp.setattr(stage_c_worker, "launcher_cooling", lambda db: False)
+    scans = []
+    gate = stage_c_runner._privacy_gate
+    def scan(wt, base, sha, *a, **k):   # the real scan; hooks["during_scan"] acts while it runs
+        scans.append(sha)
+        found = gate(wt, base, sha, *a, **k)
+        return hooks.get("during_scan", lambda found: found)(found)
+    w.mp.setattr(stage_c_runner, "_privacy_gate", scan)
+    return fork, remote, hooks, scans
+
+
+def _run(w):
+    """The founder makes the import READY again (Stage C founder status route), then one worker tick."""
+    from app import worker
+    from tests.test_stage_c_worker import Reviewer
+    from tests.test_worker import SPECS
+    from app import stage_c_worker
+    w.mp.setattr(main.worker, "worker_state", lambda db: {"runtime": {"git_sha": SHA}, "autonomy": {
+        "code_write_flag": True, "handoff_signing_key": True, "handoff_access": True}})   # the worker's own report
+    w.mp.setattr(stage_c_worker, "host_ready", lambda db: None)          # host acceptance: not under test here
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key != "TASK-0900"))
+        s.get(models.Agent, task.assigned_agent_id).enabled = True
+        s.commit()
+        r = w.client().post(f"/tasks/{task.key}/status", headers=ASSERT,
+                            json={"status": "READY", "actor": "founder", "evidence": "run it"})
+        assert r.status_code == 200, r.text
+        s.expire_all()
+        return worker.run_once(s, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
+
+
+def _run_error(w, imp):
+    with Session(w.sc) as s:
+        return s.get(models.AgentRun, _rid(w, imp)).error
+
+
+def _stages(w, key):
+    with Session(w.sc) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == key))
+        return [x["stage"] for x in (task.context.get("improvement") or {}).get("history", [])]
+
+
+@pytest.mark.parametrize("case", ["merge", "other_head", "revoked", "withdrawn", "private", "revoke_mid",
+                                  "publish_first", "unrecorded"])
+def test_first_desk_chain(w, tmp_path, case):
+    """The whole first-Desk chain, nothing written by hand past the founder's own acts (no direct PR_OPEN, no stage
+    advance): Desk release -> signed import on Stage C -> founder coding grant (confirmed by production) -> claim and
+    run -> DELIVERY_READY + immutable evidence, nothing pushed -> founder publication grant for exactly that commit ->
+    publish() (privacy scan of the commit, push, PR, PR_OPEN record) -> CI -> merge gate (scripts/merge-pr: identify,
+    authorize, complete). The merge gate passes for that head with the founder's merge, and refuses another head, a
+    revocation after publication, or a production withdrawal. Attended Herdr dispatch and run reports refuse the
+    import throughout. Before it: a publication grant never codes (publish_first); a privacy finding in the delivery
+    commit blocks the push and keeps that commit (private); a revocation during publication stops the push
+    (revoke_mid); a local commit without recorded delivery evidence is never published (unrecorded)."""
+    from app import repo_guardian_github, stage_c_ci, stage_c_merge_gate, stage_c_runner
+    with Session(w.prod) as s:   # a Desk task whose write scope the local coder double edits
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        task.context = {"write": True, "stage_c": {"paths": ["tests/test_metrics.py"]}}
+        s.commit()
+    fork, remote, hooks, scans = _chain_worker(w, tmp_path)
+    rel, imp = _live(w)                                                     # 1-2. Desk release, signed import
+    hid, sha = rel["id"], rel["payload_sha256"]
+    with w.on("sc"):                                                         # Herdr never gets an import (handler 3)
+        bearer = {"authorization": f"Bearer {ADMIN}"}   # the API host's admin caller (Herdr side), not the Desk
+        r = w.client(host="api.example.invalid").get(f"/tasks/{imp.key}/dispatch", headers=bearer)
+        assert r.status_code == 409 and "handoff-bound claim" in r.text, r.text
+        r = w.client().post(f"/tasks/{imp.key}/run-report", headers=ASSERT, json={
+            "herdr_state": {"state": "running", "created_at": "2026-12-01T00:00:00Z"}, "reported_by": "x"})
+        assert r.status_code == 409 and "handoff-bound claim" in r.text, r.text
+    assert _authorize(w, imp.key, publish_commit="d" * 40).status_code == 422   # publication: imports only
+    if case == "publish_first":   # a publication grant with no delivery: refused before any coder or reviewer call
+        assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha, publish_commit="d" * 40).status_code == 201
+        out = _run(w)
+        assert out["verdict"] == "PUBLISHED_PR_REFUSED" and out["model_calls"] == 0, out
+        assert _run_error(w, imp) == "stage_c_publish_needs_delivery" and _stages(w, imp.key) == []
+        return
+    assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha).status_code == 201   # 3. coding grant
+    if case == "unrecorded":   # the delivery commit is made, but its evidence is refused at the final check
+        real = h.record_delivery
+        w.mp.setattr(h, "record_delivery", lambda *a: "stage_c_authorization_revoked")
+        assert _run(w)["verdict"] == "DELIVERY_READY" and _run_error(w, imp) == "stage_c_authorization_revoked"
+        w.mp.setattr(h, "record_delivery", real)
+        wt = tmp_path / "jobs" / imp.key / "worktrees" / imp.key
+        commit = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                check=True).stdout.strip()
+        assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha, publish_commit=commit).status_code == 201
+        out = _run(w)
+        assert out["verdict"] == "PUBLISHED_PR_REFUSED" and _run_error(w, imp) == "stage_c_handoff_delivery_unrecorded"
+        assert hooks["opened"] == [] and subprocess.run(["git", "--git-dir", str(remote), "for-each-ref"],
+                                                        capture_output=True, text=True, check=True).stdout == ""
+        return
+    out = _run(w)                                                            # 4-5. claim, run, DELIVERY_READY
+    assert out["verdict"] == "DELIVERY_READY", out
+    with Session(w.sc) as s:
+        [ev] = s.scalars(select(models.AuditLog).where(models.AuditLog.action == h.DELIVERY_EVIDENCE)).all()
+        commit = ev.after["commit"]
+        assert ev.after["run_id"] == _rid(w, imp) and ev.after["handoff_id"] == hid
+    assert "PR_OPEN" not in _stages(w, imp.key) and hooks["opened"] == [] and scans == []
+    ls = lambda: subprocess.run(["git", "--git-dir", str(remote), "for-each-ref", "--format=%(refname) %(objectname)"],
+                                capture_output=True, text=True, check=True).stdout.split("\n")
+    assert ls() == [""]                                                     # nothing pushed on Stage C's own
+    with w.on("sc"):   # the commit the founder names is the one the Stage C task shows
+        shown = w.client().get(f"/tasks/{imp.key}", headers=ASSERT).json()
+        assert shown["status"] == "REVIEW" and shown["artifacts"]["commit"] == commit, shown
+    with w.on("sc"):                                                         # dispatch/run skips it, never plans it
+        with Session(w.sc) as s:   # listed as READY work for a moment (fixture), then back to REVIEW
+            s.scalar(select(models.Task).where(models.Task.key == imp.key)).status = enums.TaskStatus.READY
+            s.commit()
+            r = w.client(host="api.example.invalid").post("/dispatch/run", headers={"authorization": f"Bearer {ADMIN}"})
+            assert r.status_code == 200 and {"task": imp.key, "reason": "stage_c_import"} in r.json()["skipped"], r.text
+            s.expire_all()
+            s.scalar(select(models.Task).where(models.Task.key == imp.key)).status = enums.TaskStatus.REVIEW
+            s.commit()
+    # 6. The founder's publication grant names exactly the delivery commit; publish() scans and pushes that commit.
+    assert _authorize(w, imp.key, handoff_id=hid, payload_sha256=sha, publish_commit=commit).status_code == 201
+    if case == "private":   # the scan finds private task text in the delivery commit
+        hooks["during_scan"] = lambda found: ([{"category": "private_task_text", "path": "tests/test_metrics.py",
+                                                "line": 1}], found[1])
+    elif case == "revoke_mid":   # the founder revokes after the first check, before the push
+        def revoke(found):
+            with w.on("sc"), Session(w.sc) as s:
+                assert control.revoke_pilot_authorization(s, actor=FID)
+            return found
+        hooks["during_scan"] = revoke
+    out = _run(w)
+    if case in ("private", "revoke_mid"):
+        assert out["verdict"] == (stage_c_runner.PRIVACY_BLOCKED if case == "private" else "PUBLISHED_PR_REFUSED"), out
+        assert case == "private" or _run_error(w, imp) == "stage_c_authorization_revoked"
+        assert ls() == [""] and hooks["opened"] == [] and "PR_OPEN" not in _stages(w, imp.key)
+        with Session(w.sc) as s:   # the recorded delivery commit is kept, never reset and re-made
+            wt = s.scalar(select(models.Task).where(models.Task.key == imp.key)).artifacts["delivery"]["worktree"]
+        assert subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip() == commit
+        return
+    assert out["verdict"] == "PR_OPEN", out
+    assert scans and set(scans) == {commit}                                 # the privacy scan saw the pushed commit
+    assert ls() == [f"refs/heads/task/{imp.key} {commit}", ""]             # the delivery commit, never re-made
+    assert [o[0] for o in hooks["opened"]] == [f"task/{imp.key}"] and hooks["opened"][0][3] == commit
+    assert _stages(w, imp.key)[-1] == "PR_OPEN"
+    # 7. CI on the exact head, then the merge gate (scripts/merge-pr) with the founder's merge.
+    policy = stage_c_merge_gate._policy()
+    _, contexts = repo_guardian_github.merge_statuses(policy)
+    facts = {"state": "open", "merged": False, "draft": False, "head_sha": commit, "head_ref": f"task/{imp.key}",
+             "head_repo": fork, "base_ref": "main", "checks_complete": True, "statuses_complete": True,
+             "statuses": {c: "success" for c in contexts}, "status_problems": [],
+             "checks": [{"name": "test", "status": "completed", "conclusion": "success"}]}
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == imp.key))
+        assert stage_c_ci.ingest(s, task, facts, repository=stage_c_merge_gate.REPOSITORY, tracked_branch="main",
+                                 required_statuses=contexts, head_repository=fork)["outcome"] == "READY_TO_MERGE"
+        s.commit()
+    if case == "revoked":
+        with w.on("sc"), Session(w.sc) as s:
+            assert control.revoke_pilot_authorization(s, actor=FID)
+    elif case == "withdrawn":
+        _close(w)
+        assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    head = "d" * 40 if case == "other_head" else commit
+    with w.on("sc"), Session(w.sc) as s:
+        assert stage_c_merge_gate.identify_pr(s, 999) == {"stage_c": True, "pr_number": 999, "task_key": imp.key}
+        task = stage_c_merge_gate.task_for_pr(s, 999, {**facts, "head_sha": head})
+        if case != "merge":
+            reason = {"other_head": "stage_c_handoff_merge_commit_mismatch", "revoked": "stage_c_authorization_revoked",
+                      "withdrawn": "stage_c_handoff_withdrawn"}[case]
+            with pytest.raises(ValueError, match=f"production handoff of this task does not stand: {reason}"):
+                stage_c_merge_gate.authorize(s, task, 999, head, {**facts, "head_sha": head})
+            return
+        receipt = stage_c_merge_gate.authorize(s, task, 999, commit, facts)
+        merged = {**facts, "state": "closed", "merged": True, "merged_by": stage_c_merge_gate.FOUNDER,
+                  "merge_commit": MERGE}
+        assert stage_c_merge_gate.complete(s, task, 999, commit, receipt["authorization_id"], merged)["completed"]
+
+
+def test_publish_commit_bound(w):
+    """The commit a publication grant names is part of the founder's audited issue record: a grant row whose commit
+    was changed after issue is never claimable."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"],
+                      publish_commit="d" * 40).status_code == 201
+    with Session(w.sc) as s:
+        grant = s.get(models.ControlState, control.PILOT_AUTHORIZATION)
+        grant.value = {**grant.value, "publish_commit": "e" * 40}
+        s.commit()
+    assert _try_claim(w, imp.key) == "stage_c_handoff_authorization_mismatch"
+    with w.on("sc"), Session(w.sc) as s:   # never for a native task: publication is an import's founder step only
+        s.add(models.Task(key="TASK-0900", title="other", objective="other", success_criteria="native task",
+                          status=enums.TaskStatus.READY))
+        s.commit()
+        with pytest.raises(ValueError, match="publication grant"):
+            control.authorize_pilot(s, "TASK-0900", SHA, founder=FID, publish_commit="d" * 40)

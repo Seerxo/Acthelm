@@ -145,7 +145,8 @@ def task_paths() -> list[str]:
 
 def delivery_commit(task, job, diff: bytes, worktree: Path) -> str:
     """B5 first delivery: the reviewed change as ONE local commit on task/<KEY> whose parent is the base and whose tree
-    is exactly base + the approved diff (publish's own checks); never pushed. Its SHA is the delivery commit the merge
+    is exactly base + the approved diff (publish's own checks); pushed only by stage_c_runner.publish under the founder's
+    publication grant for exactly this commit (stage_c_handoff.publication_denial). Its SHA is the delivery commit the merge
     gate binds the founder's PR head to (stage_c_handoff.merge_denial). A re-run finds the same single commit. Any
     mismatch raises (RUNTIME_ERROR: the founder inspects)."""
     git = stage_c_runner._git
@@ -331,6 +332,9 @@ def execute(db, task, spec, usable):
         return {"task": task.key, "provider": None, "verdict": denial, "task_status": task.status.value,
                 "run_id": None, "model_calls": 0, "blocked": denial}
     db.commit()
+    # B5: the delivery commit a founder publication grant names (consumed by this run), else None. Such a run only
+    # publishes that commit; a run without one never publishes an import.
+    publishing = stage_c_handoff.publish_grant(db, task, run.id)
     attempt_base = owner_state(db, task.id)[1]  # the owner state this attempt started under
     before = audit.snapshot(task)
     def owns():
@@ -398,6 +402,8 @@ def execute(db, task, spec, usable):
                                            strip=False).encode()
                 out = {"outcome": "READY_FOR_REVIEW", "diff": diff, "worktree": str(worktree)}
             else:
+                if publishing:   # a publication grant never codes: it publishes an existing delivery only
+                    raise PublishedPRRefused("stage_c_publish_needs_delivery")
                 before_task_write()
                 if root.exists():
                     if (root / "request.json").exists() or not (root / "done/result.json").exists():
@@ -448,10 +454,11 @@ def execute(db, task, spec, usable):
                             or task_context_files(task) != job.context
                             or task.objective != original_objective or task.success_criteria != job.success_criteria):
                         out = {"outcome": "WAITING_BEFORE_PUBLISH"}
-                    elif stage_c_handoff.imported(db, task):
-                        # First delivery: an import is never published from Stage C (there is no publication code
-                        # for it). The reviewed change, committed locally, and its evidence are the delivery; the
-                        # founder opens the PR separately. Automatic publication is R4a-2b.
+                    elif stage_c_handoff.imported(db, task) and not publishing:
+                        # First delivery: an import is never published on Stage C's own authority. The reviewed
+                        # change, committed locally, and its evidence are the delivery; only a later founder
+                        # publication grant for exactly that commit publishes it (below). Automatic publication is
+                        # R4a-2b.
                         before_task_write()   # this run still holds the grant it consumed (run_denial)
                         imp_now = (task.context or {}).get("improvement") or {}
                         commit = delivery_commit(task, job, diff, worktree)
@@ -478,13 +485,17 @@ def execute(db, task, spec, usable):
                             if role != "PASS":
                                 db.commit()
                                 raise PublishedPRRefused("upstream_role_not_read_only")
-                            if stage_c_handoff.imported(db, task):   # B5: an import is never published from here
+                            # B5: an import is published only under the founder's publication grant for exactly
+                            # its recorded delivery commit, while the handoff stands (checked again before the push).
+                            if stage_c_handoff.imported(db, task) and (denial := (
+                                    stage_c_handoff.publication_denial(db, task, run.id, publishing) if publishing
+                                    else "stage_c_import_never_published")):
                                 db.commit()
-                                raise PublishedPRRefused("stage_c_import_never_published")
+                                raise PublishedPRRefused(denial)
                         out = stage_c_runner.publish(db, task, job, diff, worktree,
                                 f"https://github.com/{head_repository}.git",
                                 stage_c_runner.gh_pr_opener(REPOSITORY, "main", head_repository),
-                                before_publish=before_publish,
+                                before_publish=before_publish, existing=publishing,
                                 find_pr=stage_c_runner.gh_pr_lookup(REPOSITORY, "main", head_repository),
                                 pr_absent=stage_c_runner.gh_pr_absent(REPOSITORY, "main", head_repository))
     except PublishedPRRefused as refused:
@@ -585,9 +596,10 @@ def execute(db, task, spec, usable):
         # the grant it consumed; else the run is refused like any step and the task goes back to READY.
         denial = stage_c_handoff.record_delivery(db, task, run.id, out["commit"], out["evidence"]) \
             if owns_attempt else None
-        if owns_attempt and denial is None:   # the reviewed, tested change waits for the founder's own PR
+        if owns_attempt and denial is None:   # the reviewed, tested change waits for the founder's publication grant
             task.status = enums.TaskStatus.REVIEW
-            task.result = "Stage C change reviewed and tested; publication deferred: the founder opens the PR"
+            task.result = ("Stage C change reviewed and tested; publication waits for the founder's publication grant "
+                           "for this commit")
             task.artifacts = {**(task.artifacts or {}), "delivery": out["evidence"], "commit": out["commit"],
                               "run_id": run.id}
             run.status = enums.AgentRunStatus.SUCCEEDED

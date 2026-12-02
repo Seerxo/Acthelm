@@ -175,16 +175,22 @@ def after_locks(now: datetime | None) -> datetime:
 
 def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: timedelta = timedelta(minutes=30),
                     now: datetime | None = None, handoff_id: str | None = None,
-                    payload_sha256: str | None = None, _retried: bool = False) -> dict:
+                    payload_sha256: str | None = None, publish_commit: str | None = None,
+                    _retried: bool = False) -> dict:
     """Record the authorization for the verified founder `founder` (a Principal.id from require_founder).
     It enables nothing by itself: the flag, acceptance and readiness still apply. Anything but a founder
     principal id raises PermissionError and writes nothing. A task imported by the production handoff
-    (app/stage_c_handoff.py) also needs its handoff id and payload digest, which the grant then carries."""
+    (app/stage_c_handoff.py) also needs its handoff id and payload digest, which the grant then carries.
+    `publish_commit` (imports only) makes it the founder's publication grant for exactly that delivery commit: its run
+    only pushes that commit and opens its PR (stage_c_handoff.publication_denial), never codes; a grant without it never
+    publishes. Stage C never pushes on its own."""
     from app import stage_c_handoff  # late: stage_c_handoff imports this module
     if not approval_identity.is_founder_id(founder):
         raise PermissionError("only a verified founder identity may issue a Stage C authorization")
     if not _TASK_KEY.match(task_key) or not _SHA.match(sha) or not (timedelta(0) < ttl <= AUTH_MAX_TTL):
         raise ValueError("authorization needs a task key, a 40-hex source SHA and a ttl up to one hour")
+    if publish_commit is not None and (handoff_id is None or not _SHA.match(publish_commit)):
+        raise ValueError("a publication grant names an imported task's 40-hex delivery commit")
     if handoff_id is not None and ttl < stage_c_handoff.MIN_GRANT_TTL:   # claimable only after production confirms it
         raise ValueError(f"an imported task's authorization needs at least {stage_c_handoff.MIN_GRANT_TTL} to be "
                          "confirmed by production and claimed")
@@ -214,7 +220,8 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
         raise ValueError("this task's Stage C authorization is in use by a run still going; let it finish first")
     value = {"task_key": task_key, "repository": AUTH_REPOSITORY, "source_sha": sha, "action": PILOT_ACTION,
              "issued_at": now.isoformat(), "expires_at": (now + ttl).isoformat(), "issued_by": founder,
-             "consumed_at": None, "consumed_by_run_id": None, **(binding or {})}
+             "consumed_at": None, "consumed_by_run_id": None, **(binding or {}),
+             **({"publish_commit": publish_commit} if publish_commit is not None else {})}
     if row is None:
         try:
             with db.begin_nested():   # two first authorizations: the loser retries once, against the winner's row
@@ -224,7 +231,7 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
             if _retried:
                 raise ValueError("another Stage C authorization was issued at the same time; try again")
             return authorize_pilot(db, task_key, sha, founder=founder, ttl=ttl, handoff_id=handoff_id,
-                                   payload_sha256=payload_sha256, _retried=True)
+                                   payload_sha256=payload_sha256, publish_commit=publish_commit, _retried=True)
     else:
         row.value, row.updated_by = value, founder
     audit.record(db, actor=founder, action="stage-c.authorization.issue", entity_type="control_state",

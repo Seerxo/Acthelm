@@ -75,9 +75,10 @@ REQUEST_NONCE_HEADER = "x-acthelm-handoff-request"   # a fresh nonce per request
 _MAC_LABEL = b"acthelm-b5-response-mac-v2"
 KEY_PREFIX = "handoff:"              # + handoff id: Stage C's record of one import
 ORIGIN_PREFIX = "handoff-origin:"    # + production task key: the one import a production task may have
-# First Desk delivery (founder decision, option B): Stage C never publishes an import to GitHub (no push, no PR
-# creation, no PR close). This module has no publication or cleanup code at all: an import's reviewed and tested change
-# ends DELIVERY_READY as one local commit (stage_c_worker) and the founder opens the PR. Automatic publication and PR
+# First Desk delivery (founder decision, option B): Stage C never publishes an import on its own (no automatic push, PR
+# creation or PR close). This module has no publication or cleanup code at all: an import's reviewed and tested change
+# ends DELIVERY_READY as one local commit (stage_c_worker); only a separate founder publication grant for exactly that
+# commit lets a run publish it through stage_c_runner.publish (privacy scan, PR_OPEN). Automatic publication and PR
 # cleanup are R4a-2b (required before R5), with its acceptance criteria (R105_SCOPE_AUDIT.md section 8).
 CAPACITY_KEY = "handoff-capacity"   # production: the row every release locks to count live releases atomically
 TASK_PREFIX = "handoff-task:"        # + Stage C task key: the durable mark that a task is an import
@@ -1568,7 +1569,7 @@ def snapshot(db: Session, hid: str, now: datetime | None = None) -> dict:
 # ---------------------------------------------------------------------------- Stage C grant binding
 IMPORT_CONTEXT = {"write", "stage_c", "remote_stage_c", "improvement"}
 _GRANT_FIELDS = ("task_key", "source_sha", "issued_at", "expires_at", "issued_by", "handoff_id", "payload_sha256",
-                 "lease_since", "claim_nonce")
+                 "lease_since", "claim_nonce", "publish_commit")
 
 
 def import_record(db: Session, task, lock: bool = False) -> tuple[str, dict] | None:
@@ -1656,7 +1657,8 @@ def merge_denial(db: Session, task, head: str | None = None) -> str | None:
     (mutable, singleton) grant: the handoff still stands (_import_denial: receiver on, record intact, not withdrawn,
     content as released, task not closed, production's signed lease current), the newest delivery evidence of this
     task (record_delivery, append-only audit) names this handoff and repository and has the PR head as its commit,
-    and no revocation (append-only audit) names the grant that evidence was made under. A later authorization of
+    and no revocation (append-only audit) after that evidence names this task's grant (the delivery's or the founder's
+    publication grant) or the delivery's grant nonce. A later authorization of
     another task changes none of these. The founder's own merge approval stays required (stage_c_ci,
     merge_authorization): a matching commit alone never authorizes a merge. None for a native task."""
     rec = import_record(db, task)
@@ -1676,9 +1678,33 @@ def merge_denial(db: Session, task, head: str | None = None) -> str | None:
         return "stage_c_handoff_merge_commit_mismatch"
     revoked = db.scalars(select(models.AuditLog).where(
         models.AuditLog.action == "stage-c.authorization.revoke", models.AuditLog.id > entry.id)).all()
-    if any((r.before or {}).get("claim_nonce") == ev["grant_nonce"] for r in revoked):
+    if any((r.before or {}).get("claim_nonce") == ev["grant_nonce"] or (r.before or {}).get("task_key") == task.key
+           for r in revoked):
         return "stage_c_authorization_revoked"
     return None
+
+
+def publish_grant(db: Session, task, run_id: int) -> str | None:
+    """The delivery commit the founder's publication grant names (control.authorize_pilot publish_commit), when run
+    `run_id` consumed it for this import; else None (a coding grant, or a native task). Read once after the claim."""
+    grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
+    gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
+    commit = gv.get("publish_commit")
+    if (import_record(db, task) is None or gv.get("task_key") != task.key or type(run_id) is not int
+            or gv.get("consumed_by_run_id") != run_id or not isinstance(commit, str) or not re.fullmatch(_SHA40, commit)):
+        return None
+    return commit
+
+
+def publication_denial(db: Session, task, run_id: int, commit: str) -> str | None:
+    """The founder-authorized publication of an import (stage_c_worker before_publish, under the task lock, before the
+    push and again right before it): run `run_id` still holds the grant it consumed (run_denial: handoff standing,
+    lease current, not revoked), and `commit`, the one that grant names (publish_grant), is the newest immutable
+    delivery evidence's commit under no later revocation (merge_denial: the same check the merge gate makes). Nothing
+    else is ever pushed for an import. None: it may be published."""
+    if import_record(db, task) is None:
+        return "stage_c_handoff_not_imported"
+    return run_denial(db, task, run_id) or merge_denial(db, task, head=commit)
 
 
 def record_consumption(db: Session, task, run_id: int) -> None:

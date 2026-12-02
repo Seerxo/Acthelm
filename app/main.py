@@ -883,6 +883,9 @@ def report_run(key: str, body: schemas.RunReport, db: Session = Depends(get_db),
     if stage_c_handoff.released(db, task):   # B5: a task handed to Stage C has no local runs on production
         db.rollback()
         raise HTTPException(409, f"{task.key} was handed to Stage C; production records no local run for it")
+    if stage_c_handoff.imported(db, task):   # B5: an import runs only through its handoff-bound claim (Stage C worker)
+        db.rollback()
+        raise HTTPException(409, f"{task.key} is a Stage C import; it runs only through its handoff-bound claim")
     st = body.herdr_state
     outcome = runreport.interpret(st)
     outcome.summary = redact(outcome.summary)
@@ -1021,6 +1024,8 @@ def dispatch_plan(key: str, db: Session = Depends(get_db)) -> dict:
     so the server's job ends at producing an unambiguous instruction.
     """
     task = _by_key(db, models.Task, key)
+    if stage_c_handoff.imported(db, task):   # B5: never an attended Herdr plan; only the handoff-bound claim runs it
+        raise HTTPException(409, f"{key} is a Stage C import; it runs only through its handoff-bound claim")
     project = db.get(models.Project, task.project_id) if task.project_id else None
     agent = db.get(models.Agent, task.assigned_agent_id) if task.assigned_agent_id else None
     if agent is None:
@@ -1073,7 +1078,8 @@ def run_outer_loop(db: Session = Depends(get_db)) -> dict:
             .join(models.TaskDependency, models.Task.id == models.TaskDependency.depends_on_id)
             .where(models.TaskDependency.task_id == task.id)
         ).scalars())
-        reason = dispatch.skip_reason(task, agent, unit, dependency_statuses)
+        reason = ("stage_c_import" if stage_c_handoff.imported(db, task)   # B5: handoff-bound claim only
+                  else dispatch.skip_reason(task, agent, unit, dependency_statuses))
         if reason:
             skipped.append({"task": task.key, "reason": reason})
             continue
@@ -1129,11 +1135,11 @@ def stage_c_authorize(body: schemas.StageCAuthorize, request: Request, db: Sessi
     try:
         value = control.authorize_pilot(db, body.task_key, api_sha, founder=who.id,
                                         ttl=timedelta(minutes=body.minutes), handoff_id=body.handoff_id,
-                                        payload_sha256=body.payload_sha256)
+                                        payload_sha256=body.payload_sha256, publish_commit=body.publish_commit)
     except ValueError as e:
         db.rollback()
         raise HTTPException(422, str(e))
-    return {k: value[k] for k in ("task_key", "source_sha", "expires_at", "issued_by", "action")}
+    return {k: value.get(k) for k in ("task_key", "source_sha", "expires_at", "issued_by", "action", "publish_commit")}
 
 
 @app.post("/stage-c/acceptance", status_code=201)
