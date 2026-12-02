@@ -1846,19 +1846,33 @@ def test_inventory_verifies_every_file_against_its_record():
     ok = site_tar(dist, extra=[("a/__init__.py", b"x = 1\n"), ("README.txt", readme)], unrecorded={"README.txt"},
                   rows=["a/__pycache__/__init__.cpython-312.pyc,sha256=abc,9", "../../../bin/a,sha256=abc,9"])
     assert inventory(ok)["packages"] == [["a", "1"]]
-    # pip records compiled bytecode without a hash (packaging spec): accepted only under __pycache__.
+    # rev7 finding 3 (I3): bytecode cannot be verified (pip records it without a hash) and the install writes none
+    # (--no-compile, PYTHONDONTWRITEBYTECODE), so any .pyc present is refused, recorded or not, hashed or not.
     pyc = "a/__pycache__/__init__.cpython-312.pyc"
-    assert inventory(site_tar(dist, extra=[(pyc, b"\x00bytecode")], unrecorded={pyc}, rows=[f"{pyc},,"]))
-    with pytest.raises(rg.Refused, match="differs from its RECORD"):
-        inventory(site_tar(dist, extra=[("a/x.pyc", b"\x00code")], unrecorded={"a/x.pyc"}, rows=["a/x.pyc,,"]))
+    for tar in (site_tar(dist, extra=[(pyc, b"\x00bytecode")], unrecorded={pyc}, rows=[f"{pyc},,"]),
+                site_tar(dist, extra=[(pyc, b"\x00bytecode")]),
+                site_tar(dist, extra=[("a/x.pyc", b"\x00code")], unrecorded={"a/x.pyc"}, rows=["a/x.pyc,,"])):
+        with pytest.raises(rg.Refused, match="bytecode"):
+            inventory(tar)
+
+    def raw(*names):                              # the valid dist-info, then members named as given
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(site_tar(dist))) as good, tarfile.open(fileobj=buf, mode="w") as tar:
+            for member in good:
+                tar.addfile(member, good.extractfile(member))
+            for name in names:
+                tar.addfile(tarfile.TarInfo(name), io.BytesIO(b""))
+        return buf.getvalue()
+    for names in (["site-packages/a-1.dist-info/METADATA"], ["elsewhere/x.py"], ["site-packages/a/../b.py"],
+                  ["site-packages//b.py"]):
+        with pytest.raises(rg.Refused, match="unexpected member"):
+            inventory(raw(*names))
     for why, tar in [
             ("differs from its RECORD", site_tar(dist, extra=[("a/__init__.py", b"evil()\n")],
                                                  claimed={"a/__init__.py": b"x = 1\n"})),
             ("not in any RECORD", site_tar(dist, extra=[("a/__init__.py", b"x = 1\n"), ("b.py", b"evil()\n")],
                                            unrecorded={"b.py"})),
             ("not in any RECORD", site_tar(dist, extra=[("README.txt", b"import evil\n")], unrecorded={"README.txt"})),
-            ("not in any RECORD", site_tar(dist, extra=[("a/__pycache__/__init__.cpython-312.pyc", b"evil")],
-                                           unrecorded={"a/__pycache__/__init__.cpython-312.pyc"})),
             ("recorded but absent", site_tar(dist, rows=["a/__init__.py,sha256=abc,6"])),
             ("claimed twice", site_tar(dist, extra=[("a/__init__.py", b"x")], rows=["a/__init__.py,sha256=abc,1"])),
             ("malformed row", site_tar(dist, rows=["only-a-path"])),

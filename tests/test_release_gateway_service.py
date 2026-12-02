@@ -572,6 +572,11 @@ def test_deps_refused(tmp_path):
     "FROM python AS other\nRUN true\nFROM API AS Worker\nRUN pip install evil",
     "FROM python AS other\nRUN true\n  From --platform=linux/amd64 api As worker\nRUN pip install evil",
     "FROM python AS other\nFROM api AS worker\nFROM python AS x\nFROM worker AS w2\nRUN pip install evil",
+    # rev7 finding 2 (I4): no continuation after the install, even of allowed lines joined across a comment/blank
+    "RUN chmod +x scripts/*.sh \\\n# joined\n\nEXPOSE 8000",
+    "FROM api AS worker \\\nRUN pip install evil",
+    "COPY app ./app\x1cEXPOSE 8000",                                # Docker splits on \n only
+    "COPY app ./app\u2028EXPOSE 8000",
 ])
 def test_deps_refuses_writes_after_the_measured_install(tmp_path, after):
     """rev5 stage-2 finding 1: the install line was checked as text, so a later line could replace package code or
@@ -580,8 +585,34 @@ def test_deps_refuses_writes_after_the_measured_install(tmp_path, after):
     running_lock(w)
     bump(w, dockerfile=f"FROM {rg.API_BASE} AS api\n{rg.INSTALL_LINE}\nCOPY app ./app\n{after}\n")
     out = w.tick()
-    assert out["outcome"] == "REFUSED" and "after the measured install" in out["detail"], out
+    assert out["outcome"] == "REFUSED" and ("after the measured install" in out["detail"]
+                                            or "heredoc" in out["detail"]), out
     assert w.check_calls == [] and w.review_calls == []
+
+
+@pytest.mark.parametrize("dockerfile", [
+    f"FROM {rg.API_BASE} AS api\nRUN echo \\\n# a comment does not end it\n{rg.INSTALL_LINE}\n",   # install continued
+    f"FROM {rg.API_BASE} AS api\nRUN echo \\\n\n{rg.INSTALL_LINE}\n",
+    f"# syntax=docker/dockerfile:1\nFROM {rg.API_BASE} AS api\n{rg.INSTALL_LINE}\n",               # directives
+    f"# escape=`\nFROM {rg.API_BASE} AS api\n{rg.INSTALL_LINE}\n",
+    f"FROM {rg.API_BASE} AS api\nRUN <<EOF\n{rg.INSTALL_LINE}\nEOF\n",                                # heredoc
+    f"FROM x AS desk\nRUN cat <<EOF\nFROM {rg.API_BASE} AS api\nEOF\nFROM {rg.API_BASE} AS api\n{rg.INSTALL_LINE}\n",
+])
+def test_deps_refuses_an_install_line_docker_would_not_run(tmp_path, dockerfile):
+    """rev7 finding 2 (I4): the checker must read instructions as Docker does. An INSTALL_LINE that is the
+    continuation of a previous line (across comments and blank lines), inside a heredoc, or in a file whose parser
+    directives may change the escape character or the syntax is not an install: refused."""
+    w = World(tmp_path)
+    running_lock(w)
+    bump(w, dockerfile=dockerfile)
+    out = w.tick()
+    assert out["outcome"] == "REFUSED" and ("does not install" in out["detail"] or "heredoc" in out["detail"]), out
+    assert w.check_calls == [] and w.review_calls == []
+
+
+def test_no_allowed_post_install_line_continues():
+    """I4: an allowed line ending in `\\` would join the next line into an instruction no one checked."""
+    assert rg.POST_INSTALL_LINES and not any(line.rstrip().endswith("\\") for line in rg.POST_INSTALL_LINES)
 
 
 def test_deps_repository_dockerfile_passes_the_post_install_allow_list(w):
@@ -614,7 +645,8 @@ def test_deps_osv():
             assert [q["version"] for q in body["queries"]] == ["0.9", "1.0", "25.0.1"]
             return json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]}).encode()
         return json.dumps({"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosystem": "PyPI"},
-                                         "ranges": [{"events": [{"introduced": "0"}, {"fixed": "1.0"}]}]},
+                                         "ranges": [{"type": "ECOSYSTEM",
+                                                     "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]},
                                         {"package": {"name": "a", "ecosystem": "npm"}}]}).encode()
     out = svc.osv_evidence(facts, NOW, fetch)
     assert out["vulnerable"] == {"a==0.9": ["GHSA-x"]} and out["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
@@ -625,8 +657,9 @@ def test_deps_osv():
             svc.osv_evidence(facts, NOW, lambda path, body=None, a=answer: json.dumps(a).encode())
 
 
-GOOD_ADVISORY = {"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosystem": "PyPI"},
-                                               "ranges": [{"events": [{"introduced": "0"}, {"fixed": "1.0"}]}]}]}
+GOOD_ADVISORY = {"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosystem": "PyPI"}, "ranges": [
+    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]}]}
+PYPI_A = {"package": {"name": "a", "ecosystem": "PyPI"}}
 
 
 @pytest.mark.parametrize("bad", [
@@ -646,9 +679,19 @@ GOOD_ADVISORY = {"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosyst
     GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": [{}]}]}]},
     GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"},
                                    "ranges": [{"events": [{"fixed": 1}]}]}]},
+    # rev7 finding 1 (I2): only OSV's event kinds, one per event; an ECOSYSTEM range with `introduced` is required
+    *[GOOD_ADVISORY | {"affected": [PYPI_A | {"ranges": [r]}]} for r in (
+        {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"unexpected": "value"}]},
+        {"type": "ECOSYSTEM", "events": [{"introduced": "0", "fixed": "1.0"}]},
+        {"events": [{"introduced": "0"}, {"fixed": "1.0"}]},                                     # no type
+        {"type": "GIT", "repo": "r", "events": [{"introduced": "0"}, {"fixed": "abc123"}]},         # GIT only
+        {"type": "ECOSYSTEM", "events": [{"fixed": "1.0"}]},                                     # no introduced
+        {"type": "SEMVER", "events": [{"introduced": "0"}]},                                      # no ECOSYSTEM
+        {"type": "OTHER", "events": [{"introduced": "0"}]})],
+    GOOD_ADVISORY | {"affected": [{"package": "a"}] + GOOD_ADVISORY["affected"]},                 # package not object
 ], ids=["err", "grpc", "errbeside", "noaffected", "empty", "null", "otherid", "notobj", "noname", "eventsnull",
         "otherpkg", "nopypi", "list", "str", "noranges", "emptyranges", "emptyevents", "rangenoevents",
-        "rangenotobj", "emptyevent", "fixednotstr"])
+        "rangenotobj", "emptyevent", "fixednotstr"] + [f"rev7-{i}" for i in range(8)])
 def test_osv_advisory_detail_fails_closed(bad):
     """rev5 stage-2 finding 2: {"error": ...} used to read as an advisory with no fixed versions (a missing
     `affected` defaulted to []). An advisory detail is validated like the batch: anything else raises
@@ -663,8 +706,13 @@ def test_osv_advisory_detail_fails_closed(bad):
         svc.osv_evidence(facts, NOW, fetch(bad))
     assert svc.osv_evidence(facts, NOW, fetch(GOOD_ADVISORY))["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
     unfixed = GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"},
-                                             "ranges": [{"events": [{"introduced": "0"}]}]}]}
+                                             "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]}]}
     assert svc.osv_evidence(facts, NOW, fetch(unfixed))["fixed"] == {"GHSA-x": {"a": []}}   # stated, not missing
+    # A GIT range's `fixed` is a commit, never a version; a repository-only entry is skipped.
+    mixed = GOOD_ADVISORY | {"affected": [{"ranges": [{"type": "GIT", "events": [{"introduced": "0"}]}]}, PYPI_A | {
+        "ranges": [{"type": "GIT", "repo": "r", "events": [{"introduced": "0"}, {"fixed": "abc123"}]},
+                   {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]}]}
+    assert svc.osv_evidence(facts, NOW, fetch(mixed))["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
 
 
 def test_deps_old_signer_400_is_bounded_and_stops(w):

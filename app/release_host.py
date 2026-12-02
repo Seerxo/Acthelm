@@ -373,13 +373,13 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
     created, never started, its site-packages streamed out by `docker cp` (killed past MAX_SITE_PACKAGES or
     COPY_TIMEOUT_S, never buffered whole) and only *.dist-info/METADATA headers parsed, so no candidate code runs as
     root. Every regular file in site-packages must be claimed by a dist-info's pip RECORD with the same sha256 and
-    size (one RECORD per path; the RECORD itself and BASE_UNRECORDED excepted). `__pycache__` bytecode is the one
-    exception to hashing: pip records it without a hash (the packaging spec allows it) and it may be absent (the
-    base image strips pip's); it is compiled by the measured install from the verified sources next to it, and no
-    later Dockerfile line may write there (rg.POST_INSTALL_LINES). RECORD rows outside site-packages (`../`, the
-    console scripts) are not measured. So no source, extension or data file in site-packages differs from what its
-    wheel declared; it does not prove the wheels themselves are PyPI's (the lock has no hashes). Refused on anything
-    unexpected: a link or other non-regular member, an egg, a .pth (it could put unmeasured directories on
+    size (one RECORD per path; the RECORD itself and BASE_UNRECORDED excepted). Bytecode is refused outright: the
+    install runs with --no-compile and PYTHONDONTWRITEBYTECODE, so a .pyc can only be planted, and pip records
+    bytecode without a hash; recorded bytecode may only be absent (the base image strips pip's). RECORD rows outside
+    site-packages (`../`, the console scripts) are not measured. So site-packages holds exactly the files its wheels
+    declared; it does not prove the wheels themselves are PyPI's (the lock has no hashes). Refused on anything
+    unexpected: a member outside site-packages or named twice, a .pyc, a link or other non-regular member, an egg,
+    a .pth (it could put unmeasured directories on
     sys.path), a dist-info without one regular, bounded, well-formed METADATA and RECORD, a duplicate name.
     Docker itself failing (create, cp or rm exiting non-zero, a cp timeout) is RetryLater: infrastructure,
     re-measured without a rebuild, never a verdict."""
@@ -399,8 +399,14 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
         try:
             stream = _Capped(proc.stdout, MAX_SITE_PACKAGES)
             with tarfile.open(fileobj=stream, mode="r|") as tar:
+                seen = set()
                 for member in tar:
-                    parts = member.name.split("/")
+                    parts = member.name.rstrip("/").split("/")
+                    if parts[0] != "site-packages" or {"", ".", ".."} & set(parts) or "/".join(parts) in seen:
+                        raise rg.Refused(f"unexpected member in the site-packages copy: {member.name[:80]}")
+                    seen.add("/".join(parts))
+                    if member.isfile() and parts[-1].endswith(".pyc"):
+                        raise rg.Refused(f"bytecode in the api image's site-packages: {member.name[:80]}")
                     if len(parts) > 1 and parts[1].endswith((".egg-info", ".egg", ".egg-link", ".pth")):
                         raise rg.Refused(f"unexpected egg or .pth in the api image: {parts[1][:80]}")
                     if not (member.isdir() or member.isfile()):
@@ -463,12 +469,8 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
 
 def _record_problem(files: dict, records: dict) -> str | None:
     """None only if every file present ({path: (sha256=..., size)}) is claimed by exactly one RECORD row with that
-    hash and size (each dist-info's own RECORD and BASE_UNRECORDED excepted; `__pycache__/*.pyc` may be recorded
-    without a hash, as pip does), and every recorded path inside site-packages is present unless it is
-    `__pycache__/*.pyc`."""
-    def bytecode(path):
-        return path.endswith(".pyc") and "/__pycache__/" in f"/{path}"
-
+    hash and size (each dist-info's own RECORD and BASE_UNRECORDED excepted), and every recorded path inside
+    site-packages is present unless it is bytecode (refused when present: api_inventory)."""
     claimed = {}
     for dist, text in records.items():
         try:
@@ -487,11 +489,11 @@ def _record_problem(files: dict, records: dict) -> str | None:
     for path, (digest, size) in sorted(files.items()):
         if path in claimed:
             want = claimed.pop(path)
-            if want is not None and want != (digest, str(size)) and not (want == ("", "") and bytecode(path)):
+            if want is not None and want != (digest, str(size)):
                 return f"{path[:80]} differs from its RECORD"
         elif BASE_UNRECORDED.get(path) != digest:
             return f"{path[:80]} is not in any RECORD"
-    absent = sorted(p for p, want in claimed.items() if want is not None and not bytecode(p))
+    absent = sorted(p for p, want in claimed.items() if want is not None and not p.endswith(".pyc"))
     return f"{absent[0][:80]} is recorded but absent" if absent else None
 
 

@@ -85,20 +85,23 @@ path or a migration, because the host re-classifies the change from its own diff
      read by root in `prepare` (`release_host.api_inventory`: `docker create`, a streamed and size-bounded
      `docker cp`, `docker rm`; never started). Every file streamed is hashed: each must match the sha256 and size
      in its distribution's pip `RECORD` (one claim per path; the RECORD itself and the base's `README.txt`,
-     pinned by hash, excepted; `__pycache__` bytecode, which pip records without a hash, is not compared and may
-     be absent); a link, an unrecorded file, an egg or a
-     top-level `.pth` is refused. This proves site-packages is what the installed wheels declared, not that the
-     wheels are PyPI's (no lock hashes); console scripts (`../` rows) and the standard library are not measured.
-     The Dockerfile sets `PYTHONDONTWRITEBYTECODE` before the install so pip writes no unrecorded bytecode of
-     itself. After `INSTALL_LINE`, the api stage and any stage built on it (`FROM api` or a stage that is;
-     `FROM`/`AS` case-insensitive) may contain only the exact lines in `rg.POST_INSTALL_LINES` (gateway, else no
-     evidence), so nothing writes to import paths after the measured install.
+     pinned by hash, excepted). Any `.pyc`, link, unrecorded file, member outside site-packages or named twice, egg
+     or top-level `.pth` is refused; recorded bytecode may only be absent. `INSTALL_LINE` has `--no-compile` and the
+     Dockerfile sets `PYTHONDONTWRITEBYTECODE=1` before it (not checked: any `.pyc` is refused either way).
+     This proves site-packages is exactly what the
+     installed wheels declared, not that the wheels are PyPI's (no lock hashes); console scripts (`../` rows) and
+     the standard library (base image plus the api stage's pre-install lines, diff text) are not measured.
+     Dockerfile (gateway, else no evidence): no heredoc or parser directive anywhere; after `INSTALL_LINE`, the api
+     stage and any stage built on it (`FROM`/`AS` in any case) contain only whole lines of `rg.POST_INSTALL_LINES`
+     and no continuation. Those add only repository files (diff content) to an import path; the worker also gets
+     Debian's git and gh (outside the interpreter's paths, not measured).
      It must be exactly the pins whose markers hold on the target
      (CPython 3.12.15 Linux, x86_64 and aarch64 alike; an unknown marker is refused) plus `BASE_PACKAGES` (pip
      25.0.1 of the pinned `python:3.12-slim` digest). A record without it waits (founder `prepare --retry` under
      the new host bundle); a mismatch is refused before any attempt is counted.
    - `install`: the build record says the build of these inputs succeeded, and the gateway found `INSTALL_LINE`
-     (`pip install --no-deps -r requirements.txt && pip check`) in this commit's api stage. That is Dockerfile text
+     (`pip install --no-compile --no-deps -r requirements.txt && pip check`) as an instruction of this commit's
+     api stage. That is Dockerfile text
      plus a successful build, not an observed pip transcript.
    - `osv`: the gateway's own query of `api.osv.dev` (stdlib, bounded) at `queried_at`, after the checks pass; an
      error is a counted infrastructure retry and the reviewer is not asked.
@@ -122,10 +125,16 @@ path or a migration, because the host re-classifies the change from its own diff
    not an identity change and needs no policy change; a test pins it to the policy template's enrolled reviewer.
    OSV fails closed: only `{}` (the API's empty answer) or `{"vulns": [...]}` of `{id, modified}` entries count;
    an error, unexpected field, page token or missing entry is counted infrastructure, never "no vulnerabilities".
-   Each advisory detail (`vulns/{id}`) must be that id with a non-empty, well-formed `affected` list naming the
-   PyPI package it was reported for, each PyPI entry with non-empty `ranges` of non-empty `events`; an
-   `{"error": ...}`, a missing `affected` or missing/empty/malformed ranges is infrastructure, never "no fixed
-   versions".
+   Each advisory detail (`vulns/{id}`) must be that id and name the PyPI package it was reported for; every PyPI
+   entry needs an ECOSYSTEM range with `introduced`, ranges only of type ECOSYSTEM/SEMVER/GIT, and every event
+   exactly one `introduced`/`fixed`/`last_affected`/`limit` string. Fixed versions come only from ECOSYSTEM ranges.
+   Anything else is infrastructure, never "no fixed versions".
+   Invariants of the dependency evidence (each backed by a fail-closed check and a test): (I1) every claim in the
+   review prompt and here is enforced by the gateway or host, or stated as not measured; (I2) no OSV answer the
+   gateway does not fully understand yields "no vulnerability" or "no fix"; (I3) every file in the api image's
+   site-packages is hash-verified against its RECORD, or the inventory is refused; (I4) the Dockerfile checker reads
+   lines exactly as Docker splits instructions (no heredoc, directive or post-install continuation; `\n` only), so
+   no instruction after the install adds anything but diff content to an import path.
    Inventory: measured only for recipe-changing releases (only they carry dependency evidence). A Docker failure
    (create/cp/rm exit, cp timeout, transport) is RetryLater: the built record stays ready without an inventory,
    the gateway waits uncounted, and the next prepare or timer tick re-measures it without a rebuild, at most

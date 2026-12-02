@@ -158,9 +158,19 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
     evidence except OSV (rg.valid_dependencies), or a reason to WAIT. Raises Refused when this commit can never be
     evidenced: the Dockerfile lacks rg.INSTALL_LINE, the lock is not all `==` pins, or the host-measured image
     inventory is not exactly the lock plus the base image's own packages."""
-    stage, installs, bases, from_api, after, api_stages = None, False, [], False, [], {"api"}
-    for line in _blob(cfg, sha, "Dockerfile").splitlines():       # only the api stage counts (worker is FROM api)
-        words = [w for w in line.split() if not w.startswith("--")]
+    text = _blob(cfg, sha, "Dockerfile")
+    # Lines are read as Docker reads them only without heredocs and parser directives (a directive can change the
+    # escape character or the whole syntax): those are refused, not interpreted.
+    if "<<" in text or re.search(r"(?im)^\s*#\s*(syntax|escape|check)\s*=", text):
+        raise rg.Refused("the Dockerfile has a heredoc or a parser directive: no dependency evidence")
+    stage, installs, bases, from_api, after, api_stages, cont = None, False, [], False, [], {"api"}, False
+    for line in text.split("\n"):                 # Docker splits on \n only (splitlines would split more)
+        line = line.removesuffix("\r")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue                              # Docker drops these, inside a continuation too
+        start, scoped = not cont, (stage == "api" and installs) or from_api   # start: not a continued line
+        cont = line.rstrip().endswith("\\")
+        words = [w for w in line.split() if not w.startswith("--")] if start else []
         if words[:1] and words[0].upper() == "FROM":   # instructions, AS and stage names are case-insensitive
             stage = words[3].lower() if len(words) == 4 and words[2].upper() == "AS" else None
             if stage == "api":
@@ -168,10 +178,10 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
             from_api = words[1:2] != [] and words[1].lower() in api_stages    # FROM api, or FROM a stage built on it
             if from_api and stage:
                 api_stages.add(stage)
-        elif ((stage == "api" and installs) or from_api) and line.strip() and not line.lstrip().startswith("#") \
-                and line not in rg.POST_INSTALL_LINES:
+            scoped = scoped or from_api
+        elif scoped and line not in rg.POST_INSTALL_LINES:   # no allowed line ends in `\`: no continuation either
             after.append(line)
-        installs = installs or (stage == "api" and line == rg.INSTALL_LINE)
+        installs = installs or (start and stage == "api" and line == rg.INSTALL_LINE)
     if not installs:
         raise rg.Refused(f"the Dockerfile does not install the lock with `{rg.INSTALL_LINE}`: no dependency evidence")
     if after:      # nothing may change the measured install's import paths afterwards (rg.POST_INSTALL_LINES)
@@ -216,22 +226,43 @@ def _osv_result_ok(r) -> bool:
                                            and isinstance(v.get("id"), str) for v in vulns)
 
 
-def _osv_advisory_ok(a, vid: str) -> bool:
-    """One vulns/{id} answer: the advisory with that id and a non-empty `affected` list of entries with a string
-    package ecosystem and name, and `ranges`, when present, a list of {"events": [objects]}. Anything else (an
-    {"error": ...}, a missing or empty `affected`, another id) is not an answer. A PyPI entry must carry a non-empty
-    `ranges` list, each with a non-empty `events` list of {kind: string} objects: missing ranges are missing evidence,
-    never "no fixed versions"."""
-    def entry_ok(e):
-        pkg = e.get("package") if isinstance(e, dict) else None
-        ranges = e.get("ranges", []) if isinstance(e, dict) else None
-        return (isinstance(pkg, dict) and isinstance(pkg.get("ecosystem"), str) and isinstance(pkg.get("name"), str)
-                and isinstance(ranges, list) and (len(ranges) > 0 or pkg["ecosystem"] != "PyPI")
-                and all(isinstance(r, dict) and isinstance(r.get("events"), list) and len(r["events"]) > 0
-                        and all(isinstance(x, dict) and len(x) > 0 and all(isinstance(v, str) for v in x.values())
-                                for x in r["events"]) for r in ranges))
-    return (isinstance(a, dict) and a.get("id") == vid and not {"error", "code", "message"} & set(a)
-            and isinstance(a.get("affected"), list) and len(a["affected"]) > 0 and all(map(entry_ok, a["affected"])))
+OSV_EVENT_KINDS = {"introduced", "fixed", "last_affected", "limit"}
+
+
+def _osv_fixed(a, vid: str) -> dict | None:
+    """One vulns/{id} answer as {PyPI name: fixed versions}, or None when any part of it is not understood: not the
+    advisory with that id, an error, no `affected`, a PyPI entry without a name or without an ECOSYSTEM range, a
+    range of another type or without `introduced`, an event that is not exactly one known kind with a string. Fixed
+    versions come only from ECOSYSTEM ranges (a GIT range's `fixed` is a commit). Entries without a package (a
+    repository) or of another ecosystem are about other things and skipped."""
+    if not (isinstance(a, dict) and a.get("id") == vid and not {"error", "code", "message"} & set(a)
+            and isinstance(a.get("affected"), list) and a["affected"]):
+        return None
+    fixed = {}
+    for entry in a["affected"]:
+        pkg = entry.get("package") if isinstance(entry, dict) else None
+        if not isinstance(entry, dict) or not isinstance(pkg, dict | None) \
+                or pkg is not None and not isinstance(pkg.get("ecosystem"), str):
+            return None
+        if pkg is None or pkg["ecosystem"] != "PyPI":
+            continue
+        ranges, versions = entry.get("ranges"), None
+        if not isinstance(pkg.get("name"), str) or not isinstance(ranges, list):
+            return None
+        for r in ranges:
+            events = r.get("events") if isinstance(r, dict) else None
+            if not isinstance(events, list) or not events or not all(
+                    isinstance(e, dict) and len(e) == 1 and set(e) <= OSV_EVENT_KINDS
+                    and isinstance(next(iter(e.values())), str) for e in events):
+                return None
+            if r.get("type") == "ECOSYSTEM" and any("introduced" in e for e in events):
+                versions = (versions or []) + [e["fixed"] for e in events if "fixed" in e]
+            elif r.get("type") not in ("SEMVER", "GIT"):
+                return None
+        if versions is None:                      # no ECOSYSTEM range: what is fixed is not stated
+            return None
+        fixed.setdefault(rg.pep503(pkg["name"]), []).extend(versions)
+    return {n: sorted(set(v)) for n, v in fixed.items()}
 
 
 def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch) -> dict:
@@ -256,21 +287,13 @@ def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch) -> dict:
     fixed = {}
     for vid in ids:
         raws.append(fetch(f"vulns/{vid}"))
-        advisory = json.loads(raws[-1])
-        if not _osv_advisory_ok(advisory, vid):
-            # Fail closed like querybatch: an error or an advisory without its affected ranges is missing evidence
-            # (counted infrastructure), never "no fixed versions".
-            raise ValueError(f"OSV answered a malformed advisory for {vid}")
-        by_name = fixed.setdefault(vid, {})
-        for affected in advisory["affected"]:
-            if affected["package"]["ecosystem"] == "PyPI":
-                versions = by_name.setdefault(rg.pep503(affected["package"]["name"]), [])
-                versions += [e["fixed"] for r in affected.get("ranges", []) for e in r["events"]
-                             if isinstance(e.get("fixed"), str)]
-        fixed[vid] = {n: sorted(set(v)) for n, v in by_name.items()}
+        by_name = _osv_fixed(json.loads(raws[-1]), vid)
         reported = {n.split("==")[0] for n, found in vulnerable.items() if vid in found}
-        if not reported <= set(fixed[vid]):
-            raise ValueError(f"OSV advisory {vid} does not name the PyPI package it was reported for")
+        if by_name is None or not reported <= set(by_name):
+            # Fail closed like querybatch: an advisory not understood, or not about the package it was reported
+            # for, is missing evidence (counted infrastructure), never "no fixed versions".
+            raise ValueError(f"OSV answered an advisory for {vid} that is not understood")
+        fixed[vid] = by_name
     digest = hashlib.sha256(rg.canonical([hashlib.sha256(r).hexdigest() for r in raws])).hexdigest()
     return {"source": rg.OSV_SOURCE, "queried_at": now.isoformat(), "response_sha256": digest,
             "vulnerable": vulnerable, "fixed": fixed}
