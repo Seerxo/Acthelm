@@ -45,7 +45,7 @@ class Reasoner:
         self.calls.append(body)
         if self.fail:
             raise self.fail
-        p = json.loads(body["prompt"][len(rg.RELEASE_REVIEW_PROMPT):])
+        p = json.loads(body["prompt"][body["prompt"].index("{\"kind\""):])
         out = self.output if self.output is not None else {
             "verdict": self.verdict, "fingerprint": p["fingerprint"], "findings": []}
         # The real company-reasoner /run payload: asdict(ProviderResult) + health, with no "ok" key.
@@ -77,7 +77,7 @@ def test_it_signs_only_the_reviewers_own_answer_for_this_packet(k, verdict):
     status, body = signer(k, reasoner).handle(request(k))
     assert status == 200 and body["attestation"]["verdict"] == verdict
     call, = reasoner.calls
-    assert call["prompt"].startswith(rg.RELEASE_REVIEW_PROMPT) and call["max_turns"] == 1
+    assert call["prompt"] == rg.review_prompt(packet()) + json.dumps(packet()) and call["max_turns"] == 1
     assert call["schema"] == rg.RELEASE_REVIEW_SCHEMA and call["provider"] == "claude"
     policy = {"reviewer_keys": {"claude-reviewer": k["reviewer"][1]}, "coders": ["claude"]}
     review = {"attestation": body["attestation"], "signature": body["signature"]}
@@ -271,7 +271,7 @@ def test_it_signs_the_payload_company_reasoner_really_returns(k):
             return providers.Health.AVAILABLE, None
 
         def _run(self, prompt, schema, *, cwd, timeout_s, max_turns):
-            p = json.loads(prompt[len(rg.RELEASE_REVIEW_PROMPT):])
+            p = json.loads(prompt[prompt.index("{\"kind\""):])
             verdict = {"verdict": "APPROVE", "fingerprint": p["fingerprint"], "findings": []}
             return providers.ProviderResult("claude", providers.Health.AVAILABLE, output=verdict)
 
