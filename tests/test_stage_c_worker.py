@@ -2439,7 +2439,7 @@ def _b5_denial_run(monkeypatch, tmp_path, flip):
     hooks = {}
     remote = pipeline(monkeypatch, tmp_path, hooks)
     stale = []
-    monkeypatch.setattr(stage_c_handoff, "run_denial", lambda db, t: stale[0] if stale else None)
+    monkeypatch.setattr(stage_c_handoff, "run_denial", lambda db, t, run_id: stale[0] if stale else None)
     flip(hooks, stale)
     db = _db()
     task = write_task(db)
@@ -2459,24 +2459,81 @@ def test_b5_stale_lease_requeues(monkeypatch, tmp_path):
     assert task.status == enums.TaskStatus.READY and superseded == 0
 
 
-def test_b5_lease_before_push(monkeypatch, tmp_path):
-    """B5: the lease is re-read right before the push, after the slow publication checks: lapsed there, no push."""
-    def flip(hooks, stale):
-        real = stage_c_runner._privacy_unchanged
-        def unchanged(*a, **k):   # the last check before the push
-            stale.append("stage_c_handoff_open_stale")
-            return real(*a, **k)
-        monkeypatch.setattr(stage_c_runner, "_privacy_unchanged", unchanged)
-    remote, task, run, _ = _b5_denial_run(monkeypatch, tmp_path, flip)
+def test_b5_import_never_published(monkeypatch, tmp_path):
+    """First Desk delivery: an imported task's approved change is never pushed or opened as a PR from Stage C (there is
+    no publication code for it). The run ends DELIVERY_READY with its evidence and ONE local commit (parent: the base,
+    tree: base + the approved diff) whose SHA is recorded for the merge gate; the founder opens the PR."""
+    from app import stage_c_handoff
+    remote = pipeline(monkeypatch, tmp_path)
+    for name in ("imported", "runnable_import"):
+        monkeypatch.setattr(stage_c_handoff, name, lambda db, task, *a, **k: True)
+    asked, delivered = [], []   # the worker checks and binds exactly its own run (finding 2, finding 1)
+    monkeypatch.setattr(stage_c_handoff, "run_denial", lambda db, t, run_id: asked.append(run_id))
+    monkeypatch.setattr(stage_c_handoff, "record_delivery", lambda db, t, run_id, commit, evidence: delivered.append(
+        (run_id, commit)))
+    monkeypatch.setattr(control, "consume_write_authorization", lambda *a, **k: None)
+    monkeypatch.setattr(stage_c_runner, "publish", lambda *a, **k: pytest.fail("an import must never be published"))
+    monkeypatch.setattr(stage_c_runner, "gh_pr_opener", lambda *a, **k: pytest.fail("no PR is ever created"))
+    db = _db()
+    task = write_task(db)
+    out = worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
+    db.refresh(task)
+    assert out["verdict"] == "DELIVERY_READY" and task.status == enums.TaskStatus.REVIEW, out
+    evidence = task.artifacts["delivery"]
+    assert evidence["branch"] == f"task/{task.key}" and evidence["fingerprint"] and evidence["base"]
+    commit = task.artifacts["commit"]
+    assert evidence["commit"] == commit and task.artifacts["run_id"] == run_id_of(db, task)
+    assert asked and set(asked) == {run_id_of(db, task)} and delivered == [(run_id_of(db, task), commit)]
+    git = lambda *a: subprocess.run(["git", "-C", evidence["worktree"], *a], capture_output=True,  # noqa: E731
+                                    text=True, check=True).stdout.strip()
+    assert git("rev-parse", "HEAD") == commit and git("rev-parse", "HEAD^") == evidence["base"] != commit
+    assert git("status", "--porcelain") == "" and git("symbolic-ref", "--short", "HEAD") == f"task/{task.key}"
+    job = SimpleNamespace(base=evidence["base"])   # a re-run finds the same single commit, never a second one
+    diff = subprocess.run(["git", "-C", evidence["worktree"], "diff", "--binary", "--no-ext-diff", evidence["base"]],
+                          capture_output=True, check=True).stdout
+    assert stage_c_worker.delivery_commit(task, job, diff, Path(evidence["worktree"])) == commit
     pushed = subprocess.run(["git", "--git-dir", str(remote), "rev-parse", "--verify", f"refs/heads/task/{task.key}"],
                             capture_output=True)
-    assert pushed.returncode != 0 and run.error == "stage_c_handoff_open_stale"
-    assert task.status == enums.TaskStatus.READY
-    from app import stage_c_handoff   # the refused push left no local commit: the retry publishes normally
-    monkeypatch.setattr(stage_c_handoff, "run_denial", lambda db, t: None)
-    from sqlalchemy.orm import object_session
-    monkeypatch.setattr(worker, "NO_PROGRESS_BACKOFF", [timedelta(0)] * len(worker.NO_PROGRESS_BACKOFF))   # R4a-3 E5
-    db = object_session(task)
+    assert pushed.returncode != 0                                                # nothing reached GitHub
+
+
+def test_b5_delivery_needs_run_grant(monkeypatch, tmp_path):
+    """B5: the delivery commit is made only while the run still holds the grant it consumed: a grant check that fails
+    after the approval (another or unused grant) ends the run PUBLISHED_PR_REFUSED, with no commit and no delivery."""
+    from app import stage_c_handoff
+    pipeline(monkeypatch, tmp_path)
+    for name in ("imported", "runnable_import"):
+        monkeypatch.setattr(stage_c_handoff, name, lambda db, task, *a, **k: True)
+    monkeypatch.setattr(stage_c_handoff, "run_denial", lambda db, t, run_id: "stage_c_handoff_run_grant_mismatch"
+                        if ((t.context or {}).get("improvement") or {}).get("approval") else None)
+    monkeypatch.setattr(control, "consume_write_authorization", lambda *a, **k: None)
+    monkeypatch.setattr(stage_c_worker, "delivery_commit", lambda *a, **k: pytest.fail("no commit without the grant"))
+    db = _db()
+    task = write_task(db)
+    out = worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
+    db.refresh(task)
+    assert out["verdict"] == "PUBLISHED_PR_REFUSED" and task.status == enums.TaskStatus.READY, out
+    assert "delivery" not in (task.artifacts or {}) and "commit" not in (task.artifacts or {})
+
+
+def test_b5_delivery_evidence_refused(monkeypatch, tmp_path):
+    """B5: when the delivery evidence cannot be written (the run no longer holds its grant at the final, locked
+    check), the run is refused: no REVIEW, no delivery artifacts, the task goes back to READY."""
+    from app import stage_c_handoff
+    pipeline(monkeypatch, tmp_path)
+    for name in ("imported", "runnable_import"):
+        monkeypatch.setattr(stage_c_handoff, name, lambda db, task, *a, **k: True)
+    monkeypatch.setattr(stage_c_handoff, "run_denial", lambda db, t, run_id: None)
+    monkeypatch.setattr(stage_c_handoff, "record_delivery", lambda *a: "stage_c_authorization_revoked")
+    monkeypatch.setattr(control, "consume_write_authorization", lambda *a, **k: None)
+    db = _db()
+    task = write_task(db)
     worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
     db.refresh(task)
-    assert task.context["improvement"]["stage"] == "PR_OPEN", (task.status, task.error)
+    run = db.query(models.AgentRun).filter_by(task_id=task.id).order_by(models.AgentRun.id.desc()).first()
+    assert task.status == enums.TaskStatus.READY and run.error == "stage_c_authorization_revoked"
+    assert "delivery" not in (task.artifacts or {})
+
+
+def run_id_of(db, task):
+    return db.query(models.AgentRun).filter_by(task_id=task.id).order_by(models.AgentRun.id.desc()).first().id

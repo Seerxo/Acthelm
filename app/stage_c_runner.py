@@ -923,8 +923,7 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             open_pr: PrOpener, ttl: timedelta = timedelta(minutes=10),
             before_publish: Callable[[], None] | None = None,
             find_pr: Callable[[str, str], str] | None = None,
-            pr_absent: Callable[[str], bool] | None = None,
-            before_push: Callable[[], None] | None = None) -> dict:
+            pr_absent: Callable[[str], bool] | None = None, existing: str | None = None) -> dict:
     """Push task/<KEY> and open its PR. Outcomes: NOT_APPROVED, LEASE_BUSY, DRIFT, LEASE_LOST,
     PUSH_FAILED, PR_FAILED (branch pushed, delivery unverified), PR_OPEN.
 
@@ -933,7 +932,10 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
     reviewer did not see can ride along). An existing reviewed commit is recovered read-only.
     The refspec is built here from the validated task key:
     task/<KEY> is only created, or after a repair replaced at exactly the commit this task last
-    published, so no one else's work, main or any other ref can be written."""
+    published, so no one else's work, main or any other ref can be written.
+    `existing` (B5, an import's founder-authorized publication): the recorded delivery commit, already on task/<KEY>.
+    It is published as is, never re-committed (its SHA is what the merge gate binds), through the same privacy scan,
+    lease, push and PR_OPEN record; `before_publish` runs again right before its push."""
     if not publication_enabled():  # the worker holds first; this is the last stop before any push or PR
         return {"outcome": "HELD_BEFORE_PUBLISH"}
     imp = dict((task.context or {}).get("improvement") or {})
@@ -981,7 +983,16 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             return _stop(db, "DRIFT", _redact(e.stderr.decode(errors="replace")))
         if on_branch != branch or actual != expected:
             return _stop(db, "DRIFT", f"worktree is not {branch} at base + the approved diff")
-        if head != job.base:
+        if existing is not None and head != existing:
+            # B5: only the recorded delivery commit is ever published for an import, never a new commit of its tree.
+            return _stop(db, "DRIFT", "worktree HEAD is not the recorded delivery commit; not published")
+        fresh = False   # the recorded delivery commit, not yet on the remote: published below, never re-committed
+        if existing is not None:
+            try:
+                fresh = _git(worktree, "ls-remote", remote, f"refs/heads/{branch}", protocol=protocol) == ""
+            except subprocess.CalledProcessError:
+                return _stop(db, "PUSH_FAILED", "the publish remote could not be read")
+        if head != job.base and not fresh:
             # A process may have died after the push/create but before PR_OPEN committed.
             # Recognize only the exact reviewed commit; this path never writes to GitHub.
             parents = _git(worktree, "rev-list", "--parents", "-n", "1", head).split()
@@ -1022,8 +1033,8 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
                         raise PrivacyGateError("unreadable")
                 except Exception:
                     return _stop(db, PRIVACY_ERROR, "privacy publication binding changed; not published")
-                if before_push is not None:
-                    before_push()   # last look before the external write (B5 lease), outside any catch
+                if existing is not None:
+                    before_publish()   # B5: the import's authority is re-checked right before the PR is created
                 try:
                     url = open_pr(branch, pr_title, pr_body, head)
                 except Exception:
@@ -1031,7 +1042,8 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             stage_c.advance(db, task, "PR_OPEN", HOLDER, {"branch": branch, "commit": head,
                               "fingerprint": approved, "pr": url, "recovered": True})
             return _stop(db, "PR_OPEN", url, branch=branch, commit=head, pr=url)
-        _git(worktree, "commit", "-q", "--no-verify", "-m", commit_message)
+        if not fresh:
+            _git(worktree, "commit", "-q", "--no-verify", "-m", commit_message)
         commit = _git(worktree, "rev-parse", "HEAD")
         # Both initial publication and repairs use this single push site. The remote lease must match the scan.
         previous = _last(imp["history"], "PR_OPEN").get("evidence", {})
@@ -1041,7 +1053,8 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
                 "<pr title>": pr_title, "<pr body>": pr_body, "<commit message>": commit_message},
                 remote=remote, protocol=protocol, expected_remote=remote_expected):
             try:   # back to base + the approved change uncommitted, so a founder retry takes this path again
-                _git(worktree, "reset", "-q", "--soft", job.base)
+                if not fresh:   # a recorded delivery commit is kept: re-committing would change the SHA bound to it
+                    _git(worktree, "reset", "-q", "--soft", job.base)
             except Exception:
                 pass
             return blocked
@@ -1055,19 +1068,14 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             moved = True
         if moved:
             try:   # restore the same retry state as a blocked scan
-                _git(worktree, "reset", "-q", "--soft", job.base)
+                if not fresh:
+                    _git(worktree, "reset", "-q", "--soft", job.base)
             except Exception:
                 pass
             return _stop(db, PRIVACY_ERROR, "the scanned commit changed before the push; not published")
-        if before_push is not None:
-            try:
-                before_push()   # last look before the push (B5 lease): the scans above can take minutes
-            except BaseException:
-                try:   # back to base + the approved change uncommitted, so the retry pushes normally (no recovery)
-                    _git(worktree, "reset", "-q", "--soft", job.base)
-                except Exception:
-                    pass
-                raise
+        if existing is not None:
+            # B5: the import's authority is re-checked last, after every probe: nothing but the push follows it.
+            before_publish()
         try:
             # The lease is checked atomically by the remote. First publish: an empty expected
             # value, so task/<KEY> is created only if it does not exist (even a fast-forward of
@@ -1083,8 +1091,8 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             return _stop(db, "PUSH_FAILED", _redact(e.stderr.decode(errors="replace")))
         if remote_head != commit:
             return _stop(db, "PUSH_FAILED", f"remote {branch} is {remote_head!r}, not {commit}")
-        if before_push is not None and not previous.get("pr"):
-            before_push()   # and before the PR is created
+        if existing is not None and not previous.get("pr"):
+            before_publish()   # B5: the import's authority is re-checked right before the PR is created
         try:
             url = previous.get("pr") or open_pr(branch, pr_title, pr_body, commit)
         except Exception as e:

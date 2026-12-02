@@ -13,10 +13,26 @@
 # After a successful merge, the temporary head branch is deleted (see cleanup_branch). Cleanup
 # never fails the merge: the merge is already done, so problems are reported as warnings.
 # Set MERGE_PR_DELETE_BRANCH=0 to keep the branch.
+#
+# Requires timeout(1): the merge call (30 s) and a Stage C task's last authority re-check (20 s) are bounded, and the
+# script refuses to merge without it. A timed-out merge is never read as "not merged": the PR state decides; if
+# GitHub still shows it open after a few checks, the outcome is UNKNOWN (exit 3) and nothing is recorded.
 set -euo pipefail
 
 pr=${1:?usage: merge-pr <pr-number>}
 REQUIRED=${REQUIRED_CHECK:-test}   # the ci workflow's job name
+# The GitHub merge call is bounded: the Stage C merge gate keeps this much lease life in reserve for it
+# (stage_c_handoff.MERGE_CALL_TIMEOUT, the same 30 s). A shorter bound may be set; never a longer one.
+MERGE_CALL_TIMEOUT=${MERGE_PR_CALL_TIMEOUT:-30}
+[[ "$MERGE_CALL_TIMEOUT" =~ ^[0-9]+$ ]] && [ "$MERGE_CALL_TIMEOUT" -ge 1 ] && [ "$MERGE_CALL_TIMEOUT" -le 30 ] \
+  || MERGE_CALL_TIMEOUT=30
+# The last authority re-check must also return promptly: its answer is at most this old when the merge call starts
+# (stage_c_handoff.MERGE_RECHECK_TIMEOUT, the same 20 s).
+RECHECK_TIMEOUT=20
+# A command that ignores TERM at its timeout is killed this many seconds later (stage_c_handoff.MERGE_KILL_GRACE).
+KILL_GRACE=2
+_lower=${MERGE_PR_RECHECK_TIMEOUT:-}   # a shorter bound may be set; never a longer one
+[[ "$_lower" =~ ^[0-9]+$ ]] && [ "$_lower" -ge 1 ] && [ "$_lower" -lt "$RECHECK_TIMEOUT" ] && RECHECK_TIMEOUT=$_lower
 
 # Branches that must never be deleted by automation (docs/GIT_WORKFLOW.md, Branch retention).
 is_protected_branch() {
@@ -320,17 +336,60 @@ IFS= read -r typed || true
 if [ "$typed" != "$head" ]; then
   echo "merge-pr: typed SHA does not match the checked head; refusing merge" >&2; exit 1
 fi
-merge_out=$(gh pr merge "$pr" --merge --match-head-commit "$head" 2>&1) || merge_rc=$?
+command -v timeout >/dev/null || {
+  echo "merge-pr: timeout(1) is required to bound the merge call; refusing merge" >&2; exit 1; }
+# An earlier attempt whose outcome was unknown may have completed on GitHub since: never merge it again, verify it.
+# Recording a merge that happened needs no current authority (stage_c_handoff.merge_denial recording).
+if [ "$(gh pr view "$pr" --json state -q .state)" = "MERGED" ]; then
+  merge_out="#$pr already merged (an earlier attempt completed); verifying"
+else
+  if [ -n "$stage_c_task" ]; then
+    # Authority is re-checked LAST, after the prompt and every other GitHub read: the handoff lease may have lapsed,
+    # or the import been withdrawn or its grant revoked, while the prompt waited. The re-check returns within
+    # RECHECK_TIMEOUT and only a local receipt comparison separates it from the bounded merge call.
+    recheck=$(timeout -k "$KILL_GRACE" "$RECHECK_TIMEOUT" ssh -n "${COMPANY_SERVER:-company-os-host}" sudo companyctl stage-c \
+      merge-authorize "$pr" "$head" </dev/null) || {
+      echo "merge-pr: Stage C task $stage_c_task is no longer authorized; refusing merge" >&2; exit 1; }
+    [ "$(printf '%s' "$recheck" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("authorization_id"))')" \
+      = "$authorization_id" ] || { echo "merge-pr: Stage C authorization changed; refusing merge" >&2; exit 1; }
+  fi
+  merge_out=$(timeout -k "$KILL_GRACE" "$MERGE_CALL_TIMEOUT" gh pr merge "$pr" --merge --match-head-commit "$head" 2>&1) || merge_rc=$?
+fi
 [ -n "$merge_out" ] && echo "$merge_out"
 
 state=$(gh pr view "$pr" --json state -q .state)
+if [ "$state" != "MERGED" ] && { [ "$merge_rc" -eq 124 ] || [ "$merge_rc" -eq 137 ]; }; then
+  # Timed out: the request may still complete on GitHub. A timeout never means "not merged": the PR state decides,
+  # checked a bounded number of times; then the outcome stays UNKNOWN and nothing is recorded either way.
+  for _attempt in 1 2 3 4 5 6; do
+    sleep "${MERGE_PR_VERIFY_INTERVAL:-5}"
+    state=$(gh pr view "$pr" --json state -q .state)
+    [ "$state" = "MERGED" ] && break
+  done
+  if [ "$state" != "MERGED" ]; then
+    echo "merge-pr: merge outcome UNKNOWN for #$pr: the call timed out after ${MERGE_CALL_TIMEOUT}s and GitHub still" \
+      "shows $state. Nothing is recorded as merged or not merged. If GitHub completes it, the Stage C reconcile" \
+      "records the merge; run merge-pr again to verify (it never merges a PR GitHub already merged)." >&2
+    exit 3
+  fi
+fi
 if [ "$state" != "MERGED" ]; then
   echo "merge-pr: #$pr is $state after the merge call (rc=$merge_rc); not merged" >&2; exit 1
 fi
 if [ -n "$stage_c_task" ]; then
+  complete_err=$(mktemp)
   receipt=$(ssh "${COMPANY_SERVER:-company-os-host}" sudo companyctl stage-c merge-complete \
-    "$pr" "$head" "$authorization_id") || {
-    echo "merge-pr: GitHub state alone is not Stage C merge evidence; audit verification failed" >&2; exit 1; }
+    "$pr" "$head" "$authorization_id" 2>"$complete_err") || {
+    if grep -q "merged after the production handoff's authority ended" "$complete_err"; then
+      echo "merge-pr: #$pr was merged after the Stage C handoff's authority ended (withdrawal, revocation or lease" \
+        "end): it is not completed under this authorization; the Stage C reconcile records it as MERGED, flagged" \
+        "MERGE_AFTER_AUTHORITY for the founder" >&2
+    else
+      cat "$complete_err" >&2
+      echo "merge-pr: GitHub state alone is not Stage C merge evidence; audit verification failed" >&2
+    fi
+    rm -f "$complete_err"; exit 1; }
+  rm -f "$complete_err"
   merge_commit=$(printf '%s' "$receipt" | python3 -c '
 import json, re, sys
 value = json.load(sys.stdin)

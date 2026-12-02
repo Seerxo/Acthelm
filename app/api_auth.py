@@ -213,19 +213,18 @@ async def middleware(request, call_next):
     # callers. They keep their own scopes; none can bypass founder verification on
     # the Desk hostname.
     bearer = caller(None, authorization)
-    # The handoff bearer on its own machine paths. On the Desk hostname (behind Access) these routes are OFF unless
-    # STAGE_C_HANDOFF_ACCESS_CLIENT_ID is configured, and then they REQUIRE that service token's valid Access
-    # assertion (missing or invalid: 401): an omitted setting never weakens the Desk origin's Access requirement.
-    # Off the Desk hostname (the internal API host, no Access in front) the bearer alone is accepted, and an
-    # assertion, if one is sent, must still verify. An assertion here never becomes a founder principal.
+    # The handoff bearer on its own machine paths, which are OFF unless STAGE_C_HANDOFF_ACCESS_CLIENT_ID is configured
+    # and then REQUIRE that service token's valid Access assertion on every host (missing or invalid: 401). An
+    # assertion here never becomes a founder principal.
     machine = bearer == "handoff" and _match(HANDOFF, method, path)
     if bearer == "handoff" and not machine:
         # Scoped strictly to its machine routes: elsewhere the handoff bearer is anonymous, so it can never stand in
         # for an API bearer and skip verification of an Access assertion sent with it (e.g. log mode, GET /tasks).
         bearer, authorization = "anonymous", None
     service_id = os.environ.get("STAGE_C_HANDOFF_ACCESS_CLIENT_ID")
-    if machine and (is_desk_host or assertion is not None) and not (
-            service_id and await cloudflare_access.verify_service(assertion or "", service_id)):
+    # Never relaxed by the Host header: on every host the machine routes need the handoff service token's verified
+    # Access assertion (issuer, audience, signature, expiry: cloudflare_access), and are closed when it is not set.
+    if machine and not (service_id and await cloudflare_access.verify_service(assertion or "", service_id)):
         return JSONResponse({"detail": "the handoff service assertion did not verify"}, status_code=401)
     api_bearer = bearer != "anonymous" and (not is_desk_host or machine)
     access_request = not machine and ((assertion is not None and not api_bearer) or is_desk_host)

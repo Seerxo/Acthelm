@@ -786,9 +786,13 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     if refusal := stage_c_handoff.status_refusal(db, task, body.status):
         db.rollback()
         raise HTTPException(409, f"{task.key}: {refusal}")
-    stage_c_handoff.closed(task, body.status)   # DONE/CANCELLED: its import is withdrawn on Stage C (signed, retried)
-
-    before = redact_data(audit.snapshot(task))
+    before = redact_data(audit.snapshot(task))   # before any change, the handoff's withdrawal included
+    # DONE/CANCELLED: the import is withdrawn on Stage C (signed, retried); audited as its own transition.
+    if stage_c_handoff.closed(db, task, body.status, who.id,
+                              {"result": body.result, "evidence": body.evidence, "reason": body.reason}):
+        db.commit()   # closing: the worker applies the close once Stage C's lease has expired (_finalize)
+        db.refresh(task)
+        return task
     previous = task.status
     task.status = body.status
     if body.result:
@@ -879,6 +883,9 @@ def report_run(key: str, body: schemas.RunReport, db: Session = Depends(get_db),
     if stage_c_handoff.released(db, task):   # B5: a task handed to Stage C has no local runs on production
         db.rollback()
         raise HTTPException(409, f"{task.key} was handed to Stage C; production records no local run for it")
+    if stage_c_handoff.imported(db, task):   # B5: an import runs only through its handoff-bound claim (Stage C worker)
+        db.rollback()
+        raise HTTPException(409, f"{task.key} is a Stage C import; it runs only through its handoff-bound claim")
     st = body.herdr_state
     outcome = runreport.interpret(st)
     outcome.summary = redact(outcome.summary)
@@ -1017,6 +1024,10 @@ def dispatch_plan(key: str, db: Session = Depends(get_db)) -> dict:
     so the server's job ends at producing an unambiguous instruction.
     """
     task = _by_key(db, models.Task, key)
+    if stage_c_handoff.imported(db, task):   # B5: never an attended Herdr plan; only the handoff-bound claim runs it
+        raise HTTPException(409, f"{key} is a Stage C import; it runs only through its handoff-bound claim")
+    if stage_c_handoff.released(db, task):   # B5: a task handed to Stage C has no local runs on production
+        raise HTTPException(409, f"{key} was handed to Stage C; production plans no local run for it")
     project = db.get(models.Project, task.project_id) if task.project_id else None
     agent = db.get(models.Agent, task.assigned_agent_id) if task.assigned_agent_id else None
     if agent is None:
@@ -1069,7 +1080,8 @@ def run_outer_loop(db: Session = Depends(get_db)) -> dict:
             .join(models.TaskDependency, models.Task.id == models.TaskDependency.depends_on_id)
             .where(models.TaskDependency.task_id == task.id)
         ).scalars())
-        reason = dispatch.skip_reason(task, agent, unit, dependency_statuses)
+        reason = ("stage_c_import" if stage_c_handoff.imported(db, task)   # B5: handoff-bound claim only
+                  else dispatch.skip_reason(task, agent, unit, dependency_statuses))
         if reason:
             skipped.append({"task": task.key, "reason": reason})
             continue
@@ -1125,11 +1137,11 @@ def stage_c_authorize(body: schemas.StageCAuthorize, request: Request, db: Sessi
     try:
         value = control.authorize_pilot(db, body.task_key, api_sha, founder=who.id,
                                         ttl=timedelta(minutes=body.minutes), handoff_id=body.handoff_id,
-                                        payload_sha256=body.payload_sha256)
+                                        payload_sha256=body.payload_sha256, publish_commit=body.publish_commit)
     except ValueError as e:
         db.rollback()
         raise HTTPException(422, str(e))
-    return {k: value[k] for k in ("task_key", "source_sha", "expires_at", "issued_by", "action")}
+    return {k: value.get(k) for k in ("task_key", "source_sha", "expires_at", "issued_by", "action", "publish_commit")}
 
 
 @app.post("/stage-c/tasks", status_code=201)
@@ -1231,6 +1243,8 @@ def release_task_to_stage_c(key: str, body: schemas.HandoffRelease, request: Req
         raise HTTPException(409, "this worker writes code itself; the handoff sender runs only where code write is off")
     if autonomy.get("handoff_signing_key") is not True:   # the worker's heartbeat: it can sign, so it can send
         raise HTTPException(503, "HANDOFF_DISABLED")
+    if autonomy.get("handoff_access") is not True:   # nor without the Access credentials: nothing would ever arrive
+        raise HTTPException(503, "HANDOFF_ACCESS_MISSING")   # refused before any state change
     task = _by_key(db, models.Task, key)
     try:
         return stage_c_handoff.release(db, task, founder=who.id, shown_sha256=body.source_sha256)
@@ -1304,7 +1318,8 @@ async def handoff_import(hid: str, request: Request, db: Session = Depends(get_d
     # The same route takes production's signed withdrawal of this import id (a body with "withdrawn": true).
     fn = (stage_c_handoff.withdraw_import if isinstance(packet, dict) and "withdrawn" in packet
           else stage_c_handoff.import_packet)
-    return await _handoff_call_off_loop("PUT", get_route_path(request.scope), raw, lambda: fn(db, hid, packet), db)
+    bound = stage_c_handoff.request_binding(raw, request.headers.get(stage_c_handoff.REQUEST_NONCE_HEADER))
+    return await _handoff_call_off_loop("PUT", get_route_path(request.scope), bound, lambda: fn(db, hid, packet), db)
 
 
 @app.get("/stage-c/handoff-api/{hid}")
@@ -1314,8 +1329,12 @@ def handoff_snapshot(hid: str, request: Request, db: Session = Depends(get_db)) 
     _handoff_service(request, hid)
     sent_at = request.headers.get(stage_c_handoff.OPEN_AT_HEADER)
     if sent_at is not None:
-        stage_c_handoff.confirm_open(db, hid, sent_at, request.headers.get(stage_c_handoff.OPEN_SIG_HEADER))
-    return _handoff_call("GET", get_route_path(request.scope), None,
+        raw_seq = request.headers.get(stage_c_handoff.OPEN_SEQ_HEADER, "")
+        stage_c_handoff.confirm_open(db, hid, sent_at, request.headers.get(stage_c_handoff.OPEN_SIG_HEADER),
+                                     nonce=request.headers.get(stage_c_handoff.OPEN_NONCE_HEADER, ""),
+                                     seq=int(raw_seq) if raw_seq.isdigit() and len(raw_seq) <= 12 else None)
+    bound = stage_c_handoff.request_binding(None, request.headers.get(stage_c_handoff.REQUEST_NONCE_HEADER))
+    return _handoff_call("GET", get_route_path(request.scope), bound,
                          lambda: (200, stage_c_handoff.snapshot(db, hid)), db)
 
 

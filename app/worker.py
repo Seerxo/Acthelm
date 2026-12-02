@@ -1289,11 +1289,13 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
                          "stage_c_foundation": list(stage_c.FOUNDATION), "auto_pr": code_ready,
                          "external_release": ENABLE_AUTOMATIC_EXTERNAL_RELEASE,
                          # B5: the release route sends nothing unless this worker can sign (stage_c_handoff.sign).
-                         "handoff_signing_key": stage_c_handoff._signing_key() is not None},
+                         "handoff_signing_key": stage_c_handoff._signing_key() is not None,
+                         # B5: and it holds the Access service-token credentials the receiver requires.
+                         "handoff_access": stage_c_handoff.access_credentials()},
                runtime=RUNTIME)
     paused = control.agents_paused(db)
-    # B5 handoff sender (off by default, a no-op then): status reads continue while paused; deliveries, activations
-    # and renewals do not (each also re-reads the pause under its own row lock). Bounded per tick; never fails it.
+    # B5 handoff sender (off by default, a no-op then): withdrawals continue while paused, deliveries do not (each
+    # re-reads the pause under its own row lock). Bounded per tick; never fails it. Lease renewals: start_renewal.
     try:
         stage_c_handoff.sync(db, paused=paused)
     except Exception:  # noqa: BLE001
@@ -1355,10 +1357,8 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
         if not claim(db, task):
             skipped[task.key] = {"task": task.key, "reason": "claimed_elsewhere"}
             continue
-        # B5: a model call can outlast Stage C's OPEN_WINDOW; the handoff lease is renewed meanwhile (no-op if off).
-        with stage_c_handoff.renewing(db.get_bind()):
-            outcome = (stage_c_worker.execute(db, task, spec, usable)
-                       if (task.context or {}).get("write") is True else execute(db, task, spec, usable))
+        outcome = (stage_c_worker.execute(db, task, spec, usable)
+                   if (task.context or {}).get("write") is True else execute(db, task, spec, usable))
         _heartbeat(db, last=outcome["verdict"], last_task=task.key)
         return {"paused": False, "model_calls": 1, "recovered": recovered,
                 "skipped": list(skipped.values()), **outcome}
@@ -1435,6 +1435,9 @@ def main() -> int:
         return 0
     beat = [time.monotonic()]
     liveness.start(lambda: beat[0], limit_s=HANG_EXIT_S)
+    # B5: lease renewals run on their own thread in this process, never behind a tick's model call (no-op if off).
+    with SessionLocal() as db:
+        stage_c_handoff.start_renewal(db.get_bind())
     while True:
         with SessionLocal() as db:
             if args.selftest:
