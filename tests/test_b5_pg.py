@@ -315,3 +315,41 @@ def test_pg_permit_close(engine, monkeypatch, order):
             assert "handoff.claim_permit" not in rows and "handoff.publish_permit" not in rows and signed == []
         if order == "permit_first":
             assert signed and signed[0][h.OPEN_PUBLISH_HEADER] == "b" * 32 and signed[0][h.OPEN_NONCE_HEADER] == "a" * 32
+
+
+def test_pg_claim_wait(engine):
+    """Class B on the claim: a claim that waited on the handoff row lock past its grant's expiry is refused, because
+    every check (grant expiry included) uses the time read after the last lock."""
+    p = _packet(datetime.now(timezone.utc))
+    with Session(engine) as s:
+        _, receipt = h.import_packet(s, p["id"], p)
+        key = receipt["task_key"]
+        now = datetime.now(timezone.utc).isoformat()
+        row = h._row(s, p["id"])
+        row.value = {**row.value, "last_open_at": now, "lease_since": now}
+        s.commit()
+        control.authorize_pilot(s, key, "c" * 40, founder=FID, handoff_id=p["id"], payload_sha256=p["payload_sha256"],
+                                ttl=timedelta(seconds=1.5))
+        row = h._row(s, p["id"])
+        row.value = {**row.value, "open_nonce": row.value["claim_nonce"]}
+        s.commit()
+    out = {}
+
+    def claim():
+        with Session(engine) as s:
+            task = s.scalar(select(models.Task).where(models.Task.key == key))
+            run = models.AgentRun(task_id=task.id, status=enums.AgentRunStatus.STARTED, tool_calls={"stage_c": True})
+            s.add(run)
+            s.flush()
+            out["claim"] = control.consume_write_authorization(s, task, "c" * 40, run.id)
+            s.rollback()
+    with Session(engine) as holder:
+        holder.scalar(select(models.ControlState).where(models.ControlState.key == h.KEY_PREFIX + p["id"])
+                      .with_for_update())
+        t = threading.Thread(target=claim)
+        t.start()
+        time.sleep(2.5)                      # the grant expires while the claim waits on the handoff row lock
+        assert t.is_alive()
+        holder.commit()
+    t.join(30)
+    assert not t.is_alive() and out["claim"] == "stage_c_authorization_expired", out

@@ -417,10 +417,10 @@ def consume_write_authorization(db: Session, task, sha: str, run_id: int, now: d
     if stage_c_handoff.imported(db, task):
         row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
                         .with_for_update().execution_options(populate_existing=True))
-        given, now = now, after_locks(now)
-        # grant_denial takes the handoff row lock last and reads its decision time after it (class B).
+        stage_c_handoff.import_record(db, task, lock=True)   # the last lock: task -> grant -> handoff row
+        now = after_locks(now)   # class B: every check below (grant expiry included) uses the time read after it
         return (_authorization_denial(db, row, task.key, sha, now) or stage_c_handoff.grant_denial(
-            db, task, row.value if row is not None else {}, given, lock=True)
+            db, task, row.value if row is not None else {}, now, lock=True)
             or consume_pilot_authorization(db, task.key, sha, run_id, now))   # no standing fallback
     if consume_pilot_authorization(db, task.key, sha, run_id, now) is None:
         return None

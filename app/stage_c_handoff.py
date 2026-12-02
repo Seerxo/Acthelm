@@ -631,7 +631,8 @@ def status_refusal(db: Session, task: models.Task, status: enums.TaskStatus) -> 
     return "a task handed to Stage C stays WAITING_EXTERNAL until the founder closes it (DONE or CANCELLED)"
 
 
-def closed(db: Session, task: models.Task, status: enums.TaskStatus, actor: str) -> bool:
+def closed(db: Session, task: models.Task, status: enums.TaskStatus, actor: str,
+           evidence: dict | None = None) -> bool:
     """The founder closes a released task (DONE or CANCELLED; caller holds the lock and commits). It is CLOSING, not
     closed: "open" statements and grant confirmations stop at once (withdrawal PENDING), the signed withdrawal is
     retried until Stage C records it, and only then does the worker apply the close (_withdraw). So the task is closed
@@ -643,8 +644,9 @@ def closed(db: Session, task: models.Task, status: enums.TaskStatus, actor: str)
     if remote.get("withdrawal") == "CONFIRMED":   # CLEANUP_PENDING stays pending; CLOSED is closed already
         return remote.get("close_state") == "CLEANUP_PENDING"
     if remote.get("withdrawal") != "PENDING":
-        _transition(db, task, "handoff.close", actor=actor, after_extra={"close_to": status.value},
-                    withdrawal="PENDING", close_to=status.value, withdraw_next_at=None)
+        evidence = {k: v for k, v in (evidence or {}).items() if isinstance(v, str) and v}   # result/evidence/reason
+        _transition(db, task, "handoff.close", actor=actor, after_extra={"close_to": status.value, **evidence},
+                    withdrawal="PENDING", close_to=status.value, close_evidence=evidence, withdraw_next_at=None)
     return True
 
 
@@ -945,8 +947,12 @@ def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | No
     # One more look right before sending (no lock is held across a request, so a window always remains). The window
     # is safe: Stage C never runs an import without its founder's own grant and a fresh signed "open" statement;
     # a close meanwhile queues the signed withdrawal (closed()); the receipt is recorded and marked below.
-    still = db.scalar(select(models.Task.status).where(models.Task.id == task_id))
-    stop = still != enums.TaskStatus.WAITING_EXTERNAL or control.agents_paused(db)
+    # The send decision is taken under the task lock against the same release conditions (withdrawal NONE: a
+    # committed close always wins) and this attempt's reservation; a close committing after it is linearized after
+    # the send, and its signed withdrawal then covers the import.
+    again = _locked(db, task_id)
+    rec = _remote(db, again) if again is not None else None
+    stop = rec is None or rec.get("attempt") != token or _release_denial(db, again, rec) is not None
     db.commit()
     if stop:
         return {"task_id": task_id, "kind": "deliver", "outcome": "CHANGED"}
@@ -1095,11 +1101,14 @@ def _finalize(db: Session, task: models.Task, remote: dict, now: datetime, *, au
                         close_state="CLEANUP_PENDING", cleanup=cleanup)
         return
     previous = task.status
+    evidence = remote.get("close_evidence") if isinstance(remote.get("close_evidence"), dict) else {}
     if remote.get("close_to") in (enums.TaskStatus.DONE.value, enums.TaskStatus.CANCELLED.value):
         task.status, task.completed_at = enums.TaskStatus(remote["close_to"]), now
+        if evidence.get("result"):
+            task.result = evidence["result"]   # the founder's completion evidence, applied with the state change
     task.context = {**task.context, **(remote.get("local_opt_ins") or {})}
     _transition(db, task, "handoff.closed", before_extra={"status": previous.value},
-                after_extra={"status": task.status.value, "cleanup": cleanup},
+                after_extra={"status": task.status.value, "cleanup": cleanup, **evidence},
                 close_state="CLOSED", cleanup=cleanup, local_opt_ins={})
 
 
@@ -1688,23 +1697,47 @@ def publication_permit(db: Session, task, change: str, wait: Callable[[float], N
         if denial := run_denial(db, task):
             db.commit()
             return denial
+        grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
+        gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
         row = _row(db, hid, lock=True)
         hv = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
+        # The request (and so the permit answering it) is bound to this task's import, its grant, the run that
+        # consumed it, the current lease and the commit: a permit never carries over to another run, grant or lease.
+        binding = {"change": change, "grant": gv.get("claim_nonce"), "run": gv.get("consumed_by_run_id"),
+                   "lease": hv.get("lease_since")}
         req, got, used = hv.get("publish_request"), hv.get("open_publish") or {}, list(hv.get("publish_used") or [])
-        if (isinstance(req, dict) and req.get("change") == change and got.get("nonce") == req.get("nonce")
-                and got.get("change") == change and req.get("nonce") not in used):
-            row.value = {**hv, "publish_request": None, "publish_used": (used + [req["nonce"]])[-50:]}
+        bound = isinstance(req, dict) and all(req.get(k) == v for k, v in binding.items())
+        if (bound and got.get("nonce") == req.get("nonce") and got.get("change") == change
+                and req.get("nonce") not in [u.get("nonce") if isinstance(u, dict) else u for u in used]):
+            use = {"nonce": req["nonce"], "change": change, "run": binding["run"], "at": _now(None).isoformat()}
+            row.value = {**hv, "publish_request": None, "publish_used": (used + [use])[-50:]}
             audit.record(db, actor="company-worker", action="handoff.publish_permit_used", entity_type="task",
-                         entity_key=task.key, task_id=task.id,
-                         after={"id": hid, "nonce": req["nonce"], "change": change, "seq": hv.get("seq")})
+                         entity_key=task.key, task_id=task.id, after={"id": hid, **use, "seq": hv.get("seq")})
             db.commit()
             return None
-        if not isinstance(req, dict) or req.get("change") != change or req.get("nonce") in used:
-            row.value = {**hv, "publish_request": {"nonce": uuid.uuid4().hex, "change": change}}
+        if not bound or req.get("nonce") in [u.get("nonce") if isinstance(u, dict) else u for u in used]:
+            row.value = {**hv, "publish_request": {"nonce": uuid.uuid4().hex, **binding}}
         db.commit()
         if time.monotonic() >= deadline:
             return "stage_c_publication_permit_missing"
         wait(PERMIT_STEP_S)
+
+
+PUBLISH_SETTLE = timedelta(minutes=10)   # well past a GitHub request's own timeout (gh pr create: 60 s)
+
+
+def _unresolved_publication(db: Session, hv: dict) -> bool:
+    """A used publication permit whose GitHub operation may still complete: its run is still STARTED (or unknown),
+    or the permit was used less than PUBLISH_SETTLE ago."""
+    now = _now(None)
+    for use in hv.get("publish_used") or []:
+        if not isinstance(use, dict):
+            return True
+        run = db.get(models.AgentRun, use.get("run")) if type(use.get("run")) is int else None
+        at = _utc(use.get("at"))
+        if run is None or run.status == enums.AgentRunStatus.STARTED or at is None or now - at < PUBLISH_SETTLE:
+            return True
+    return False
 
 
 def cleanup_withdrawn(db: Session, close_prs: Callable[[str], bool | None]) -> list[dict]:
@@ -1719,11 +1752,15 @@ def cleanup_withdrawn(db: Session, close_prs: Callable[[str], bool | None]) -> l
     db.commit()
     for key, hv in pending:
         branch = f"task/{hv['task_key']}"
+        unresolved = _unresolved_publication(db, hv)
         try:
             closed = close_prs(branch) if hv.get("publish_used") else True
         except Exception:  # noqa: BLE001 - an unknown outcome stays pending
             closed = None
-        state = "DONE" if closed is True else "PENDING"
+        # "No open PR right now" proves nothing while a permitted GitHub write may still land: DONE only once every
+        # used permit's operation is resolved (its run has ended and PUBLISH_SETTLE has passed) and a re-read after
+        # that shows no open PR.
+        state = "DONE" if closed is True and not unresolved else "PENDING"
         row = db.scalar(select(models.ControlState).where(models.ControlState.key == key).with_for_update())
         if row is not None and isinstance(row.value, dict) and row.value.get("cleanup") != state:
             row.value = {**row.value, "cleanup": state}

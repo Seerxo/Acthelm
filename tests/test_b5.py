@@ -1859,7 +1859,8 @@ def test_publish_permit(w, monkeypatch):
     assert _permit(w, imp, wait=lambda _: None) == "stage_c_publication_permit_missing"   # reuse refused; outage
     with w.on("sc"), Session(w.sc) as s:
         hv = h._row(s, old["id"]).value
-        assert hv["open_publish"]["nonce"] in hv["publish_used"] and hv["publish_request"]["nonce"] not in hv["publish_used"]
+        used = [u["nonce"] for u in hv["publish_used"]]
+        assert hv["open_publish"]["nonce"] in used and hv["publish_request"]["nonce"] not in used
 
 
 def test_delayed_answer(w):
@@ -1901,6 +1902,11 @@ def test_close_after_publish(w, closer):
         "CLEANUP_PENDING"
     branches = []
     result = {"ok": True, "fails": False, "unknown": None}[closer]
+    with Session(w.sc) as s:   # the publishing run has ended and the settle time has passed: the outcome is known
+        for run in s.scalars(select(models.AgentRun)):
+            run.status = enums.AgentRunStatus.SUCCEEDED
+        s.commit()
+    w.mp.setattr(h, "PUBLISH_SETTLE", timedelta(0))
     with w.on("sc"), Session(w.sc) as s:
         out = h.cleanup_withdrawn(s, lambda b: (branches.append(b), result)[1])
     assert branches == [f"task/{imp.key}"] and out[0]["cleanup"] == ("DONE" if closer == "ok" else "PENDING")
@@ -1952,3 +1958,82 @@ def test_withdrawn_merge_gate(w):
         task = s.get(models.Task, imp.id)
         decision = stage_c_ci._eligibility(s, task, task.context or {}, {}, "seerxo/acthelm", "main", ())
         assert not decision.eligible and "the production handoff of this task was withdrawn" in decision.reasons
+
+
+def test_cleanup_unresolved(w, monkeypatch):
+    """No open PR right now is not proof of cleanup: while a used publication permit's GitHub operation may still
+    complete (its run is going, or the settle time has not passed), the cleanup stays PENDING."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None and _permit(w, imp) is None
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    none_open = lambda b: True  # noqa: E731
+
+    def cleanup():
+        with w.on("sc"), Session(w.sc) as s:
+            return h.cleanup_withdrawn(s, none_open)[0]["cleanup"]
+    assert cleanup() == "PENDING"                                              # its run is still STARTED
+    with Session(w.sc) as s:
+        for run in s.scalars(select(models.AgentRun)):
+            run.status = enums.AgentRunStatus.FAILED
+        s.commit()
+    assert cleanup() == "PENDING"                                              # within PUBLISH_SETTLE
+    monkeypatch.setattr(h, "PUBLISH_SETTLE", timedelta(0))
+    assert cleanup() == "DONE"                                                 # resolved, then re-read: none open
+
+
+def test_permit_bound_to_run(w, monkeypatch):
+    """A publication permit production issued for one run never carries over to another run (or grant, or lease)
+    of the same commit: the request is bound to task, grant, run, lease and commit."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None
+    monkeypatch.setattr(h, "PERMIT_WAIT", timedelta(0))
+    assert _permit(w, imp, wait=lambda _: None) == "stage_c_publication_permit_missing"   # request recorded
+    _poll_now(w)
+    _poll_now(w)                                                               # production answered it
+    hv = _hv(w, old["id"])
+    assert hv["open_publish"]["nonce"] == hv["publish_request"]["nonce"]
+    with Session(w.sc) as s:                                                   # another run took over
+        grant = s.get(models.ControlState, control.PILOT_AUTHORIZATION)
+        grant.value = {**grant.value, "consumed_by_run_id": grant.value["consumed_by_run_id"] + 1000}
+        s.commit()
+    assert _permit(w, imp, wait=lambda _: None) == "stage_c_publication_permit_missing"
+    assert _hv(w, old["id"])["publish_request"]["nonce"] != hv["publish_request"]["nonce"]
+
+
+def test_deliver_close_race(w, monkeypatch):
+    """A close that commits after the delivery's reservation but before its send decision always wins: the send
+    decision re-checks the release (withdrawal included) under the task lock, so no packet is sent."""
+    w.release()
+    real, calls = h._locked, []
+
+    def locked(db, task_id):   # the founder's close commits after the reservation, before the send decision
+        calls.append(task_id)
+        if len(calls) == 2:
+            with Session(w.prod) as other:
+                t = other.get(models.Task, task_id)
+                t.context = {**t.context, "remote_stage_c": {**t.context["remote_stage_c"], "withdrawal": "PENDING"}}
+                other.commit()
+        return real(db, task_id)
+    monkeypatch.setattr(h, "_locked", locked)
+    out = w.sync()["requests"]
+    assert out[0]["outcome"] == "CHANGED" and ("PUT", h.API_PREFIX + w.prod_task().context["remote_stage_c"]["id"]) \
+        not in w.calls and w.sc_tasks() == []
+
+
+def test_done_evidence(w):
+    """A handed-off task closed DONE keeps the founder's completion evidence: recorded with the close and applied
+    with the state change, in the same transition."""
+    _live(w)
+    with w.on("prod"):
+        r = w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
+            "status": "DONE", "actor": "founder", "result": "merged as PR 7", "evidence": "CI green on e" * 1})
+    assert r.status_code == 200
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    task = w.prod_task()
+    assert task.status == enums.TaskStatus.DONE and task.result == "merged as PR 7"
+    with Session(w.prod) as s:
+        done = s.scalars(select(models.AuditLog).where(models.AuditLog.action == "handoff.closed")).one()
+        assert done.after["result"] == "merged as PR 7" and done.after["evidence"] and done.after["status"] == "DONE"
