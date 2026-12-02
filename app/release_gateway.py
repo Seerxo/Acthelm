@@ -698,8 +698,8 @@ def inventory_problem(packages: list, pins: list) -> str | None:
     version, and nothing else. Raises Refused for a marker that cannot be evaluated."""
     want = {**BASE_PACKAGES, **{n: v for n, v, marker in pins if marker_holds(marker)}}
     for n, _, marker in pins:
-        if not marker_holds(marker):
-            want.pop(n, None)          # a pin whose marker is false must not be installed either
+        if not marker_holds(marker) and n not in BASE_PACKAGES:
+            want.pop(n, None)          # a pin whose marker is false must not be installed either (the base's stay)
     got = dict(packages)
     wrong = sorted(f"{n}=={v}" for n, v in got.items() if want.get(n) != v)
     missing = sorted(n for n in want if n not in got)

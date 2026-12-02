@@ -1559,6 +1559,16 @@ def _big():
     return deps(osv=deps()["osv"] | {"vulnerable": {"x": ["y" * (rg.MAX_DEPENDENCIES + 1)]}})
 
 
+def test_a_false_marker_never_drops_a_base_package():
+    """rev11 finding 1: a lock pin of a base package (pip) with a marker false on the target used to remove the base's
+    pip from the expected set, so an image without pip passed. The base packages are always expected."""
+    pins = [["a", "1.0", ""], ["pip", "99", "sys_platform == 'win32'"]]
+    assert rg.inventory_problem([["a", "1.0"]], pins) is not None                          # no pip: refused
+    assert rg.inventory_problem([["a", "1.0"], ["pip", "99"]], pins) is not None           # the false pin: refused
+    assert rg.inventory_problem([["a", "1.0"], ["pip", "25.0.1"]], pins) is None
+    assert rg.inventory_problem([["a", "1.0"], ["pip", "26.0"]], [["a", "1.0", ""], ["pip", "26.0", ""]]) is None
+
+
 def test_deps_packet():
     for d in [deps(sha=OTHER), deps() | {"extra": 1}, {k: v for k, v in deps().items() if k != "osv"},
               deps(pins="a==1"), deps(pins=[]), deps(pins_changed=[["a", 1, "2"]]),

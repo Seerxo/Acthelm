@@ -394,7 +394,7 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
     try:
         proc = popen(["docker", "cp", f"{ctr}:{SITE_PACKAGES}", "-"], stdout=subprocess.PIPE,
                      stderr=subprocess.DEVNULL)
-        timed_out, stream_error = threading.Event(), None
+        timed_out, stream_error, drained = threading.Event(), None, False
         timer = threading.Timer(COPY_TIMEOUT_S, lambda: (timed_out.set(), proc.kill()))
         timer.start()
         try:
@@ -437,6 +437,7 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
                         records[parts[1]] = b"".join(kept).decode("utf-8")
             while stream.read(1 << 16):     # drain the tar's padding so docker cp exits on its own, still bounded
                 pass
+            drained = True
         except rg.Refused:
             raise
         except (UnicodeError, ValueError) as error:          # the metadata itself: a content refusal
@@ -445,8 +446,13 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
             stream_error = error
         finally:
             timer.cancel()
-            ours = proc.poll() is None                        # still running: we stop it, its exit says nothing
-            if ours:
+            if drained:     # a complete-looking archive counts only if docker cp then exits 0 (bounded wait)
+                try:
+                    proc.wait(timeout=COPY_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    pass
+            ours = not drained and proc.poll() is None        # we aborted the read: its exit says nothing
+            if proc.poll() is None:
                 proc.kill()
             proc.wait()
         if timed_out.is_set() or (proc.returncode != 0 and not ours):

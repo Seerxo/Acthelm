@@ -1889,6 +1889,37 @@ def test_inventory_verifies_every_file_against_its_record():
                            rows=["a/__init__.py,,"]))
 
 
+def test_a_copy_is_trusted_only_after_docker_cp_exits_zero(monkeypatch):
+    """rev11 finding 2: a stream cut at a file boundary reads as a complete archive. After draining it, `docker cp`
+    must exit 0 within a bounded wait; one still running (killed) or exiting non-zero after the drain is RetryLater,
+    never a measurement."""
+    good = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n"})
+
+    class Late(Copy):                                 # stream done, the process reports its failure a moment later
+        def poll(self):
+            return None if self.returncode is None else self.returncode
+
+        def wait(self, timeout=None):
+            self.returncode = -9 if self.killed else 1
+            return self.returncode
+
+    class Hung(Late):                                 # stream done, the process never exits by itself
+        def wait(self, timeout=None):
+            if timeout is not None and not self.killed:
+                raise subprocess.TimeoutExpired("docker cp", timeout)
+            self.returncode = -9
+            return -9
+
+    def docker(argv, **kw):
+        return subprocess.CompletedProcess(argv, 0, stdout=CTR + "\n" if argv[1] == "create" else "", stderr="")
+    for cls in (Late, Hung):
+        copy = cls(good)
+        with pytest.raises(host.RetryLater, match="docker cp"):
+            host.api_inventory(API, docker, lambda argv, **kw: copy)
+        assert copy.killed is (cls is Hung)
+    assert host.api_inventory(API, docker, lambda argv, **kw: Copy(good))["packages"] == [["pip", "25.0.1"]]
+
+
 def test_inventory_bounded(monkeypatch):
     """The copy is read through a cap and killed past it: never buffered whole."""
     tar = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n" + "x" * 50_000})
