@@ -26,10 +26,11 @@ WORKDIR /app
 # is one its pip RECORD declares with a sha256 (release_host.api_inventory verifies each and refuses any .pyc).
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 COPY requirements.txt .
-# The lock is the whole set: --no-deps installs exactly its `==` pins and nothing the resolver would add, and pip check
-# proves they are mutually compatible. For dependency evidence the host measures the result in the built image
-# (release_host.api_inventory); the gateway does not analyse this file.
-RUN pip install --no-cache-dir --no-compile --no-deps -r requirements.txt && pip check
+# The lock pins every dependency (`==`); pip still resolves, so a dependency missing from the lock is installed, and
+# pip check proves the set is mutually compatible. For dependency evidence the host measures the result in the built
+# image (release_host.api_inventory) and refuses any installed set other than the lock; the gateway does not
+# analyse this file.
+RUN pip install --no-cache-dir --no-compile -r requirements.txt && pip check
 
 COPY alembic.ini .
 COPY migrations ./migrations

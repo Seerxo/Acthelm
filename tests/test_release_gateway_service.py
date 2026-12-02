@@ -483,7 +483,7 @@ def test_gateway_state_is_fsynced_with_its_directory(w, monkeypatch):
 
 # --------------------------------------------------------------------------- dependency evidence (R-ev)
 
-DOCKERFILE = "FROM python:3.12-slim AS api\nRUN pip install --no-compile --no-deps -r requirements.txt\n"
+DOCKERFILE = "FROM python:3.12-slim AS api\nRUN pip install --no-compile -r requirements.txt\n"
 
 
 def running_lock(w):
