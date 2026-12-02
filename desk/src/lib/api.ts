@@ -142,12 +142,20 @@ export interface Run {
   id: number; task: string | null; status: string; provider: string | null; started_at: string
   ended_at: string | null; error: string | null; supervisor_verdict: string | null; supervisor_notes: string | null
 }
+/** Stage C only: a task imported by the production handoff (app/stage_c_handoff.py import_view). */
+export interface StageCHandoff {
+  id: string | null; payload_sha256: string | null; origin_task_key: string | null
+  /** Why Stage C would refuse an authorization now (withdrawn by production, production's "open" stale, ...). */
+  denial?: string | null
+}
 export interface TaskDetail {
   key: string; title: string; description: string | null; objective: string | null; status: string
   priority: string; risk: string; assigned_agent: string | null; project: string | null
   business_unit: string | null; success_criteria: string | null; context: unknown
   origin?: Origin; goal?: { id: number; title: string; status: string } | null
   approval_required: boolean; dependencies: { key: string; status: string }[]; runs: Run[]
+  /** Authorize Stage C must send its id and digest; null for a native task, absent on older APIs. */
+  stage_c_handoff?: StageCHandoff | null
   /** Attempts used and allowed (absent on older APIs). */
   retry_count?: number; max_attempts?: number
   artifacts: unknown; result: string | null; error: string | null

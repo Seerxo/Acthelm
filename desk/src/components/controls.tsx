@@ -1,10 +1,11 @@
 // The founder's controls, one implementation wherever they appear (Approvals, the Command Center, Automation), so a
 // decision always asks the same confirmation. Nothing is shown as done before the API answers; the refetch after it
 // (state.tsx kick) is the truth.
-import { useState } from "react"
+import { useEffect, useState } from "react"
+import { toast } from "sonner"
 import { AlertTriangle, Check, Loader2, Pause, Play, RotateCw, ShieldCheck, ShieldOff, X } from "lucide-react"
-import type { Approval } from "@/lib/api"
-import { standingRevokeMessage } from "@/lib/stage-c"
+import type { Approval, StageCHandoff } from "@/lib/api"
+import { authorizeBody, bindingKey, importDenial, standingRevokeMessage } from "@/lib/stage-c"
 import { cn } from "@/lib/utils"
 import { useData, useDesk } from "@/state"
 import { Facts, Status } from "@/components/desk"
@@ -132,13 +133,26 @@ export function ApproveLearning({ id, title, lesson, onDone }: { id: number; tit
 /** Authorize one Stage C attempt for one task (POST /stage-c/authorization): high risk, so the task key is typed. The
  *  server binds it to the deployed SHA, caps it at 60 minutes and refuses if API and worker disagree. It enables
  *  nothing by itself: the global flag, host acceptance and readiness still apply. The answer is shown as returned. */
-export function AuthorizeStageC({ taskKey }: { taskKey: string }) {
+export function AuthorizeStageC({ taskKey, handoff: liveHandoff, sha: liveSha }: { taskKey: string; handoff?: StageCHandoff | null; sha?: string | null }) {
   const { act } = useDesk()
   const [typed, setTyped] = useState("")
   const [minutes, setMinutes] = useState(30)
   const [busy, setBusy] = useState(false)
+  // B5: an imported task's approval is bound to its exact handoff id, payload digest and the SHA shown here. The
+  // binding is frozen when the dialog opens: what is displayed and what is sent are that frozen binding, and if a
+  // refresh changes the live one the dialog closes, so the founder confirms again on what is then shown.
+  const [frozen, setFrozen] = useState<{ handoff?: StageCHandoff | null; sha?: string | null; key: string } | null>(null)
+  const liveKey = bindingKey(liveHandoff, liveSha)
+  useEffect(() => {
+    if (frozen !== null && frozen.key !== liveKey) {
+      setFrozen(null); setTyped("")
+      toast.error("The handoff binding changed while the dialog was open. Review it and confirm again.")
+    }
+  }, [frozen, liveKey])
+  const handoff = frozen ? frozen.handoff : liveHandoff, sha = frozen ? frozen.sha : liveSha
+  const body = authorizeBody(taskKey, minutes, handoff, sha)
   return (
-    <AlertDialog onOpenChange={() => setTyped("")}>
+    <AlertDialog open={frozen !== null} onOpenChange={o => { setTyped(""); setFrozen(o ? { handoff: liveHandoff, sha: liveSha, key: liveKey } : null) }}>
       <AlertDialogTrigger asChild><Button variant="outline" disabled={busy} className="h-9">{busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}Authorize Stage C</Button></AlertDialogTrigger>
       <AlertDialogContent className="border-warning/40">
         <AlertDialogHeader>
@@ -146,6 +160,13 @@ export function AuthorizeStageC({ taskKey }: { taskKey: string }) {
           <AlertDialogDescription asChild>
             <div className="grid gap-3 text-sm">
               <p>One attempt on <span className="font-mono text-foreground">{taskKey}</span>, bound to the deployed commit, for at most {minutes} minutes. It enables nothing on its own: the Stage C flag, host acceptance and readiness still decide.</p>
+              {handoff && <div className="grid gap-1 break-all text-xs">
+                <p>Handed off from production {handoff.origin_task_key ?? ""}. This approval is bound to exactly:</p>
+                <p>Handoff <span className="font-mono text-foreground">{handoff.id}</span></p>
+                <p>Digest <span className="font-mono text-foreground">{handoff.payload_sha256}</span></p>
+                <p>Deployed source <span className="font-mono text-foreground">{sha ?? "not reported"}</span></p>
+                {body === null && <p className="text-warning">{importDenial(handoff.denial) ?? "The handoff binding or the deployed source SHA is not reported."} It cannot be authorized.</p>}
+              </div>}
               <label className="grid gap-1.5 text-muted-foreground"><span>Minutes (1–60)</span>
                 <Input type="number" min={1} max={60} value={minutes} onChange={e => setMinutes(Math.max(1, Math.min(60, Number(e.target.value) || 30)))} aria-label="Minutes" /></label>
               <label className="grid gap-1.5 text-muted-foreground"><span>Type <span className="font-mono text-foreground">{taskKey}</span> to authorize</span>
@@ -155,8 +176,8 @@ export function AuthorizeStageC({ taskKey }: { taskKey: string }) {
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction disabled={typed.trim() !== taskKey}
-            onClick={() => { setBusy(true); void act("/stage-c/authorization", { task_key: taskKey, minutes }, `Stage C authorized for ${taskKey} (${minutes} min)`).finally(() => setBusy(false)) }}>
+          <AlertDialogAction disabled={typed.trim() !== taskKey || body === null}
+            onClick={() => { if (body === null) return; setBusy(true); void act("/stage-c/authorization", body, `Stage C authorized for ${taskKey} (${minutes} min)`).finally(() => setBusy(false)) }}>
             Authorize {taskKey}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

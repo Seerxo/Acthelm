@@ -1,0 +1,1517 @@
+"""B5: production Desk -> isolated Stage C task handoff, the minimal core (artifacts/handoff-design-2026-11-09).
+
+Production releases one stored task to Stage C, Stage C imports it and runs it on its existing pipeline (coder,
+independent reviewer, CI), and production reads a bounded status report back for the Desk. Nothing else crosses: no
+merge closing. The execution gate is Stage C's own per-task founder authorization (control.authorize_pilot), bound
+to the import's id and digest. Three statements are signed by production's release key and nothing else changes
+Stage C state: "import" (the packet), "open" (on each status poll while the task is still WAITING_EXTERNAL and its
+release stands: Stage C grants and claims only within OPEN_WINDOW of the newest one) and "withdraw" (the founder
+closed the production task, DONE or CANCELLED: terminal, Stage C refuses grant, claim and a running step for that
+import for good; production retries it until Stage C answers and the Desk says "not confirmed" until then). Off by
+default on both sides:
+
+- sender (production):  ENABLE_STAGE_C_HANDOFF=true, STAGE_C_HANDOFF_URL=https://<stage-c host>,
+                        COMPANY_API_TOKEN_HANDOFF (>= 32 chars); the worker also holds STAGE_C_HANDOFF_RELEASE_KEY,
+                        the Ed25519 private key that signs each release (nothing is sent without it).
+                        Production ENABLE_AUTONOMOUS_CODE_WRITE stays false: the sender refuses to run with it on.
+- receiver (Stage C):   ENABLE_STAGE_C_HANDOFF_RECEIVER=true, the same token, and STAGE_C_HANDOFF_RELEASE_PUBKEY (the
+                        public key only: a receiver process that holds the private key is disabled).
+A process with both flags on, a missing/short token or key, or a non-https origin is disabled (fail closed).
+
+Trust, by class:
+- A. The bearer only admits a caller to the machine routes (a present Access assertion must verify too) and the
+  read-only report. The one Stage C state change, the import, needs production's release-key signature over the
+  packet digest, the founder's identity and production's release audit row, so a bearer holder cannot create an
+  import. Stage C's replies carry a MAC keyed from the
+  shared bearer: it proves transport integrity to a bearer holder, not Stage C's authority, so production derives no
+  authority from a reply (a receipt or acknowledgement only advances production's own sending schedule; Stage C's
+  grant and claim checks decide, from its own signed records). A reply never hard-stops a delivery unless its error
+  body carries that MAC.
+- B. Every decision that depends on time or state is made after the row locks are held, with the time read then.
+- C. Every grant and claim (and each step of a run) re-checks: receiver on, the import's durable record, its content
+  against the released digest, the task still open; the first grant must come before the release expires.
+- D. No migration. Imports are stored without `autonomous`, so a previous worker never claims one (not_opted_in);
+  this one admits an import only while its durable record allows it (runnable_import).
+- E. Only the task's title, objective, success criteria and write paths cross; text a secret scanner would redact is
+  refused at release, and no read-only path list is sent.
+"""
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Literal
+from urllib.parse import urlsplit
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app import approval_identity, audit, control, enums, keys, models
+from app.redact import redact
+
+log = logging.getLogger("company.stage_c_handoff")
+
+VERSION = 1
+SERVICE = "service:handoff"          # approval_identity.from_caller("handoff"): a credential, never a person
+TOKEN_ENV = "COMPANY_API_TOKEN_HANDOFF"
+SENDER_FLAG, RECEIVER_FLAG = "ENABLE_STAGE_C_HANDOFF", "ENABLE_STAGE_C_HANDOFF_RECEIVER"
+URL_ENV = "STAGE_C_HANDOFF_URL"
+ACCESS_ID_ENV, ACCESS_SECRET_ENV = "STAGE_C_HANDOFF_ACCESS_CLIENT_ID", "STAGE_C_HANDOFF_ACCESS_CLIENT_SECRET"
+RELEASE_KEY_ENV = "STAGE_C_HANDOFF_RELEASE_KEY"         # production worker only: Ed25519 private key, 64 hex
+RELEASE_PUBKEY_ENV = "STAGE_C_HANDOFF_RELEASE_PUBKEY"   # Stage C only: the matching public key, 64 hex
+_SIG_LABEL = b"acthelm-b5-release-v1\n"
+MAC_HEADER = "x-acthelm-handoff-mac"
+_MAC_LABEL = b"acthelm-b5-response-mac-v2"
+KEY_PREFIX = "handoff:"              # + handoff id: Stage C's record of one import
+ORIGIN_PREFIX = "handoff-origin:"    # + production task key: the one import a production task may have
+TASK_PREFIX = "handoff-task:"        # + Stage C task key: the durable mark that a task is an import
+API_PREFIX = "/stage-c/handoff-api/"
+MAX_TTL = timedelta(hours=24)
+MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES = 32 * 1024, 64 * 1024
+TIMEOUT_S = 5.0          # per network operation (connect, each read)
+DEADLINE_S = 15.0        # the whole request: a reply that drips bytes cannot hold a worker tick open
+REQUESTS_PER_TICK = 3
+MAX_DELIVERY_FAILURES = 5
+POLL_EVERY = timedelta(seconds=60)
+STALE_AFTER = timedelta(seconds=180)
+CLOCK_SKEW = timedelta(seconds=60)   # a packet or report dated further ahead of the reading clock is refused
+# Stage C grants or claims an import only while production said, within this window, that the task is still open
+# there: a signed "open" statement rides on every status poll (POLL_EVERY). One timestamp, no state machine.
+OPEN_WINDOW = timedelta(minutes=5)
+OPEN_AT_HEADER, OPEN_SIG_HEADER = "x-acthelm-handoff-open-at", "x-acthelm-handoff-open-signature"
+MAX_BACKOFF = timedelta(minutes=15)
+RELEASABLE = (enums.TaskStatus.BACKLOG, enums.TaskStatus.READY, enums.TaskStatus.BLOCKED)
+CLOSED = (enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED, enums.TaskStatus.FAILED)
+HARD_STOP = (401, 403, 404, 409, 410, 422)   # founder-approved watchdog rule: auth/absence/conflict never retry
+UUID_RE = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+_SHA40, _SHA64, _KEY = r"^[0-9a-f]{40}$", r"^[0-9a-f]{64}$", r"^[A-Z]+-\d{1,6}$"
+_CODE = r"^[A-Z0-9_]{1,40}$"
+
+
+class HandoffError(Exception):
+    def __init__(self, status: int, code: str):
+        super().__init__(code)
+        self.status, self.code = status, code
+
+
+def _now(now: datetime | None) -> datetime:
+    """Class B: the decision time, read after the caller's row locks are held (control.after_locks)."""
+    return control.after_locks(now)
+
+
+# --------------------------------------------------------------------------- configuration (fail closed)
+def _on(name: str) -> bool:
+    return os.environ.get(name, "false").strip().lower() == "true"
+
+
+def _token() -> str | None:
+    token = os.environ.get(TOKEN_ENV, "")
+    return token if len(token) >= 32 else None
+
+
+def stage_c_origin() -> str | None:
+    """The one configured Stage C origin: https, a host name, no credentials, path, query or fragment."""
+    raw = os.environ.get(URL_ENV, "").strip()
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return None
+    if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+            or parts.path not in ("", "/") or parts.query or parts.fragment):
+        return None
+    return f"https://{parts.hostname}" + (f":{port}" if port else "")
+
+
+def sender_enabled() -> bool:
+    return (_on(SENDER_FLAG) and not _on(RECEIVER_FLAG) and _token() is not None and stage_c_origin() is not None
+            and os.environ.get("ENABLE_AUTONOMOUS_CODE_WRITE", "false").lower() != "true")
+
+
+def receiver_enabled() -> bool:
+    """Stage C verifies releases with the public key only: a process that also holds the private key is disabled."""
+    return (_on(RECEIVER_FLAG) and not _on(SENDER_FLAG) and _token() is not None and _verify_key() is not None
+            and not os.environ.get(RELEASE_KEY_ENV))
+
+
+def _hex_key(name: str) -> bytes | None:
+    raw = os.environ.get(name, "").strip()
+    return bytes.fromhex(raw) if re.fullmatch(r"[0-9a-f]{64}", raw) else None
+
+
+def _signing_key() -> Ed25519PrivateKey | None:
+    raw = _hex_key(RELEASE_KEY_ENV)
+    return Ed25519PrivateKey.from_private_bytes(raw) if raw is not None else None
+
+
+def _verify_key() -> Ed25519PublicKey | None:
+    raw = _hex_key(RELEASE_PUBKEY_ENV)
+    try:
+        return Ed25519PublicKey.from_public_bytes(raw) if raw is not None else None
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------------------- integrity
+def canonical(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def digest(packet: dict) -> str:
+    """SHA-256 of every packet field but the digest itself and its release signature (`release`, added by the worker
+    at delivery). Integrity/idempotency binding; authentication is the release signature over this digest."""
+    return hashlib.sha256(canonical({k: v for k, v in packet.items()
+                                     if k not in ("payload_sha256", "release")})).hexdigest()
+
+
+def _statement(op: str, **fields) -> bytes:
+    return _SIG_LABEL + canonical({"op": op, **fields})
+
+
+def sign(op: str, **fields) -> str:
+    """Production's release signature over one statement ("import", "open" or "withdraw"). Only the worker holds
+    the key."""
+    key = _signing_key()
+    if key is None:
+        raise HandoffError(403, "HANDOFF_DISABLED")
+    return key.sign(_statement(op, **fields)).hex()
+
+
+def signed_by_production(signature, op: str, **fields) -> bool:
+    """Stage C: did production's release key sign exactly this statement? Any doubt is False."""
+    key = _verify_key()
+    if key is None or not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{128}", signature):
+        return False
+    try:
+        key.verify(bytes.fromhex(signature), _statement(op, **fields))
+    except InvalidSignature:
+        return False
+    return True
+
+
+def source_digest(db, task: models.Task) -> str:
+    """The production task's own text and gates at release, and its project's configured repository: an edit
+    afterwards (the repository included) voids the release."""
+    ctx = task.context if isinstance(task.context, dict) else {}
+    risk = task.risk_level.value if hasattr(task.risk_level, "value") else task.risk_level
+    project = db.get(models.Project, task.project_id) if task.project_id is not None else None
+    return hashlib.sha256(canonical({"title": task.title, "description": task.description,
+                                     "objective": task.objective, "success_criteria": task.success_criteria,
+                                     "stage_c": ctx.get("stage_c"), "write": ctx.get("write"), "risk": risk,
+                                     "repository": ctx.get("repository"), "branch": ctx.get("branch"),
+                                     "approval_required": task.approval_required, "project": task.project_id,
+                                     "project_repository": project.repository if project is not None else None,
+                                     "agent": task.assigned_agent_id})).hexdigest()
+
+
+def _gate_denial(db: Session, task: models.Task) -> str | None:
+    """Production's own admission gate (dispatch.skip_reason: agent enabled, business unit active), for the task's
+    current status: a task that gate would hold is never released, nor its release renewed."""
+    from app import dispatch
+    agent = db.get(models.Agent, task.assigned_agent_id) if task.assigned_agent_id else None
+    project = db.get(models.Project, task.project_id) if task.project_id is not None else None
+    unit_id = task.business_unit_id or (project.business_unit_id if project is not None else None)
+    unit = db.get(models.BusinessUnit, unit_id) if unit_id is not None else None
+    return dispatch.skip_reason(task, agent, unit, [], allowed_statuses=(task.status,))
+
+
+def _project_refused(project: models.Project | None) -> bool:
+    """A source project must be active and configured for the one repository Stage C works on (no project: the
+    default company project). Another repository's task with overlapping paths is never sent."""
+    from app import repo_guardian
+    return project is not None and (project.status != enums.ProjectStatus.ACTIVE
+                                    or repo_guardian.repository_name(project.repository) != control.AUTH_REPOSITORY)
+
+
+def mac(method: str, path: str, status: int, request: bytes | None, body: bytes, token: str | None = None) -> str:
+    """Stage C's reply MAC: the method, path, HTTP status, the SHA-256 of the request body it answers, and the reply
+    body. Proves the reply came from a holder of the handoff secret for exactly that request; it authorizes nothing
+    (the report is shown on the Desk, never acted on)."""
+    token = token or _token()
+    if token is None:
+        raise HandoffError(403, "HANDOFF_DISABLED")
+    key = hmac.new(token.encode(), _MAC_LABEL, hashlib.sha256).digest()
+    head = f"{method.upper()} {path} {status} {hashlib.sha256(request or b'').hexdigest()}\n".encode()
+    return hmac.new(key, head + body, hashlib.sha256).hexdigest()
+
+
+def _utc(value) -> datetime | None:
+    at = control._utc(value) if isinstance(value, str) else value if isinstance(value, datetime) else None
+    return at.astimezone(timezone.utc) if at is not None and at.tzinfo is not None else None
+
+
+# --------------------------------------------------------------------------- wire schemas (unknown fields refused)
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class PacketTask(_Strict):
+    """What crosses: the text and the write scope. No read-only path list (class E)."""
+    title: str = Field(min_length=3, max_length=200)
+    objective: str = Field(min_length=3, max_length=2000)
+    success_criteria: str = Field(min_length=3, max_length=2000)
+    paths: list[str] = Field(min_length=1, max_length=20)
+
+
+class Release(_Strict):
+    """Production's founder-release evidence for one packet, signed by its release key (sign("import", ...))."""
+    released_by: str = Field(max_length=approval_identity.MAX_ID)
+    audit_id: int = Field(ge=1)          # production's handoff.release audit row
+    signature: str = Field(pattern=r"^[0-9a-f]{128}$")
+
+
+class Packet(_Strict):
+    version: Literal[1]
+    id: str = Field(pattern=UUID_RE)
+    origin: Literal["production"]
+    origin_task_key: str = Field(pattern=_KEY, max_length=32)
+    repository: Literal["seerxo/acthelm"]
+    issued_at: datetime
+    expires_at: datetime
+    # Declared by production; Stage C imports only "LOW" / "code_change" and refuses anything else (import_packet).
+    risk: str = Field(max_length=16)
+    kind: str = Field(max_length=32)
+    task: PacketTask
+    payload_sha256: str = Field(pattern=_SHA64)
+    release: Release
+
+
+class Receipt(_Strict):
+    version: Literal[1]
+    id: str = Field(pattern=UUID_RE)
+    payload_sha256: str = Field(pattern=_SHA64)
+    task_key: str = Field(pattern=_KEY, max_length=32)
+    status: enums.TaskStatus
+
+
+class _Grant(_Strict):
+    status: Literal["NONE", "ACTIVE", "CONSUMED", "EXPIRED", "INVALID"]
+    # When an ACTIVE grant ends, so a reader never shows it as approved past that time (a report can be minutes old).
+    expires_at: datetime | None
+
+
+class _PR(_Strict):
+    number: int | None = Field(ge=1, le=9_999_999_999)
+    head_sha: str | None = Field(pattern=_SHA40)
+
+
+class _CI(_Strict):
+    state: Literal["SUCCESS", "FAILURE", "PENDING", "MERGED_OBSERVED", "STALE"] | None
+    sha: str | None = Field(pattern=_SHA40)
+
+
+class _Step(_Strict):
+    stage: str = Field(pattern=_CODE)
+    at: datetime | None
+
+
+class _RemoteTask(_Strict):
+    status: enums.TaskStatus
+    stage: str | None = Field(pattern=_CODE)
+    test_verdict: Literal["PASSED", "FAILED"] | None
+    reviewer_verdict: Literal["APPROVED", "UNVERIFIED", "REJECTED"] | None
+    tested_fingerprint: str | None = Field(pattern=_SHA64)
+    reviewed_fingerprint: str | None = Field(pattern=_SHA64)
+    fingerprint_match: bool | None
+    pr: _PR | None
+    ci: _CI | None
+    failure_category: str | None = Field(pattern=_CODE)
+    needs_founder: bool | None
+    history: list[_Step] = Field(max_length=12)
+
+
+class Snapshot(_Strict):
+    """Stage C's report for the Desk. Shown, never acted on: no production state changes because of it."""
+    version: Literal[1]
+    id: str = Field(pattern=UUID_RE)
+    payload_sha256: str = Field(pattern=_SHA64)
+    task_key: str | None = Field(pattern=_KEY, max_length=32)
+    generated_at: datetime
+    authorization: _Grant
+    task: _RemoteTask | None
+    # Whether Stage C holds a recent enough signed "open" statement from production to grant or claim (OPEN_WINDOW).
+    production_open: Literal["CURRENT", "STALE"]
+
+
+# =========================================================================== production (sender)
+# Handoff state in task context is written only by release() (production) and import_packet() (Stage C). Callers
+# never write it: POST /tasks refuses these keys (caller_context_refusal), so every reader below can trust the record.
+RESERVED_CONTEXT = ("remote_stage_c",)
+
+
+def caller_context_refusal(ctx) -> str | None:
+    """The trust boundary for caller-written task context: handoff state is server-written only."""
+    bad = [k for k in RESERVED_CONTEXT if isinstance(ctx, dict) and k in ctx]
+    return f"context keys {bad} are written only by the Stage C handoff" if bad else None
+
+
+def _remote(task: models.Task) -> dict | None:
+    ctx = task.context if isinstance(task.context, dict) else {}
+    return _valid_remote(ctx.get("remote_stage_c"))
+
+
+def _valid_remote(remote) -> dict | None:
+    # Defense in depth for rows written before the boundary: only the shape release() writes is a release (a UUID
+    # id, which goes in request paths; its own packet; a founder releaser). Anything else is ordinary context.
+    packet = remote.get("packet") if isinstance(remote, dict) else None
+    return (remote if isinstance(remote, dict) and remote.get("origin") is None
+            and isinstance(remote.get("id"), str) and re.fullmatch(UUID_RE, remote["id"])
+            and isinstance(packet, dict) and packet.get("id") == remote["id"]
+            and approval_identity.is_founder_id(remote.get("released_by")) else None)
+
+
+def released(db: Session, task: models.Task) -> bool:
+    """A production task released to Stage C: production never runs, claims or auto-releases it. The record's shape is
+    not enough: the founder's audited release of exactly this record must exist (_release_entry), so a caller-written
+    legacy record never holds a task, even with the handoff off."""
+    remote = _remote(task)
+    return remote is not None and _release_entry(db, task, remote) is not None
+
+
+def _set_remote(task: models.Task, **changes) -> dict:
+    remote = {**(_remote(task) or {}), **changes}
+    task.context = {**(task.context or {}), "remote_stage_c": remote}
+    return remote
+
+
+def _eligible_text(db: Session, task: models.Task) -> dict:
+    """The transfer text, built only from what is STORED on the task, after the server-side eligibility checks: a
+    LOW-risk developer code task with no approval gate, no external-wait condition and no run of its own, in an
+    active project, with a valid Stage C write scope, open dependencies all DONE, and text no secret scanner would
+    redact (class E: a credential typed into a task never leaves production)."""
+    from app import stage_c_worker   # late: stage_c_worker imports control, which imports this lazily
+    agent = db.get(models.Agent, task.assigned_agent_id) if task.assigned_agent_id else None
+    project = db.get(models.Project, task.project_id) if task.project_id is not None else None
+    ctx = task.context if isinstance(task.context, dict) else {}
+    scope = ctx.get("stage_c") if isinstance(ctx.get("stage_c"), dict) else None
+    if (agent is None or agent.key != "developer" or ctx.get("write") is not True or scope is None
+            or task.risk_level != enums.RiskLevel.LOW or task.approval_required or "external_wait" in ctx
+            or "repository" in ctx or "branch" in ctx   # Stage C works only on its own repository and branch
+            or (task.project_id is not None and (project is None or _project_refused(project)))):
+        raise HandoffError(409, "NOT_ELIGIBLE")
+    if _gate_denial(db, task):
+        raise HandoffError(409, "NOT_ELIGIBLE")
+    if db.scalar(select(func.count()).select_from(models.AgentRun).where(
+            models.AgentRun.task_id == task.id, models.AgentRun.status == enums.AgentRunStatus.STARTED)):
+        raise HandoffError(409, "RUN_IN_PROGRESS")
+    if stage_c_worker.scope_refused({"paths": scope.get("paths")}, set(stage_c_worker.SAFE_FILES)):
+        raise HandoffError(422, "SCOPE_REFUSED")
+    if _open_dependencies(db, task):
+        raise HandoffError(409, "DEPENDENCIES_OPEN")
+    title, objective, criteria = " ".join((task.title or "").split()), task.objective or "", task.success_criteria or ""
+    from app import worker   # late: worker imports this module
+    if worker.underspecified_text(objective, criteria):   # Stage C's own gate: never parked for work it would hold
+        raise HandoffError(422, "TASK_INCOMPLETE")
+    if any(redact(text) != text for text in (title, objective, criteria)):
+        raise HandoffError(422, "PRIVATE_CONTENT")
+    try:
+        text = PacketTask(title=title, objective=objective, success_criteria=criteria, paths=list(scope["paths"]))
+    except ValidationError:
+        raise HandoffError(422, "TASK_INCOMPLETE")
+    return text.model_dump()
+
+
+def _open_dependencies(db: Session, task: models.Task) -> bool:
+    """Stage C imports the task without its dependency records, so production holds it back until every task it
+    depends on is DONE: at release, and again at delivery."""
+    return db.scalar(select(func.count()).select_from(models.TaskDependency)
+                     .join(models.Task, models.Task.id == models.TaskDependency.depends_on_id)
+                     .where(models.TaskDependency.task_id == task.id,
+                            models.Task.status != enums.TaskStatus.DONE)) > 0
+
+
+def view_digest(db: Session, task: models.Task) -> str:
+    """The digest of what the founder sees before releasing (the Desk computes the same from the task detail): the
+    title, objective, success criteria, write scope, project, repository and branch, as stored."""
+    ctx = task.context if isinstance(task.context, dict) else {}
+    scope = ctx.get("stage_c") if isinstance(ctx.get("stage_c"), dict) else {}
+    project = db.get(models.Project, task.project_id) if task.project_id is not None else None
+    return hashlib.sha256(canonical({"title": task.title, "objective": task.objective,
+                                     "success_criteria": task.success_criteria, "paths": scope.get("paths"),
+                                     "project": project.key if project is not None else None,
+                                     "repository": ctx.get("repository"), "branch": ctx.get("branch")})).hexdigest()
+
+
+def release(db: Session, task: models.Task, *, founder: str, shown_sha256: str | None,
+            now: datetime | None = None) -> dict:
+    """The founder releases `task` exactly as it was shown: `shown_sha256` (view_digest of what the Desk displayed) must
+    equal the task as stored, re-derived under its row lock, else nothing is released (409 SOURCE_CHANGED, also when
+    absent). The packet is built from the task under that lock and the release audit row records its digest and the
+    task's source digest. One release per task: a repeat returns it (and restarts a SUSPENDED or REFUSED delivery of
+    that exact packet, which delivery re-verifies). Caller handles commit failures; this commits on success."""
+    if not approval_identity.is_founder_id(founder):
+        raise PermissionError("only the verified founder may release a task to Stage C")
+    if not sender_enabled():
+        raise HandoffError(403, "HANDOFF_DISABLED")
+    db.refresh(task, with_for_update=True)
+    now = _now(now)
+    if not isinstance(shown_sha256, str) or not hmac.compare_digest(shown_sha256, view_digest(db, task)):
+        raise HandoffError(409, "SOURCE_CHANGED")
+    remote = _remote(task)
+    # An expired release that Stage C confirmed it never imported (_deliver probes before it records
+    # RELEASE_EXPIRED) can never be delivered: the founder's retry is a NEW release (new id, expiry, audit row and
+    # signature) of the task as stored and shown now. Stage C refuses the old packet on its own clock.
+    renew = (remote is not None and task.status == enums.TaskStatus.WAITING_EXTERNAL
+             and remote.get("delivery") == "REFUSED" and remote.get("last_error_code") == "RELEASE_EXPIRED"
+             and not remote.get("remote_task_key"))
+    if remote is not None and not renew:
+        if remote.get("delivery") in ("SUSPENDED", "REFUSED") and task.status == enums.TaskStatus.WAITING_EXTERNAL:
+            _set_remote(task, delivery="PENDING", attempts=0, next_attempt_at=None, last_error_code=None)
+            audit.record(db, actor=founder, action="handoff.retry", entity_type="task", entity_key=task.key,
+                         task_id=task.id, after={"id": remote.get("id"), "payload_sha256": remote.get("payload_sha256")})
+        db.commit()
+        remote = _remote(task)
+        return {"id": remote["id"], "payload_sha256": remote["payload_sha256"], "delivery": remote["delivery"]}
+    if not renew and task.status not in RELEASABLE:
+        raise HandoffError(409, "TASK_NOT_RELEASABLE")
+    text = _eligible_text(db, task)
+    packet = {"version": VERSION, "id": str(uuid.uuid4()), "origin": "production", "origin_task_key": task.key,
+              "repository": control.AUTH_REPOSITORY, "issued_at": now.isoformat(),
+              "expires_at": (now + MAX_TTL).isoformat(), "risk": "LOW", "kind": "code_change", "task": text}
+    packet["payload_sha256"] = digest(packet)
+    if len(canonical({**packet, "release": {"released_by": founder, "audit_id": 10 ** 12, "signature": "0" * 128}})) \
+            > MAX_REQUEST_BYTES:
+        raise HandoffError(422, "TASK_TOO_LARGE")   # never parked with a packet the receiver would refuse
+    previous, remote_before = task.status, remote
+    # Rollback safety (class D): the local scheduling opt-ins are kept in the record and cleared on the task, so a
+    # previous worker (which knows nothing of the handoff) can never claim or release the task locally.
+    ctx = dict(task.context or {})
+    local = {**((remote or {}).get("local_opt_ins") or {}),
+             **{k: ctx.pop(k) for k in ("autonomous", "release_on_dependencies") if k in ctx}}
+    task.context = ctx
+    remote = _set_remote(task, local_opt_ins=local, id=packet["id"], payload_sha256=packet["payload_sha256"],
+                         source_sha256=source_digest(db, task), packet=packet, released_by=founder,
+                         released_at=now.isoformat(), expires_at=packet["expires_at"], delivery="PENDING",
+                         attempts=0, attempt=None, next_attempt_at=None, last_attempt_at=None, last_success_at=None,
+                         last_error_code=None, remote_task_key=None, poll_failures=0, withdrawal="NONE",
+                         expiry_withdrawal=None)   # the replacement id is probed for a lost receipt like any other
+    task.status = enums.TaskStatus.WAITING_EXTERNAL
+    if isinstance(task.artifacts, dict) and "remote_stage_c" in task.artifacts:   # no stale report survives a release
+        task.artifacts = {k: v for k, v in task.artifacts.items() if k != "remote_stage_c"}
+    audit.record(db, actor=founder, action="handoff.release", entity_type="task", entity_key=task.key,
+                 task_id=task.id, before={"status": previous.value, "replaces": (remote_before or {}).get("id")},
+                 after={"status": task.status.value, **_release_fields(remote)})
+    db.commit()
+    return {"id": remote["id"], "payload_sha256": remote["payload_sha256"], "delivery": "PENDING"}
+
+
+def _release_fields(remote: dict) -> dict:
+    return {k: remote.get(k) for k in ("id", "payload_sha256", "source_sha256", "expires_at", "released_by")}
+
+
+def _release_entry(db: Session, task: models.Task, remote: dict) -> models.AuditLog | None:
+    """The founder's newest release audit row for the task, if it is exactly this record's release."""
+    released_by = remote.get("released_by")
+    entry = db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == "handoff.release", models.AuditLog.entity_key == task.key,
+        models.AuditLog.task_id == task.id).order_by(models.AuditLog.id.desc()).limit(1)).first()
+    after = entry.after if entry is not None and isinstance(entry.after, dict) else {}
+    if (entry is None or not approval_identity.is_founder_id(released_by) or entry.actor != released_by
+            or any(after.get(k) != v for k, v in _release_fields(remote).items())):
+        return None
+    return entry
+
+
+def _release_denial(db: Session, task: models.Task, remote: dict) -> str | None:
+    """Does the founder's release still stand? Checked under the task lock before any signature is made: the packet
+    and its audited release, the task still waiting on Stage C (not closed by the founder), its text unchanged, its
+    dependencies DONE and agents not paused."""
+    packet = remote.get("packet") if remote else None
+    if not isinstance(packet, dict) or remote.get("payload_sha256") != packet.get("payload_sha256") \
+            or digest(packet) != packet.get("payload_sha256") or packet.get("id") != remote.get("id") \
+            or packet.get("origin_task_key") != task.key:
+        return "PACKET_INVALID"
+    if _release_entry(db, task, remote) is None:
+        return "RELEASE_NOT_AUTHORIZED"
+    if task.status != enums.TaskStatus.WAITING_EXTERNAL or remote.get("withdrawal", "NONE") != "NONE":
+        return "RELEASE_WITHDRAWN"   # a closed task's withdrawal outranks any later status: never "open" again
+    if source_digest(db, task) != remote.get("source_sha256"):
+        return "TASK_CHANGED"
+    if _open_dependencies(db, task):
+        return "DEPENDENCIES_OPEN"
+    project = db.get(models.Project, task.project_id) if task.project_id is not None else None
+    if task.project_id is not None and (project is None or _project_refused(project)):
+        return "PROJECT_NOT_ACTIVE"
+    if _gate_denial(db, task):
+        return "GATE_HELD"   # agent disabled or business unit not active: no delivery, no "open" renewal
+    if control.agents_paused(db):
+        return "PAUSED"
+    return None
+
+
+def delivery_denial(db: Session, task: models.Task, now: datetime) -> str | None:
+    """Before delivery: the release stands and has not expired."""
+    denial = _release_denial(db, task, _remote(task))
+    if denial:
+        return denial
+    expires = _utc(_remote(task)["packet"].get("expires_at"))
+    return "RELEASE_EXPIRED" if expires is None or now >= expires else None
+
+
+def status_refusal(db: Session, task: models.Task, status: enums.TaskStatus) -> str | None:
+    """What the founder's status route may not do to a handed-off task: production never runs it. The founder closes
+    it by hand (DONE or CANCELLED): closed() then withdraws the import on Stage C."""
+    remote = _remote(task) if released(db, task) else None
+    if remote is not None and status == enums.TaskStatus.WAITING_EXTERNAL and remote.get("withdrawal", "NONE") != "NONE":
+        # Reopening would end the withdrawal's retries (sync reads only closed tasks for it) and restart "open".
+        return "a closed task handed to Stage C stays closed: its import is withdrawn there for good"
+    if remote is None or status in (enums.TaskStatus.CANCELLED, enums.TaskStatus.DONE,
+                                    enums.TaskStatus.WAITING_EXTERNAL):
+        return None
+    return "a task handed to Stage C stays WAITING_EXTERNAL until the founder closes it (DONE or CANCELLED)"
+
+
+def closed(task: models.Task, status: enums.TaskStatus) -> None:
+    """The founder's status route closes a released task (DONE or CANCELLED; caller holds the lock and commits): its
+    polls and "open" statements stop, and the import is to be withdrawn on Stage C. PENDING until Stage C answers the
+    signed withdrawal (sync retries it with back-off); the Desk shows it as not confirmed until then."""
+    remote = _remote(task)
+    if (remote is not None and status in (enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED)
+            and remote.get("withdrawal") != "CONFIRMED"):
+        _set_remote(task, withdrawal="PENDING", withdraw_next_at=None)
+
+
+# ---------------------------------------------------------------------------- transport
+Transport = Callable[..., tuple[int, bytes, str | None]]   # (method, path, body, extra headers | None)
+
+
+def http_transport(method: str, path: str, body: bytes | None,
+                   extra: dict | None = None) -> tuple[int, bytes, str | None]:
+    """One HTTPS request to the configured Stage C origin: certificate verification on, no redirects, no proxy
+    environment, no content encoding, the response size bounded before any byte past it is kept. Every socket
+    operation (connect, each read, each write) has a timeout of at most TIMEOUT_S, and the whole request DEADLINE_S: at
+    the deadline this returns without waiting for the request thread (never joined: a reply dripping header bytes, or a
+    slow name lookup, could hold a join open). The client (its socket) is closed, so the abandoned thread ends at its
+    next socket operation. Transport errors are status 0, never raised."""
+    import httpx
+    origin, token = stage_c_origin(), _token()
+    if origin is None or token is None:
+        return 0, b"", None
+    headers = {"authorization": f"Bearer {token}", "accept": "application/json", "accept-encoding": "identity",
+               **(extra or {})}
+    if body is not None:
+        headers["content-type"] = "application/json"
+    if os.environ.get(ACCESS_ID_ENV) and os.environ.get(ACCESS_SECRET_ENV):
+        headers["cf-access-client-id"] = os.environ[ACCESS_ID_ENV]
+        headers["cf-access-client-secret"] = os.environ[ACCESS_SECRET_ENV]
+    deadline, client = time.monotonic() + DEADLINE_S, None
+
+    def call() -> tuple[int, bytes, str | None]:
+        with client.stream(method, origin + path, content=body, headers=headers) as r:
+            if r.headers.get("content-encoding", "identity") != "identity":
+                return 0, b"", None
+            data = b""
+            for chunk in r.iter_raw():
+                if len(data) + len(chunk) > MAX_RESPONSE_BYTES or time.monotonic() > deadline:
+                    return 0, b"", None
+                data += chunk
+            return r.status_code, data, r.headers.get(MAC_HEADER)
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        client = httpx.Client(trust_env=False, follow_redirects=False, verify=True,
+                              timeout=max(min(TIMEOUT_S, deadline - time.monotonic()), 0.01))
+        return pool.submit(call).result(timeout=max(deadline - time.monotonic(), 0))
+    except Exception:  # noqa: BLE001 - any transport failure or the deadline is a retryable "unreachable"
+        log.warning("stage c handoff transport failed: %s %s", method, path)
+        return 0, b"", None
+    finally:
+        if client is not None:
+            client.close()          # closes the socket: a request still running past the deadline ends here
+        pool.shutdown(wait=False, cancel_futures=True)   # the deadline bounds the worker tick: never wait on the thread
+
+
+def _verified(method: str, path: str, status: int, request: bytes | None, body: bytes, sig: str | None) -> dict | None:
+    """The reply JSON when its MAC proves it answers exactly this request with exactly this status."""
+    # A MAC is 64 hex characters; anything else (a non-ASCII header included) is a mismatch, never an exception.
+    if (not isinstance(sig, str) or re.fullmatch(r"[0-9a-f]{64}", sig) is None or len(body) > MAX_RESPONSE_BYTES
+            or not hmac.compare_digest(sig, mac(method, path, status, request, body))):
+        return None
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+# ---------------------------------------------------------------------------- sync (production worker tick)
+def _locked(db: Session, task_id: int) -> models.Task | None:
+    return db.scalar(select(models.Task).where(models.Task.id == task_id).with_for_update()
+                     .execution_options(populate_existing=True))
+
+
+def _due(remote: dict, now: datetime) -> bool:
+    at = _utc(remote.get("next_attempt_at"))
+    return at is None or at <= now
+
+
+def _backoff(failures: int) -> timedelta:
+    return min(timedelta(seconds=30 * 2 ** min(max(failures - 1, 0), 10)), MAX_BACKOFF)   # exponent capped
+
+
+def sync(db: Session, transport: Transport | None = None, *, paused: bool = False,
+         now: datetime | None = None) -> dict:
+    """Deterministic, model-free, bounded: at most REQUESTS_PER_TICK work items: withdrawals of closed tasks (the
+    safe direction, sent even while paused, never more than leave one slot for a due delivery), then deliveries, then
+    status reads, so polls never starve a pending release. Only tasks waiting on Stage C, or closed with their
+    withdrawal not yet confirmed, are read. Each item re-checks its state under its own row lock; no lock or
+    transaction is held across a request. Any exception in an item is counted as a failure of that item."""
+    if not sender_enabled():
+        return {"handoff": "disabled"}
+    if _signing_key() is None:   # only a process holding the release key sends anything (the release route refuses)
+        return {"handoff": "no_signing_key"}
+    transport = transport or http_transport
+    remote_col = models.Task.context["remote_stage_c"]
+    rows = db.execute(select(models.Task.id, models.Task.status, models.Task.context).where(
+        remote_col["id"].as_string().is_not(None),
+        (models.Task.status == enums.TaskStatus.WAITING_EXTERNAL)
+        | (models.Task.status.in_((enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED))
+           & (remote_col["withdrawal"].as_string() == "PENDING"))).order_by(models.Task.id)).all()
+    db.commit()  # end the read transaction before any network call
+    at = _now(now)
+    withdrawals, polls, deliveries = [], [], []
+    for task_id, status, ctx in rows:
+        # The same validation as every item (_remote), before any slot is given: an invalid row takes none.
+        remote = _valid_remote(ctx.get("remote_stage_c") if isinstance(ctx, dict) else None)
+        if remote is None:
+            continue
+        if status != enums.TaskStatus.WAITING_EXTERNAL:
+            if _due({"next_attempt_at": remote.get("withdraw_next_at")}, at):
+                withdrawals.append(task_id)
+        elif not _due(remote, at):
+            continue
+        elif remote.get("delivery") == "DELIVERED":
+            polls.append((remote.get("last_attempt_at") or "", task_id))
+        elif remote.get("delivery") == "PENDING" and not paused:
+            deliveries.append(task_id)
+    # One slot is kept for the oldest due poll: its signed "open" statement renews Stage C's lease, which due
+    # withdrawals and deliveries must never starve (they share the rest; withdrawals still leave one for deliveries).
+    polls = [i for _, i in sorted(polls)]
+    free = REQUESTS_PER_TICK - (1 if polls else 0)
+    withdrawals = withdrawals[:free - (1 if deliveries else 0)]
+    deliveries = deliveries[:free - len(withdrawals)]
+    work = [("withdraw", i) for i in withdrawals] + [("deliver", i) for i in deliveries] + [("poll", i) for i in polls]
+    done = []
+    for kind, task_id in work[:REQUESTS_PER_TICK]:
+        held: dict = {}   # the attempt token this item reserved, if any (_errored applies only to that attempt)
+        try:
+            done.append({"withdraw": _withdraw, "poll": _poll, "deliver": _deliver}[kind](db, task_id, transport, now,
+                                                                                          held))
+        except Exception:  # noqa: BLE001 - one bad row must not stop the others or the worker tick
+            db.rollback()
+            log.exception("stage c handoff %s failed for task id %s", kind, task_id)
+            done.append(_errored(db, task_id, kind, now, held.get("token")))
+    return {"handoff": "enabled", "requests": done}
+
+
+_PHASE = {"deliver": ("delivery", "PENDING", "attempt"), "poll": ("delivery", "DELIVERED", "attempt"),
+          "withdraw": ("withdrawal", "PENDING", "withdraw_attempt")}
+
+
+RENEW_EVERY = POLL_EVERY
+
+
+@contextmanager
+def renewing(bind, transport: Transport | None = None):
+    """Production's lease renewal during one long piece of worker work (a provider call can outlast OPEN_WINDOW):
+    a bounded background thread runs the existing sync() every RENEW_EVERY on its own session (its polls carry the
+    signed "open" statement only while every release check passes under the task lock; a pause, close or change
+    still stops it, and a close sends the withdrawal). Stopped and joined (bounded) when the work ends. No-op unless
+    this process is the enabled sender."""
+    if not sender_enabled() or _signing_key() is None:
+        yield
+        return
+    stop = threading.Event()
+
+    def loop():
+        while not stop.wait(RENEW_EVERY.total_seconds()):
+            try:
+                with Session(bind) as s:
+                    sync(s, transport, paused=control.agents_paused(s))
+            except Exception:  # noqa: BLE001 - a failed renewal only lets the lease run out (Stage C stops, safely)
+                log.exception("stage c handoff renewal failed")
+    thread = threading.Thread(target=loop, name="stage-c-handoff-renew", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=DEADLINE_S * (REQUESTS_PER_TICK + 1))
+
+
+def _errored(db: Session, task_id: int, kind: str, now: datetime | None, token: str | None = None) -> dict:
+    """An item raised: its failure counter advances and it backs off like any other failure (a delivery is SUSPENDED
+    at MAX_DELIVERY_FAILURES), so a reply that makes the code raise can never retry without bound. Only for the same
+    attempt: the record must still be in the item's phase and, once the item reserved a token, still name it (a raise
+    before reserving happened under the item's own lock, with nothing newer to overwrite), so a late exception never
+    overwrites a newer result or reservation."""
+    try:
+        task = _locked(db, task_id)
+        remote = _remote(task) if task is not None else None
+        field, phase, slot = _PHASE[kind]
+        if remote is None or remote.get(field) != phase or (token is not None and remote.get(slot) != token):
+            db.commit()
+        elif kind == "withdraw":
+            _withdraw_failed(db, task, remote, "ERROR", _now(now))
+        else:
+            _fail(db, task, remote, "ERROR", hard=False, now=_now(now), delivery=kind == "deliver")
+    except Exception:  # noqa: BLE001 - the tick goes on; the reservation's own expiry bounds the next attempt
+        db.rollback()
+    return {"task_id": task_id, "kind": kind, "outcome": "ERROR"}
+
+
+def _reserve(task: models.Task, now: datetime, held: dict | None = None) -> str:
+    """Reserve one request on the record (caller holds the lock, commits): its reply is applied only while the record
+    still names this attempt in the same phase, so a late reply never moves the handoff backwards."""
+    token = uuid.uuid4().hex
+    _set_remote(task, attempt=token, next_attempt_at=(now + timedelta(seconds=DEADLINE_S + 30)).isoformat())
+    if held is not None:
+        held["token"] = token
+    return token
+
+
+def _reclaim(db: Session, task_id: int, token: str, phase: str) -> tuple[models.Task | None, dict | None]:
+    task = _locked(db, task_id)
+    remote = _remote(task) if task is not None else None
+    if (remote is None or remote.get("attempt") != token or remote.get("delivery") != phase
+            or task.status != enums.TaskStatus.WAITING_EXTERNAL):
+        db.commit()
+        return None, None
+    return task, remote
+
+
+def _fail(db, task, remote, code: str, *, hard: bool, now: datetime, delivery: bool, retry: str = "PENDING") -> dict:
+    attempts = int(remote.get("attempts") or 0) + 1 if delivery else int(remote.get("attempts") or 0)
+    polls = int(remote.get("poll_failures") or 0) + (0 if delivery else 1)
+    state = remote.get("delivery")
+    if delivery:
+        state = "REFUSED" if hard else ("SUSPENDED" if attempts >= MAX_DELIVERY_FAILURES else retry)
+    _set_remote(task, delivery=state, attempts=attempts, poll_failures=polls, last_error_code=code, attempt=None,
+                last_attempt_at=now.isoformat(), next_attempt_at=(now + _backoff(attempts if delivery else polls)).isoformat())
+    if delivery:
+        audit.record(db, actor="company-worker", action="handoff.delivery_failed", entity_type="task",
+                     entity_key=task.key, task_id=task.id,
+                     after={"id": remote.get("id"), "code": code, "delivery": state, "attempts": attempts})
+    db.commit()
+    return {"task": task.key, "kind": "deliver" if delivery else "poll", "outcome": code}
+
+
+def _refusal(method: str, path: str, status: int, request: bytes | None, body: bytes, sig: str | None) -> str | None:
+    """A hard refusal only when Stage C itself said so: a MAC-verified error reply with a HARD_STOP status. An
+    unauthenticated status (a proxy, an attacker on the path) is always a retryable failure."""
+    data = _verified(method, path, status, request, body, sig) if status in HARD_STOP else None
+    code = data.get("error") if data else None
+    return code if isinstance(code, str) and re.fullmatch(_CODE, code) else None
+
+
+def _deliver(db: Session, task_id: int, transport: Transport, now: datetime | None, held: dict | None = None) -> dict:
+    task = _locked(db, task_id)
+    remote = _remote(task) if task is not None else None
+    at = _now(now)
+    if remote is None or remote.get("delivery") != "PENDING" or not _due(remote, at):
+        db.commit()
+        return {"task_id": task_id, "kind": "deliver", "outcome": "SKIPPED"}
+    denial = delivery_denial(db, task, at)
+    if denial == "PAUSED":
+        db.commit()
+        return {"task": task.key, "kind": "deliver", "outcome": "PAUSED"}
+    if denial == "RELEASE_EXPIRED":
+        return _probe_expired(db, task, remote, transport, now, held)
+    if denial:
+        return _fail(db, task, remote, denial, hard=True, now=at, delivery=True)
+    entry, hid, sha, by = _release_entry(db, task, remote), remote["id"], remote["payload_sha256"], remote["released_by"]
+    body = canonical({**remote["packet"], "release": {"released_by": by, "audit_id": entry.id, "signature": sign(
+        "import", id=hid, payload_sha256=sha, released_by=by, audit_id=entry.id)}})
+    token = _reserve(task, at, held)   # status, pause, dependencies and release were re-checked just above, under this lock
+    db.commit()   # release the row lock before the network call
+    # One more look right before sending (no lock is held across a request, so a window always remains). The window
+    # is safe: Stage C never runs an import without its founder's own grant and a fresh signed "open" statement;
+    # a close meanwhile queues the signed withdrawal (closed()); the receipt is recorded and marked below.
+    still = db.scalar(select(models.Task.status).where(models.Task.id == task_id))
+    stop = still != enums.TaskStatus.WAITING_EXTERNAL or control.agents_paused(db)
+    db.commit()
+    if stop:
+        return {"task_id": task_id, "kind": "deliver", "outcome": "CHANGED"}
+    path = API_PREFIX + hid
+    status, reply, sig = transport("PUT", path, body, None)
+    # The reply is applied to this attempt even if the founder closed (or paused) meanwhile: an import Stage C made
+    # is never discarded on production; it stays visible on the Desk, marked.
+    task = _locked(db, task_id)
+    remote = _remote(task) if task is not None else None
+    if remote is None or remote.get("attempt") != token or remote.get("delivery") != "PENDING":
+        db.commit()
+        return {"task_id": task_id, "kind": "deliver", "outcome": "SKIPPED"}
+    at = _now(now)
+    data = _verified("PUT", path, status, body, reply, sig) if status in (200, 201) else None
+    try:
+        receipt = Receipt.model_validate(data) if data is not None else None
+    except ValidationError:
+        receipt = None
+    if receipt is None or receipt.id != hid or receipt.payload_sha256 != sha:
+        refused = _refusal("PUT", path, status, body, reply, sig)
+        code = refused or (("BAD_RESPONSE" if data is not None else "BAD_MAC") if status in (200, 201)
+                           else _transport_code(status))
+        return _fail(db, task, remote, code, hard=refused is not None, now=at, delivery=True)
+    # Imported: Stage C runs it only under its founder's own per-task authorization, bound to this id and digest.
+    closed = task.status != enums.TaskStatus.WAITING_EXTERNAL
+    _set_remote(task, delivery="DELIVERED", remote_task_key=receipt.task_key, attempts=0, attempt=None,
+                last_error_code="CLOSED_DURING_DELIVERY" if closed else None, last_attempt_at=at.isoformat(),
+                last_success_at=at.isoformat(), next_attempt_at=None)
+    audit.record(db, actor="company-worker", action="handoff.delivery", entity_type="task", entity_key=task.key,
+                 task_id=task.id, after={"id": hid, "payload_sha256": sha, "remote_task_key": receipt.task_key,
+                                         "http": status})
+    db.commit()
+    return {"task": task.key, "kind": "deliver", "outcome": "IMPORTED"}
+
+
+def _same_attempt(db: Session, task_id: int, token: str) -> tuple[models.Task | None, dict | None]:
+    """The delivery reply is applied to this attempt even if the founder closed meanwhile (never discarded)."""
+    task = _locked(db, task_id)
+    remote = _remote(task) if task is not None else None
+    if remote is None or remote.get("attempt") != token or remote.get("delivery") != "PENDING":
+        db.commit()
+        return None, None
+    return task, remote
+
+
+def _probe_expired(db: Session, task: models.Task, remote: dict, transport: Transport, now: datetime | None,
+                   held: dict | None = None) -> dict:
+    """The release expired before production recorded a receipt. Stage C may still hold the import (a lost reply):
+    ask it (read-only GET by id) before giving up, so production never loses track of an import that exists. Found:
+    recorded as delivered. Stage C's own MAC'd NOT_FOUND: the id is withdrawn (below), then REFUSED with
+    RELEASE_EXPIRED, which the founder's retry renews (release). Anything else: a retryable failure."""
+    hid, sha = remote["id"], remote["payload_sha256"]
+    token = _reserve(task, _now(now), held)
+    db.commit()
+    path = API_PREFIX + hid
+    # Once production has sent this expiry withdrawal it is never probed again: Stage C may have committed it with
+    # the acknowledgement lost, and a withdrawn import must never be recorded DELIVERED (nor strand the renewal).
+    if not remote.get("expiry_withdrawal"):
+        status, reply, sig = transport("GET", path, None, None)
+        task, remote = _same_attempt(db, task.id, token)
+        if task is None:
+            return {"task_id": None, "kind": "deliver", "outcome": "SKIPPED"}
+        at = _now(now)
+        data = _verified("GET", path, status, None, reply, sig) if status == 200 else None
+        try:
+            snap = Snapshot.model_validate(data) if data is not None else None
+        except ValidationError:
+            snap = None
+        if snap is not None and snap.id == hid and snap.payload_sha256 == sha and snap.task_key:
+            _set_remote(task, delivery="DELIVERED", remote_task_key=snap.task_key, attempts=0, attempt=None,
+                        last_error_code=None, last_attempt_at=at.isoformat(), last_success_at=at.isoformat(),
+                        next_attempt_at=None)
+            audit.record(db, actor="company-worker", action="handoff.delivery", entity_type="task",
+                         entity_key=task.key, task_id=task.id,
+                         after={"id": hid, "payload_sha256": sha, "remote_task_key": snap.task_key, "recovered": True})
+            db.commit()
+            return {"task": task.key, "kind": "deliver", "outcome": "IMPORTED"}
+        if _refusal("GET", path, status, None, reply, sig) != "NOT_FOUND":
+            return _fail(db, task, remote, _transport_code(status) if status != 200 else "BAD_MAC", hard=False,
+                         now=at, delivery=True)
+        # NOT_FOUND only says nothing was committed yet: a PUT decided before expiry can still commit. Stage C's
+        # signed withdrawal of this id closes that race for good (stored for an id never imported; applied to a
+        # late import, which then never runs and frees the origin for the renewal). Recorded before it is sent.
+        _set_remote(task, expiry_withdrawal=True)
+        db.commit()
+    wbody = canonical({"version": VERSION, "id": hid, "withdrawn": True, "payload_sha256": sha,
+                       "signature": sign("withdraw", id=hid, payload_sha256=sha)})
+    wstatus, wreply, wsig = transport("PUT", path, wbody, None)
+    task, remote = _same_attempt(db, task.id, token)
+    if task is None:
+        return {"task_id": None, "kind": "deliver", "outcome": "SKIPPED"}
+    at = _now(now)
+    wdata = _verified("PUT", path, wstatus, wbody, wreply, wsig) if wstatus == 200 else None
+    if wdata != {"id": hid, "withdrawn": True}:   # retried (idempotent) until Stage C confirms; this id stays tracked
+        return _fail(db, task, remote, _transport_code(wstatus) if wstatus != 200 else "BAD_MAC", hard=False,
+                     now=at, delivery=True)
+    return _fail(db, task, remote, "RELEASE_EXPIRED", hard=True, now=at, delivery=True)
+
+
+def _withdraw(db: Session, task_id: int, transport: Transport, now: datetime | None, held: dict | None = None) -> dict:
+    """The founder closed a released task: send the signed, idempotent withdrawal of its import (id and digest) on
+    the import route. Stage C stores it for good and refuses grant, claim and a running step for that import. Until
+    Stage C's reply is recorded the withdrawal stays PENDING (retried with back-off, shown as not confirmed). The
+    reply is authenticated like every reply (a MAC keyed from the shared bearer): it only ends the retries."""
+    task = _locked(db, task_id)
+    remote = _remote(task) if task is not None else None
+    at = _now(now)
+    if (remote is None or remote.get("withdrawal") != "PENDING" or task.status == enums.TaskStatus.WAITING_EXTERNAL
+            or not _due({"next_attempt_at": remote.get("withdraw_next_at")}, at)):
+        db.commit()
+        return {"task_id": task_id, "kind": "withdraw", "outcome": "SKIPPED"}
+    if _release_entry(db, task, remote) is None or not _founder_closed(db, task):
+        # Task context is caller-writable (POST /tasks takes status and context): a withdrawal is signed only for the
+        # founder's audited release of this very task and the founder's audited close of it. Anything else is
+        # dropped for good (not PENDING), so a forged row cannot hold a withdrawal slot every tick either.
+        _set_remote(task, withdrawal="REFUSED", withdraw_attempt=None, last_error_code="RELEASE_NOT_AUTHORIZED")
+        db.commit()
+        return {"task_id": task_id, "kind": "withdraw", "outcome": "RELEASE_NOT_AUTHORIZED"}
+    hid, sha = remote["id"], remote["payload_sha256"]
+    body = canonical({"version": VERSION, "id": hid, "withdrawn": True, "payload_sha256": sha,
+                      "signature": sign("withdraw", id=hid, payload_sha256=sha)})
+    token = uuid.uuid4().hex
+    if held is not None:
+        held["token"] = token
+    _set_remote(task, withdraw_attempt=token, withdraw_next_at=(at + timedelta(seconds=DEADLINE_S + 30)).isoformat())
+    db.commit()
+    path = API_PREFIX + hid
+    status, reply, sig = transport("PUT", path, body, None)
+    task = _locked(db, task_id)
+    remote = _remote(task) if task is not None else None
+    if remote is None or remote.get("withdraw_attempt") != token or remote.get("withdrawal") != "PENDING":
+        db.commit()
+        return {"task_id": task_id, "kind": "withdraw", "outcome": "SKIPPED"}
+    at = _now(now)
+    data = _verified("PUT", path, status, body, reply, sig) if status == 200 else None
+    if data != {"id": hid, "withdrawn": True}:
+        return _withdraw_failed(db, task, remote, _transport_code(status) if status != 200 else "BAD_MAC", at)
+    # Stage C can never run it again, so the task's local opt-ins (kept aside at release) go back on the closed task.
+    task.context = {**task.context, **(remote.get("local_opt_ins") or {})}
+    _set_remote(task, withdrawal="CONFIRMED", withdraw_attempt=None, withdraw_next_at=None, last_error_code=None,
+                local_opt_ins={})
+    audit.record(db, actor="company-worker", action="handoff.withdrawn", entity_type="task", entity_key=task.key,
+                 task_id=task.id, after={"id": hid, "payload_sha256": sha, "status": task.status.value})
+    db.commit()
+    return {"task": task.key, "kind": "withdraw", "outcome": "WITHDRAWN"}
+
+
+def _founder_closed(db: Session, task: models.Task) -> bool:
+    """The newest status change of the task is the founder's close to its current status (the status route requires
+    the founder for DONE and CANCELLED and records it)."""
+    entry = db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == "task.status", models.AuditLog.entity_key == task.key,
+        models.AuditLog.task_id == task.id).order_by(models.AuditLog.id.desc()).limit(1)).first()
+    after = entry.after if entry is not None and isinstance(entry.after, dict) else {}
+    return (entry is not None and approval_identity.is_founder_id(entry.actor) and task.status in CLOSED
+            and after.get("status") == task.status.value)
+
+
+def _withdraw_failed(db: Session, task: models.Task, remote: dict, code: str, now: datetime) -> dict:
+    failures = int(remote.get("withdraw_failures") or 0) + 1
+    _set_remote(task, withdraw_attempt=None, withdraw_failures=failures, last_error_code=code,
+                withdraw_next_at=(now + _backoff(failures)).isoformat())
+    db.commit()
+    return {"task": task.key, "kind": "withdraw", "outcome": code}
+
+
+def _transport_code(status: int) -> str:
+    return "UNREACHABLE" if status == 0 else f"HTTP_{status}"
+
+
+def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None, held: dict | None = None) -> dict:
+    """Read Stage C's report for the Desk; its reply is applied only to the same attempt. While the task is still
+    WAITING_EXTERNAL and every release check passes (checked here under the task lock, the time read then), the
+    request carries production's signed "open" statement for this import: Stage C grants and claims only within
+    OPEN_WINDOW of the newest one. Paused, changed, blocked or closed: no statement, and Stage C's window runs out."""
+    task = _locked(db, task_id)
+    remote = _remote(task) if task is not None else None
+    at = _now(now)
+    if remote is None or remote.get("delivery") != "DELIVERED" or not _due(remote, at) \
+            or task.status != enums.TaskStatus.WAITING_EXTERNAL:
+        db.commit()
+        return {"task_id": task_id, "kind": "poll", "outcome": "SKIPPED"}
+    hid, sha = remote["id"], remote["payload_sha256"]
+    sent = at.astimezone(timezone.utc).isoformat()
+    still_open = ({OPEN_AT_HEADER: sent, OPEN_SIG_HEADER: sign("open", id=hid, payload_sha256=sha, sent_at=sent)}
+                  if _release_denial(db, task, remote) is None else None)
+    token = _reserve(task, at, held)
+    db.commit()
+    path = API_PREFIX + hid
+    status, reply, sig = transport("GET", path, None, still_open)
+    task, remote = _reclaim(db, task_id, token, "DELIVERED")
+    if task is None:
+        return {"task_id": task_id, "kind": "poll", "outcome": "SKIPPED"}
+    at = _now(now)
+    if status != 200:
+        return _fail(db, task, remote, _transport_code(status), hard=False, now=at, delivery=False)
+    data = _verified("GET", path, status, None, reply, sig)
+    if data is None:
+        return _fail(db, task, remote, "BAD_MAC", hard=False, now=at, delivery=False)
+    try:
+        snap = Snapshot.model_validate(data)
+    except ValidationError:
+        return _fail(db, task, remote, "BAD_RESPONSE", hard=False, now=at, delivery=False)
+    if (snap.id != hid or snap.payload_sha256 != sha or snap.task_key != remote.get("remote_task_key")
+            or (snap.task is not None and snap.task.ci is not None and snap.task.ci.state == "SUCCESS"
+                and (snap.task.pr is None or snap.task.pr.number is None or snap.task.ci.sha is None
+                     or snap.task.ci.sha != snap.task.pr.head_sha))):   # CI success only for a PR's own head
+        return _fail(db, task, remote, "BINDING_MISMATCH", hard=False, now=at, delivery=False)
+    return _observe(db, task, snap, at)
+
+
+def _observe(db, task, snap: Snapshot, now: datetime) -> dict:
+    """Store the newest report for the Desk. A report is newer only by its own generation time (recent, and later
+    than the one stored); it is shown, never acted on."""
+    stored = (task.artifacts or {}).get("remote_stage_c") if isinstance(task.artifacts, dict) else None
+    stored = stored if isinstance(stored, dict) else {}
+    fresh = {"attempt": None, "last_attempt_at": now.isoformat(), "poll_failures": 0, "last_error_code": None,
+             "next_attempt_at": (now + POLL_EVERY).isoformat()}
+    generated, last = _utc(snap.generated_at), _utc(stored.get("generated_at"))
+    if (generated is None or generated > now + CLOCK_SKEW or now - generated > STALE_AFTER
+            or (last is not None and generated <= last)):
+        _set_remote(task, **{**fresh, "last_error_code": "STALE_REPORT"})
+        db.commit()
+        return {"task": task.key, "kind": "poll", "outcome": "STALE"}
+    _set_remote(task, **fresh, last_success_at=now.isoformat())
+    dumped = snap.model_dump(mode="json")
+    changed = {k: v for k, v in dumped.items() if k != "generated_at"} != {
+        k: v for k, v in (stored.get("snapshot") or {}).items() if k != "generated_at"}
+    task.artifacts = {**(task.artifacts or {}), "remote_stage_c": {
+        "observed_at": now.isoformat(), "generated_at": generated.isoformat(), "snapshot": dumped}}
+    if changed:
+        audit.record(db, actor="company-worker", action="handoff.observed", entity_type="task", entity_key=task.key,
+                     task_id=task.id, after={"id": snap.id, "remote_task_key": snap.task_key,
+                                             "remote_status": snap.task.status.value if snap.task else None,
+                                             "stage": snap.task.stage if snap.task else None})
+    db.commit()
+    return {"task": task.key, "kind": "poll", "outcome": "OBSERVED" if changed else "UNCHANGED"}
+
+
+# ---------------------------------------------------------------------------- Desk read model (production)
+def desk_view(task: models.Task, now: datetime | None = None) -> dict | None:
+    """Allowlisted handoff state for the Desk. The snapshot is what Stage C reported (validated, authenticated), not a
+    production fact; without a successful read in STALE_AFTER the state is UNKNOWN, never success."""
+    remote = _remote(task)
+    if remote is None:
+        return None
+    now = now or datetime.now(timezone.utc)
+    stored = (task.artifacts or {}).get("remote_stage_c") if isinstance(task.artifacts, dict) else None
+    stored = stored if isinstance(stored, dict) else {}
+    generated = _utc(stored.get("generated_at"))
+    snap = stored.get("snapshot")
+    try:   # fresh only for a valid report about exactly this record's handoff and digest
+        ok = (isinstance(snap, dict) and Snapshot.model_validate(snap).id == remote.get("id")
+              and snap.get("payload_sha256") == remote.get("payload_sha256"))
+    except ValidationError:
+        ok = False
+    fresh = ok and generated is not None and timedelta(seconds=-60) <= now - generated <= STALE_AFTER
+    if not ok:   # an invalid report, or one about another handoff, is never shown at all
+        stored = {}
+    return {"id": remote.get("id"), "payload_sha256": remote.get("payload_sha256"),
+            "delivery": remote.get("delivery"), "remote_task_key": remote.get("remote_task_key"),
+            "released_at": remote.get("released_at"), "expires_at": remote.get("expires_at"),
+            "last_error_code": remote.get("last_error_code"), "last_success_at": remote.get("last_success_at"),
+            "freshness": "FRESH" if fresh else "UNKNOWN", "source": "Stage C reported",
+            # NONE; PENDING: the founder closed the task and Stage C has not confirmed the withdrawal (never shown
+            # as cancelled or safe); CONFIRMED: Stage C recorded it.
+            "withdrawal": remote.get("withdrawal") if remote.get("withdrawal") in ("PENDING", "CONFIRMED") else "NONE",
+            "observed_at": stored.get("observed_at"), "snapshot": stored.get("snapshot")}
+
+
+def desk_list(db: Session, now: datetime | None = None) -> list[dict]:
+    tasks = db.scalars(select(models.Task).where(
+        models.Task.context["remote_stage_c"]["id"].as_string().is_not(None))
+        .order_by(models.Task.updated_at.desc(), models.Task.id.desc()).limit(50)).all()
+    return [{"key": t.key, "title": redact(t.title or "")[:200], "status": t.status.value, "handoff": view}
+            for t in tasks if (view := desk_view(t, now)) is not None]
+
+
+# =========================================================================== Stage C (receiver)
+def _row(db: Session, hid: str, lock: bool = False) -> models.ControlState | None:
+    stmt = select(models.ControlState).where(models.ControlState.key == KEY_PREFIX + hid)
+    if lock:
+        stmt = stmt.with_for_update()
+    return db.scalar(stmt.execution_options(populate_existing=True))
+
+
+def _receipt(db: Session, hid: str, value: dict) -> dict:
+    task = db.scalar(select(models.Task).where(models.Task.key == value.get("task_key")))
+    return {"version": VERSION, "id": hid, "payload_sha256": value.get("payload_sha256"),
+            "task_key": value.get("task_key"), "status": task.status.value if task else None}
+
+
+def import_packet(db: Session, hid: str, raw, now: datetime | None = None, _retried: bool = False) -> tuple[int, dict]:
+    """Idempotent import of one signed, immutable packet: 201 created, 200 identical replay. One import per
+    production task (its origin row, locked first, names the one handoff id it may have). The import, its task, its
+    durable task mark and the audit commit together. The task is stored without `autonomous` (class D)."""
+    from app import stage_c_worker
+    try:
+        packet = Packet.model_validate(raw)
+    except ValidationError:
+        raise HandoffError(422, "MALFORMED")
+    issued, expires = _utc(packet.issued_at), _utc(packet.expires_at)
+    if (packet.id != hid or digest(raw) != packet.payload_sha256 or issued is None or expires is None
+            or not timedelta(0) < expires - issued <= MAX_TTL
+            or packet.task.title != " ".join(packet.task.title.split())):   # stored as sent: the grant re-digests it
+        raise HandoffError(422, "MALFORMED")
+    # The bearer only admits the caller; the founder's release is proven by production's release-key signature over
+    # this digest, the founder's identity and production's release audit row. Without it nothing is imported.
+    rel = packet.release
+    if not approval_identity.is_founder_id(rel.released_by) or not signed_by_production(
+            rel.signature, "import", id=hid, payload_sha256=packet.payload_sha256, released_by=rel.released_by,
+            audit_id=rel.audit_id):
+        raise HandoffError(403, "RELEASE_UNVERIFIED")
+    if packet.risk != "LOW" or packet.kind != "code_change":
+        raise HandoffError(422, "NOT_ELIGIBLE")
+    origin = _locked_state(db, ORIGIN_PREFIX + packet.origin_task_key)
+    taken = (origin.value or {}).get("id") if isinstance(origin.value, dict) else None
+    if taken not in (None, hid):
+        # Still one live import per production task: only an import production withdrew (an expired release it
+        # renews, _probe_expired) yields its origin. It never runs again (withdrawal is terminal).
+        held = _row(db, taken)
+        if not (held is not None and isinstance(held.value, dict) and held.value.get("withdrawn_at")):
+            raise HandoffError(409, "ORIGIN_ALREADY_IMPORTED")
+    row = _row(db, hid, lock=True)
+    if row is not None:
+        value = row.value if isinstance(row.value, dict) else {}
+        if value.get("withdrawn_at"):
+            raise HandoffError(410, "WITHDRAWN")   # terminal: a withdrawn id is never imported, even if never seen
+        if value.get("payload_sha256") != packet.payload_sha256 or not value.get("task_key"):
+            raise HandoffError(409, "PAYLOAD_CONFLICT")
+        db.commit()
+        return 200, _receipt(db, hid, value)   # a replay reports, never requeues or touches the task
+    now = _now(now)
+    if issued > now + CLOCK_SKEW:
+        raise HandoffError(422, "MALFORMED")
+    if now >= expires:
+        raise HandoffError(410, "EXPIRED")
+    scope = {"paths": list(packet.task.paths)}
+    if stage_c_worker.scope_refused(scope, set(stage_c_worker.task_paths())):
+        raise HandoffError(422, "SCOPE_REFUSED")
+    project = db.scalar(select(models.Project).where(models.Project.key == "company-os"))
+    agent = db.scalar(select(models.Agent).where(models.Agent.key == "developer"))
+    from app import repo_guardian
+    if (project is None or agent is None
+            or repo_guardian.repository_name(project.repository) != packet.repository):   # target repository
+        raise HandoffError(409, "RECEIVER_NOT_CONFIGURED")
+    # The envelope is every digested field but the task text, exactly as sent: with the imported task's own text it
+    # re-derives payload_sha256 (_content_denial), so a grant never covers text the founder did not release.
+    envelope = {k: v for k, v in raw.items() if k not in ("task", "payload_sha256", "release")}
+    title = packet.task.title
+    task = models.Task(
+        title=title, description=title,   # the private title also lives in a privacy-scanned field
+        objective=packet.task.objective, success_criteria=packet.task.success_criteria,
+        status=enums.TaskStatus.BACKLOG, risk_level=enums.RiskLevel.LOW, approval_required=False,
+        assigned_agent_id=agent.id, project_id=project.id, created_by=SERVICE,
+        dedupe_key=f"handoff:production:{hid}",
+        context={"write": True, "stage_c": scope,
+                 "remote_stage_c": {"id": hid, "origin": "production", "origin_task_key": packet.origin_task_key,
+                                    "payload_sha256": packet.payload_sha256}})
+    try:
+        keys.add_with_key(db, task, "TASK")
+    except keys.DuplicateOpenWork:
+        db.rollback()
+        raise HandoffError(409, "PAYLOAD_CONFLICT")
+    value = {"origin": "production", "origin_task_key": packet.origin_task_key,
+             "payload_sha256": packet.payload_sha256, "task_key": task.key, "project_id": project.id,
+             "expires_at": expires.isoformat(), "first_authorized_at": None, "released_by": rel.released_by,
+             "release_audit_id": rel.audit_id, "envelope": envelope,
+             }
+    db.add(models.ControlState(key=KEY_PREFIX + hid, value=value, updated_by=SERVICE))
+    db.add(models.ControlState(key=TASK_PREFIX + task.key, value={"id": hid}, updated_by=SERVICE))
+    origin.value = {"id": hid}
+    audit.record(db, actor=SERVICE, action="task.create", entity_type="task", entity_key=task.key,
+                 reason="stage c handoff import", task_id=task.id,
+                 after={"status": task.status.value, "handoff_id": hid})
+    audit.record(db, actor=SERVICE, action="handoff.import", entity_type="control_state",
+                 entity_key=KEY_PREFIX + hid, task_id=task.id,
+                 after={"id": hid, "payload_sha256": packet.payload_sha256, "task_key": task.key,
+                        "origin_task_key": packet.origin_task_key, "released_by": rel.released_by,
+                        "release_audit_id": rel.audit_id})
+    try:
+        db.commit()
+    except IntegrityError:   # a concurrent delivery of the same id won (same primary key): answer from it, once
+        db.rollback()
+        if _retried:
+            raise HandoffError(409, "PAYLOAD_CONFLICT")
+        return import_packet(db, hid, raw, None, _retried=True)
+    return 201, _receipt(db, hid, value)
+
+
+class Withdrawal(_Strict):
+    """Production's signed statement that the founder closed the task of this import (sign("withdraw", ...))."""
+    version: Literal[1]
+    id: str = Field(pattern=UUID_RE)
+    withdrawn: Literal[True]
+    payload_sha256: str = Field(pattern=_SHA64)
+    signature: str = Field(pattern=r"^[0-9a-f]{128}$")
+
+
+def withdraw_import(db: Session, hid: str, raw, now: datetime | None = None, _retried: bool = False) -> tuple[int, dict]:
+    """Stage C: record production's signed withdrawal of one import, for good. Idempotent; terminal (no later "open"
+    statement or import undoes it); stored even for an id never imported, so a delayed packet cannot arrive after it.
+    From then on grant, claim and each step of a run are refused for that import (_import_denial, run_denial)."""
+    try:
+        w = Withdrawal.model_validate(raw)
+    except ValidationError:
+        raise HandoffError(422, "MALFORMED")
+    if w.id != hid or not signed_by_production(w.signature, "withdraw", id=hid, payload_sha256=w.payload_sha256):
+        raise HandoffError(403, "WITHDRAWAL_UNVERIFIED")
+    peek = _row(db, hid)   # lock order task -> handoff row, as a grant and a claim
+    task_key = peek.value.get("task_key") if peek is not None and isinstance(peek.value, dict) else None
+    task = db.scalar(select(models.Task).where(models.Task.key == task_key).with_for_update()) if task_key else None
+    row = _row(db, hid, lock=True)
+    if row is not None and isinstance(row.value, dict) and row.value.get("task_key") != task_key:
+        # An import committed between the peek and this lock: its task was not locked, so a claim could still act
+        # on the unwithdrawn record. Start over (once) so the task lock is taken first, like a grant and a claim.
+        db.rollback()
+        if _retried:
+            raise HandoffError(409, "PAYLOAD_CONFLICT")
+        return withdraw_import(db, hid, raw, None, _retried=True)
+    now = _now(now)
+    if row is None:
+        try:
+            with db.begin_nested():
+                db.add(models.ControlState(key=KEY_PREFIX + hid, updated_by=SERVICE, value={
+                    "payload_sha256": w.payload_sha256, "task_key": None, "withdrawn_at": now.isoformat()}))
+        except IntegrityError:   # an import of this id committed meanwhile: withdraw that row, once
+            db.rollback()
+            if _retried:
+                raise HandoffError(409, "PAYLOAD_CONFLICT")
+            return withdraw_import(db, hid, raw, None, _retried=True)
+    else:
+        value = dict(row.value) if isinstance(row.value, dict) else {}
+        if value.get("payload_sha256") != w.payload_sha256:
+            raise HandoffError(409, "PAYLOAD_CONFLICT")
+        if not value.get("withdrawn_at"):
+            row.value = {**value, "withdrawn_at": now.isoformat()}
+    audit.record(db, actor=SERVICE, action="handoff.withdraw", entity_type="control_state",
+                 entity_key=KEY_PREFIX + hid, task_id=task.id if task is not None else None,
+                 after={"id": hid, "payload_sha256": w.payload_sha256, "task_key": task_key})
+    db.commit()
+    return 200, {"id": hid, "withdrawn": True}
+
+
+def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None = None) -> bool:
+    """Stage C: production's signed statement, sent with a status poll, that the task of this import is still open
+    there at `sent_at`. Verified against the stored digest; a time beyond CLOCK_SKEW ahead of this clock is refused.
+    Stores last_open_at = max(stored, sent_at): a replay never advances it. Nothing after a withdrawal. Anything
+    that does not verify changes nothing (the poll is still answered; grants then run out, fail closed)."""
+    at = _utc(sent_at) if isinstance(sent_at, str) and len(sent_at) <= 40 else None
+    row = _row(db, hid, lock=True) if at is not None else None
+    value = dict(row.value) if row is not None and isinstance(row.value, dict) else None
+    now = _now(now)
+    ok = (value is not None and not value.get("withdrawn_at") and at <= now + CLOCK_SKEW
+          and signed_by_production(signature, "open", id=hid, payload_sha256=value.get("payload_sha256"),
+                                   sent_at=at.isoformat()))
+    if ok:
+        last = _utc(value.get("last_open_at"))
+        if last is None or at > last:
+            row.value = {**value, "last_open_at": at.isoformat()}
+    db.commit()
+    return bool(ok)
+
+
+def open_current(hv: dict, now: datetime) -> bool:
+    last = _utc(hv.get("last_open_at"))
+    return last is not None and now - last <= OPEN_WINDOW
+
+
+def _locked_state(db: Session, key: str) -> models.ControlState:
+    """A ControlState row, locked, created empty first if absent (a concurrent creator wins; this one then waits)."""
+    stmt = select(models.ControlState).where(models.ControlState.key == key).with_for_update() \
+        .execution_options(populate_existing=True)
+    row = db.scalar(stmt)
+    if row is None:
+        try:
+            with db.begin_nested():
+                db.add(models.ControlState(key=key, value={}, updated_by=SERVICE))
+        except IntegrityError:
+            pass
+        row = db.scalar(stmt)
+    if row is None:
+        raise HandoffError(409, "PAYLOAD_CONFLICT")
+    return row
+
+
+def _grant_view(db: Session, task: models.Task | None, hid: str, now: datetime) -> dict:
+    row = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
+    value = row.value if row is not None and isinstance(row.value, dict) else {}
+    if task is None or value.get("task_key") != task.key or value.get("handoff_id") != hid:
+        return {"status": "NONE", "expires_at": None}
+    denial = control._authorization_denial(db, row, task.key, value.get("source_sha") or "", now) \
+        or grant_denial(db, task, value, now)
+    status = {None: "ACTIVE", "stage_c_authorization_consumed": "CONSUMED",
+              "stage_c_authorization_expired": "EXPIRED"}.get(denial, "INVALID")
+    expires = _utc(value.get("expires_at")) if status == "ACTIVE" else None
+    return {"status": status, "expires_at": expires.isoformat() if expires else None}   # a code and its end time only
+
+
+def snapshot(db: Session, hid: str, now: datetime | None = None) -> dict:
+    """The bounded, task-specific read for production's Desk: the import, its grant status and the task's pipeline
+    projection, no runtime internals. Read-only: no row is written."""
+    from app import stage_c_state
+    # One snapshot of committed state for the whole report: on PostgreSQL a REPEATABLE READ transaction.
+    db.rollback()
+    if db.get_bind().dialect.name == "postgresql":
+        db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    row = _row(db, hid)
+    if row is None:
+        raise HandoffError(404, "NOT_FOUND")
+    value = row.value if isinstance(row.value, dict) else {}
+    now = _now(now)   # after the first read of the snapshot: the report is never dated before what it shows
+    task_key = value.get("task_key")
+    task = db.scalar(select(models.Task).where(models.Task.key == task_key)) if task_key else None
+    projection = None
+    if task is not None:
+        runs = list(db.scalars(select(models.AgentRun).where(models.AgentRun.task_id == task.id)
+                               .order_by(models.AgentRun.id.desc()).limit(50)))
+        p = stage_c_state._task(db, task, runs)
+        projection = {k: p[k] for k in ("status", "stage", "test_verdict", "reviewer_verdict", "tested_fingerprint",
+                                        "reviewed_fingerprint", "fingerprint_match", "pr", "ci", "failure_category",
+                                        "needs_founder", "history")}
+    grant = _grant_view(db, task, hid, now)
+    expires = _utc(value.get("expires_at"))
+    if grant["status"] == "NONE" and not value.get("first_authorized_at") and (expires is None or now >= expires):
+        # Never authorized before it expired: it can never be (authorization_binding). Said explicitly so the
+        # production Desk shows why; the founder closes that task (withdrawal) and releases a new one.
+        grant = {"status": "EXPIRED", "expires_at": None}
+    return {"version": VERSION, "id": hid, "payload_sha256": value.get("payload_sha256"),
+            "task_key": task_key, "generated_at": now.isoformat(),
+            "authorization": grant, "task": projection,
+            "production_open": "CURRENT" if not value.get("withdrawn_at") and open_current(value, now) else "STALE"}
+
+
+# ---------------------------------------------------------------------------- Stage C grant binding
+IMPORT_CONTEXT = {"write", "stage_c", "remote_stage_c", "improvement"}
+_GRANT_FIELDS = ("task_key", "source_sha", "issued_at", "expires_at", "issued_by", "handoff_id", "payload_sha256")
+
+
+def import_record(db: Session, task) -> tuple[str, dict] | None:
+    """The durable import record of a Stage C task (its handoff-task mark, then the handoff row), or None for a
+    native task. Never the mutable context: a task whose context names an import but has no mark, or whose mark
+    disagrees with its context, is still an import, with an invalid record (every grant is then denied)."""
+    mark = db.get(models.ControlState, TASK_PREFIX + task.key) if getattr(task, "key", None) else None
+    hid = mark.value.get("id") if mark is not None and isinstance(mark.value, dict) else None
+    ctx = task.context if isinstance(task.context, dict) else {}
+    ref = ctx.get("remote_stage_c")
+    claimed = isinstance(ref, dict) and ref.get("origin") == "production"
+    if mark is not None and not isinstance(hid, str):
+        return "", {}   # a durable mark without a usable id is a damaged import (denied), never a native task
+    if hid is None:
+        return ("", {}) if claimed else None
+    row = _row(db, str(hid))
+    hv = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
+    if (hv.get("task_key") != task.key or not claimed or ref.get("id") != hid
+            or ref.get("payload_sha256") != hv.get("payload_sha256")):
+        return str(hid), {}
+    return str(hid), hv
+
+
+def imported(db: Session, task) -> bool:
+    return import_record(db, task) is not None
+
+
+def import_view(db: Session, task) -> dict | None:
+    """Stage C's own Desk: the binding the founder's coding approval must name for an imported task (id, digest).
+    None for a native task."""
+    rec = import_record(db, task)
+    if rec is None:
+        return None
+    hid, hv = rec
+    return {"id": hid or None, "payload_sha256": hv.get("payload_sha256"), "origin_task_key": hv.get("origin_task_key"),
+            # What an authorization would be refused for now (None: nothing): withdrawn, production's "open" stale, ...
+            "denial": _import_denial(db, task, hv, _now(None))}
+
+
+def _content_denial(db: Session, task, hv: dict) -> bool:
+    """The imported task no longer is what the founder released: its title (and description), objective, success
+    criteria and write scope re-digested with the import's envelope must give the packet digest, and it must still be
+    ungated LOW-risk developer code work in the receiving project with no read-only context added (what the packet
+    declared). Fail closed: an import without an envelope is drifted."""
+    ctx = task.context if isinstance(task.context, dict) else {}
+    scope, envelope = ctx.get("stage_c"), hv.get("envelope")
+    # The context the review contract reads (stage_c_runner._review_contract: autonomous, write, repository, branch,
+    # stage_c) is exactly what the import wrote; only the pipeline's own record (improvement) may be added.
+    if (not isinstance(scope, dict) or not isinstance(envelope, dict) or set(scope) != {"paths"}
+            or not set(ctx) <= IMPORT_CONTEXT or task.goal_id is not None or task.business_unit_id is not None):
+        return True
+    text = {"title": task.title, "objective": task.objective, "success_criteria": task.success_criteria,
+            "paths": scope.get("paths")}
+    agent = db.get(models.Agent, task.assigned_agent_id) if task.assigned_agent_id else None
+    return (digest({**envelope, "task": text}) != hv.get("payload_sha256") or task.description != task.title
+            or task.risk_level != enums.RiskLevel.LOW or task.approval_required or ctx.get("write") is not True
+            or agent is None or agent.key != "developer" or task.project_id != hv.get("project_id"))
+
+
+def _import_denial(db: Session, task, hv: dict, now: datetime) -> str | None:
+    """Class C, shared by every grant, claim and admission of an import: the receiver on, the record intact, not
+    withdrawn by production, the content as released, the task open here, and production's signed "open" statement
+    no older than OPEN_WINDOW at `now` (which callers read after their last lock). The founder's own per-task
+    authorization on Stage C is the execution gate."""
+    if not receiver_enabled():
+        return "stage_c_handoff_receiver_off"
+    if not hv:
+        return "stage_c_handoff_authorization_mismatch"
+    if hv.get("withdrawn_at"):
+        return "stage_c_handoff_withdrawn"   # production closed the task: terminal, wins over everything else
+    if _content_denial(db, task, hv):
+        return "stage_c_handoff_content_changed"
+    if task.status in CLOSED:
+        return "stage_c_handoff_closed"
+    if not open_current(hv, now):
+        return "stage_c_handoff_open_stale"   # no recent signed "open" from production: it may be closed there
+    return None
+
+
+def run_denial(db: Session, task) -> str | None:
+    """For a run already going (stage_c_worker owns(), under the task lock): the same checks as a grant or claim
+    (_import_denial), production's "open" lease included, so a run stops at its next step once production paused,
+    closed or went silent for OPEN_WINDOW, or the founder revoked its consumed grant. None for a native task."""
+    rec = import_record(db, task)
+    if rec is None:
+        return None
+    grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
+    gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
+    if gv.get("task_key") == task.key and gv.get("revoked_at"):
+        return "stage_c_authorization_revoked"   # control.revoke_pilot_authorization kept the in-flight binding
+    return _import_denial(db, task, rec[1], _now(None))
+
+
+def runnable_import(db: Session, task, now: datetime | None = None) -> bool:
+    """The worker's opt-in for an import (stored without `autonomous`): only while _import_denial finds nothing."""
+    rec = import_record(db, task)
+    return rec is not None and _import_denial(db, task, rec[1], _now(now)) is None
+
+
+def grant_denial(db: Session, task, value: dict, now: datetime | None = None) -> str | None:
+    """An imported task's pilot grant must be issued for exactly this handoff and digest (and its issue audit must
+    say so), and _import_denial must find nothing. There is no standing-grant fallback."""
+    rec = import_record(db, task)
+    if rec is None:
+        return None
+    hid, hv = rec
+    if (not isinstance(value, dict) or not hid or value.get("handoff_id") != hid
+            or value.get("payload_sha256") != hv.get("payload_sha256")
+            or not control._issue_audited(db, value, fields=_GRANT_FIELDS)):
+        return "stage_c_handoff_authorization_mismatch"
+    return _import_denial(db, task, hv, _now(now))
+
+
+def authorization_binding(db: Session, task, handoff_id: str | None, payload_sha256: str | None,
+                          now: datetime | None) -> tuple[dict | None, datetime]:
+    """Checked by control.authorize_pilot under its task and grant locks: takes the handoff row lock (the last one),
+    then reads the decision time, which it returns for the grant. The founder must name this import's id and digest,
+    _import_denial must find nothing, and the first authorization must come before the packet expires."""
+    rec = import_record(db, task)
+    if rec is None:
+        if handoff_id or payload_sha256:
+            raise ValueError("this task was not handed off; a handoff binding does not apply")
+        return None, _now(now)
+    hid, record = rec
+    if not hid or not record or handoff_id != hid:
+        raise ValueError("an imported task's authorization must name its handoff id and payload digest")
+    row = _row(db, hid, lock=True)
+    now = _now(now)
+    hv = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
+    if hv.get("payload_sha256") != payload_sha256 or hv.get("task_key") != task.key:
+        raise ValueError("the handoff record does not match this task")
+    if denial := _import_denial(db, task, hv, now):
+        raise ValueError(f"this import cannot be authorized now: {denial}")
+    expires = _utc(hv.get("expires_at"))
+    if not hv.get("first_authorized_at") and (expires is None or now >= expires):
+        raise ValueError("the handoff expired before its first authorization; release a new task on production")
+    if not hv.get("first_authorized_at"):
+        row.value = {**hv, "first_authorized_at": now.isoformat()}
+    return {"handoff_id": handoff_id, "payload_sha256": payload_sha256}, now
