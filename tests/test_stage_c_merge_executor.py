@@ -126,27 +126,6 @@ def test_authority_is_rechecked_right_before_the_merge_call(j, monkeypatch):
     assert order[:3] == ["authorize", "authorize", "merge"]
 
 
-def test_the_recheck_token_of_the_same_run_is_passed_to_complete(j, monkeypatch):
-    """#105 eaebfd9: authorize's re-check returns a single-use token and complete() requires it for an import."""
-    commit = _ready(j)
-    gh = GitHub(j, commit)
-    calls = {"authorize": 0, "complete": None}
-    real_auth, real_complete = gate.authorize, gate.complete
-
-    def authorize(*a, **k):
-        calls["authorize"] += 1
-        out = real_auth(*a, **k)
-        return {**out, "recheck_token": "f" * 32} if calls["authorize"] == 2 else out      # the re-check, not the first
-
-    def complete(*a, recheck_token=None, **k):
-        calls["complete"] = recheck_token
-        return real_complete(*a, **k)
-    j.w.mp.setattr(gate, "authorize", authorize)
-    j.w.mp.setattr(gate, "complete", complete)
-    assert _grant(j, commit).status_code == 202
-    assert _run(j, commit, gh, monkeypatch)["outcome"] == "MERGED" and calls["complete"] == "f" * 32
-
-
 def test_no_grant_no_merge(j, monkeypatch):
     commit = _ready(j)
     gh = GitHub(j, commit)

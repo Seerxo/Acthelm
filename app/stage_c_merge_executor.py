@@ -10,8 +10,9 @@ Authority, in the order the executor checks it (any miss refuses; nothing here w
      withdrawn/revoked) and the lease margin (stage_c_handoff.merge_denial inside _eligibility);
   3. authorize again right before the merge call (the re-check merge-pr makes; it must return the same authorization id).
 The merge call is bounded (timeout -k) like scripts/merge-pr; any failed call re-reads the PR state, a timed-out call never
-means "not merged", and an unresolved outcome is UNKNOWN (nothing is recorded). A merge counts as authorized only through
-the executor's own stage_c_merge_gate.complete row.
+means "not merged", and an unresolved outcome is UNKNOWN (nothing is recorded). Recording goes through stage_c_merge_gate.complete; whether Stage C's authority stood at
+observation is Stage C's own record (stage_c_handoff.merge_observation). Acthelm never claims who performed the merge beyond
+GitHub's merged_by.
 
 CREDENTIAL (founder GO 2026-12-03): a dedicated GitHub App, installed on Seerxo/Acthelm only (app/stage_c_merge_app.py). Per
 merge the executor mints a short-lived installation token limited to that repository and to Contents: write + Pull requests:
@@ -253,7 +254,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
     except ValueError as exc:
         db.rollback()
         return {"outcome": "REFUSED", "reason": str(exc)[:300]}
-    token, login = None, ""
+    login = ""
     if facts.get("merged"):
         merged_already = True
         try:
@@ -261,7 +262,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             _revoke(db, task, spare, _now(now) + timedelta(hours=1), revoke_fn, sleep, notes)   # and the token is not kept
         except stage_c_merge_app.AppAuthError:
             login = ""
-        # an earlier UNKNOWN that completed: no same-run token exists, so a #105 gate leaves it to the reconcile (flagged)
+        # an earlier UNKNOWN that completed: recorded now; Stage C itself notes whether its authority stood at this observation
     else:
         merged_already = False
         try:                                  # the App token first: an auth failure never costs the founder's grant
@@ -287,9 +288,6 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
                 return {"outcome": "REFUSED", "reason": str(exc)[:300], "grant_spent": True}
             if again["authorization_id"] != receipt["authorization_id"]:
                 return {"outcome": "REFUSED", "reason": "authorization changed", "grant_spent": True}
-            # #105 (eaebfd9+): the re-check returns a single-use token that complete() requires for an import, from this same run.
-            # An older gate returns none and complete() takes no such argument.
-            token = again.get("recheck_token")   # None on a gate without the single-use token (the final #105 drops it)
             rc, _ = (merge_fn or gh_merge)(number, head, app_token)
         finally:
             _revoke(db, task, app_token, expires, revoke_fn, sleep, notes)
@@ -308,8 +306,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             return {"outcome": "NOT_MERGED", "rc": rc}
     try:
         task = gate.task_for_pr(db, number, facts)
-        done = gate.complete(db, task, number, head, receipt["authorization_id"], facts, merged_by_ok=(gate.FOUNDER, login) if login else (gate.FOUNDER,),
-                             **({"recheck_token": token} if token else {}))
+        done = gate.complete(db, task, number, head, receipt["authorization_id"], facts, merged_by_ok=(gate.FOUNDER, login) if login else (gate.FOUNDER,))
     except ValueError as exc:
         db.rollback()
         return {"outcome": "UNRECORDED", "reason": str(exc)[:300]}          # the reconcile records it, flagged
