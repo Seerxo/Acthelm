@@ -580,6 +580,10 @@ RECIPE_PATHS = ("Dockerfile", "requirements.txt")
 # hold one dist-info, pip-25.0.1. A base digest change must update this, or every inventory is refused.
 BASE_PACKAGES = {"pip": "25.0.1"}
 OSV_SOURCE = "api.osv.dev"
+# The host re-measures a missing api image inventory at most this often (release_host._complete_inventory); after
+# that the build record says so and the gateway reports it to the founder instead of waiting.
+INVENTORY_ATTEMPTS = 3
+MAX_LOCK_BYTES = 2 << 20                 # a requirements.txt larger than this is not read as a lock
 PROVENANCE_SOURCE = "pypi.org"
 MAX_DEPENDENCIES = 256 * 1024
 DEPENDENCY_FIELDS = {"sha", "inputs_digest", "install", "installed", "pins", "pins_changed", "osv", "provenance"}
@@ -690,6 +694,8 @@ def parse_lock(text: str, hashed: bool = False) -> list[tuple[list[str], list[st
     and nothing else, and each name appears once: anything else is not a lock. A line ending in `\\` continues on the
     next; a comment or blank line inside a continuation, or a file ending in one, is refused (not guessed). `hashed`:
     every pin must carry at least one hash (pip's hash-checking mode then requires them all at install)."""
+    if len(text) > MAX_LOCK_BYTES:
+        raise Refused(f"requirements.txt is larger than {MAX_LOCK_BYTES} bytes")
     pins, buf = [], None
     for raw in text.splitlines():
         cont = raw.rstrip().endswith("\\")

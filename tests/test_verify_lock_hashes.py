@@ -132,11 +132,14 @@ def test_provenance_is_about_the_requested_project_from_pypi_only(monkeypatch):
     class Resp:
         status = 200
 
-        def __init__(self, url):
-            self.url = url
+        def __init__(self, url, body=b"{}", clock=None):
+            self.url, self.body, self.clock = url, body, clock
 
         def read(self, n):
-            return b"{}"
+            if self.clock:
+                self.clock[0] += 1
+            out, self.body = self.body[:n], self.body[n:]
+            return out
 
         def geturl(self):
             return self.url
@@ -146,10 +149,86 @@ def test_provenance_is_about_the_requested_project_from_pypi_only(monkeypatch):
 
         def __exit__(self, *a):
             return False
-    for final in ("https://evil.example/pypi/x/1.0/json", "http://pypi.org/pypi/x/1.0/json",
-                  "https://pypi.org/simple/x"):
-        monkeypatch.setattr(svc.urllib.request, "urlopen", lambda url, timeout, f=final: Resp(f))
-        with pytest.raises(RuntimeError, match="redirected"):
-            svc._pypi_fetch("x", "1.0")
-    monkeypatch.setattr(svc.urllib.request, "urlopen", lambda url, timeout: Resp("https://pypi.org/pypi/X/1.0/json"))
+
+    class Opener:
+        def __init__(self, resp):
+            self.resp = resp
+
+        def open(self, request, timeout):
+            assert 0 < timeout <= svc.PYPI_TIMEOUT_S
+            return self.resp
+    url = "https://pypi.org/pypi/x/1.0/json"
+    monkeypatch.setattr(svc, "_OPENER", Opener(Resp(url)))
     assert svc._pypi_fetch("x", "1.0") == b"{}"
+    monkeypatch.setattr(svc, "_OPENER", Opener(Resp("https://evil.example/pypi/x/1.0/json")))
+    with pytest.raises(RuntimeError, match="another URL"):
+        svc._pypi_fetch("x", "1.0")
+
+
+def test_outbound_fetches_refuse_redirects_and_stay_within_the_deadline(monkeypatch):
+    """r112fix2 rehearsal: redirects were followed before the origin was checked (OSV not checked at all), and the
+    budget was only checked between requests. Every evidence fetch (PyPI and OSV) goes through one opener that refuses
+    any redirect before following it, every read waits at most what is left of the check's deadline, and an answer
+    completing after it is rejected."""
+    import urllib.error
+    import urllib.request
+    handler = svc._NoRedirect()
+    with pytest.raises(urllib.error.HTTPError, match="redirect refused"):
+        handler.redirect_request(urllib.request.Request("https://api.osv.dev/v1/vulns/x"), None, 302, "Found", {},
+                                 "https://evil.example/")
+    assert any(isinstance(h, svc._NoRedirect) for h in svc._OPENER.handlers)
+    import inspect
+    assert "_fetch(" in inspect.getsource(svc._osv_fetch) and "_fetch(" in inspect.getsource(svc._pypi_fetch)
+    clock = [0.0]
+    monkeypatch.setattr(svc.time, "monotonic", lambda: clock[0])
+    token = svc._DEADLINE.set(-1.0)                       # already past
+    try:
+        with pytest.raises(TimeoutError):
+            svc._fetch("https://api.osv.dev/v1/vulns/x", svc.OSV_TIMEOUT_S, 1 << 20, "OSV")
+    finally:
+        svc._DEADLINE.reset(token)
+
+    class Slow:                                           # every read takes one second of the fake clock
+        status = 200
+
+        def __init__(self):
+            self.left = 10
+
+        def read(self, n):
+            clock[0] += 1
+            self.left -= 1
+            return b"x" if self.left > 0 else b""
+
+        def geturl(self):
+            return "https://api.osv.dev/v1/vulns/x"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    slow = Slow()
+
+    class Opener:
+        def open(self, request, timeout):
+            return slow
+    monkeypatch.setattr(svc, "_OPENER", Opener())
+    token = svc._DEADLINE.set(clock[0] + 5)               # the answer would take 10 s: stopped inside the read
+    try:
+        with pytest.raises(TimeoutError):
+            svc._fetch("https://api.osv.dev/v1/vulns/x", svc.OSV_TIMEOUT_S, 1 << 20, "OSV")
+    finally:
+        svc._DEADLINE.reset(token)
+    assert slow.left > 0                                  # it stopped reading at the deadline, not after the answer
+
+
+def test_an_answer_that_completes_after_the_budget_is_not_used():
+    """r112fix2 rehearsal: an answer finishing after the budget was still accepted."""
+    clock = iter([0, 10, svc.PROVENANCE_BUDGET_S + 1])      # start, before the request, after it (late)
+    with pytest.raises(TimeoutError):
+        svc.provenance_evidence(f"x==1.0 --hash=sha256:{A}\n", NOW, pypi(), monotonic=lambda: next(clock))
+    facts = {"installed": {"packages": [["a", "1.0"]]}, "pins": [["a", "1.0", ""]], "pins_changed": []}
+    clock = iter([0, svc.OSV_BUDGET_S + 1])                # start, after the batch (late)
+    with pytest.raises(TimeoutError):
+        svc.osv_evidence(facts, NOW, lambda path, body=None: b'{"results": [{}]}', monotonic=lambda: next(clock))

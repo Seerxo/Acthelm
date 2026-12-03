@@ -1640,6 +1640,11 @@ def test_a_false_marker_never_drops_a_base_package():
     assert rg.inventory_problem([["a", "1.0"], ["pip", "26.0"]], [["a", "1.0", ""], ["pip", "26.0", ""]]) is None
 
 
+def test_a_lock_larger_than_the_cap_is_not_read():
+    """Sibling sweep: requirements.txt is read whole from git; one larger than MAX_LOCK_BYTES is refused."""
+    refused("larger than", rg.parse_pins, "a==1\n" + "#" * rg.MAX_LOCK_BYTES)
+
+
 def test_a_marker_nested_too_deep_is_refused_not_raised():
     """r112fix rehearsal: a deeply nested marker raised RecursionError out of dependency_facts (no decision, no
     attempt recorded). It is refused like any marker the parser does not support."""
@@ -1804,13 +1809,31 @@ def test_transition_recipe_release_reviewed_by_the_running_gateway(keys, policy)
 
 
 def test_the_evidence_release_passes_the_new_verifier_too(keys, policy):
-    """rev17/rev18 findings: re-verifying or re-applying the evidence release must not need the old verifier. Its
-    Dockerfile, requirements.txt and requirements.in are production's, so its host-computed changes hold no recipe
-    path and the NEW verifier accepts its evidence-free, running-format review as well."""
+    """rev17/rev18 and r112fix2 findings: the release that introduces dependency evidence (this tree) must be applied
+    by the running verifier AND pass the new one on re-verification. Its changed paths are computed from git against
+    production (6f6bd9a), as the host does: they hold no recipe path (Dockerfile, requirements.txt are production's),
+    so its evidence-free, running-format review passes the old and the new verifier. Contrast: the same manifest with
+    Dockerfile or requirements.txt among its changed paths is refused by the new verifier (no evidence)."""
+    out = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "--no-renames", "6f6bd9a", "HEAD"],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        pytest.skip("production's release (6f6bd9a) is not in this clone")
+    paths = sorted(set(out.stdout.split()))
+    assert paths and not set(paths) & {*rg.RECIPE_PATHS, "requirements.in"}, set(paths) & set(rg.RECIPE_PATHS)
     old_review = signed_review(diff=DIFF)
-    m = manifest(changed_paths=["app/release_gateway.py"], approver="founder")
+    m = manifest(changed_paths=paths, approver="founder")
     m["evidence"]["review"] = old_review
-    assert release(keys, policy, m, "founder", host=facts(changed_paths=["app/release_gateway.py"]))["sha"] == SHA
+    host = facts(changed_paths=paths)
+    assert release(keys, policy, m, "founder", host=host)["sha"] == SHA                         # new verifier
+    old = _running_verifier()
+    raw = old.canonical(m)
+    assert old.verify_release(raw, old.sign(raw, keys["founder"][0], old.NS_RELEASE), policy=policy,
+                              founder_key=keys["founder"][1], host_facts=host, state=STATE, now=NOW)["sha"] == SHA
+    for recipe in rg.RECIPE_PATHS:                       # had it changed a recipe file, the new verifier would refuse
+        m2 = manifest(changed_paths=paths + [recipe], approver="founder")
+        m2["evidence"]["review"] = old_review
+        refused("no dependency evidence", release, keys, policy, m2, "founder",
+                host=facts(changed_paths=paths + [recipe]))
 
 
 def test_the_dependency_facts_are_the_pinned_targets():
