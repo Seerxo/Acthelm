@@ -2260,7 +2260,7 @@ def _stages(w, key):
                                   "publish_first", "unrecorded", "reset_head", "revoke_after_push",
                                   "recover_revoked", "merged_withdrawn", "blocked_withdrawn", "late_ui",
                                   "late_rerun", "late_before_ready", "observed_late", "observed_revoked",
-                                  "observed_lapsed", "replaced_head"])
+                                  "observed_lapsed", "replaced_head", "reconcile_only", "publish_short"])
 def test_first_desk_chain(w, tmp_path, case):
     """The whole first-Desk chain, nothing written by hand past the founder's own acts (no direct PR_OPEN, no stage
     advance): Desk release -> signed import on Stage C -> founder coding grant (confirmed by production) -> claim and
@@ -2273,13 +2273,13 @@ def test_first_desk_chain(w, tmp_path, case):
     (revoke_mid); a local commit without recorded delivery evidence is never published (unrecorded); a worktree reset
     to the base is never re-committed and pushed (reset_head); a revocation after the push stops the PR creation
     (revoke_after_push), also when an already pushed commit is recovered (recover_revoked). A lapse of production's
-    lease while CI is green only waits, then merges once renewed (merge). A merge is authorized only when it is
-    merge-pr's re-checked merge of that head AND Stage C observed it (merge-complete or the reconcile) while the
-    authority stood by Stage C's own state; no GitHub timestamp is compared. merge-pr's completion before a later close
-    stays authorized (merged_withdrawn). Everything else is recorded MERGED but flagged, never under the
-    authorization: a GitHub UI merge (late_ui), a merge observed only after a withdrawal (observed_late, late_rerun,
-    blocked_withdrawn), a revocation (observed_revoked) or a lease lapse (observed_lapsed); and one before
-    READY_TO_MERGE never gets that stage after the fact (late_before_ready)."""
+    lease while CI is green only waits, then merges once renewed (merge). A merge is authorized ONLY by merge-pr's own
+    completion, made by the run that re-checked (its single-use token) while the authority stood; a retry after a close
+    only re-confirms it (merged_withdrawn). Every merge the reconcile learns of otherwise is recorded MERGED but
+    flagged, never under the authorization: a GitHub UI merge (late_ui), a merge-pr crash before completion
+    (reconcile_only), a completion refused after a withdrawal (observed_late, late_rerun, blocked_withdrawn), a
+    revocation (observed_revoked) or a lease lapse (observed_lapsed); and one before READY_TO_MERGE never gets that
+    stage after the fact (late_before_ready)."""
     from app import repo_guardian_github, stage_c_ci, stage_c_merge_gate, stage_c_runner, stage_c_state
     with Session(w.prod) as s:   # a Desk task whose write scope the local coder double edits
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
@@ -2360,6 +2360,14 @@ def test_first_desk_chain(w, tmp_path, case):
         git("reset", "-q", "--soft", "HEAD^")
         assert _run(w)["verdict"] == "DRIFT" and ls() == [""] and hooks["opened"] == []
         return
+    if case == "publish_short":   # the lease has less left than the push needs: no write starts, retried later
+        hooks["during_scan"] = lambda found: (_hv(w, hid, last_open_at=(
+            datetime.now(timezone.utc) - h.OPEN_WINDOW + h.PUBLISH_LEASE_MARGIN["push"]
+            - timedelta(seconds=5)).isoformat()), found)[1]
+        out = _run(w)
+        assert out["verdict"] == "PUBLISHED_PR_REFUSED" and _run_error(w, imp) == "stage_c_handoff_lease_short", out
+        assert ls() == [""] and hooks["opened"] == []
+        return
     if case == "revoke_after_push":
         hooks["after_push"] = revoke
         out = _run(w)
@@ -2433,16 +2441,16 @@ def test_first_desk_chain(w, tmp_path, case):
             assert out["outcome"] == "MERGE_UNVERIFIED", out   # no READY_TO_MERGE after the fact: the founder decides
             assert "READY_TO_MERGE" not in _stages(w, imp.key) and task.status == enums.TaskStatus.BLOCKED
             assert task.error == (stage_c_ci.MERGE_NOT_RECORDED + stage_c_ci.LATE_BEFORE_READY
-                                  + " (not_authorized_by_merge_pr)")
+                                  + " (not_completed_by_merge_pr)")
             assert stage_c_state._failure(task) == "MERGE_AFTER_AUTHORITY"   # the truth, on the Desk
             task.error = "a later, unrelated error"   # the durable record (audit) still says it
             assert stage_c_state._task(s, task, [])["failure_category"] == "MERGE_AFTER_AUTHORITY"
             assert s.scalars(select(models.AuditLog).where(
                 models.AuditLog.action == "improvement.merge_after_authority")).one().reason == \
-                "not_authorized_by_merge_pr"
+                "not_completed_by_merge_pr"
             return
         if case not in ("merge", "merged_withdrawn", "blocked_withdrawn", "late_ui", "late_rerun", "observed_late",
-                        "observed_revoked", "observed_lapsed"):
+                        "observed_revoked", "observed_lapsed", "reconcile_only"):
             reason = {"other_head": "stage_c_handoff_merge_commit_mismatch", "revoked": "stage_c_authorization_revoked",
                       "withdrawn": "stage_c_handoff_withdrawn"}[case]
             with pytest.raises(ValueError, match=f"production handoff of this task does not stand: {reason}"):
@@ -2460,11 +2468,20 @@ def test_first_desk_chain(w, tmp_path, case):
         receipt = stage_c_merge_gate.authorize(s, task, 999, commit, facts)   # before the founder's prompt
         merged = {**facts, "state": "closed", "merged": True, "merged_by": stage_c_merge_gate.FOUNDER,
                   "merge_commit": MERGE, "merged_at": datetime.now(timezone.utc).isoformat()}
+        token = None
         if case != "late_ui":   # merge-pr's re-check right before its merge call (late_ui: a GitHub UI merge instead)
-            assert stage_c_merge_gate.authorize(s, task, 999, commit, facts) == receipt
-        # GitHub merges now. What happens before Stage C observes it (merge-complete, or the reconcile):
-        if case == "merged_withdrawn":   # merge-pr completed it at once, while the authority stood; then the close
-            assert stage_c_merge_gate.complete(s, task, 999, commit, receipt["authorization_id"], merged)["completed"]
+            recheck = stage_c_merge_gate.authorize(s, task, 999, commit, facts)
+            token = recheck.pop("recheck_token")
+            assert recheck == receipt and len(token) == 32
+        complete = lambda t: stage_c_merge_gate.complete(s, task, 999, commit, receipt["authorization_id"],  # noqa: E731
+                                                         merged, recheck_token=t)
+        # GitHub merges now. What happens before Stage C learns of it:
+        if case in ("merge", "merged_withdrawn"):   # merge-pr's own completion, with its re-check's token
+            with pytest.raises(ValueError, match="not_completed_by_merge_pr"):
+                complete("0" * 32)                                            # never with another token
+            s.rollback()
+            task = stage_c_merge_gate.task_for_pr(s, 999, merged)
+            assert complete(token)["completed"]
         if case in ("merged_withdrawn", "observed_late", "late_rerun", "blocked_withdrawn"):
             s.commit()
             _withdraw_now(w)
@@ -2480,14 +2497,21 @@ def test_first_desk_chain(w, tmp_path, case):
                 assert control.revoke_pilot_authorization(s2, actor=FID)
             s.expire_all()
             task = stage_c_merge_gate.task_for_pr(s, 999, merged)
-        elif case == "observed_lapsed":   # production's lease lapsed before Stage C observed the merge
+        elif case == "observed_lapsed":   # production's lease lapsed before merge-pr could complete it
             _hv(w, hid, last_open_at=(datetime.now(timezone.utc) - h.OPEN_WINDOW - timedelta(seconds=1)).isoformat())
             s.expire_all()
-        if case in ("observed_late", "late_rerun", "observed_revoked", "observed_lapsed", "late_ui"):
-            if case == "late_rerun":   # merge-pr re-run: the PR is merged, so it only records; never under the receipt
-                assert stage_c_merge_gate.authorize(s, task, 999, commit, merged) == receipt
+        if case == "merged_withdrawn":   # merge-pr's retry of its completion after the close only re-confirms it
+            assert complete(None)["completed"]
+        if case in ("observed_late", "observed_revoked", "observed_lapsed"):   # merge-pr's completion, too late
             with pytest.raises(ValueError, match="merged outside the production handoff's authority"):
-                stage_c_merge_gate.complete(s, task, 999, commit, receipt["authorization_id"], merged)
+                complete(token)
+            s.rollback()
+            task = stage_c_merge_gate.task_for_pr(s, 999, merged)
+        if case in ("late_ui", "late_rerun"):   # no token (a UI merge, or a re-run that made no merge call)
+            if case == "late_rerun":
+                assert stage_c_merge_gate.authorize(s, task, 999, commit, merged) == receipt
+            with pytest.raises(ValueError, match="not_completed_by_merge_pr"):
+                complete(None)
             s.rollback()
             task = stage_c_merge_gate.task_for_pr(s, 999, merged)
         if case == "blocked_withdrawn":   # a task an earlier build left BLOCKED (MERGE_NOT_RECORDED) for that merge
@@ -2500,22 +2524,17 @@ def test_first_desk_chain(w, tmp_path, case):
                                          tracked_branch="main", founder_login=stage_c_merge_gate.FOUNDER,
                                          required_statuses=contexts, head_repository=fork)["outcome"] == "MERGE_UNVERIFIED"
             assert task.status == enums.TaskStatus.BLOCKED and task.error.startswith(stage_c_ci.MERGE_NOT_RECORDED)
-        if case == "merge":
-            assert stage_c_merge_gate.complete(s, task, 999, commit, receipt["authorization_id"], merged)["completed"]
         out = stage_c_ci.ingest(s, task, merged, repository=stage_c_merge_gate.REPOSITORY, tracked_branch="main",
                                 founder_login=stage_c_merge_gate.FOUNDER, required_statuses=contexts,
                                 head_repository=fork)
         s.commit()
         merged_ev = next(x["evidence"] for x in reversed(task.context["improvement"]["history"]) if x["stage"] == "MERGED")
-        if case == "merged_withdrawn":   # merge-pr's retry of its completion after the close only re-confirms it
-            assert stage_c_merge_gate.complete(s, task, 999, commit, receipt["authorization_id"], merged)["completed"]
         if case in ("merge", "merged_withdrawn"):   # merge-pr's re-checked merge, observed while the authority stood
             assert out == {"outcome": "MERGED"} and task.status == enums.TaskStatus.REVIEW and not task.error, out
             assert merged_ev["merge_authorization_id"] == receipt["authorization_id"]
             assert "merge_after_authority" not in merged_ev
-        else:   # recorded, flagged, never as authorized
-            why = {"late_ui": "not_authorized_by_merge_pr", "observed_revoked": "stage_c_authorization_revoked",
-                   "observed_lapsed": "stage_c_handoff_open_stale"}.get(case, "stage_c_handoff_withdrawn")
+        else:   # learned of by the reconcile only: recorded, flagged, never as authorized
+            why = "not_completed_by_merge_pr"
             assert out == {"outcome": "MERGED", "merge_after_authority": why}, out
             assert merged_ev["merge_after_authority"] == why and merged_ev["merge_authorization_id"] is None
             assert task.error.startswith(stage_c_ci.MERGE_AFTER_AUTHORITY)
@@ -2586,3 +2605,27 @@ def test_origin_host_only(monkeypatch, url):
     loses the brackets the transport needs; a host name passes unchanged."""
     monkeypatch.setenv(h.URL_ENV, url)
     assert h.stage_c_origin() == (url if url.endswith(".invalid") else None)
+
+
+def test_publish_lease_margin(w):
+    """A push or PR creation of an import starts only with PUBLISH_LEASE_MARGIN[kind] of the lease left: the clock skew
+    plus the write's own hard bound plus a pad, so the write ends before production's earliest close."""
+    assert h.PUBLISH_LEASE_MARGIN["push"] >= h.CLOCK_SKEW + h.PUSH_BOUND
+    assert h.PUBLISH_LEASE_MARGIN["pr"] >= h.CLOCK_SKEW + h.PR_CREATE_BOUND
+    from app import stage_c_runner
+    assert h.PUSH_BOUND.total_seconds() == 120 and h.PR_CREATE_BOUND.total_seconds() == 60
+    import inspect
+    assert "timeout=120" in inspect.getsource(stage_c_runner._git)
+    assert "timeout=60" in inspect.getsource(stage_c_runner.gh_pr_opener)
+    old, imp = _live(w)
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        for kind, left, ok in (("pr", h.PUBLISH_LEASE_MARGIN["pr"] + timedelta(seconds=5), True),
+                               ("pr", h.PUBLISH_LEASE_MARGIN["pr"] - timedelta(seconds=5), False),
+                               ("push", h.PUBLISH_LEASE_MARGIN["pr"] + timedelta(seconds=5), False)):
+            hv = dict(h._row(s, old["id"]).value)
+            row = h._row(s, old["id"], lock=True)
+            row.value = {**hv, "last_open_at": (datetime.now(timezone.utc) - h.OPEN_WINDOW + left).isoformat()}
+            s.flush()
+            denial = h.merge_denial(s, task, head="d" * 40, margin=h.PUBLISH_LEASE_MARGIN[kind])
+            assert (denial != "stage_c_handoff_lease_short") == ok, (kind, left, denial)

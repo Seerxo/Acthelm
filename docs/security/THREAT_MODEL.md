@@ -110,18 +110,17 @@ public source → CI runner → artifact → release gateway → production host
         evidence commit (`merge_denial(recording=True)` in `complete`, `ingest` and the MERGE_NOT_RECORDED recovery).
         A withdrawal, close or lease lapse after the merge never leaves it unrecorded.
       - A re-run never merges a PR GitHub already merged; it only verifies and records it.
-      - A merge counts as authorized only when all three hold. No GitHub timestamp is compared with any clock.
-        - merge-pr authorized exactly this head (`improvement.merge_authorized`).
-        - Its re-check right before the merge call passed (`improvement.merge_rechecked`).
-        - Stage C observed the merge (merge-complete, or the reconcile) while the authority still stood by Stage C's
-          own current state: not withdrawn, no revocation after the delivery evidence, the lease current, and the
-          head equal to the evidence commit (`stage_c_handoff.merge_after_authority`).
-      - Every other merge is late: a GitHub UI merge, or a merge observed after a withdrawal, revocation or lease
-        lapse.
-      - Gives up: a merge made in time but observed only after the authority ended is flagged too. That is fail-safe,
-        and it needs a founder look. Detection latency is the reconcile interval.
-      - merge-pr completing at once (merge-complete) is Stage C's own observation, so a later close does not
-        reclassify it.
+      - A merge counts as authorized ONLY by merge-pr's own completion record (`improvement.merge_completed`).
+        - merge-complete writes it, in the run that re-checked and made the merge call. That run presents its
+          re-check's single-use token.
+        - It is written only while the authority stands by Stage C's own state: not withdrawn, no revocation after the
+          delivery evidence, lease current, and the head equal to the evidence commit.
+        - A retry of an existing completion only re-confirms it.
+      - Any merge Stage C learns of otherwise (the reconcile) is flagged. No timestamp or historical re-check is used to
+        attribute it. That covers a GitHub UI merge, a merge-pr crash before completion, an UNKNOWN outcome resolved
+        later, and a re-run that made no merge call.
+      - Gives up: those merges always need a founder look, even when they were in time. Detection latency is the
+        reconcile interval.
       - A late merge is never shown as authorized:
         - It carries no merge authorization id and gets an `improvement.merge_after_authority` audit.
         - Stage C's Desk shows MERGE_AFTER_AUTHORITY and needs-founder. Both derive from the durable record (the MERGED
@@ -137,11 +136,15 @@ public source → CI runner → artifact → release gateway → production host
   - *Push and PR-creation bound:*
     - The authority check runs last, after the privacy re-checks and the remote-head lookup, immediately before the
       push. It runs again immediately before the PR creation.
-    - A check passes while the last "open" is at most 300 s old by Stage C's clock, or 360 s by production's.
-    - The local call is bounded: the push by the 120 s `_git` timeout, the PR creation by 60 s. The remote write is not
-      bounded the same way. A push or PR creation GitHub accepted may still complete after the local timeout (the
-      server or a credential helper still in flight). The local call can end up to 120 s (push) or 60 s (PR creation)
-      after production's earliest close; a write GitHub completes after the local timeout can come later still.
+    - A write starts only with PUBLISH_LEASE_MARGIN of the lease left (`publication_denial`, the same lease facts as
+      the merge gate):
+      - push: CLOCK_SKEW 60 s + the push's hard bound 120 s (`_git` subprocess timeout) + 10 s = 190 s;
+      - PR creation: 60 s + 60 s (`gh_pr_opener` timeout) + 10 s = 130 s.
+    - The local call therefore ends at least 10 s before production's earliest close (OPEN_WINDOW + CLOCK_SKEW after
+      its last "open"). The subprocess timeouts kill the process, so a hung process cannot overrun that.
+    - A lease too short refuses the write, and the task is retried under a fresh lease.
+    - The remote write is not bounded the same way: GitHub may complete an accepted push or PR creation after the
+      local timeout.
     - That late completion is detected and resolved, not prevented. The next publication attempt's recovery path finds
       the remote branch at the recorded commit and looks the PR up (`find_pr`, `pr_absent`); an unresolved state stays
       BLOCKED with PR_FAILED for the founder. A PR created without authority cannot merge (merge gate).

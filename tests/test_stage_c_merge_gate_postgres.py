@@ -87,6 +87,8 @@ def test_concurrent_merge_authorization_and_completion_are_idempotent(pg):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         authorizations = list(pool.map(lambda _: authorize_once(), range(2)))
+    for receipt in authorizations:   # the later of the two is a re-check: the same receipt plus its single-use token
+        receipt.pop("recheck_token", None)
     assert authorizations[0] == authorizations[1]
 
     merged = {**facts, "state": "closed", "merged": True, "merged_by": stage_c_merge_gate.FOUNDER,

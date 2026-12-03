@@ -474,7 +474,7 @@ def execute(db, task, spec, usable):
                         refusal = published_guard(db, task, expected=attempt_base)
                         if refusal:
                             raise PublishedPRRefused(refusal)
-                        def before_publish():
+                        def before_publish(kind=None):
                             if not owns():
                                 db.commit()  # no push or PR update; the founder's change wins
                                 raise PublishedPRRefused("task_changed")
@@ -488,7 +488,7 @@ def execute(db, task, spec, usable):
                             # B5: an import is published only under the founder's publication grant for exactly
                             # its recorded delivery commit, while the handoff stands (checked again before the push).
                             if stage_c_handoff.imported(db, task) and (denial := (
-                                    stage_c_handoff.publication_denial(db, task, run.id, publishing) if publishing
+                                    stage_c_handoff.publication_denial(db, task, run.id, publishing, kind) if publishing
                                     else "stage_c_import_never_published")):
                                 db.commit()
                                 raise PublishedPRRefused(denial)

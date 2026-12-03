@@ -67,8 +67,8 @@ def test_authorization_and_verified_merge_are_audited_and_idempotent():
     db, task, facts = _ready()
 
     first = stage_c_merge_gate.authorize(db, task, 7, SHA, facts)
-    second = stage_c_merge_gate.authorize(db, task, 7, SHA, facts)
-    assert first == second
+    second = stage_c_merge_gate.authorize(db, task, 7, SHA, facts)   # merge-pr's re-check: the same receipt
+    assert len(second.pop("recheck_token")) == 32 and first == second
     auth = db.get(models.AuditLog, first["authorization_id"])
     assert auth.action == "improvement.merge_authorized"
     assert auth.after["review_audit_id"] == task.context["improvement"]["approval"]["audit_id"]

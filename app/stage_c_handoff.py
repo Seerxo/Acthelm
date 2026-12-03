@@ -106,6 +106,14 @@ MERGE_RECHECK_TIMEOUT = timedelta(seconds=20)
 MERGE_KILL_GRACE = timedelta(seconds=2)   # timeout -k: a call that ignores TERM is killed this much later
 MERGE_LEASE_MARGIN = (CLOCK_SKEW + MERGE_RECHECK_TIMEOUT + MERGE_CALL_TIMEOUT + 2 * MERGE_KILL_GRACE
                       + timedelta(seconds=6))   # 120 s
+MERGE_STATE_READ_TIMEOUT = timedelta(seconds=20)   # scripts/merge-pr bounds every PR-state read (timeout -k 2 20)
+# Publication of an import (push, then PR creation) starts only with this much lease left: the clock skew, the write's
+# own hard bound (the push: stage_c_runner._git's 120 s subprocess timeout; the PR creation: gh_pr_opener's 60 s) and
+# a pad. The authority check is the last step before each write, so no probe runs in between; subprocess timeouts kill
+# the process (no separate kill grace). A write that starts with this margin ends before production's earliest close.
+PUSH_BOUND, PR_CREATE_BOUND = timedelta(seconds=120), timedelta(seconds=60)
+PUBLISH_LEASE_MARGIN = {"push": CLOCK_SKEW + PUSH_BOUND + timedelta(seconds=10),        # 190 s
+                        "pr": CLOCK_SKEW + PR_CREATE_BOUND + timedelta(seconds=10)}     # 130 s
 OPEN_AT_HEADER, OPEN_SIG_HEADER = "x-acthelm-handoff-open-at", "x-acthelm-handoff-open-signature"
 # The newest Stage C grant's claim nonce, echoed in the signed "open": production confirms that very grant (claim).
 OPEN_NONCE_HEADER = "x-acthelm-handoff-open-nonce"
@@ -1715,32 +1723,20 @@ def merge_denial(db: Session, task, head: str | None = None, margin: timedelta =
 
 
 def merge_after_authority(db: Session, task, head: str | None) -> str | None:
-    """Why a merge of this import that Stage C OBSERVES now (reconcile, merge-complete) is not an authorized merge, or
-    None (a native task, or authorized). Authorized only when all hold, judged by Stage C's own state and clock at
-    observation (or merge-pr's own completion record of it), never by a GitHub timestamp: (a) scripts/merge-pr
-    authorized exactly this head and (b) its re-check
-    right before the merge call passed (improvement.merge_authorized, then improvement.merge_rechecked for this head,
-    stage_c_merge_gate.authorize), and (c) the authority still stands now (merge_denial with no margin: not withdrawn,
-    no revocation after the delivery evidence, lease current, evidence commit == head). Anything else (a GitHub UI
-    merge, a merge observed after the authority ended) is recorded but flagged for the founder. Gives up: a merge made
-    in time but observed only after the authority ended is flagged too (fail-safe; detection latency is the reconcile
-    interval)."""
+    """Why a merge of this import is not an authorized merge, or None (a native task, or authorized). Authorized ONLY
+    by scripts/merge-pr's own completion record for this head (improvement.merge_completed, written by
+    stage_c_merge_gate.complete in the run that re-checked and made the merge call, under that re-check's single-use
+    token, while the authority stood). A merge Stage C learns of any other way (the reconcile: a GitHub UI merge, a
+    merge-pr crash before completion, an UNKNOWN outcome resolved later) is recorded but flagged for the founder; no
+    timestamp or historical re-check is ever used to attribute it. Gives up: those merges always need a founder look,
+    even when they were in time."""
     if import_record(db, task) is None:
         return None
-    rows = db.scalars(select(models.AuditLog).where(
-        models.AuditLog.action.in_(("improvement.merge_authorized", "improvement.merge_rechecked",
-                                    "improvement.merge_completed")),
-        models.AuditLog.entity_type == "task", models.AuditLog.entity_key == task.key,
-        models.AuditLog.task_id == task.id, models.AuditLog.actor == "scripts/merge-pr")
-        .order_by(models.AuditLog.id)).all()
-    if any(r.action == "improvement.merge_completed" and (r.after or {}).get("head_sha") == head for r in rows):
-        return None   # merge-pr's completion already observed it while the authority stood (stage_c_merge_gate.complete)
-    authorized = next((r.id for r in rows if r.action == "improvement.merge_authorized"
-                       and (r.after or {}).get("head_sha") == head), None)
-    if authorized is None or not any(r.action == "improvement.merge_rechecked" and r.id > authorized
-                                     and (r.after or {}).get("head_sha") == head for r in rows):
-        return "not_authorized_by_merge_pr"
-    return merge_denial(db, task, head=head, margin=timedelta(0))
+    done = db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == "improvement.merge_completed", models.AuditLog.entity_type == "task",
+        models.AuditLog.entity_key == task.key, models.AuditLog.task_id == task.id,
+        models.AuditLog.actor == "scripts/merge-pr")).all()
+    return None if any((r.after or {}).get("head_sha") == head for r in done) else "not_completed_by_merge_pr"
 
 
 def publish_grant(db: Session, task, run_id: int) -> str | None:
@@ -1755,15 +1751,18 @@ def publish_grant(db: Session, task, run_id: int) -> str | None:
     return commit
 
 
-def publication_denial(db: Session, task, run_id: int, commit: str) -> str | None:
+def publication_denial(db: Session, task, run_id: int, commit: str, kind: str | None = None) -> str | None:
     """The founder-authorized publication of an import (stage_c_worker before_publish, under the task lock, before the
     push and again right before it): run `run_id` still holds the grant it consumed (run_denial: handoff standing,
     lease current, not revoked), and `commit`, the one that grant names (publish_grant), is the newest immutable
     delivery evidence's commit under no later revocation (merge_denial: the same check the merge gate makes). Nothing
-    else is ever pushed for an import. None: it may be published."""
+    else is ever pushed for an import. Right before a write (`kind` push or pr) the lease must also have
+    PUBLISH_LEASE_MARGIN[kind] left, so the write ends before production's earliest close; a lease too short refuses
+    (the task goes back to READY and is retried under a fresh lease). None: it may be published."""
     if import_record(db, task) is None:
         return "stage_c_handoff_not_imported"
-    return run_denial(db, task, run_id) or merge_denial(db, task, head=commit, margin=timedelta(0))
+    return run_denial(db, task, run_id) or merge_denial(
+        db, task, head=commit, margin=PUBLISH_LEASE_MARGIN.get(kind, timedelta(0)))
 
 
 def record_consumption(db: Session, task, run_id: int) -> None:

@@ -37,6 +37,9 @@ def count(name):
 if args[:2] == ["pr", "view"]:
     field = args[args.index("--json") + 1]
     if field == "state":
+        if os.environ.get("FAKE_STATE_SLEEP"):   # a hanging state read
+            import time
+            time.sleep(float(os.environ["FAKE_STATE_SLEEP"]))
         if os.environ.get("FAKE_PR_STATE_FAIL"):   # GitHub outage for state reads: these read numbers fail
             n = sum(1 for line in open(os.environ["GH_LOG"]) if json.loads(line)[:2] == ["pr", "view"]
                     and "state" in json.loads(line))
@@ -161,8 +164,9 @@ if "merge-authorize" in args:
     authorization_id = json.loads(os.environ.get("FAKE_AUTHORIZATION_ID", "71"))
     pr_number = json.loads(os.environ.get("FAKE_AUTHORIZATION_PR_NUMBER", "7"))
     print(json.dumps({"authorization_id": authorization_id, "pr_number": pr_number,
-                      "head_sha": os.environ["FAKE_HEAD"]}))
-elif "merge-complete" in args and os.environ.get("FAKE_SSH_COMPLETE_LATE"):
+                      "head_sha": os.environ["FAKE_HEAD"], "recheck_token": "ab" * 16}))
+elif "merge-complete" in args and (os.environ.get("FAKE_SSH_COMPLETE_LATE")
+                                   or (os.environ.get("FAKE_REQUIRE_TOKEN") and "ab" * 16 not in args)):
     print("ValueError: merged outside the production handoff's authority (stage_c_handoff_withdrawn): not completed",
           file=sys.stderr)
     sys.exit(1)
@@ -610,7 +614,7 @@ def test_merge_call_bound_matches_the_gate_margin():
     assert "MERGE_CALL_TIMEOUT=${MERGE_PR_CALL_TIMEOUT:-%d}" % h.MERGE_CALL_TIMEOUT.total_seconds() in text
     assert "RECHECK_TIMEOUT=%d\n" % h.MERGE_RECHECK_TIMEOUT.total_seconds() in text
     assert "KILL_GRACE=%d\n" % h.MERGE_KILL_GRACE.total_seconds() in text
-    assert text.count('timeout -k "$KILL_GRACE"') == 2   # the re-check and the merge call
+    assert text.count('timeout -k "$KILL_GRACE"') == 3   # the re-check, the merge call, every state read
     assert h.MERGE_LEASE_MARGIN >= (h.CLOCK_SKEW + h.MERGE_RECHECK_TIMEOUT + h.MERGE_CALL_TIMEOUT
                                     + 2 * h.MERGE_KILL_GRACE)
 
@@ -621,6 +625,33 @@ def test_authority_recheck_cannot_read_the_terminal(env, tmp_path):
     res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_SSH_TTY_LOG": str(tty)})
     assert res.returncode == 0, res.stderr
     assert tty.read_text().splitlines()[-1] == "no-tty"
+
+
+def test_only_the_run_that_merged_completes_with_its_recheck_token(env):
+    """merge-pr passes its own re-check's single-use token to merge-complete; a re-run that finds the PR already
+    merged made no re-check, so it has no token and cannot complete (authorize) an import's merge: the reconcile records
+    it, flagged for the founder."""
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_REQUIRE_TOKEN": "1"})
+    assert res.returncode == 0, res.stderr
+    completes = [json.loads(line) for line in Path(env["base"]["SSH_LOG"]).read_text().splitlines()
+                 if "merge-complete" in line]
+    assert len(completes) == 1 and completes[0][-1] == "ab" * 16
+    Path(env["base"]["SSH_LOG"]).unlink()
+    env["log"].unlink()
+    res = run(env, {**STAGE_C, "FAKE_REQUIRE_TOKEN": "1", "FAKE_PR_STATE_SEQ": "MERGED"})
+    assert res.returncode != 0 and "merged outside the Stage C handoff's authority" in res.stderr, res.stderr
+    assert not merged(env)
+
+
+def test_pr_state_reads_are_bounded(env):
+    """Every PR-state read is bounded (timeout -k 2 20, the same values as the Python constants)."""
+    from app import stage_c_handoff as h
+    text = SCRIPT.read_text()
+    assert "STATE_READ_TIMEOUT=%d\n" % h.MERGE_STATE_READ_TIMEOUT.total_seconds() in text
+    assert 'pr_state() { timeout -k "$KILL_GRACE" "$STATE_READ_TIMEOUT" gh pr view' in text
+    res = run(env, {**STAGE_C, "MERGE_PR_DELETE_BRANCH": "0", "FAKE_MERGE_SLEEP": "0", "FAKE_STATE_SLEEP": "30",
+                    "MERGE_PR_STATE_READ_TIMEOUT": "1"})
+    assert res.returncode == 1 and "cannot be read; refusing merge" in res.stderr, res.stderr
 
 
 def test_a_late_merge_is_reported_with_its_real_reason(env):

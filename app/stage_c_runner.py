@@ -951,7 +951,7 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
                 except Exception:
                     return _stop(db, PRIVACY_ERROR, "privacy publication binding changed; not published")
                 if existing is not None:
-                    before_publish()   # B5: the import's authority is re-checked right before the PR is created
+                    before_publish("pr")   # B5: the import's authority is re-checked right before the PR is created
                 try:
                     url = open_pr(branch, pr_title, pr_body, head)
                 except Exception:
@@ -994,7 +994,7 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             return _stop(db, PRIVACY_ERROR, "the scanned commit changed before the push; not published")
         if existing is not None:
             # B5: the import's authority is re-checked last, after every probe: nothing but the push follows it.
-            before_publish()
+            before_publish("push")
         try:
             # The lease is checked atomically by the remote. First publish: an empty expected
             # value, so task/<KEY> is created only if it does not exist (even a fast-forward of
@@ -1010,7 +1010,7 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
         if remote_head != commit:
             return _stop(db, "PUSH_FAILED", f"remote {branch} is {remote_head!r}, not {commit}")
         if existing is not None and not previous.get("pr"):
-            before_publish()   # B5: the import's authority is re-checked right before the PR is created
+            before_publish("pr")   # B5: the import's authority is re-checked right before the PR is created
         try:
             url = previous.get("pr") or open_pr(branch, pr_title, pr_body, commit)
         except Exception as e:

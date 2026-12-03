@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import argparse
 from copy import deepcopy
+from datetime import timedelta
+import hashlib
 import json
 import re
+import secrets
 from pathlib import Path
 
 from sqlalchemy import select
@@ -95,13 +98,16 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict) -> dic
     if not decision.eligible:
         raise ValueError("merge refused: " + "; ".join(decision.reasons or ["task is not merge eligible"]))
     if prior is not None:
-        # The re-check right before the merge call (scripts/merge-pr calls authorize again after the prompt): recorded,
-        # so an import's merge counts as authorized only after it passed (stage_c_handoff.merge_after_authority).
+        # The re-check right before the merge call (scripts/merge-pr calls authorize again after the prompt). It returns
+        # a single-use token, kept only by that merge-pr run: an import's merge is completed (and so authorized,
+        # stage_c_handoff.merge_after_authority) only by the run that re-checked and made the merge call.
+        token = secrets.token_hex(16)
         audit.record(db, actor=ACTOR, action="improvement.merge_rechecked", entity_type="task", entity_key=task.key,
                      reason="re-checked right before the merge call", task_id=task.id,
-                     after={"authorization_id": prior.id, "head_sha": head})
+                     after={"authorization_id": prior.id, "head_sha": head,
+                            "token_sha256": hashlib.sha256(token.encode()).hexdigest()})
         db.commit()
-        return {"authorization_id": prior.id, **after}
+        return {"authorization_id": prior.id, **after, "recheck_token": token}
 
     event = audit.record(db, actor=ACTOR, action="improvement.merge_authorized", entity_type="task",
                          entity_key=task.key, reason="exact-head CI and independent review verified",
@@ -113,7 +119,7 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict) -> dic
 
 
 def complete(db, task: models.Task, number: int, head: str, authorization_id: int,
-             facts: dict) -> dict:
+             facts: dict, recheck_token: str | None = None) -> dict:
     authorization = db.scalar(select(models.AuditLog).where(
         models.AuditLog.id == authorization_id).with_for_update())
     if (not authorization or authorization.action != "improvement.merge_authorized"
@@ -132,10 +138,36 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
             or facts.get("draft") or not SHA.fullmatch(facts.get("merge_commit") or "")):
         raise ValueError("GitHub does not prove the authorized founder merge")
 
-    from app import stage_c_handoff   # B5: a merge outside the handoff's authority is never completed under it
-    if late := stage_c_handoff.merge_after_authority(db, task, head):
-        raise ValueError(f"merged outside the production handoff's authority ({late}): not completed under this "
-                         "authorization; the reconcile records it, flagged for the founder")
+    after = {"authorization_id": authorization_id, "repository": REPOSITORY,
+             "pr_number": number, "head_sha": head, "merge_commit": facts["merge_commit"],
+             "merged_by": facts["merged_by"], "review_audit_id": evidence["review_audit_id"]}
+    events = list(db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == "improvement.merge_completed",
+        models.AuditLog.entity_key == task.key).with_for_update()))
+    for event in events:   # a retry of this completion only re-confirms it
+        if (event.after or {}).get("authorization_id") == authorization_id:
+            if (event.entity_type != "task" or event.task_id != task.id or event.actor != ACTOR):
+                raise ValueError("completion audit record identity mismatch")
+            if event.after != after:
+                raise ValueError("conflicting completion already recorded for this authorization")
+            db.commit()
+            return {"completed": True, "audit_id": event.id, **after}
+
+    from app import stage_c_handoff   # B5: only merge-pr's own re-checked merge, while the authority stands
+    if stage_c_handoff.imported(db, task):
+        digest = hashlib.sha256(recheck_token.encode()).hexdigest() if isinstance(recheck_token, str) else None
+        rechecked = db.scalars(select(models.AuditLog).where(
+            models.AuditLog.action == "improvement.merge_rechecked", models.AuditLog.entity_key == task.key,
+            models.AuditLog.task_id == task.id, models.AuditLog.actor == ACTOR)).all()
+        if digest is None or not any((r.after or {}).get("authorization_id") == authorization_id
+                                     and (r.after or {}).get("head_sha") == head
+                                     and (r.after or {}).get("token_sha256") == digest for r in rechecked):
+            late = "not_completed_by_merge_pr"
+        else:
+            late = stage_c_handoff.merge_denial(db, task, head=head, margin=timedelta(0))
+        if late:
+            raise ValueError(f"merged outside the production handoff's authority ({late}): not completed under this "
+                             "authorization; the reconcile records it, flagged for the founder")
     policy = _policy()
     branch = repo_guardian_github.tracked_branch(policy, REPOSITORY)
     _, contexts = repo_guardian_github.merge_statuses(policy)
@@ -146,21 +178,6 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
                                        head_repository=head_repository(policy), recording=True)
     if not decision.eligible:
         raise ValueError("merge no longer matches its authorization: " + "; ".join(decision.reasons))
-
-    after = {"authorization_id": authorization_id, "repository": REPOSITORY,
-             "pr_number": number, "head_sha": head, "merge_commit": facts["merge_commit"],
-             "merged_by": facts["merged_by"], "review_audit_id": evidence["review_audit_id"]}
-    events = list(db.scalars(select(models.AuditLog).where(
-        models.AuditLog.action == "improvement.merge_completed",
-        models.AuditLog.entity_key == task.key).with_for_update()))
-    for event in events:
-        if (event.after or {}).get("authorization_id") == authorization_id:
-            if (event.entity_type != "task" or event.task_id != task.id or event.actor != ACTOR):
-                raise ValueError("completion audit record identity mismatch")
-            if event.after != after:
-                raise ValueError("conflicting completion already recorded for this authorization")
-            db.commit()
-            return {"completed": True, "audit_id": event.id, **after}
 
     event = audit.record(db, actor=ACTOR, action="improvement.merge_completed", entity_type="task",
                          entity_key=task.key, reason="GitHub merge commit and actor verified",
@@ -187,6 +204,7 @@ def main() -> None:
         if action != "identify":
             command.add_argument("--head", required=True)
     sub.choices["complete"].add_argument("--authorization-id", type=int, required=True)
+    sub.choices["complete"].add_argument("--recheck-token", default=None)
     args = parser.parse_args()
     if args.pr <= 0:
         raise SystemExit("invalid PR number")
@@ -203,12 +221,15 @@ def main() -> None:
         if args.action == "authorize":
             result = authorize(db, task, args.pr, args.head, facts)
         elif args.action == "complete":
-            result = complete(db, task, args.pr, args.head, args.authorization_id, facts)
+            result = complete(db, task, args.pr, args.head, args.authorization_id, facts,
+                              recheck_token=args.recheck_token)
     print(json.dumps(result, sort_keys=True))
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (RuntimeError, ValueError, KeyError, TypeError):
+    except ValueError as refused:   # the gate's own reason (no evidence or credential text): merge-pr reports it
+        raise SystemExit(f"Stage C merge gate refused: {refused}") from None
+    except (RuntimeError, KeyError, TypeError):
         raise SystemExit("Stage C merge gate refused or evidence unavailable") from None
