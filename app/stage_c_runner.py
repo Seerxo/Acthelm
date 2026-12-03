@@ -961,7 +961,9 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             return _stop(db, "PR_OPEN", url, branch=branch, commit=head, pr=url)
         if not fresh:
             _git(worktree, "commit", "-q", "--no-verify", "-m", commit_message)
-        commit = _git(worktree, "rev-parse", "HEAD")
+        # An import publishes exactly the recorded commit the authority check names, never a re-read HEAD: every later
+        # check (privacy binding, HEAD == commit) and the push name this SHA.
+        commit = existing if fresh else _git(worktree, "rev-parse", "HEAD")
         # Both initial publication and repairs use this single push site. The remote lease must match the scan.
         previous = _last(imp["history"], "PR_OPEN").get("evidence", {})
         remote_expected = previous.get("commit", "")

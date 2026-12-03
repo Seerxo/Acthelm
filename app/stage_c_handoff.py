@@ -1474,7 +1474,7 @@ def withdraw_import(db: Session, hid: str, raw, now: datetime | None = None, _re
         before = dict(gv)
         if gv.get("consumed_at") is None:
             db.delete(grant)
-            after = None
+            after = {"revoked_at": now.isoformat(), "deleted": True}   # the decision time, read after the locks
         else:
             grant.value = after = {**gv, "revoked_at": now.isoformat(), "revoked_by": SERVICE}
         audit.record(db, actor=SERVICE, action="stage-c.authorization.revoke", entity_type="control_state",
@@ -1506,9 +1506,16 @@ def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None
             # A statement after the lease lapsed (or the first one) starts a NEW lease: grants and runs are bound to
             # the lease they began under (lease_since), so an expired lease is never revived for them.
             new_lease = not open_current(value, now)
+            # The lapse a new lease ends is kept (production's clock): a merge inside it stays visible as late after
+            # the renewal overwrites last_open_at (merge_after_authority). Bounded.
+            prev = _utc(value.get("last_open_at"))
+            gaps = list(value.get("lease_gaps") or [])
+            if new_lease and prev is not None and value.get("lease_since"):
+                gaps = (gaps + [[(prev + OPEN_WINDOW).isoformat(), at.isoformat()]])[-20:]
             # The echoed nonce is production's confirmation of the grant it names; only the newest statement counts,
             # so an older or replayed one never confirms (nor un-confirms) anything.
             row.value = {**value, "last_open_at": at.isoformat(), "open_nonce": nonce or None, "seq": seq,
+                         **({"lease_gaps": gaps} if gaps else {}),
                          **({"lease_since": at.isoformat()} if new_lease else {})}
     db.commit()
     return bool(ok)
@@ -1720,8 +1727,9 @@ def merge_after_authority(db: Session, task, merged_at) -> str | None:
     recording), but a late one is never shown as authorized: stage_c_ci records it MERGED and flagged, without the
     earlier merge authorization. Authority ended at the first of: production's withdrawal, a revocation of this task's
     grant (or of the delivery's grant nonce) after the newest delivery evidence, and the lease end (last signed "open"
-    + OPEN_WINDOW). CLOCK_SKEW is allowed only across systems whose clocks the handoff bounds: production's signed
-    times (lease end, lease_since). The withdrawal and the revocation are Stage C's own records; a merge at or after
+    + OPEN_WINDOW), and any lapse a later renewal ended (lease_gaps, recorded by confirm_open). CLOCK_SKEW is allowed
+    only across systems whose clocks the handoff bounds: production's signed times (lease end, lease_since, lapses,
+    each widened toward flagging). The withdrawal and the revocation are Stage C's own records; a merge at or after
     them is late with no allowance (GitHub's and Stage C's clocks have no documented bound, so none is assumed). A
     merge before the current lease began (lease_since) or at an unknown time is late too (fail closed: it cannot be
     shown to fall inside the lease the authorization belongs to; an authorized merge of an earlier lease recorded only
@@ -1736,6 +1744,10 @@ def merge_after_authority(db: Session, task, merged_at) -> str | None:
     since = _utc(hv.get("lease_since"))
     if since is None or at + CLOCK_SKEW < since:
         return "lease_lapsed"
+    for gap in hv.get("lease_gaps") or []:   # a lapse a later renewal ended (production's clock: widened by skew)
+        start, end = (_utc(g) for g in gap) if isinstance(gap, list) and len(gap) == 2 else (None, None)
+        if start is None or end is None or (at + CLOCK_SKEW >= start and at - CLOCK_SKEW <= end):
+            return "lease_lapsed"
     # (why, end, allowance): Stage C's own records, none; production's signed lease end, CLOCK_SKEW.
     ends = [("withdrawn", _utc(hv.get("withdrawn_at")), timedelta(0))]
     last = _utc(hv.get("last_open_at"))
@@ -1749,8 +1761,11 @@ def merge_after_authority(db: Session, task, merged_at) -> str | None:
             models.AuditLog.id > (entry.id if entry is not None else 0))):
         before = r.before or {}
         if before.get("task_key") == task.key or (nonce and before.get("claim_nonce") == nonce):
-            ends.append(("revoked", _utc(r.occurred_at if r.occurred_at.tzinfo else
-                                         r.occurred_at.replace(tzinfo=timezone.utc)), timedelta(0)))
+            # The decision time the revocation recorded after its locks (control.revoke_pilot_authorization,
+            # withdraw_import); a row without it falls back to the audit time.
+            decided = _utc((r.after or {}).get("revoked_at")) if isinstance(r.after, dict) else None
+            ends.append(("revoked", decided or _utc(r.occurred_at if r.occurred_at.tzinfo else
+                                                    r.occurred_at.replace(tzinfo=timezone.utc)), timedelta(0)))
     return next((why for why, end, allow in ends if end is not None and at - allow >= end), None)
 
 

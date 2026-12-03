@@ -101,8 +101,8 @@ public source → CI runner → artifact → release gateway → production host
     - Remaining case: GitHub completes a merge it accepted although merge-pr did not see it succeed. That covers a call
       that timed out, and any other failure after GitHub accepted the request (an error exit, a dropped connection).
       This is detected and resolved, not prevented:
-      - merge-pr re-reads the PR state a bounded number of times. If it is still not merged, it exits UNKNOWN (code 3)
-        and records nothing either way.
+      - After any failed or timed-out merge call, merge-pr re-reads the PR state a bounded number of times. If it is
+        still not merged, it exits UNKNOWN (code 3) and records nothing either way.
       - The Stage C reconcile reads GitHub's PR state on every pass and records the merge when GitHub shows it, whatever
         merge-pr saw.
       - Recording a merge needs no current authority, only the immutable binding: the merged head is the delivery
@@ -111,8 +111,11 @@ public source → CI runner → artifact → release gateway → production host
       - A re-run never merges a PR GitHub already merged; it only verifies and records it.
       - A merge GitHub made outside the authority is late. That covers a merge after a withdrawal, a revocation or the
         lease end, a merge before the current lease began, and an unknown merge time.
-        - The current lease began after a lapse a later renewal covered. An authorized merge from an earlier lease that
-          is recorded only after a renewal is flagged as well; that is the safe direction.
+        - The current lease began after a lapse a later renewal covered. Each lapse a renewal ends is kept
+          (`lease_gaps`), so a merge inside any earlier lapse stays late after the renewal. An authorized merge from an
+          earlier lease that is recorded only after a renewal is flagged as well; that is the safe direction.
+        - A revocation's boundary is the decision time it recorded after its locks, not the audit row's
+          transaction-start time.
         - Each is compared with GitHub's `merged_at`. CLOCK_SKEW is allowed only against production's signed times
           (lease end, lease start).
         - The withdrawal and the revocation are Stage C's own records. A merge at or after them is late with no

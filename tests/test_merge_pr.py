@@ -198,6 +198,7 @@ def env(tmp_path):
         "FAKE_POLICY": COMPANY_POLICY,
         "FAKE_STATUSES": company_statuses(),
         "FAKE_RUNS": company_runs(),
+        "MERGE_PR_VERIFY_INTERVAL": "0",   # the bounded re-reads after a failed merge call, without waiting
     }
     return {"base": base, "repo": repo, "log": tmp_path / "gh.log"}
 
@@ -341,6 +342,18 @@ def test_merge_command_failure_is_not_reported_as_success(env):
     res = run(env, {"FAKE_MERGE_RC": "1", "FAKE_PR_STATE": "OPEN", "MERGE_PR_DELETE_BRANCH": "0"})
     assert res.returncode != 0
     assert "merged at" not in res.stdout
+
+
+def test_a_non_timeout_failure_is_unknown_never_not_merged(env):
+    """A merge call that fails with any error (a dropped connection after GitHub accepted it) is never read as "not
+    merged": the PR state is re-read; still open, the outcome is UNKNOWN (exit 3) and nothing is recorded; merged
+    afterwards, it is verified and recorded."""
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_MERGE_RC": "1", "FAKE_PR_STATE_SEQ": "OPEN"})
+    assert res.returncode == 3 and "merge outcome UNKNOWN" in res.stderr and "rc=1" in res.stderr, res.stderr
+    assert _ssh_calls(env, "merge-complete") == 0
+    env["log"].unlink()
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_MERGE_RC": "1", "FAKE_PR_STATE_SEQ": "OPEN,OPEN,MERGED"})
+    assert res.returncode == 0 and _ssh_calls(env, "merge-complete") == 1, res.stderr
 
 
 def company_statuses(states=None, publisher_id=127350680, publisher_login="circleci-app[bot]"):

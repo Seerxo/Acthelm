@@ -2210,6 +2210,8 @@ def _chain_worker(w, tmp_path):
         out = git(repo, *args, **kw)
         if "push" in args and hooks.get("after_push"):
             hooks["after_push"]()
+        if args and args[0] == "ls-remote" and hooks.get("after_ls_remote"):
+            hooks.pop("after_ls_remote")()
         return out
     w.mp.setattr(stage_c_runner, "_git", git_hooked)
     check = h.publication_denial
@@ -2258,7 +2260,8 @@ def _stages(w, key):
 @pytest.mark.parametrize("case", ["merge", "other_head", "revoked", "withdrawn", "private", "revoke_mid",
                                   "publish_first", "unrecorded", "reset_head", "revoke_after_push",
                                   "recover_revoked", "merged_withdrawn", "blocked_withdrawn", "late_ui",
-                                  "late_rerun", "late_before_ready", "lapse_renewed", "late_45s", "revoked_45s"])
+                                  "late_rerun", "late_before_ready", "lapse_renewed", "late_45s", "revoked_45s",
+                                  "replaced_head"])
 def test_first_desk_chain(w, tmp_path, case):
     """The whole first-Desk chain, nothing written by hand past the founder's own acts (no direct PR_OPEN, no stage
     advance): Desk release -> signed import on Stage C -> founder coding grant (confirmed by production) -> claim and
@@ -2347,6 +2350,12 @@ def test_first_desk_chain(w, tmp_path, case):
         wt = s.scalar(select(models.Task).where(models.Task.key == imp.key)).artifacts["delivery"]["worktree"]
     git = lambda *a: subprocess.run(["git", "-C", wt, *a], capture_output=True, text=True,  # noqa: E731
                                     check=True).stdout.strip()
+    if case == "replaced_head":   # after the HEAD check, HEAD becomes an equivalent commit (same parent and tree)
+        hooks["after_ls_remote"] = lambda: git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "-q",
+                                               "--amend", "--no-edit", "--date=2001-01-01T00:00:00")
+        out = _run(w)
+        assert out["verdict"] == stage_c_runner.PRIVACY_ERROR and ls() == [""] and hooks["opened"] == [], out
+        return
     if case == "reset_head":   # same tree, HEAD back at the base: never a new commit of it
         git("reset", "-q", "--soft", "HEAD^")
         assert _run(w)["verdict"] == "DRIFT" and ls() == [""] and hooks["opened"] == []
@@ -2586,3 +2595,36 @@ def test_origin_host_only(monkeypatch, url):
     loses the brackets the transport needs; a host name passes unchanged."""
     monkeypatch.setenv(h.URL_ENV, url)
     assert h.stage_c_origin() == (url if url.endswith(".invalid") else None)
+
+
+def test_lapse_kept_after_renewal(w):
+    """A merge inside a lease lapse stays late after a renewal: confirm_open keeps the lapse (lease_gaps) the new lease
+    ends, so a merge 10 s after the old lease's end, renewed 10 s later, is flagged however close to the new start."""
+    old, imp = _live(w)
+    hv = _hv(w, old["id"])
+    last = datetime.fromisoformat(hv["last_open_at"])
+    lapse = last + h.OPEN_WINDOW
+    renewed = lapse + timedelta(seconds=20)
+    assert _open_now(w, old["id"], old["payload_sha256"], renewed)
+    hv = _hv(w, old["id"])
+    assert hv["lease_since"] == renewed.isoformat() and hv["lease_gaps"] == [[lapse.isoformat(), renewed.isoformat()]]
+    with Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        assert h.merge_after_authority(s, task, (lapse + timedelta(seconds=10)).isoformat()) == "lease_lapsed"
+        assert h.merge_after_authority(s, task, (renewed + h.CLOCK_SKEW + timedelta(seconds=5)).isoformat()) is None
+
+
+def test_revocation_decision_time(w):
+    """A revocation's late-merge boundary is the decision time it recorded after its locks, not the audit row's time
+    (on PostgreSQL the transaction start, which a lock wait can put before a merge that completed meanwhile)."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    with w.on("sc"), Session(w.sc) as s:
+        assert control.revoke_pilot_authorization(s, actor=FID)
+        row = s.scalars(select(models.AuditLog).where(models.AuditLog.action == "stage-c.authorization.revoke")).one()
+        decided = datetime.fromisoformat(row.after["revoked_at"])
+        row.occurred_at = (decided - timedelta(minutes=5)).replace(tzinfo=None)   # the transaction started earlier
+        s.commit()
+        task = s.get(models.Task, imp.id)
+        assert h.merge_after_authority(s, task, (decided - timedelta(seconds=30)).isoformat()) is None
+        assert h.merge_after_authority(s, task, (decided + timedelta(seconds=1)).isoformat()) == "revoked"

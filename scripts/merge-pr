@@ -358,16 +358,17 @@ fi
 [ -n "$merge_out" ] && echo "$merge_out"
 
 state=$(gh pr view "$pr" --json state -q .state)
-if [ "$state" != "MERGED" ] && { [ "$merge_rc" -eq 124 ] || [ "$merge_rc" -eq 137 ]; }; then
-  # Timed out: the request may still complete on GitHub. A timeout never means "not merged": the PR state decides,
-  # checked a bounded number of times; then the outcome stays UNKNOWN and nothing is recorded either way.
+if [ "$state" != "MERGED" ] && [ "$merge_rc" -ne 0 ]; then
+  # Timed out or failed (a dropped connection after GitHub accepted it, any error exit): the request may still
+  # complete on GitHub. A failed call never means "not merged": the PR state decides, checked a bounded number of
+  # times; then the outcome stays UNKNOWN and nothing is recorded either way.
   for _attempt in 1 2 3 4 5 6; do
     sleep "${MERGE_PR_VERIFY_INTERVAL:-5}"
     state=$(gh pr view "$pr" --json state -q .state)
     [ "$state" = "MERGED" ] && break
   done
   if [ "$state" != "MERGED" ]; then
-    echo "merge-pr: merge outcome UNKNOWN for #$pr: the call timed out after ${MERGE_CALL_TIMEOUT}s and GitHub still" \
+    echo "merge-pr: merge outcome UNKNOWN for #$pr: the call failed or timed out (rc=$merge_rc) and GitHub still" \
       "shows $state. Nothing is recorded as merged or not merged. If GitHub completes it, the Stage C reconcile" \
       "records the merge; run merge-pr again to verify (it never merges a PR GitHub already merged)." >&2
     exit 3
