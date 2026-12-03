@@ -77,7 +77,7 @@ def test_it_signs_only_the_reviewers_own_answer_for_this_packet(k, verdict):
     status, body = signer(k, reasoner).handle(request(k))
     assert status == 200 and body["attestation"]["verdict"] == verdict
     call, = reasoner.calls
-    assert call["prompt"] == rg.review_prompt(packet()) + json.dumps(packet()) and call["max_turns"] == 1
+    assert call["prompt"] == rg.review_model_prompt(packet()) and call["max_turns"] == 1
     assert call["schema"] == rg.RELEASE_REVIEW_SCHEMA and call["provider"] == "codex"
     policy = {"reviewer_keys": {"codex": k["reviewer"][1]}, "coders": ["claude"]}
     review = {"attestation": body["attestation"], "signature": body["signature"]}
@@ -448,3 +448,14 @@ def test_a_refused_request_states_the_packet_formats_this_signer_accepts(k):
     request = {"packet": {"kind": "release"}, "issued_at": "x", "request_signature": "y"}
     status, body = signer(k, Reasoner()).handle(request)
     assert status == 400 and body["packet_formats"] == ["release", "release+dependencies"]
+
+
+def test_a_reasoner_413_is_answered_as_packet_too_large(k):
+    """The reasoner refuses an oversized body before any model is asked; the signer says so (413), never a 502 the
+    gateway would read as an unknown review outcome."""
+    import urllib.error
+
+    def ask(body):
+        raise urllib.error.HTTPError("http://reasoner/run", 413, "too large", {}, None)
+    status, body = rs.Signer(str(k["reviewer"][0]), k["gateway"][1], ask, clock=lambda: NOW).handle(request(k))
+    assert status == 413 and body["reason"] == "packet_too_large"

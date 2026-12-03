@@ -556,6 +556,69 @@ def test_deps_an_exhausted_inventory_is_the_founders_not_a_silent_wait(w):
     assert w.tick()["outcome"] == "WAITING" and "1/3" in w.tick()["reason"]
 
 
+def test_deps_a_failed_build_record_is_the_founders_with_its_reason(w):
+    """r112fix4 rehearsal: a refused inventory stored only status failed and the gateway kept saying the host was
+    preparing. A failed record is FOUNDER_ACTION_REQUIRED with its recorded reason (not counted, not final)."""
+    running_lock(w)
+    sha = bump(w, packages=None)
+    path = w.builds / f"{w.inputs_of(sha)}.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"status": "failed",
+                                                              "problem": "the api image inventory failed: .pth"}))
+    out = w.tick()
+    assert out["outcome"] == "FOUNDER_ACTION_REQUIRED" and ".pth" in out["reason"]
+    assert "prepare --retry" in out["reason"]
+    assert w.check_calls == [] and sha not in json.loads(w.cfg.state.read_text()).get("done", {})
+
+
+def test_a_realistic_113_packet_fits_the_reasoner_with_margin():
+    """r112fix4 rehearsal: evidence can push a packet past company-reasoner's request limit. A #113-shaped packet
+    (51 pins x 22 hashes as a lock diff, the measured evidence) is measured the way the signer sends it and fits with a
+    wide margin (the real b644714..47b8461 request measured 125,456 bytes on 2026-12-03)."""
+    from app import reasoner
+    assert rg.REASONER_MAX_BODY == reasoner.MAX_BODY                    # the gateway measures against the real limit
+    lock = "".join(f"pkg-{i}==1.0.{i} ; python_full_version < '3.14' and platform_machine == 'x86_64' \\\n"
+                   + "".join(f"    --hash=sha256:{(f'{i:02d}{j:02d}' * 16)} \\\n" for j in range(21))
+                   + f"    --hash=sha256:{'ab' * 32}\n" for i in range(51))
+    diff = "diff --git a/requirements.txt b/requirements.txt\n"
+    diff += "".join("+" + line + "\n" for line in lock.splitlines())
+    pins = [row for row, _ in rg.parse_lock(lock, hashed=True)]
+    deps = {"sha": "a" * 40, "inputs_digest": "b" * 64,
+            "install": {"status": "ready", "recipe": "founder", "attempt": 1, "built_at": NOW.isoformat(),
+                        "built_from_sha": "a" * 40},
+            "installed": {"image": "sha256:" + "c" * 64,
+                          "packages": sorted([r[0], r[1]] for r in pins) + [["pip", "25.0.1"]]},
+            "pins": pins, "pins_changed": [["pkg-1", "1.0.0", "1.0.1"]],
+            "osv": {"source": "api.osv.dev", "queried_at": NOW.isoformat(), "response_sha256": "d" * 64,
+                    "vulnerable": {"pkg-1==1.0.0": ["GHSA-x"]}, "fixed": {"GHSA-x": {"pkg-1": ["1.0.1"]}}},
+            "provenance": {"source": "pypi.org", "queried_at": NOW.isoformat(), "response_sha256": "e" * 64,
+                           "pins": 51, "hashes": 51 * 22}}
+    packet = rg.review_packet("seerxo/os", "1" * 40, "a" * 40, diff, "ab" * 16, deps)
+    assert rg.valid_packet(packet)
+    size = rg.reasoner_request_bytes(packet)
+    assert 100_000 < size < (rg.REASONER_MAX_BODY - rg.REASONER_BODY_MARGIN) // 8, size
+
+
+def test_a_packet_too_large_for_the_reasoner_is_never_sent_and_never_poisons_the_base(w, monkeypatch):
+    """r112fix4 rehearsal: a 413 before the model was asked became a final REVIEW_UNKNOWN that also sent later
+    candidates on the same base to the founder. The gateway measures the request first (PACKET_TOO_LARGE, not sent),
+    and a 413 from the signer/reasoner is the same explicit outcome; neither counts as a rejection."""
+    running_lock(w)
+    bump(w)
+    monkeypatch.setattr(rg, "REASONER_MAX_BODY", 5_000)
+    out = w.tick()
+    assert out["outcome"] == "PACKET_TOO_LARGE" and w.review_calls == []
+    assert not json.loads(w.cfg.state.read_text()).get("rejected_on")
+    monkeypatch.undo()                                  # the real limit: the packet is sent, the signer answers 413
+    (w.tmp / "b").mkdir()
+    w2 = World(w.tmp / "b")
+    running_lock(w2)
+    bump(w2)
+    w2.review_error = svc.PacketTooLarge("HTTP 413")
+    out = w2.tick()
+    assert out["outcome"] == "PACKET_TOO_LARGE" and len(w2.review_calls) == 1
+    assert not json.loads(w2.cfg.state.read_text()).get("rejected_on")
+
+
 def test_deps_wait(w):
     """A record without an inventory (built under the old host bundle) waits before any attempt is counted."""
     running_lock(w)
