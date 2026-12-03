@@ -408,6 +408,28 @@ def test_only_the_verified_founder_can_resume_agents(env, monkeypatch, mode, lab
     assert r.status_code in (401, 403) and _paused(engine) == before, (label, mode)
 
 
+def test_desk_close_founder_only(env, monkeypatch):
+    """The Desk's "Close task" (POST /tasks/{key}/status CANCELLED, desk/src/lib/founder-actions.ts closeBody): every
+    other caller is refused and the task is unchanged; the verified founder closes it."""
+    engine, _ = env
+
+    def status():
+        with Session(engine) as s:
+            return s.scalar(select(models.Task.status).where(models.Task.key == "TASK-0045"))
+    with Session(engine) as s:
+        s.scalar(select(models.Task).where(models.Task.key == "TASK-0045")).status = enums.TaskStatus.BACKLOG
+        s.commit()
+    body = {"status": "CANCELLED", "actor": "founder", "reason": "Closed from Founder Desk (TASK-0045)"}
+    for mode in ("enforce", "log"):
+        monkeypatch.setenv("API_AUTH_MODE", mode)
+        for label, headers, host in CALLERS:
+            r = _c(host).post("/tasks/TASK-0045/status", json=body, headers=headers)
+            assert r.status_code in (401, 403) and status() == enums.TaskStatus.BACKLOG, (label, mode)
+    monkeypatch.setenv("API_AUTH_MODE", "enforce")
+    r = _founder().post("/tasks/TASK-0045/status", json=body, headers=ASSERT)
+    assert r.status_code == 200 and r.json()["status"] == "CANCELLED" and status() == enums.TaskStatus.CANCELLED
+
+
 def test_accept_done_founder_only(env, monkeypatch):
     """The Desk's "Accept as done" (POST /tasks/{key}/status DONE + evidence): every other caller is refused."""
     engine, _ = env
