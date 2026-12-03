@@ -26,6 +26,8 @@ import secrets
 import stat
 import subprocess
 import sys
+import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -53,6 +55,10 @@ PYPI_URL = "https://pypi.org/pypi"
 PYPI_TIMEOUT_S = 30
 MAX_PYPI_RESPONSE = 8 << 20
 MAX_PROVENANCE_PINS = 512            # PyPI requests per release; a bigger lock is refused
+# Wall-clock budget for all of one release's PyPI (resp. OSV) requests together, checked before each request: the
+# tick holds the gateway lock, so a slow but responsive service may not hold it for hours. Exceeded: an infrastructure
+# failure (counted), never a pass. Each request still has its own timeout, so the overshoot is at most one timeout.
+PROVENANCE_BUDGET_S, OSV_BUDGET_S = 600, 300
 
 
 class Config:
@@ -193,12 +199,15 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
 def _pypi_fetch(name: str, version: str) -> bytes:
     with urllib.request.urlopen(f"{PYPI_URL}/{name}/{version}/json", timeout=PYPI_TIMEOUT_S) as response:
         raw = response.read(MAX_PYPI_RESPONSE + 1)
+        final = urllib.parse.urlsplit(response.geturl())
         if response.status != 200 or len(raw) > MAX_PYPI_RESPONSE:
             raise RuntimeError(f"PyPI answered HTTP {response.status} with {len(raw)} bytes")
+        if (final.scheme, final.netloc) != ("https", "pypi.org") or not final.path.startswith("/pypi/"):
+            raise RuntimeError("PyPI redirected the request away from https://pypi.org/pypi/")   # never followed
     return raw
 
 
-def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch) -> dict:
+def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch, monotonic=time.monotonic) -> dict:
     """The gateway's check that every --hash in the lock is a sha256 PyPI publishes for that exact pinned release
     (one bounded JSON request per pin). Raises rg.Refused when a pin has no hash or a hash is not published: the lock
     names an artifact that is not PyPI's. Any other failure (network, HTTP, size, an answer for another version, no
@@ -208,15 +217,19 @@ def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch) -> dic
     if len(locked) > MAX_PROVENANCE_PINS:
         raise rg.Refused(f"the lock has {len(locked)} pins, more than {MAX_PROVENANCE_PINS}")
     seen = []                                  # each answer's sha256 only: raw bytes are never kept (memory bound)
+    deadline = monotonic() + PROVENANCE_BUDGET_S
     for (name, version, _), hashes in locked:
+        if monotonic() > deadline:
+            raise TimeoutError(f"the PyPI provenance check exceeded {PROVENANCE_BUDGET_S} s")
         raw = fetch(name, version)
         seen.append(hashlib.sha256(raw).hexdigest())
         answer = json.loads(raw)
         del raw
         files = answer.get("urls") if isinstance(answer, dict) else None
         if not isinstance(answer.get("info"), dict) or answer["info"].get("version") != version \
+                or not isinstance(answer["info"].get("name"), str) or rg.pep503(answer["info"]["name"]) != name \
                 or not isinstance(files, list) or not files:
-            raise ValueError(f"PyPI answered no files for {name}=={version}")
+            raise ValueError(f"PyPI answered another project or version, or no files, for {name}=={version}")
         published = set()
         for f in files:
             digest = (f.get("digests") or {}).get("sha256") if isinstance(f, dict) else None
@@ -291,12 +304,13 @@ def _osv_fixed(a, vid: str) -> dict | None:
     return {n: sorted(set(v)) for n, v in fixed.items()}
 
 
-def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch) -> dict:
+def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch, monotonic=time.monotonic) -> dict:
     """The gateway's own OSV answer for every installed and pinned version and each changed pin's old version:
     which advisories affect which name==version, and each advisory's fixed versions. Any error raises (the caller
     counts it as infrastructure and never asks the reviewer). response_sha256 covers every raw answer in order."""
     queries = sorted({(n, v) for n, v in facts["installed"]["packages"]} | {(n, v) for n, v, _ in facts["pins"]}
                      | {(n, o.split(" ; ")[0]) for n, o, _ in facts["pins_changed"] if o})
+    deadline = monotonic() + OSV_BUDGET_S
     raw = fetch("querybatch", {"queries": [{"package": {"name": n, "ecosystem": "PyPI"}, "version": v}
                                            for n, v in queries]})
     seen = [hashlib.sha256(raw).hexdigest()]   # each answer's sha256 only: raw bytes are never kept (memory bound)
@@ -314,6 +328,8 @@ def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch) -> dict:
         raise ValueError("OSV named too many or malformed advisories")
     fixed = {}
     for vid in ids:
+        if monotonic() > deadline:
+            raise TimeoutError(f"the OSV queries exceeded {OSV_BUDGET_S} s")
         raw = fetch(f"vulns/{vid}")
         seen.append(hashlib.sha256(raw).hexdigest())
         by_name = _osv_fixed(json.loads(raw), vid)

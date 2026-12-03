@@ -1946,6 +1946,20 @@ def test_a_docker_cp_that_cannot_start_is_counted_infrastructure(tmp_path, monke
 
 
 
+def test_inventory_keeps_bounded_state_while_streaming(monkeypatch):
+    """r112fix rehearsal: within the 1 GiB copy cap, a tree of very many small files or very large RECORDs could still
+    exhaust memory (paths, digests and RECORD text are kept until the copy ends). Both are capped: a content refusal."""
+    dist = {"a-1.dist-info": "Name: a\nVersion: 1\n"}
+    many = site_tar(dist, extra=[(f"a/f{i}.py", b"x") for i in range(10)])
+    monkeypatch.setattr(host, "MAX_SITE_MEMBERS", 5)
+    with pytest.raises(rg.Refused, match="more than 5 entries"):
+        inventory(many)
+    monkeypatch.setattr(host, "MAX_SITE_MEMBERS", 200_000)
+    monkeypatch.setattr(host, "MAX_RECORD_TOTAL", 50)
+    with pytest.raises(rg.Refused, match="RECORD files exceed"):
+        inventory(site_tar(dist, extra=[("a/x.py", b"x")]))
+
+
 def test_inventory_bounded(monkeypatch):
     """The copy is read through a cap and killed past it: never buffered whole."""
     tar = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n" + "x" * 50_000})

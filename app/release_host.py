@@ -347,6 +347,9 @@ def observe_bound(docker=subprocess.run) -> dict | None:
 
 SITE_PACKAGES = "/usr/local/lib/python3.12/site-packages"    # python:3.12-slim's; a Python bump must change it
 MAX_SITE_PACKAGES, MAX_METADATA, MAX_RECORD, COPY_TIMEOUT_S = 1 << 30, 1 << 20, 4 << 20, 300
+# What the inventory keeps while the copy streams, bounded besides the bytes read: members (each kept as a path and a
+# digest) and all RECORD text together. The lock installs ~50 distributions and ~20k files (2026-12-02).
+MAX_SITE_MEMBERS, MAX_RECORD_TOTAL = 200_000, 64 << 20
 # The one unrecorded file python:3.12-slim@sha256:02108f5d… itself ships in site-packages (CPython's `make install`
 # README, not importable), pinned by content: anything else unrecorded is refused.
 BASE_UNRECORDED = {"README.txt": "sha256=y6j-zo9iw2MGuiehKPEkoldxDkH8YZMB7pe-k1hpF8s"}
@@ -403,8 +406,10 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
         try:
             stream = _Capped(proc.stdout, MAX_SITE_PACKAGES)
             with tarfile.open(fileobj=stream, mode="r|") as tar:
-                seen = set()
+                seen, record_bytes = set(), 0
                 for member in tar:
+                    if len(seen) >= MAX_SITE_MEMBERS:
+                        raise rg.Refused(f"the api image's site-packages has more than {MAX_SITE_MEMBERS} entries")
                     parts = member.name.rstrip("/").split("/")
                     if parts[0] != "site-packages" or {"", ".", ".."} & set(parts) or "/".join(parts) in seen:
                         raise rg.Refused(f"unexpected member in the site-packages copy: {member.name[:80]}")
@@ -437,6 +442,9 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
                         found[parts[1]] = [str(head.get("Name") or "").strip(),
                                            str(head.get("Version") or "").strip()]
                     elif kind == "RECORD":
+                        record_bytes += sum(map(len, kept))
+                        if record_bytes > MAX_RECORD_TOTAL:
+                            raise rg.Refused(f"the api image's RECORD files exceed {MAX_RECORD_TOTAL} bytes together")
                         records[parts[1]] = b"".join(kept).decode("utf-8")
             while stream.read(1 << 16):     # drain the tar's padding so docker cp exits on its own, still bounded
                 pass

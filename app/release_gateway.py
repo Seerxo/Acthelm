@@ -653,7 +653,7 @@ def _marker(marker: str, env: dict) -> bool:
 
     try:
         value, end = expr(0)
-    except (IndexError, ValueError):
+    except (IndexError, ValueError, RecursionError):   # nesting too deep for the parser is refused, never raised on
         raise Refused(f"unsupported environment marker: {marker[:80]}") from None
     if end != len(tokens):
         raise Refused(f"unsupported environment marker: {marker[:80]}")
