@@ -13,10 +13,10 @@ The merge call is bounded (timeout -k) like scripts/merge-pr; any failed call re
 means "not merged", and an unresolved outcome is UNKNOWN (nothing is recorded). A merge counts as authorized only through
 the executor's own stage_c_merge_gate.complete row.
 
-CREDENTIAL (founder decision, not granted here): today's Stage C tokens are upstream READ-ONLY (docs: GH_TOKEN fork write,
-GH_PR_TOKEN pull-request open; seerxo-agent role is pull on Seerxo/Acthelm). Merging needs a credential with merge rights on
-the base repository (Pull requests: write plus the Write role, subject to main's protection). The executor reads it from
-STAGE_C_MERGE_GH_TOKEN, only for the merge call; unset = disabled (fail closed). ENABLE_STAGE_C_MERGE_EXECUTOR defaults off.
+CREDENTIAL (founder GO 2026-12-03): a dedicated GitHub App, installed on Seerxo/Acthelm only (app/stage_c_merge_app.py). Per
+merge the executor mints a short-lived installation token limited to that repository and to Contents: write + Pull requests:
+write, uses it only for the merge call, and never logs or keeps it. No App configuration, or any App-auth error, means no
+merge: never a fallback to another token. ENABLE_STAGE_C_MERGE_EXECUTOR defaults off.
 """
 import logging
 import os
@@ -28,25 +28,26 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import approval_identity, audit, enums, models, repo_guardian_github, stage_c_ci, stage_c_merge_gate
+from app import approval_identity, audit, enums, models, repo_guardian_github, stage_c_ci, stage_c_merge_app, stage_c_merge_gate
 
 log = logging.getLogger("company.stage_c_merge_executor")
 
-FLAG, TOKEN_ENV, ACTOR_ENV = "ENABLE_STAGE_C_MERGE_EXECUTOR", "STAGE_C_MERGE_GH_TOKEN", "STAGE_C_MERGE_GH_LOGIN"
+FLAG = "ENABLE_STAGE_C_MERGE_EXECUTOR"
 KEY_PREFIX = "stage-c-merge-grant:"
 ACTION = "stage_c.merge"
 GRANT_MAX_TTL = timedelta(minutes=30)
 MERGE_CALL_TIMEOUT, KILL_GRACE = 30, 2        # the same bounds as scripts/merge-pr (stage_c_handoff.MERGE_CALL_TIMEOUT)
 VERIFY_TRIES, VERIFY_INTERVAL = 6, 5
 MAX_PER_TICK = 1
+REVOKE_TRIES, REVOKE_BACKOFF = 3, (1, 3)      # bounded retries within the tick
+WARNING_PREFIX = "stage-c-merge-token-warning:"
 ACTOR = "stage-c-merge-executor"
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _KEY = re.compile(r"^TASK-\d{1,6}$")
 
 
 def enabled() -> bool:
-    return os.environ.get(FLAG, "false").lower() == "true" and bool(os.environ.get(TOKEN_ENV)) \
-        and bool(os.environ.get(ACTOR_ENV))
+    return os.environ.get(FLAG, "false").lower() == "true" and stage_c_merge_app.configured()
 
 
 def _now(now: datetime | None) -> datetime:
@@ -157,10 +158,11 @@ def _spend(db: Session, task: models.Task, head: str, now: datetime | None) -> s
 
 
 # ---------------------------------------------------------------- the bounded GitHub merge call
-def gh_merge(number: int, head: str, run=subprocess.run) -> tuple[int, str]:
-    """`gh pr merge` bounded by timeout -k, pinned to the head, with the merge credential only for this call."""
-    env = {**os.environ, "GH_TOKEN": os.environ[TOKEN_ENV]}
-    env.pop("GITHUB_TOKEN", None)
+def gh_merge(number: int, head: str, token: str, run=subprocess.run) -> tuple[int, str]:
+    """`gh pr merge` bounded by timeout -k, pinned to the head, with the installation token only in this call's environment."""
+    # A MINIMAL environment: nothing of the worker's own (database URL, other tokens, the key file's path) reaches gh.
+    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C", "GH_TOKEN": token,
+           "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
     try:
         out = run(["timeout", "-k", str(KILL_GRACE), str(MERGE_CALL_TIMEOUT), "gh", "pr", "merge", str(number), "--repo",
                    stage_c_merge_gate.REPOSITORY, "--merge", "--match-head-commit", head],
@@ -177,17 +179,66 @@ def _number(task: models.Task) -> int | None:
 
 
 # ---------------------------------------------------------------- the executor
-def execute(db: Session, task: models.Task, *, facts_fn=None, merge_fn=None, sleep=time.sleep, now: datetime | None = None) -> dict:
+def _revoke(db: Session, task: models.Task, token: str, expires: datetime, revoke_fn, sleep, notes: dict) -> None:
+    """Revoke the installation token now. Success is recorded as token_revoked only when GitHub confirmed it; a failure is
+    retried a bounded number of times, then recorded as token_revoke_failed (failure class only, no token material) with a
+    founder-visible warning until the token expires on its own. The merge outcome is never changed by it."""
+    failure = "unknown"
+    for attempt in range(REVOKE_TRIES):
+        try:
+            failure = revoke_fn(token)
+        except Exception as exc:  # noqa: BLE001 - a revoke helper must not break the merge record; only its class is kept
+            failure = type(exc).__name__
+        if failure is None:
+            break
+        if attempt + 1 < REVOKE_TRIES:
+            sleep(REVOKE_BACKOFF[min(attempt, len(REVOKE_BACKOFF) - 1)])
+    if failure is None:
+        audit.record(db, actor=ACTOR, action="improvement.merge_executor.token_revoked", entity_type="task",
+                     entity_key=task.key, task_id=task.id, reason="installation token revoked by GitHub (204)")
+        notes["token_revoked"] = True
+    else:
+        warning = f"installation token revocation failed; token expires by {expires.isoformat()}"
+        audit.record(db, actor=ACTOR, action="improvement.merge_executor.token_revoke_failed", entity_type="task",
+                     entity_key=task.key, task_id=task.id, reason=warning,
+                     after={"failure": str(failure)[:60], "attempts": REVOKE_TRIES, "expires_at": expires.isoformat()})
+        row = db.get(models.ControlState, WARNING_PREFIX + task.key)
+        value = {"task_key": task.key, "expires_at": expires.isoformat(), "failure": str(failure)[:60]}
+        if row is None:
+            db.add(models.ControlState(key=WARNING_PREFIX + task.key, value=value, updated_by=ACTOR))
+        else:
+            row.value, row.updated_by = value, ACTOR
+        notes.update(token_revoked=False, warning=warning)
+    db.commit()
+
+
+def active_warnings(db: Session, now: datetime | None = None) -> list[dict]:
+    """Founder-visible warnings (the Desk reads them): failed token revocations whose token has not yet expired."""
+    now, out = _now(now), []
+    for row in db.scalars(select(models.ControlState).where(models.ControlState.key.like(WARNING_PREFIX + "%"))):
+        v = row.value if isinstance(row.value, dict) else {}
+        at = _utc(v.get("expires_at"))
+        if at is not None and at > now:
+            out.append({"task": v.get("task_key"), "warning": f"installation token revocation failed; token expires by {v['expires_at']}"})
+    return out
+
+
+def execute(db: Session, task: models.Task, **kw) -> dict:
+    """One merge attempt for `task` under its founder merge grant. Returns {\"outcome\": ...} plus token_revoked/warning; commits."""
+    notes: dict = {}
+    return {**_execute(db, task, notes=notes, **kw), **notes}
+
+
+def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merge_fn=None, mint_fn=None, revoke_fn=None,
+             sleep=time.sleep, now: datetime | None = None) -> dict:
     """One merge attempt for `task` under its founder merge grant. Returns {"outcome": ...}; commits."""
     facts_fn = facts_fn or stage_c_merge_gate._github_facts
-    merge_fn = merge_fn or gh_merge
+    mint_fn = mint_fn or stage_c_merge_app.installation_token
+    revoke_fn = revoke_fn or stage_c_merge_app.revoke_installation_token
     gate = stage_c_merge_gate
     number, head = _number(task), ready_head(task)
     if number is None or head is None:
         return {"outcome": "NOT_READY"}
-    login = os.environ.get(ACTOR_ENV, "")
-    if not login:
-        return {"outcome": "NO_AUTHORITY", "reason": "merge_login_unset"}
     try:
         facts = facts_fn(number)
     except ValueError as exc:
@@ -202,29 +253,46 @@ def execute(db: Session, task: models.Task, *, facts_fn=None, merge_fn=None, sle
     except ValueError as exc:
         db.rollback()
         return {"outcome": "REFUSED", "reason": str(exc)[:300]}
-    token = None
+    token, login = None, ""
     if facts.get("merged"):
-        merged_already = True        # an earlier UNKNOWN that completed: no same-run token exists, so a #105 gate leaves it to the reconcile (flagged)
+        merged_already = True
+        try:
+            spare, _, login = mint_fn()   # only for the merger's identity; no grant is spent on this path
+            _revoke(db, task, spare, _now(now) + timedelta(hours=1), revoke_fn, sleep, notes)   # and the token is not kept
+        except stage_c_merge_app.AppAuthError:
+            login = ""
+        # an earlier UNKNOWN that completed: no same-run token exists, so a #105 gate leaves it to the reconcile (flagged)
     else:
         merged_already = False
-        if (denial := _spend(db, task, head, now)) is not None:            # exactly once, before the call
+        try:                                  # the App token first: an auth failure never costs the founder's grant
+            app_token, expires, login = mint_fn()
+        except stage_c_merge_app.AppAuthError as exc:
             db.rollback()
-            return {"outcome": "NO_AUTHORITY", "reason": denial}
-        audit.record(db, actor=ACTOR, action="improvement.merge_executor.started", entity_type="task", entity_key=task.key,
-                     task_id=task.id, reason="founder merge grant spent; merge call next",
-                     after={"pr_number": number, "head_sha": head, "authorization_id": receipt["authorization_id"]})
-        db.commit()
-        try:                                                                # the last re-check, right before the call
-            again = gate.authorize(db, task, number, head, facts_fn(number))
-        except ValueError as exc:
-            db.rollback()
-            return {"outcome": "REFUSED", "reason": str(exc)[:300], "grant_spent": True}
-        if again["authorization_id"] != receipt["authorization_id"]:
-            return {"outcome": "REFUSED", "reason": "authorization changed", "grant_spent": True}
-        # #105 (eaebfd9+): the re-check returns a single-use token that complete() requires for an import, from this same run.
-        # An older gate returns none and complete() takes no such argument.
-        token = again.get("recheck_token")
-        rc, _ = merge_fn(number, head)
+            return {"outcome": "APP_AUTH_FAILED", "reason": str(exc)[:200]}
+        if _now(now) + stage_c_merge_app.TOKEN_MIN_LEFT >= expires:
+            _revoke(db, task, app_token, expires, revoke_fn, sleep, notes)
+            return {"outcome": "APP_AUTH_FAILED", "reason": "the installation token is about to expire"}
+        try:                                  # the token lives only until the merge call returns, on every path
+            if (denial := _spend(db, task, head, now)) is not None:            # exactly once, before the call
+                db.rollback()
+                return {"outcome": "NO_AUTHORITY", "reason": denial}
+            audit.record(db, actor=ACTOR, action="improvement.merge_executor.started", entity_type="task", entity_key=task.key,
+                         task_id=task.id, reason="founder merge grant spent; merge call next",
+                         after={"pr_number": number, "head_sha": head, "authorization_id": receipt["authorization_id"]})
+            db.commit()
+            try:                                                                # the last re-check, right before the call
+                again = gate.authorize(db, task, number, head, facts_fn(number))
+            except ValueError as exc:
+                db.rollback()
+                return {"outcome": "REFUSED", "reason": str(exc)[:300], "grant_spent": True}
+            if again["authorization_id"] != receipt["authorization_id"]:
+                return {"outcome": "REFUSED", "reason": "authorization changed", "grant_spent": True}
+            # #105 (eaebfd9+): the re-check returns a single-use token that complete() requires for an import, from this same run.
+            # An older gate returns none and complete() takes no such argument.
+            token = again.get("recheck_token")   # None on a gate without the single-use token (the final #105 drops it)
+            rc, _ = (merge_fn or gh_merge)(number, head, app_token)
+        finally:
+            _revoke(db, task, app_token, expires, revoke_fn, sleep, notes)
         facts = facts_fn(number)                                            # the PR state decides, on success and error
         tries = 0
         while not facts.get("merged") and rc in (124, 137) and tries < VERIFY_TRIES:
@@ -240,7 +308,7 @@ def execute(db: Session, task: models.Task, *, facts_fn=None, merge_fn=None, sle
             return {"outcome": "NOT_MERGED", "rc": rc}
     try:
         task = gate.task_for_pr(db, number, facts)
-        done = gate.complete(db, task, number, head, receipt["authorization_id"], facts, merged_by_ok=(gate.FOUNDER, login),
+        done = gate.complete(db, task, number, head, receipt["authorization_id"], facts, merged_by_ok=(gate.FOUNDER, login) if login else (gate.FOUNDER,),
                              **({"recheck_token": token} if token else {}))
     except ValueError as exc:
         db.rollback()
@@ -270,7 +338,12 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None) -> list[dict]:
         task = db.scalar(select(models.Task).where(models.Task.key == v.get("task_key")))
         if task is None or task.status != enums.TaskStatus.REVIEW:
             continue
-        out.append({"task": task.key, **execute(db, task, facts_fn=facts_fn, merge_fn=merge_fn)})
+        try:
+            out.append({"task": task.key, **execute(db, task, facts_fn=facts_fn, merge_fn=merge_fn)})
+        except Exception as exc:  # noqa: BLE001 - one task's failure never stops the worker tick; only the type is logged
+            db.rollback()
+            log.error("merge executor failed for %s (%s)", task.key, type(exc).__name__)
+            out.append({"task": task.key, "outcome": "ERROR"})
         if len(out) >= MAX_PER_TICK:
             break
     return out

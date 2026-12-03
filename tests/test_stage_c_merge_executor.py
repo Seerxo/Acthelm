@@ -16,11 +16,40 @@ def _grant(j, commit, minutes=15, typed=None):
                                  json={"head_sha": commit, "typed_head": typed or commit, "minutes": minutes})
 
 
+class Tokens:
+    """GitHub's installation tokens: minted fresh each time, usable until revoked; a revoked token fails every later use."""
+    def __init__(self, revoke_results=None):
+        self.minted, self.revoked, self.results, self.rejected = [], set(), list(revoke_results or []), []
+
+    def mint(self):
+        token = f"tok-{len(self.minted) + 1}"
+        self.minted.append(token)
+        return token, datetime.now(timezone.utc) + timedelta(minutes=55), LOGIN
+
+    def revoke(self, token):
+        result = self.results.pop(0) if self.results else None            # None = GitHub said 204
+        if result is None:
+            self.revoked.add(token)
+        return result
+
+    def merge(self, gh):
+        def call(number, head, token=None):
+            if token in self.revoked:
+                self.rejected.append(token)                                  # a revoked token is refused by the fake
+                return 1, "401"
+            return gh.merge(number, head)
+        return call
+
+
+def _mint():
+    return "installation-token", datetime.now(timezone.utc) + timedelta(minutes=55), LOGIN
+
+
 def _run(j, commit, gh, monkeypatch, **kw):
-    monkeypatch.setenv(ex.ACTOR_ENV, LOGIN)
     with j.w.on("sc"), Session(j.w.sc) as s:
         task = s.scalar(select(models.Task).where(models.Task.key == j.imp.key))
-        return ex.execute(s, task, facts_fn=gh.facts, merge_fn=gh.merge, sleep=lambda n: None, **kw)
+        return ex.execute(s, task, facts_fn=gh.facts, merge_fn=kw.pop("merge_fn", gh.merge), mint_fn=kw.pop("mint_fn", _mint),
+                          revoke_fn=kw.pop("revoke_fn", lambda token: None), sleep=lambda n: None, **kw)
 
 
 def _audits(j, action):
@@ -91,7 +120,7 @@ def test_authority_is_rechecked_right_before_the_merge_call(j, monkeypatch):
     real = gate.authorize
     j.w.mp.setattr(gate, "authorize", lambda *a, **k: (order.append("authorize"), real(*a, **k))[1])
     merge = gh.merge
-    gh.merge = lambda n, h: (order.append("merge"), merge(n, h))[1]
+    gh.merge = lambda n, h, token=None: (order.append("merge"), merge(n, h))[1]
     assert _grant(j, commit).status_code == 202
     assert _run(j, commit, gh, monkeypatch)["outcome"] == "MERGED"
     assert order[:3] == ["authorize", "authorize", "merge"]
@@ -177,7 +206,7 @@ def test_a_timed_out_call_is_unknown_never_not_merged(j, monkeypatch):
     commit = _ready(j)
     gh = GitHub(j, commit, merge_result="timeout")
     assert _grant(j, commit).status_code == 202
-    assert _run(j, commit, gh, monkeypatch) == {"outcome": "UNKNOWN"}
+    assert _run(j, commit, gh, monkeypatch) == {"outcome": "UNKNOWN", "token_revoked": True}
     assert gh.reads > ex.VERIFY_TRIES and _audits(j, "improvement.merge_completed") == []
     assert len(_audits(j, "improvement.merge_executor.unknown")) == 1 and _stage(j) == "READY_TO_MERGE"
     again = _run(j, commit, gh, monkeypatch)                                          # never merges a second time
@@ -205,8 +234,11 @@ def test_a_merge_by_anyone_else_is_never_recorded_as_authorized(j, monkeypatch):
 def test_disabled_by_default_and_without_a_credential(j, monkeypatch):
     commit = _ready(j)
     assert _grant(j, commit).status_code == 202
-    for env in ({}, {ex.FLAG: "true"}, {ex.FLAG: "true", ex.TOKEN_ENV: "t"}, {ex.TOKEN_ENV: "t", ex.ACTOR_ENV: LOGIN}):
-        for k in (ex.FLAG, ex.TOKEN_ENV, ex.ACTOR_ENV):
+    from app import stage_c_merge_app as app
+    full = {app.APP_ID_ENV: "1", app.INSTALLATION_ENV: "2", app.KEY_FILE_ENV: "/k"}
+    for env in ({}, {ex.FLAG: "true"}, {ex.FLAG: "true", app.APP_ID_ENV: "1"}, full,
+                {ex.FLAG: "true", **{k: v for k, v in full.items() if k != app.KEY_FILE_ENV}}):
+        for k in (ex.FLAG, *full):
             monkeypatch.delenv(k, raising=False)
         for k, v in env.items():
             monkeypatch.setenv(k, v)
@@ -218,7 +250,8 @@ def test_disabled_by_default_and_without_a_credential(j, monkeypatch):
 def test_the_tick_respects_the_pause_fence(j, monkeypatch):
     commit = _ready(j)
     assert _grant(j, commit).status_code == 202
-    for k, v in {ex.FLAG: "true", ex.TOKEN_ENV: "t", ex.ACTOR_ENV: LOGIN}.items():
+    for k, v in {ex.FLAG: "true", "STAGE_C_MERGE_APP_ID": "1", "STAGE_C_MERGE_APP_INSTALLATION_ID": "2",
+                 "STAGE_C_MERGE_APP_KEY_FILE": "/k"}.items():
         monkeypatch.setenv(k, v)
     with j.w.on("sc"), Session(j.w.sc) as s:
         s.add(models.ControlState(key=control._PAUSE_KEY, value={"paused": True}, updated_by="t"))
@@ -226,7 +259,7 @@ def test_the_tick_respects_the_pause_fence(j, monkeypatch):
         assert ex.tick(s) == []
 
 
-def test_the_merge_call_is_bounded_and_carries_only_the_merge_credential(monkeypatch):
+def test_the_merge_call_is_bounded_and_carries_only_the_installation_token(monkeypatch):
     seen = {}
 
     class Done:
@@ -235,13 +268,105 @@ def test_the_merge_call_is_bounded_and_carries_only_the_merge_credential(monkeyp
     def run(argv, **kw):
         seen.update(argv=argv, env=kw["env"], timeout=kw["timeout"])
         return Done()
-    monkeypatch.setenv(ex.TOKEN_ENV, "merge-token")
-    monkeypatch.setenv("GH_TOKEN", "read-token")
-    monkeypatch.setenv("GITHUB_TOKEN", "other")
-    assert ex.gh_merge(7, "a" * 40, run=run) == (0, "merge call finished")
+    for k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"):
+        monkeypatch.setenv(k, "read-token")
+    assert ex.gh_merge(7, "a" * 40, "install-token", run=run) == (0, "merge call finished")
     assert seen["argv"][:4] == ["timeout", "-k", "2", "30"] and "--match-head-commit" in seen["argv"]
     assert seen["argv"][seen["argv"].index("--match-head-commit") + 1] == "a" * 40
-    assert seen["env"]["GH_TOKEN"] == "merge-token" and "GITHUB_TOKEN" not in seen["env"]
+    assert seen["env"]["GH_TOKEN"] == "install-token" and "GITHUB_TOKEN" not in seen["env"]
+    assert "GH_ENTERPRISE_TOKEN" not in seen["env"] and "read-token" not in repr(seen["env"])
+
     def boom(argv, **kw):
         raise OSError("no gh")
-    assert ex.gh_merge(7, "a" * 40, run=boom)[0] == 124                              # a failed call is "unknown", re-read
+    assert ex.gh_merge(7, "a" * 40, "t", run=boom)[0] == 124                         # a failed call is "unknown", re-read
+
+
+def test_an_app_auth_failure_refuses_before_the_grant_is_spent(j, monkeypatch):
+    from app import stage_c_merge_app as app
+    commit = _ready(j)
+    gh = GitHub(j, commit)
+    assert _grant(j, commit).status_code == 202
+
+    def broken():
+        raise app.AppAuthError("GitHub refused the App request (401/401)")
+    out = _run(j, commit, gh, monkeypatch, mint_fn=broken)
+    assert out["outcome"] == "APP_AUTH_FAILED" and gh.merge_calls == [] and _audits(j, "stage-c.merge-grant.consume") == []
+    assert _run(j, commit, gh, monkeypatch)["outcome"] == "MERGED"                  # the grant was still there
+
+
+def test_an_expiring_installation_token_is_refused(j, monkeypatch):
+    commit = _ready(j)
+    gh = GitHub(j, commit)
+    assert _grant(j, commit).status_code == 202
+    soon = lambda: ("t", datetime.now(timezone.utc) + timedelta(seconds=30), LOGIN)  # noqa: E731
+    assert _run(j, commit, gh, monkeypatch, mint_fn=soon)["outcome"] == "APP_AUTH_FAILED" and gh.merge_calls == []
+
+
+# ------------------------------------------------------------------------------------------------ token revocation
+def test_the_token_is_revoked_right_after_a_successful_merge(j, monkeypatch):
+    commit = _ready(j)
+    gh, tk = GitHub(j, commit), Tokens()
+    assert _grant(j, commit).status_code == 202
+    out = _run(j, commit, gh, monkeypatch, mint_fn=tk.mint, revoke_fn=tk.revoke, merge_fn=tk.merge(gh))
+    assert out["outcome"] == "MERGED" and out["token_revoked"] is True and tk.revoked == set(tk.minted) == {"tok-1"}
+    assert [a.action for a in _audits(j, "improvement.merge_executor.token_revoked")] == ["improvement.merge_executor.token_revoked"]
+    assert _audits(j, "improvement.merge_executor.token_revoke_failed") == []
+
+
+def test_the_token_is_revoked_after_an_error_and_after_a_timeout(j, monkeypatch):
+    commit = _ready(j)
+    assert _grant(j, commit).status_code == 202
+    tk = Tokens()
+
+    def boom(number, head, token=None):
+        raise RuntimeError("gh exploded with " + token)
+    with pytest.raises(RuntimeError):
+        _run(j, commit, GitHub(j, commit), monkeypatch, mint_fn=tk.mint, revoke_fn=tk.revoke, merge_fn=boom)
+    assert tk.revoked == {"tok-1"}                                                    # revoked although the call raised
+    assert _grant(j, commit).status_code == 202
+    gh = GitHub(j, commit, merge_result="timeout")
+    out = _run(j, commit, gh, monkeypatch, mint_fn=tk.mint, revoke_fn=tk.revoke, merge_fn=tk.merge(gh))
+    assert out["outcome"] == "UNKNOWN" and "tok-2" in tk.revoked                      # and after a timeout
+
+
+def test_tokens_are_never_reused_and_a_revoked_one_is_refused(j, monkeypatch):
+    commit = _ready(j)
+    gh, tk = GitHub(j, commit, merge_result="timeout"), Tokens()
+    assert _grant(j, commit).status_code == 202
+    _run(j, commit, gh, monkeypatch, mint_fn=tk.mint, revoke_fn=tk.revoke, merge_fn=tk.merge(gh))
+    assert _grant(j, commit).status_code == 202
+    _run(j, commit, gh, monkeypatch, mint_fn=tk.mint, revoke_fn=tk.revoke, merge_fn=tk.merge(gh))
+    assert tk.minted == ["tok-1", "tok-2"] and tk.revoked == {"tok-1", "tok-2"} and tk.rejected == []
+    assert tk.merge(gh)(1, commit, "tok-1")[0] == 1 and tk.rejected == ["tok-1"]      # reuse of a revoked token fails
+
+
+@pytest.mark.parametrize("failure", ["HTTP_500", "Timeout", "ConnectError"])
+def test_a_failed_revocation_is_never_recorded_as_revoked(j, monkeypatch, failure):
+    commit = _ready(j)
+    gh, tk = GitHub(j, commit), Tokens([failure] * 3)
+    assert _grant(j, commit).status_code == 202
+    naps = []
+    with j.w.on("sc"), Session(j.w.sc) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == j.imp.key))
+        out = ex.execute(s, task, facts_fn=gh.facts, merge_fn=tk.merge(gh), mint_fn=tk.mint, revoke_fn=tk.revoke,
+                         sleep=naps.append)
+    assert out["outcome"] == "MERGED"                                                  # the merge itself is unaffected
+    assert out["token_revoked"] is False and "token expires by" in out["warning"]
+    assert _audits(j, "improvement.merge_executor.token_revoked") == []
+    [failed] = _audits(j, "improvement.merge_executor.token_revoke_failed")
+    assert failed.after["failure"] == failure and failed.after["attempts"] == 3 and "tok-" not in repr(failed.after)
+    assert len(naps) == 2 and tk.revoked == set()                    # bounded retries with backoff
+    with Session(j.w.sc) as s:
+        warnings = ex.active_warnings(s)
+        assert len(warnings) == 1 and "revocation failed" in warnings[0]["warning"]
+        assert ex.active_warnings(s, now=datetime.now(timezone.utc) + timedelta(hours=2)) == []   # until it expires
+    with j.w.on("sc"):
+        assert len(j.w.client().get("/stage-c/state", headers=ASSERT).json()["merge_warnings"]) == 1   # on the Desk's read model
+
+
+def test_a_revocation_that_succeeds_on_retry_is_recorded_as_revoked(j, monkeypatch):
+    commit = _ready(j)
+    gh, tk = GitHub(j, commit), Tokens(["HTTP_500"])
+    assert _grant(j, commit).status_code == 202
+    out = _run(j, commit, gh, monkeypatch, mint_fn=tk.mint, revoke_fn=tk.revoke, merge_fn=tk.merge(gh))
+    assert out["token_revoked"] is True and _audits(j, "improvement.merge_executor.token_revoke_failed") == []

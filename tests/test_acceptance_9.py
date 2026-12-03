@@ -215,7 +215,7 @@ class GitHub:
                  "merged_at": datetime.now(timezone.utc).isoformat()}
         return f
 
-    def merge(self, number, head):
+    def merge(self, number, head, token=None):
         self.merge_calls.append((number, head))
         if self.result == "merged":
             self.merged = True
@@ -337,15 +337,15 @@ def test_c6_authorized_publication_ci_and_merge(j):
 
 def test_c6_merge_within_founder_authority_only(j, monkeypatch):
     """C6: with a founder merge grant for the exact head, the executor merges through the existing gate and records it;
-    without one nothing merges. (The credential that may merge is a founder decision: disabled unless configured.)"""
+    without one nothing merges. (The credential is a dedicated GitHub App, off unless configured.)"""
     commit = _ready(j)
     gh = GitHub(j, commit)
-    monkeypatch.setenv(ex.ACTOR_ENV, LOGIN)
 
     def attempt():
         with j.w.on("sc"), Session(j.w.sc) as s:
             task = s.scalar(select(models.Task).where(models.Task.key == j.imp.key))
-            return ex.execute(s, task, facts_fn=gh.facts, merge_fn=gh.merge, sleep=lambda n: None)
+            return ex.execute(s, task, facts_fn=gh.facts, merge_fn=gh.merge, sleep=lambda n: None,
+                              mint_fn=lambda: ("t", datetime.now(timezone.utc) + timedelta(minutes=55), LOGIN))
     assert attempt() == {"outcome": "NO_AUTHORITY", "reason": "merge_grant_missing"} and gh.merge_calls == []
     with j.w.on("sc"):
         r = j.w.client().post(f"/tasks/{j.imp.key}/merge", headers=ASSERT, json={"head_sha": commit, "typed_head": commit})

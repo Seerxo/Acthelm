@@ -384,8 +384,11 @@ never "not merged"; unresolved = UNKNOWN, nothing recorded), then records throug
 executor's own login) and the task's MERGED stage. A merge GitHub completed after an UNKNOWN is verified and recorded
 without a live grant, never merged twice.
 
-**Founder decision required before it can run:** today's Stage C tokens are upstream read-only (`GH_TOKEN` pushes to the
-fork, `GH_PR_TOKEN` opens PRs; `seerxo-agent` is `pull` on Seerxo/Acthelm, so no existing token can merge). The executor
-reads `STAGE_C_MERGE_GH_TOKEN` (Pull requests: write plus the Write role on Seerxo/Acthelm, subject to main's protection)
-and `STAGE_C_MERGE_GH_LOGIN` (that credential's GitHub login, accepted as merger), only for the merge call, and runs only
-with `ENABLE_STAGE_C_MERGE_EXECUTOR=true`. All three default off (docker-compose.yml); unset = disabled.
+**Credential (founder GO 2026-12-03): a dedicated GitHub App**, `acthelm-stagec-merge`, installed on Seerxo/Acthelm only
+(`app/stage_c_merge_app.py`, runbook `docs/runbooks/stage-c-merge-app.md`). Per merge the executor signs a JWT (PyJWT RS256,
+already pinned: no new dependency), asks GitHub for an installation token limited to `["Acthelm"]` and to Contents: write +
+Pull requests: write, uses it only for the bounded `gh pr merge`, and revokes it (`DELETE /installation/token`) in a `finally`,
+retried 3 times; a failed revocation is recorded as `token_revoke_failed` and shown on the Desk until the token expires.
+Nothing is cached across ticks, and any App-auth error means no merge (never a fallback to another token). Config, all
+default off: `ENABLE_STAGE_C_MERGE_EXECUTOR`, `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
+`STAGE_C_MERGE_APP_KEY_FILE`.
