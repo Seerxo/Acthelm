@@ -328,11 +328,8 @@ with SessionLocal() as db:
         if [ "$action" = merge-complete ]; then
           authorization_id=${4:?authorization ID required}
           [[ "$authorization_id" =~ ^[1-9][0-9]*$ ]] || { echo "invalid authorization ID" >&2; exit 2; }
-          token=${5:-}   # the re-check's single-use token, only from the merge-pr run that made the merge call
-          [ -z "$token" ] || [[ "$token" =~ ^[0-9a-f]{32}$ ]] || { echo "invalid re-check token" >&2; exit 2; }
           docker exec "$WORKER_CONTAINER" python -m app.stage_c_merge_gate complete \
-            --pr "$number" --head "$head" --authorization-id "$authorization_id" \
-            ${token:+--recheck-token "$token"}
+            --pr "$number" --head "$head" --authorization-id "$authorization_id"
         else
           docker exec "$WORKER_CONTAINER" python -m app.stage_c_merge_gate authorize \
             --pr "$number" --head "$head"

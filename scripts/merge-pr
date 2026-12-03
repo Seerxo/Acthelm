@@ -329,7 +329,6 @@ fi
 # A failed call is not proof of failure: a timeout or a racing merge can complete on the server.
 # The PR state decides, on success and on error alike.
 merge_rc=0
-recheck_token=""
 # Secondary safeguard only: an interactive terminal and the exact head typed by a person. This is NOT proof of
 # founder authorization (an agent with a terminal can satisfy both); the real boundary is credential isolation.
 if [ ! -t 0 ]; then
@@ -363,10 +362,6 @@ else
       echo "merge-pr: Stage C task $stage_c_task is no longer authorized; refusing merge" >&2; exit 1; }
     [ "$(printf '%s' "$recheck" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("authorization_id"))')" \
       = "$authorization_id" ] || { echo "merge-pr: Stage C authorization changed; refusing merge" >&2; exit 1; }
-    # The re-check's single-use token: only this run, which makes the merge call, can complete (authorize) the merge.
-    recheck_token=$(printf '%s' "$recheck" | python3 -c 'import json, re, sys
-t = json.load(sys.stdin).get("recheck_token") or ""
-print(t if re.fullmatch(r"[0-9a-f]{32}", t) else "")')
   fi
   merge_out=$(timeout -k "$KILL_GRACE" "$MERGE_CALL_TIMEOUT" gh pr merge "$pr" --merge --match-head-commit "$head" 2>&1) || merge_rc=$?
 fi
@@ -393,19 +388,15 @@ if [ "$state" != "MERGED" ]; then
   echo "merge-pr: #$pr is $state after the merge call (rc=$merge_rc); not merged" >&2; exit 1
 fi
 if [ -n "$stage_c_task" ]; then
-  complete_err=$(mktemp)
   receipt=$(ssh "${COMPANY_SERVER:-company-os-host}" sudo companyctl stage-c merge-complete \
-    "$pr" "$head" "$authorization_id" ${recheck_token:+"$recheck_token"} 2>"$complete_err") || {
-    if grep -q "merged outside the production handoff's authority" "$complete_err"; then
-      echo "merge-pr: #$pr was merged outside the Stage C handoff's authority (no passed re-check for this head, or" \
-        "a withdrawal, revocation or lease end before Stage C observed it): it is not completed under this" \
-        "authorization; the Stage C reconcile records it as MERGED, flagged MERGE_AFTER_AUTHORITY for the founder" >&2
-    else
-      cat "$complete_err" >&2
-      echo "merge-pr: GitHub state alone is not Stage C merge evidence; audit verification failed" >&2
-    fi
-    rm -f "$complete_err"; exit 1; }
-  rm -f "$complete_err"
+    "$pr" "$head" "$authorization_id") || {
+    echo "merge-pr: GitHub state alone is not Stage C merge evidence; audit verification failed" >&2; exit 1; }
+  # Stage C records the merge it observed (facts) and flags it when the handoff's authority no longer stood then.
+  if [ "$(printf '%s' "$receipt" | python3 -c 'import json, sys
+print(json.load(sys.stdin).get("observed_with_authority_standing"))')" = "False" ]; then
+    echo "merge-pr: WARNING #$pr was observed after the Stage C handoff's authority ended (withdrawal, revocation or" \
+      "lease end): recorded, flagged MERGE_AFTER_AUTHORITY for the founder" >&2
+  fi
   merge_commit=$(printf '%s' "$receipt" | python3 -c '
 import json, re, sys
 value = json.load(sys.stdin)
@@ -417,7 +408,7 @@ if value.get("completed") is not True or value.get("head_sha") != sys.argv[1] \
 print(value["merge_commit"])
 ' "$head" "$authorization_id")
   if [ "$merge_rc" -ne 0 ]; then
-    echo "merge-pr: GitHub confirmed authorized founder merge after command error at $merge_commit"
+    echo "merge-pr: GitHub confirmed the merge after a command error, recorded by the control plane at $merge_commit"
   else
     echo "merge-pr: #$pr merge verified by the control plane at $merge_commit"
   fi

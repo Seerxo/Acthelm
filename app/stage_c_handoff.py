@@ -1722,21 +1722,46 @@ def merge_denial(db: Session, task, head: str | None = None, margin: timedelta =
     return None
 
 
-def merge_after_authority(db: Session, task, head: str | None) -> str | None:
-    """Why a merge of this import is not an authorized merge, or None (a native task, or authorized). Authorized ONLY
-    by scripts/merge-pr's own completion record for this head (improvement.merge_completed, written by
-    stage_c_merge_gate.complete in the run that re-checked and made the merge call, under that re-check's single-use
-    token, while the authority stood). A merge Stage C learns of any other way (the reconcile: a GitHub UI merge, a
-    merge-pr crash before completion, an UNKNOWN outcome resolved later) is recorded but flagged for the founder; no
-    timestamp or historical re-check is ever used to attribute it. Gives up: those merges always need a founder look,
-    even when they were in time."""
+MERGE_OBSERVED = "improvement.merge_observed"   # audit action: Stage C's first observation of an import's merge
+
+
+def merge_observation(db: Session, task, head: str | None) -> dict | None:
+    """Stage C's record of observing this import's merge of `head` (the reconcile and merge-pr's merge-complete use this
+    same function), written once at the first observation and returned unchanged afterwards. None for a native task.
+    Facts only: the head, the authorization issued for it if any (scripts/merge-pr authorize), and whether the
+    handoff's authority stood by Stage C's own state at that moment (merge_denial with no margin: not withdrawn, no
+    revocation after the delivery evidence, lease current, head == the evidence commit). No GitHub timestamp is
+    compared with any clock. Acthelm does NOT attribute a merge to an invocation: GitHub cannot tell a script merge
+    from a UI merge by the same founder account. The preventive gates (authorize, the re-check right before the
+    bounded merge call, lease margin, founder-only merge) are the control; this is a fact log and a detective flag
+    (observed after the authority ended: founder look; false positives possible, fail-safe)."""
     if import_record(db, task) is None:
         return None
-    done = db.scalars(select(models.AuditLog).where(
-        models.AuditLog.action == "improvement.merge_completed", models.AuditLog.entity_type == "task",
+    for r in db.scalars(select(models.AuditLog).where(
+            models.AuditLog.action == MERGE_OBSERVED, models.AuditLog.entity_type == "task",
+            models.AuditLog.entity_key == task.key, models.AuditLog.task_id == task.id)):
+        if (r.after or {}).get("head_sha") == head:
+            return dict(r.after)
+    issued = next((r.id for r in db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == "improvement.merge_authorized", models.AuditLog.entity_type == "task",
         models.AuditLog.entity_key == task.key, models.AuditLog.task_id == task.id,
-        models.AuditLog.actor == "scripts/merge-pr")).all()
-    return None if any((r.after or {}).get("head_sha") == head for r in done) else "not_completed_by_merge_pr"
+        models.AuditLog.actor == "scripts/merge-pr").order_by(models.AuditLog.id.desc()))
+        if (r.after or {}).get("head_sha") == head), None)
+    denial = merge_denial(db, task, head=head, margin=timedelta(0))
+    after = {"head_sha": head, "authorization_issued": issued, "observed_with_authority_standing": denial is None,
+             "authority_denial": denial}
+    audit.record(db, actor="company-worker", action=MERGE_OBSERVED, entity_type="task", entity_key=task.key,
+                 task_id=task.id, after=after)
+    db.flush()
+    return after
+
+
+def merge_after_authority(db: Session, task, head: str | None) -> str | None:
+    """The detective flag of an import's merge, from its observation (merge_observation): the reason the authority did
+    not stand when Stage C first observed the merge, else None (and None for a native task)."""
+    obs = merge_observation(db, task, head)
+    return None if obs is None or obs["observed_with_authority_standing"] else (obs["authority_denial"]
+                                                                                 or "observed_after_authority_ended")
 
 
 def publish_grant(db: Session, task, run_id: int) -> str | None:

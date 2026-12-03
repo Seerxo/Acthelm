@@ -164,15 +164,12 @@ if "merge-authorize" in args:
     authorization_id = json.loads(os.environ.get("FAKE_AUTHORIZATION_ID", "71"))
     pr_number = json.loads(os.environ.get("FAKE_AUTHORIZATION_PR_NUMBER", "7"))
     print(json.dumps({"authorization_id": authorization_id, "pr_number": pr_number,
-                      "head_sha": os.environ["FAKE_HEAD"], "recheck_token": "ab" * 16}))
-elif "merge-complete" in args and (os.environ.get("FAKE_SSH_COMPLETE_LATE")
-                                   or (os.environ.get("FAKE_REQUIRE_TOKEN") and "ab" * 16 not in args)):
-    print("ValueError: merged outside the production handoff's authority (stage_c_handoff_withdrawn): not completed",
-          file=sys.stderr)
-    sys.exit(1)
+                      "head_sha": os.environ["FAKE_HEAD"]}))
 elif "merge-complete" in args:
     print(json.dumps({"completed": True, "authorization_id": 71, "head_sha": os.environ["FAKE_HEAD"],
-                      "merge_commit": "d" * 40, "merged_by": "semihbugrasezer"}))
+                      "merge_commit": "d" * 40, "merged_by": "semihbugrasezer",
+                      **({"observed_with_authority_standing": False} if os.environ.get("FAKE_SSH_COMPLETE_LATE")
+                         else {})}))
 else:
     sys.exit(2)
 '''
@@ -585,7 +582,7 @@ def test_merge_timeout_then_remote_success_is_verified_and_completed(env):
     res = run(env, {**STAGE_C, "FAKE_PR_STATE_SEQ": "OPEN,OPEN,OPEN,MERGED"})
     assert res.returncode == 0, res.stderr
     assert len(merged(env)) == 1 and _ssh_calls(env, "merge-complete") == 1
-    assert "GitHub confirmed authorized founder merge after command error" in res.stdout
+    assert "GitHub confirmed the merge after a command error" in res.stdout
 
 
 def test_merge_timeout_with_remote_not_merged_stays_unknown(env):
@@ -627,22 +624,6 @@ def test_authority_recheck_cannot_read_the_terminal(env, tmp_path):
     assert tty.read_text().splitlines()[-1] == "no-tty"
 
 
-def test_only_the_run_that_merged_completes_with_its_recheck_token(env):
-    """merge-pr passes its own re-check's single-use token to merge-complete; a re-run that finds the PR already
-    merged made no re-check, so it has no token and cannot complete (authorize) an import's merge: the reconcile records
-    it, flagged for the founder."""
-    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_REQUIRE_TOKEN": "1"})
-    assert res.returncode == 0, res.stderr
-    completes = [json.loads(line) for line in Path(env["base"]["SSH_LOG"]).read_text().splitlines()
-                 if "merge-complete" in line]
-    assert len(completes) == 1 and completes[0][-1] == "ab" * 16
-    Path(env["base"]["SSH_LOG"]).unlink()
-    env["log"].unlink()
-    res = run(env, {**STAGE_C, "FAKE_REQUIRE_TOKEN": "1", "FAKE_PR_STATE_SEQ": "MERGED"})
-    assert res.returncode != 0 and "merged outside the Stage C handoff's authority" in res.stderr, res.stderr
-    assert not merged(env)
-
-
 def test_pr_state_reads_are_bounded(env):
     """Every PR-state read is bounded (timeout -k 2 20, the same values as the Python constants)."""
     from app import stage_c_handoff as h
@@ -654,13 +635,12 @@ def test_pr_state_reads_are_bounded(env):
     assert res.returncode == 1 and "cannot be read; refusing merge" in res.stderr, res.stderr
 
 
-def test_a_late_merge_is_reported_with_its_real_reason(env):
-    """A merge made after the handoff's authority ended is never completed under the old authorization; merge-pr says
-    so instead of a generic audit failure."""
+def test_a_merge_observed_after_authority_ended_is_reported(env):
+    """Stage C records the merge it observed (facts); when the handoff's authority no longer stood then, merge-pr says
+    so: recorded, flagged MERGE_AFTER_AUTHORITY for the founder (the merge already happened)."""
     res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_SSH_COMPLETE_LATE": "1"})
-    assert res.returncode != 0 and "merged outside the Stage C handoff's authority" in res.stderr
-    assert "MERGE_AFTER_AUTHORITY" in res.stderr and "audit verification failed" not in res.stderr
-
+    assert res.returncode == 0 and "observed after the Stage C handoff's authority ended" in res.stderr, res.stderr
+    assert "MERGE_AFTER_AUTHORITY" in res.stderr
 
 def test_a_slow_authority_recheck_refuses_the_merge(env):
     """The last re-check is bounded too: an answer that arrives too late is never acted on."""

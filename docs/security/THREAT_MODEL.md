@@ -110,29 +110,34 @@ public source → CI runner → artifact → release gateway → production host
         evidence commit (`merge_denial(recording=True)` in `complete`, `ingest` and the MERGE_NOT_RECORDED recovery).
         A withdrawal, close or lease lapse after the merge never leaves it unrecorded.
       - A re-run never merges a PR GitHub already merged; it only verifies and records it.
-      - A merge counts as authorized ONLY by merge-pr's own completion record (`improvement.merge_completed`).
-        - merge-complete writes it, in the run that re-checked and made the merge call. That run presents its
-          re-check's single-use token.
-        - It is written only while the authority stands by Stage C's own state: not withdrawn, no revocation after the
-          delivery evidence, lease current, and the head equal to the evidence commit.
-        - A retry of an existing completion only re-confirms it.
-      - Any merge Stage C learns of otherwise (the reconcile) is flagged. No timestamp or historical re-check is used to
-        attribute it. That covers a GitHub UI merge, a merge-pr crash before completion, an UNKNOWN outcome resolved
-        later, and a re-run that made no merge call.
-      - Gives up: those merges always need a founder look, even when they were in time. Detection latency is the
+      - Acthelm does NOT attribute a merge to a specific invocation. GitHub cannot tell a merge-pr merge from a UI
+        merge by the same founder account.
+        - The control is preventive: authorize before the merge, merge-pr's re-check right before the bounded merge
+          call (the receipt must match, else no merge call), the lease margin, head == delivery evidence commit,
+          founder-only merge, bounded calls and UNKNOWN handling.
+        - The record is a fact log plus a detective flag.
+      - Stage C records each import merge once, at its first observation (`stage_c_handoff.merge_observation`). merge-pr's
+        merge-complete and the reconcile both use that same function, so there is no ordering race between them.
+        - The record holds the head, the authorization issued for it (`authorization_issued`, if any), and
+          `observed_with_authority_standing`.
+        - That last field is Stage C's own current state at that moment: not withdrawn, no revocation after the
+          evidence, lease current. No GitHub timestamp is compared with any clock.
+      - Observed with the authority not standing, the merge is recorded with the durable MERGE_AFTER_AUTHORITY flag
+        and needs-founder ("observed after the authority ended"). False positives are possible and fail-safe: a merge
+        made in time but observed only after the end is flagged, and a founder look clears it. Detection latency is the
         reconcile interval.
-      - A late merge is never shown as authorized:
-        - It carries no merge authorization id and gets an `improvement.merge_after_authority` audit.
+      - The flag:
+        - It gets an `improvement.merge_after_authority` audit.
         - Stage C's Desk shows MERGE_AFTER_AUTHORITY and needs-founder. Both derive from the durable record (the MERGED
           evidence, else the append-only audit), never from `task.error`, so a later error such as a main-CI failure
           cannot hide it.
         - Production's Desk does not see the flag once the task is closed there: production stops reading Stage C's
           report after the close. That visibility comes with #109/#110.
-        - `merge-complete` refuses it, and merge-pr says why.
+        - merge-pr reports it.
       - Where it ends depends on whether the task was ever ready to merge:
-        - Merged at READY_TO_MERGE: recorded as MERGED, flagged.
-        - Merged earlier: no READY_TO_MERGE is written after the fact. It stays BLOCKED
-          (`Merge not recorded: merged after the handoff's authority ended, before READY_TO_MERGE`) for the founder.
+        - Observed at READY_TO_MERGE: recorded as MERGED, flagged.
+        - Earlier: no READY_TO_MERGE is written after the fact. It stays BLOCKED
+          (`Merge not recorded: merged outside the handoff's authority, before READY_TO_MERGE`) for the founder.
   - *Push and PR-creation bound:*
     - The authority check runs last, after the privacy re-checks and the remote-head lookup, immediately before the
       push. It runs again immediately before the PR creation.

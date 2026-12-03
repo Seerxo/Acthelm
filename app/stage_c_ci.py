@@ -34,9 +34,9 @@ from app.commit_statuses import (STATUS_FAILED, STATUS_PAGE, STATUS_QUERY, lates
 
 ACTOR = "stage-c-ci"
 MERGE_NOT_RECORDED = "Merge not recorded: "
-# B5: an import merge Stage C observed that was not merge-pr's re-checked merge under a still-standing authority
-# (stage_c_handoff.merge_after_authority): recorded as MERGED, never as authorized, and flagged for the founder (Desk
-# failure category MERGE_AFTER_AUTHORITY).
+# B5: an import merge Stage C first observed while the handoff's authority did not stand
+# (stage_c_handoff.merge_observation): recorded as MERGED and flagged for the founder (Desk failure category
+# MERGE_AFTER_AUTHORITY). A detective flag; the preventive gates are authorize, the re-check and the lease margin.
 MERGE_AFTER_AUTHORITY = "Merge after authority: "
 # The same, before the task was ever READY_TO_MERGE: never recorded (BLOCKED for the founder), and said so.
 LATE_BEFORE_READY = "merged outside the handoff's authority, before READY_TO_MERGE"
@@ -247,8 +247,11 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
     login = facts.get("merged_by")
     problems = _merge_problems(stage, facts, base, founder_login, tracked_branch)
     from app import stage_c_handoff   # late: stage_c_handoff imports modules that import this one
+    # B5: Stage C's observation of an import's merge (merge_observation, shared with merge-pr's merge-complete): facts,
+    # and the detective flag when the handoff's authority did not stand at that observation.
+    observation = stage_c_handoff.merge_observation(db, task, facts.get("head_sha"))
     late = stage_c_handoff.merge_after_authority(db, task, facts.get("head_sha"))
-    if late and stage != "READY_TO_MERGE":   # say why: not an authorized merge, and the task was never ready to merge
+    if late and stage != "READY_TO_MERGE":   # say why: observed outside the authority, and never ready to merge
         problems = [LATE_BEFORE_READY + f" ({late})"] + [p for p in problems if not p.startswith("merged at ")]
     if problems:
         # Never recorded as MERGED: a human decides what this merge was.
@@ -265,7 +268,7 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
         models.AuditLog.action == "improvement.merge_authorized",
         models.AuditLog.entity_key == task.key,
         models.AuditLog.task_id == task.id).order_by(models.AuditLog.id.desc())))
-    authorization = None if late else next((event for event in authorizations if (
+    authorization = None if observation is not None else next((event for event in authorizations if (
         event.actor == "scripts/merge-pr" and event.entity_type == "task"
         and (event.after or {}).get("repository") == repository
         and (event.after or {}).get("pr_number") == base.get("pr_number")
@@ -282,6 +285,10 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
                      "review_audit_id": _evidence(task, "READY_TO_MERGE").get("review_audit_id"),
                      "merge_path": merge_path,
                      "merge_authorization_id": authorization.id if authorization else None,
+                     # An import: facts only, never "performed by" an invocation (stage_c_handoff.merge_observation).
+                     **({"authorization_issued": observation["authorization_issued"],
+                         "observed_with_authority_standing": observation["observed_with_authority_standing"]}
+                        if observation is not None else {}),
                      **({"merge_after_authority": late} if late else {})})
     if recovered_block is not None:
         before = {"status": task.status.value, "error": task.error}
@@ -295,7 +302,7 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
                             "blocked_audit_id": recovered_block.id,
                             "pr_number": base.get("pr_number"), "head_sha": base.get("commit"),
                             "merge_commit": facts["merge_commit"]})
-    if late:   # a fact, recorded; never shown as an authorized merge
+    if late:   # a detective flag: observed after the authority ended (a founder look clears it)
         task.error = MERGE_AFTER_AUTHORITY + late
         _late_audit(db, task, base, facts, login, late)
         return {"outcome": "MERGED", "merge_after_authority": late}

@@ -3,11 +3,8 @@ from __future__ import annotations
 
 import argparse
 from copy import deepcopy
-from datetime import timedelta
-import hashlib
 import json
 import re
-import secrets
 from pathlib import Path
 
 from sqlalchemy import select
@@ -97,17 +94,9 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict) -> dic
                                        head_repository=head_repository(policy))
     if not decision.eligible:
         raise ValueError("merge refused: " + "; ".join(decision.reasons or ["task is not merge eligible"]))
-    if prior is not None:
-        # The re-check right before the merge call (scripts/merge-pr calls authorize again after the prompt). It returns
-        # a single-use token, kept only by that merge-pr run: an import's merge is completed (and so authorized,
-        # stage_c_handoff.merge_after_authority) only by the run that re-checked and made the merge call.
-        token = secrets.token_hex(16)
-        audit.record(db, actor=ACTOR, action="improvement.merge_rechecked", entity_type="task", entity_key=task.key,
-                     reason="re-checked right before the merge call", task_id=task.id,
-                     after={"authorization_id": prior.id, "head_sha": head,
-                            "token_sha256": hashlib.sha256(token.encode()).hexdigest()})
+    if prior is not None:   # the re-check right before the merge call (scripts/merge-pr): the same receipt
         db.commit()
-        return {"authorization_id": prior.id, **after, "recheck_token": token}
+        return {"authorization_id": prior.id, **after}
 
     event = audit.record(db, actor=ACTOR, action="improvement.merge_authorized", entity_type="task",
                          entity_key=task.key, reason="exact-head CI and independent review verified",
@@ -119,7 +108,7 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict) -> dic
 
 
 def complete(db, task: models.Task, number: int, head: str, authorization_id: int,
-             facts: dict, recheck_token: str | None = None) -> dict:
+             facts: dict) -> dict:
     authorization = db.scalar(select(models.AuditLog).where(
         models.AuditLog.id == authorization_id).with_for_update())
     if (not authorization or authorization.action != "improvement.merge_authorized"
@@ -153,21 +142,10 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
             db.commit()
             return {"completed": True, "audit_id": event.id, **after}
 
-    from app import stage_c_handoff   # B5: only merge-pr's own re-checked merge, while the authority stands
-    if stage_c_handoff.imported(db, task):
-        digest = hashlib.sha256(recheck_token.encode()).hexdigest() if isinstance(recheck_token, str) else None
-        rechecked = db.scalars(select(models.AuditLog).where(
-            models.AuditLog.action == "improvement.merge_rechecked", models.AuditLog.entity_key == task.key,
-            models.AuditLog.task_id == task.id, models.AuditLog.actor == ACTOR)).all()
-        if digest is None or not any((r.after or {}).get("authorization_id") == authorization_id
-                                     and (r.after or {}).get("head_sha") == head
-                                     and (r.after or {}).get("token_sha256") == digest for r in rechecked):
-            late = "not_completed_by_merge_pr"
-        else:
-            late = stage_c_handoff.merge_denial(db, task, head=head, margin=timedelta(0))
-        if late:
-            raise ValueError(f"merged outside the production handoff's authority ({late}): not completed under this "
-                             "authorization; the reconcile records it, flagged for the founder")
+    # B5: Stage C's observation of this import's merge (the same record the reconcile makes): facts, and whether the
+    # handoff's authority stood when Stage C observed it. A merge observed after it ended is flagged for the founder.
+    from app import stage_c_handoff
+    observation = stage_c_handoff.merge_observation(db, task, head)
     policy = _policy()
     branch = repo_guardian_github.tracked_branch(policy, REPOSITORY)
     _, contexts = repo_guardian_github.merge_statuses(policy)
@@ -183,7 +161,9 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
                          entity_key=task.key, reason="GitHub merge commit and actor verified",
                          before={"authorization_id": authorization_id}, after=after, task_id=task.id)
     db.flush()
-    receipt = {"completed": True, "audit_id": event.id, **after}
+    receipt = {"completed": True, "audit_id": event.id, **after,
+               **({"observed_with_authority_standing": observation["observed_with_authority_standing"]}
+                  if observation else {})}
     db.commit()
     return receipt
 
@@ -204,7 +184,6 @@ def main() -> None:
         if action != "identify":
             command.add_argument("--head", required=True)
     sub.choices["complete"].add_argument("--authorization-id", type=int, required=True)
-    sub.choices["complete"].add_argument("--recheck-token", default=None)
     args = parser.parse_args()
     if args.pr <= 0:
         raise SystemExit("invalid PR number")
@@ -221,8 +200,7 @@ def main() -> None:
         if args.action == "authorize":
             result = authorize(db, task, args.pr, args.head, facts)
         elif args.action == "complete":
-            result = complete(db, task, args.pr, args.head, args.authorization_id, facts,
-                              recheck_token=args.recheck_token)
+            result = complete(db, task, args.pr, args.head, args.authorization_id, facts)
     print(json.dumps(result, sort_keys=True))
 
 
