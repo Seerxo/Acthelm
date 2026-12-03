@@ -111,6 +111,11 @@ public source → CI runner → artifact → release gateway → production host
     `tests/test_release_gateway_service.py::test_deps_a_lock_hash_pypi_does_not_publish_is_refused_and_never_reviewed`.
   - *R4 A malicious artifact on PyPI with no published advisory.* Bound: exact versions and hashes; OSV reports
     only known advisories. Not removable by a lock. Control: one reviewed pin bump per release.
+  - *R6 Rolling back an applied recipe-changing release needs full evidence* (founder decision 2026-12-03). It is a
+    new reviewed forward commit that re-pins in hashed form; restoring an earlier unhashed recipe is refused. A PyPI
+    or OSV outage delays it; there is no emergency bypass. Control: a ready, pre-verified hashed "last known good"
+    lock commit. Recovery of an interrupted or failed apply is separate (anchored images restore the previous images;
+    they never undo an applied release).
   - *R5 The release that introduces dependency evidence carries none.* It changes no recipe file (Dockerfile,
     requirements.txt and requirements.in are production's), so it takes the unchanged path under the old and the new
     verifier and is reviewed in the running packet format. The first recipe-changing release after it (the hashed

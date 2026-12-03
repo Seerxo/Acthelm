@@ -911,6 +911,19 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
     return _complete_inventory(path, ready, docker)
 
 
+def _pending_inventory_record(sha: str) -> dict | None:
+    """The trusted, ready build record that `prepare` wrote for `sha` and that still lacks its inventory, or None.
+    Reads only the records directory (each record bounded by MAX_BUILD_RECORD), never the candidate's archive."""
+    if untrusted_path(BUILDS) or not BUILDS.is_dir():
+        return None
+    for path in sorted(BUILDS.glob("*.json"))[:1000]:
+        record, problem = read_build_record(path.stem)
+        if (not problem and isinstance(record, dict) and record.get("built_from_sha") == sha
+                and record.get("status") == "ready" and "installed" not in record):
+            return record
+    return None
+
+
 def _fail(path: Path, record: dict, problem: str):
     """A failed build record always says why (the gateway shows it to the founder), then the refusal."""
     rg._write_atomic(path, {**record, "status": "failed", "problem": problem[:300]})
@@ -954,10 +967,11 @@ def _auto_prepare(cfg: Config, *, now: datetime, run, docker) -> None:
         if sha == rg.chain_parent(state):
             return
         if _recipe_changed(cfg, state, sha):   # never built here; a pending inventory is re-measured
-            digest = rg.inputs_digest(rg.release_archive(cfg.clone, sha))
-            record, problem = read_build_record(digest)
-            if not problem and isinstance(record, dict):
-                _complete_inventory(_build_record_path(digest), record, docker)
+            # Only a record the founder's prepare already wrote for exactly this commit is looked at, found by its
+            # built_from_sha: an idle tick (nobody prepared the candidate) reads and hashes no archive at all.
+            found = _pending_inventory_record(sha)
+            if found is not None:
+                _complete_inventory(_build_record_path(found["inputs_digest"]), found, docker)
             return
         _prepare_locked(cfg, sha, founder=False, retry=False, bootstrap=False, now=now, run=run, docker=docker)
     except (rg.Refused, RetryLater, OSError, subprocess.SubprocessError, ValueError):

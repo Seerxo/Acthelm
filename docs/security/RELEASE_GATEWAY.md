@@ -126,6 +126,13 @@ path or a migration, because the host re-classifies the change from its own diff
      the same outcome. Neither counts as a reviewer rejection on the base. A #113-shaped packet measured 125,456
      bytes.
    - Each `*.dist-info` directory must name the distribution and version its METADATA states.
+   - OSV: every event value is non-empty without whitespace (any range type); an ECOSYSTEM range must open with
+     `introduced` and hold only well-formed versions, else the advisory gives no evidence.
+   - Every receive of an evidence fetch waits at most what is left of its check's deadline (also for
+     `scripts/verify-lock-hashes.py`, which has no outer alarm).
+   - The host's timer never archives a candidate: it only completes the inventory of a record that `prepare` wrote
+     for exactly that commit (`built_from_sha`). Any archive is refused before it is built when the payload's blob
+     sizes exceed `MAX_PAYLOAD_BYTES`.
    - A failed build record carries its reason (`problem`); the gateway shows it as FOUNDER_ACTION_REQUIRED, never
      as "still preparing".
      A hash PyPI does not publish is REFUSED (never reviewed); a network, HTTP, size, budget or format failure is a
@@ -181,9 +188,14 @@ path or a migration, because the host re-classifies the change from its own diff
    commit that descends from the applied release. Because it changes Dockerfile or requirements.txt it is itself a
    recipe change and must carry full evidence: a lock hashed on every pin with PyPI-published hashes (older versions
    are re-pinned in hashed form, not restored as the old unhashed lock), an install that writes no bytecode (a .pyc
-   is refused), installed == lock and OSV. Restoring the pre-hash recipe byte for byte is therefore refused. There is
-   no emergency bypass: the anchored rollback images only restore the previous release's images when an apply is
-   interrupted or fails (journalled phases, founder recovery of the ledger); they do not undo an applied release.
+   is refused), installed == lock and OSV. Restoring the pre-hash recipe byte for byte is therefore refused (founder
+   decision 2026-12-03: a previously applied recipe proves neither image content nor dependency safety). A PyPI or
+   OSV outage delays such a rollback until the services answer; there is no emergency bypass. Operational practice:
+   keep a ready, pre-verified hashed "last known good" lock commit (`scripts/verify-lock-hashes.py` passing), so a
+   rollback is a one-step forward commit whenever the services are up.
+   Distinct from rollback: recovery of an interrupted or failed apply. The anchored rollback images only restore the
+   previous release's images when an apply is interrupted or fails (journalled phases, founder recovery of the
+   ledger); they do not undo an applied release.
    OSV fails closed: only `{}` (the API's empty answer) or `{"vulns": [...]}` of `{id, modified}` entries count;
    an error, unexpected field, page token or missing entry is counted infrastructure, never "no vulnerabilities".
    Each advisory detail (`vulns/{id}`) must be that id and name the PyPI package it was reported for; every PyPI
