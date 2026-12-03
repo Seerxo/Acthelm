@@ -68,7 +68,8 @@ FOUNDER_SCOPE = [("POST", r"/tasks/[A-Za-z0-9_-]+/plan"),  # C3
 # service:handoff, so admin/local/host callers (allowed everywhere above) and founder assertions are refused there.
 _HANDOFF_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 HANDOFF = [("PUT", rf"/stage-c/handoff-api/{_HANDOFF_ID}"), ("GET", rf"/stage-c/handoff-api/{_HANDOFF_ID}")]
-FOUNDER_SCOPE += [("POST", r"/tasks/[A-Za-z0-9_-]+/handoff"), ("GET", r"/desk/handoffs")]
+FOUNDER_SCOPE += [("POST", r"/tasks/[A-Za-z0-9_-]+/handoff"), ("GET", r"/desk/handoffs"),
+                  ("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke")]   # C6
 SCOPES = {"desk": DESK, "youtube": YOUTUBE, "handoff": HANDOFF}
 TOKENS = {"admin": "COMPANY_API_TOKEN_ADMIN", "desk": "COMPANY_API_TOKEN_DESK",
           "youtube": "COMPANY_API_TOKEN_YOUTUBE", "handoff": "COMPANY_API_TOKEN_HANDOFF"}
@@ -116,7 +117,8 @@ TRUSTED = ("local", "host", "admin")
 # anonymous or out-of-scope caller reach them): approval decisions and every experiment mutation. Their
 # handlers additionally require a verified founder principal where the action is the founder's
 # (app/approval_identity.py).
-ENFORCE_ALWAYS = [("POST", r"/tasks/[A-Za-z0-9_-]+/plan"),  # C3
+ENFORCE_ALWAYS = [("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke"),  # C6
+                  ("POST", r"/tasks/[A-Za-z0-9_-]+/plan"),  # C3
                   ("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/[0-9]+/approve"),
                   # Task status and run reports change what the worker runs (READY re-queues work): never relaxed.
                   ("POST", r"/tasks/[A-Za-z0-9_-]+/status"), ("POST", r"/tasks/[A-Za-z0-9_-]+/run-report"),

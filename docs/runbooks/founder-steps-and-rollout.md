@@ -165,7 +165,7 @@ Touches `app/main.py`, `app/worker.py`, `app/api_auth.py` (high), new `app/plann
 | 1 | P1-P3 after #110 (so Desk and handoff exist) | CI | |
 | 2 | P4 (recipe-neutral), P5-P7 | | ledger next; `GET /tasks/{key}/plan` with the Desk token: `{"schema":"plan.v1","state":"NONE",...}` |
 | 3 | Flags (all default OFF) | `RECONCILER_AUTONOMOUS_PLANNING=true` on the **worker** only to let the tick plan unattended; `REASONER_URL` on the API only if API-side planning is wanted (default OFF, deployment choice). Stage `.env`, let the next release recreate (env digest rule) | worker heartbeat shows `planner: {"ran": true, ...}` after a tick |
-| 4 | Per planned subtask (founder, Desk Release = `POST /tasks/{subtask}/handoff`, then the Stage C grant) | handoff needs the sender flags (section 5); `DEPENDENCIES_OPEN` while an earlier subtask is not DONE | Stage C import `BACKLOG`; grant then claim as in the handoff pilot |
+| 4 | Per planned subtask (founder, Desk) | `POST /tasks/{subtask}/release-plan-subtask` (needs API and worker same SHA, no other pending Stage C authorization, Stage C acceptance + fresh preflight, flag `ENABLE_AUTONOMOUS_CODE_WRITE` on the Stage C worker) | one `stage-c.authorization.issue` audit row; status READY; later subtask refused until earlier is DONE |
 
 Rollback: forward-revert; flags off stops the tick; BACKLOG subtasks stay inert. Migration none.
 
@@ -241,3 +241,16 @@ Safe enabling order: 1) same SHA on production and Stage C (API and worker agree
 10. **Prod gateway state for `00c7c80`** is REVIEW_REFUSED with an attempt spent; a new SHA (the fix merge M1) gets a fresh attempt budget, 00c7c80 must not be re-ticked.
 11. `release/next` is currently `00c7c80`; moving it to M1 is a fast-forward of the current tip; if the founder instead merges the fix on top of other work, the gateway reviews the cumulative diff.
 12. `seerxo-agent` has no push permission: every push, PR merge and `release/next` move is the founder's own action (browser or his credentials); there is no agent path.
+
+
+## 7. C6 merge executor (GitHub App) - founder steps
+
+Full runbook: `docs/runbooks/stage-c-merge-app.md` (on `feat/c6-merge`). Summary, in order:
+1. Create the GitHub App `acthelm-stagec-merge` (owner Seerxo, webhook OFF, Contents: write + Pull requests: write, Metadata read
+   implicit, nothing else, "Only on this account"); install on Seerxo/Acthelm only; generate the private key once.
+2. Put the key on the Stage C host as root through seerxo-admin (Touch ID), `root:10003 0440` in `/etc/acthelm/`, never through chat; group 10003 stays empty.
+3. Stage the Stage C `.env` (STAGE_C_MERGE_APP_ID, _INSTALLATION_ID, _KEY_HOST, _KEY_FILE); the next Stage C release recreates the worker (env digest rule). Compose carries the worker-only key mount and `group_add`.
+4. Verify (a) token lists only Acthelm + two permissions, (b) no-approval merge refused by protection, (c) approved + green merge works,
+   (d) key deleted -> executor fails closed, (e) token unusable after DELETE /installation/token, (f) minting fails after key deletion,
+   (g) suspended installation fails both. Then `ENABLE_STAGE_C_MERGE_EXECUTOR=true`.
+Rollback: unset the flag; revoke = delete the key AND suspend/uninstall the installation (live tokens die within 1 h, at once when revoked by the executor).

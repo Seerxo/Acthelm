@@ -28,7 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, planner, registry, stage_c,
-                 stage_c_ci, stage_c_handoff, stage_c_runner, stage_c_worker, task_materializer)
+                 stage_c_ci, stage_c_handoff, stage_c_merge_executor, stage_c_runner, stage_c_worker, task_materializer)
 from app.notify import fingerprint, notifier
 from app.providers import (FALLBACK_HEALTH, RUNNABLE_HEALTH, Health, Provider,
                           ProviderResult, default_providers)
@@ -1314,6 +1314,8 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
     release_dependency_waits(db)
     if (planned := planner.tick(db, providers)) is not None:   # RECONCILER_AUTONOMOUS_PLANNING only; BACKLOG output
         _heartbeat(db, planner=planned)
+    if (merged := stage_c_merge_executor.tick(db)):   # C6: only with a founder merge grant and a merge credential
+        _heartbeat(db, merge_executor=merged)
     tracked = stage_c_worker.reconcile(db)
     recovered = recover_stale(db, specs)
     # A finite snapshot: unavailable work cannot monopolize a tick or admit an endless stream of new tasks.

@@ -1,0 +1,27 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { canAuthorize, mergeBody, nextStep, readyHead } from "./merge.ts"
+
+const H = "a".repeat(40)
+const ctx = (stage: string, commit: unknown = H) => ({ improvement: { stage, history: [
+  { stage: "PR_OPEN", evidence: { commit: "b".repeat(40) } }, { stage: "READY_TO_MERGE", evidence: { commit } }] } })
+
+test("the head comes from the READY_TO_MERGE evidence only", () => {
+  assert.equal(readyHead(ctx("READY_TO_MERGE")), H)
+  for (const bad of [ctx("CI"), ctx("MERGED"), ctx("READY_TO_MERGE", "short"), ctx("READY_TO_MERGE", 5), null, {}, { improvement: { stage: "READY_TO_MERGE" } }])
+    assert.equal(readyHead(bad), null)
+})
+
+test("authorize needs the exact head typed", () => {
+  assert.equal(canAuthorize(H, H), true)
+  assert.equal(canAuthorize(H, ` ${H} `), true)
+  assert.equal(canAuthorize(H, H.slice(0, 39)), false)
+  assert.equal(canAuthorize(null, H), false)
+})
+
+test("the request names the head twice", () => assert.deepEqual(mergeBody(H, H), { head_sha: H, typed_head: H, minutes: 15 }))
+
+test("the next step says whether a merge executor exists", () => {
+  assert.match(nextStep({ executor: "enabled", expires_at: "t" }), /worker merges it/)
+  assert.match(nextStep({ executor: "disabled", expires_at: "t" }), /merge the PR yourself/)
+})

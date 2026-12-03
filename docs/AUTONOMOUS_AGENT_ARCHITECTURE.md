@@ -366,3 +366,29 @@ There is no separate release route. In the real two-host topology production nev
 
 New fields may be added; existing ones keep their meaning. `releasable` = BACKLOG and `blocked_by` empty. Desk code:
 `desk/src/lib/plan.ts` (parser, offers), `desk/src/pages/plan.tsx` (`<PlanPanel taskKey=... />`).
+
+
+## Merge executor (C6)
+
+`app/stage_c_merge_executor.py` merges a READY_TO_MERGE Stage C PR only under a per-task **founder merge grant**:
+`POST /tasks/{key}/merge {head_sha, typed_head}` (verified founder; the head typed twice, equal to the head the task is
+READY_TO_MERGE for; at most 30 minutes; audited; spent once; revocable with `POST /tasks/{key}/merge/revoke`). The grant
+is its own row (`stage-c-merge-grant:<task>`), never the coding/publication grant, so it can never start a coder. The default
+stays the founder's own merge (`scripts/merge-pr`); nothing changes the founder approval policy.
+
+The Stage C worker tick (`worker.run_once`) then runs the executor: it re-reads GitHub, calls the existing gate
+(`stage_c_merge_gate.authorize`: independent reviewer APPROVE for the exact head, reviewer is not the coder, exact-head CI,
+delivery evidence commit == PR head, handoff not withdrawn/revoked, lease margin) BEFORE spending the grant, authorizes again
+right before the call, runs `timeout -k 2 30 gh pr merge --merge --match-head-commit <head>`, re-reads the PR (a timeout is
+never "not merged"; unresolved = UNKNOWN, nothing recorded), then records through `stage_c_merge_gate.complete` (merger = the
+executor's own login) and the task's MERGED stage. A merge GitHub completed after an UNKNOWN is verified and recorded
+without a live grant, never merged twice.
+
+**Credential (founder GO 2026-12-03): a dedicated GitHub App**, `acthelm-stagec-merge`, installed on Seerxo/Acthelm only
+(`app/stage_c_merge_app.py`, runbook `docs/runbooks/stage-c-merge-app.md`). Per merge the executor signs a JWT (PyJWT RS256,
+already pinned: no new dependency), asks GitHub for an installation token limited to `["Acthelm"]` and to Contents: write +
+Pull requests: write, uses it only for the bounded `gh pr merge`, and revokes it (`DELETE /installation/token`) in a `finally`,
+retried 3 times; a failed revocation is recorded as `token_revoke_failed` and shown on the Desk until the token expires.
+Nothing is cached across ticks, and any App-auth error means no merge (never a fallback to another token). Config, all
+default off: `ENABLE_STAGE_C_MERGE_EXECUTOR`, `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
+`STAGE_C_MERGE_APP_KEY_FILE`.

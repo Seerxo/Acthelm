@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
-from app import approval_identity, control, enums, models, stage_c, stage_c_ci, stage_c_worker, worker
+from app import approval_identity, control, enums, models, stage_c, stage_c_ci, stage_c_merge_executor, stage_c_worker, worker
 
 VERSION = 1
 MAX_TASKS = 20
@@ -437,4 +437,6 @@ def build(db, now: datetime | None = None) -> dict:
             "authorizations": {"one_task": one_task, "standing": standing},
             "tasks": tasks, "metrics": _metrics(all_tasks, runs, truncated),
             # What the Desk's code-task form may offer as write scope (POST /stage-c/tasks re-checks it).
-            "code_task_paths": stage_c_worker.task_paths()}
+            "code_task_paths": stage_c_worker.task_paths(),
+            # C6: failed installation-token revocations whose token has not expired yet (founder-visible warning).
+            "merge_warnings": stage_c_merge_executor.active_warnings(db, now)}

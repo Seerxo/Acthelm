@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
                  event_router, metric_sources, metrics_store, models, notebook, packaging, planner, polar_metrics, registry,
-                 runreport, schemas, stage_c_ci, stage_c_handoff, stage_c_worker, worker)
+                 runreport, schemas, stage_c_ci, stage_c_merge_executor, stage_c_handoff, stage_c_worker, worker)
 from app.config import settings
 from app.db import get_db
 from app.notify import NotificationService, fingerprint, notifier
@@ -1256,6 +1256,33 @@ def release_task_to_stage_c(key: str, body: schemas.HandoffRelease, request: Req
     except stage_c_handoff.HandoffError as e:
         db.rollback()
         raise HTTPException(e.status, e.code)
+
+
+@app.post("/tasks/{key}/merge", status_code=202)
+def merge_task(key: str, body: schemas.MergeRequest, request: Request, db: Session = Depends(get_db)) -> dict:
+    """C6: the verified founder authorizes the merge of ONE Stage C task's PR at exactly `head_sha` (typed twice, like
+    scripts/merge-pr). This records the founder merge grant only; the Stage C worker's executor merges through the existing
+    merge gate (reviewer APPROVE, exact-head CI, delivery evidence, handoff lease), and only if it holds a merge credential
+    (ENABLE_STAGE_C_MERGE_EXECUTOR). The default stays the founder's own merge."""
+    who = approval_identity.require_founder(request)
+    task = _by_key(db, models.Task, key)
+    try:
+        grant = stage_c_merge_executor.issue_grant(db, task, body.head_sha, body.typed_head, founder=who.id,
+                                                   ttl=timedelta(minutes=body.minutes))
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(422, str(e))
+    return {"task": key, "state": "MERGE_AUTHORIZED", "head_sha": grant["head_sha"], "expires_at": grant["expires_at"],
+            "issued_by": grant["issued_by"], "executor": "enabled" if stage_c_merge_executor.enabled() else "disabled"}
+
+
+@app.post("/tasks/{key}/merge/revoke")
+def revoke_merge(key: str, request: Request, db: Session = Depends(get_db)) -> dict:
+    who = approval_identity.principal_of(request)
+    try:
+        return {"revoked": stage_c_merge_executor.revoke_grant(db, key, actor=who.id)}
+    except PermissionError:
+        raise HTTPException(403, "only the founder or a host operator may revoke a merge grant")
 
 
 @app.get("/desk/handoffs")
