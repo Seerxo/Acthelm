@@ -112,8 +112,7 @@ path or a migration, because the host re-classifies the change from its own diff
      (OSV: `OSV_BUDGET_S`); every read waits at most what is left of that budget and an answer that completes after
      it is not used. Hard bound: the whole evidence phase (OSV + PyPI) runs under a SIGALRM timer in the gateway's
      main thread (`EVIDENCE_HARD_DEADLINE_S`) that interrupts even a blocked socket read; it ends as the counted
-     infrastructure retry and releases the tick lock. A fixed version must be a printable, bounded version string
-     without whitespace, or the advisory is not understood (no evidence). `requirements.txt` is read only after Git
+     infrastructure retry and releases the tick lock. A fixed version must be a PEP 440 version, or the advisory is not understood (no evidence). `requirements.txt` is read only after Git
      reports its size (`cat-file -s`, at most `MAX_LOCK_BYTES`), by the gateway and the host, and the host reads the
      lock blobs only for a recipe-changing release. The inventory container is removed with its volumes
      (`docker rm -v`). Lock lines are capped (`MAX_LOCK_LINE`) and split by a linear token scan (no backtracking).
@@ -126,13 +125,16 @@ path or a migration, because the host re-classifies the change from its own diff
      the same outcome. Neither counts as a reviewer rejection on the base. A #113-shaped packet measured 125,456
      bytes.
    - Each `*.dist-info` directory must name the distribution and version its METADATA states.
-   - OSV: every event value is non-empty without whitespace (any range type); an ECOSYSTEM range must open with
-     `introduced` and hold only well-formed versions, else the advisory gives no evidence.
-   - Every receive of an evidence fetch waits at most what is left of its check's deadline (also for
-     `scripts/verify-lock-hashes.py`, which has no outer alarm).
+   - OSV: every event value is non-empty without whitespace (any range type); ECOSYSTEM events must form valid
+     intervals of PEP 440 versions (see the OSV paragraph below), else the advisory gives no evidence.
+   - The connect, the header wait, the chunk framing and every body receive of an evidence fetch each wait at most
+     what is left of the check's deadline (the socket timeout is set from it before every blocking call), and
+     `scripts/verify-lock-hashes.py` runs under the same hard deadline as the gateway.
    - The host's timer never archives a candidate: it only completes the inventory of a record that `prepare` wrote
-     for exactly that commit (`built_from_sha`). Any archive is refused before it is built when the payload's blob
-     sizes exceed `MAX_PAYLOAD_BYTES`.
+     for exactly that commit (`built_from_sha`). Every release read from git (`git archive`, `ls-tree`, `cat-file`)
+     is streamed through a bounded loop: the bytes actually transferred are counted (`MAX_PAYLOAD_BYTES`, git is
+     killed past it), one wall-clock budget (`ARCHIVE_BUDGET_S`) kills a stalled git, and the entry count is capped
+     (`MAX_PAYLOAD_ENTRIES`); neither the tree listing nor the tar is held, so memory does not grow with the input.
    - A failed build record carries its reason (`problem`); the gateway shows it as FOUNDER_ACTION_REQUIRED, never
      as "still preparing".
      A hash PyPI does not publish is REFUSED (never reviewed); a network, HTTP, size, budget or format failure is a
@@ -184,24 +186,44 @@ path or a migration, because the host re-classifies the change from its own diff
    stage of the Dockerfile is production's. Redaction and the COPY line reach main with #109; from then on main's
    signer files (`app/review_signer.py`, `app/redact.py`, the Dockerfile `review-signer` stage) must equal
    `signer-build`'s.
+   Signer identity (what is proven and what the founder re-verifies). The identity switch is tested in both
+   directions (`tests/test_release_gateway.py::test_signer_identity_is_checked_in_both_directions`, and the
+   cutover tests whose old-signer fixture signs `claude-reviewer`): a policy enrolling only `codex` accepts the new
+   signer's attestation and refuses `claude-reviewer`; a policy enrolling only `claude-reviewer` refuses the new
+   signer's. `docs/security/evidence/signer-identity-2026-12-03.txt` holds the read-only production facts the
+   founder collected on 2026-12-02/03 (policy v6 enrols only `codex`; the running signer image tag
+   `company-os-review-signer:b90b008d09d86b27d9a125a28cb2ce6b7372d30c` reports `codex`), copied exactly. That file
+   proves only what was read on those days; it is not live. The founder can re-verify any time, read-only, on the
+   host with `scripts/check-signer-identity.sh` (policy identities, container image and state, the signer's
+   REVIEWER_ID/PROVIDER; no key material is printed). The rebuilt signer image is built from the branch
+   `signer-build`, outside this diff; its identity is the same `codex` as the running one, so enrolled policy v6
+   keeps accepting it. A host whose policy enrolled `claude-reviewer` would refuse it (fail closed).
    Rolling back a recipe-changing release (for example the hashed lock) follows the existing rule: a new reviewed
    commit that descends from the applied release. Because it changes Dockerfile or requirements.txt it is itself a
    recipe change and must carry full evidence: a lock hashed on every pin with PyPI-published hashes (older versions
    are re-pinned in hashed form, not restored as the old unhashed lock), an install that writes no bytecode (a .pyc
    is refused), installed == lock and OSV. Restoring the pre-hash recipe byte for byte is therefore refused (founder
    decision 2026-12-03: a previously applied recipe proves neither image content nor dependency safety). A PyPI or
-   OSV outage delays such a rollback until the services answer; there is no emergency bypass. Operational practice:
-   keep a ready, pre-verified hashed "last known good" lock commit (`scripts/verify-lock-hashes.py` passing), so a
-   rollback is a one-step forward commit whenever the services are up.
+   OSV outage does not delay a rollback gracefully, it can end it for that commit: each failed evidence query counts
+   toward `MAX_ATTEMPTS` (3) for that commit, and after the third the commit is `GIVEN_UP` (founder decides); the
+   gateway never retries that same SHA, so a recovery of the services does not revive it. After the services recover,
+   a NEW commit (a new SHA) gets a fresh budget of 3. There is no emergency bypass. Operational practice: keep a
+   ready, pre-verified hashed "last known good" lock commit (`scripts/verify-lock-hashes.py` passing), and when an
+   outage is suspected, check both services before pushing the rollback commit, so its 3 attempts are not spent
+   during the outage.
    Distinct from rollback: recovery of an interrupted or failed apply. The anchored rollback images only restore the
    previous release's images when an apply is interrupted or fails (journalled phases, founder recovery of the
    ledger); they do not undo an applied release.
    OSV fails closed: only `{}` (the API's empty answer) or `{"vulns": [...]}` of `{id, modified}` entries count;
    an error, unexpected field, page token or missing entry is counted infrastructure, never "no vulnerabilities".
    Each advisory detail (`vulns/{id}`) must be that id and name the PyPI package it was reported for; every PyPI
-   entry needs an ECOSYSTEM range, every ECOSYSTEM range needs `introduced`, other ranges may only be SEMVER or GIT
-   (ignored for fixed versions: a GIT `fixed` is a commit), and every event in any range is exactly one
-   `introduced`/`fixed`/`last_affected`/`limit` string. Fixed versions come only from ECOSYSTEM ranges; which
+   entry needs an ECOSYSTEM range, other ranges may only be SEMVER or GIT (ignored for fixed versions: a GIT `fixed`
+   is a commit), and every event in any range is exactly one `introduced`/`fixed`/`last_affected`/`limit` string.
+   In an ECOSYSTEM range each interval opens with `introduced` (`0` or a PEP 440 version) and is closed by at most
+   one `fixed`/`last_affected`/`limit` (a PEP 440 version, checked by a strict linear regex: the gateway is
+   stdlib-only); a closing event with nothing open, two closings or two `introduced` in a row, an empty or
+   non-version value (`banana`) refuses the whole advisory (infrastructure, retried). An interval with no closing
+   event is valid: an open-ended, unfixed vulnerability stays VULNERABLE with an empty fixed list. Fixed versions come only from ECOSYSTEM ranges; which
    versions are vulnerable comes from the fail-closed batch query alone. Anything else is infrastructure, never
    "no fixed versions".
    Invariants of the dependency evidence (each backed by a fail-closed check and a test): (I1) every claim in the
@@ -212,7 +234,9 @@ path or a migration, because the host re-classifies the change from its own diff
    the lock (markers for CPython 3.12.15 Linux) plus the base image's pip, or the release is refused.
    Inventory: measured only for recipe-changing releases (only they carry dependency evidence). A Docker failure
    (create/cp/rm exit, cp timeout, transport) is RetryLater: the built record stays ready without an inventory,
-   the gateway waits uncounted, and the next prepare or timer tick re-measures it without a rebuild, at most
+   the gateway waits uncounted, and the next prepare or timer tick re-measures it without a rebuild (the timer finds
+   the record by `builds/by-sha/<sha>`, written by prepare: one read, no directory scan, no record-count cap; a record
+   from before the index is measured, and indexed, by the founder's own `prepare` for that commit), at most
    INVENTORY_ATTEMPTS (3) times; a content refusal (.pth, egg, bad METADATA) still fails the record.
    After that the gateway reports FOUNDER_ACTION_REQUIRED (prepare --retry), not a silent wait.
 5. `release_transaction` on the host, under one exclusive lock: refuse unless bootstrapped and production runs

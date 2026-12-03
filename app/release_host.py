@@ -274,6 +274,35 @@ def _build_record_path(digest: str) -> Path:
     return BUILDS / f"{digest}.json"
 
 
+def _write_index(sha: str, digest: str) -> None:
+    """builds/by-sha/<sha> -> the inputs digest of the record built from that commit: how the timer finds a pending
+    record in O(1), without listing the records directory. Written by prepare (and backfilled by it for a record
+    that predates the index)."""
+    directory = BUILDS / "by-sha"
+    directory.mkdir(mode=0o750, exist_ok=True)
+    os.chmod(directory, 0o750)
+    rg._write_atomic(directory / sha, {"inputs_digest": digest})
+
+
+def _indexed_record(sha: str) -> tuple[dict | None, str | None]:
+    """The build record that builds/by-sha/<sha> names, with read_build_record's problem string; (None, None) when
+    the commit has no index entry."""
+    directory = BUILDS / "by-sha"
+    problem = untrusted_path(directory)
+    if problem or not rg.SHA.fullmatch(sha):
+        return None, problem
+    try:
+        index = json.loads(_bounded_read(directory / sha, 256, trusted_file=True))
+    except FileNotFoundError:
+        return None, None
+    except (OSError, rg.Refused, ValueError):
+        return None, "the build index entry is unreadable"
+    digest = index.get("inputs_digest") if isinstance(index, dict) else None
+    if not isinstance(digest, str) or not rg.DIGEST.fullmatch(digest):
+        return None, "the build index entry is malformed"
+    return read_build_record(digest)
+
+
 def read_build_record(digest: str) -> tuple[dict | None, str | None]:
     """The root-written record for exactly these image inputs, or (None, None) when there is none. A symlink, a
     second hard link, another owner, a group-writable directory or a record whose inner digest differs is a problem,
@@ -516,9 +545,17 @@ def _claim(claimed: dict, dist: str, row: list) -> str | None:
     """Record one RECORD row in `claimed`; a problem string for a malformed row or a path claimed twice."""
     if len(row) != 3 or not row[0]:
         return f"{dist}/RECORD has a malformed row"
-    path = posixpath.normpath(row[0])
-    if path.startswith(("../", "/")) or path == "..":
-        return None                                # outside site-packages (console scripts): not measured here
+    # An absolute RECORD path inside the measured site-packages is verified like any other row; an absolute path
+    # outside it is refused (fail closed). Relative paths that leave it (`../../../bin/uvicorn`, pip's console
+    # scripts) are not measured here: every file inside site-packages must be claimed, so they claim nothing in it.
+    path = posixpath.normpath(posixpath.join(SITE_PACKAGES, row[0]))
+    prefix = SITE_PACKAGES + "/"
+    if path.startswith(prefix):
+        path = path[len(prefix):]
+    elif row[0].startswith("/"):
+        return f"{dist}/RECORD claims {row[0][:80]}, an absolute path outside site-packages"
+    else:
+        return None
     if path in claimed:
         return f"{path[:80]} is claimed twice"
     claimed[path] = None if path == f"{dist}/RECORD" else (row[1], row[2])
@@ -576,8 +613,7 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
     # What changes is computed from what RUNS (ledger last_sha), never from the manifest's word; after a rebase the
     # running commit comes from the other history (fetched into this clone by the cutover) and only the payload counts.
     running, scope = ledger.get("last_sha") or parent, rg.diff_scope(ledger)
-    tar = rg.release_archive(cfg.clone, sha)           # shipped bytes == hashed bytes, refused BEFORE pending
-    digest = rg.inputs_digest(tar)
+    digest = rg.verified_release(cfg.clone, sha)       # shipped bytes == hashed bytes, refused BEFORE pending
     try:
         host_compose = hashlib.sha256(HOST_COMPOSE.read_bytes()).hexdigest()
     except OSError:
@@ -645,15 +681,13 @@ def build_release(cfg: Config, sha: str, directory: Path) -> None:
     """The staged transport's three files, from the host clone at exactly `sha` (same commands as the driver).
     The root-side driver comes from the installed bundle, never the candidate tree. Only the explicit founder
     `prepare --bootstrap` operation may execute staged code; applying a release always uses the installed bundle."""
-    try:
-        tar = rg.release_archive(cfg.clone, sha)      # checked in host_facts already; again here, after pending
+    try:                                              # checked in host_facts already; again here, after pending
+        with open(directory / "src.tgz", "wb") as out, gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as gz:
+            rg.verified_release(cfg.clone, sha, gz)   # streamed into the gzip: the tar is never held whole
+        listing = rg.payload_listing(cfg.clone, sha)
     except rg.Refused as error:
+        (directory / "src.tgz").unlink(missing_ok=True)   # a refused archive leaves nothing to ship
         raise RuntimeError(str(error)) from None      # after `pending`: APPLY_FAILED, never a silent reject
-    listing = rg.payload_listing(cfg.clone, sha)
-    buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
-        gz.write(tar)
-    (directory / "src.tgz").write_bytes(buf.getvalue())
     (directory / "main.sha256").write_text(listing)
     try:
         driver = _bounded_read(BUNDLE.resolve(strict=True) / "scripts" / "deploy-company-os.sh", 64 << 20,
@@ -851,8 +885,7 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
     if parent and subprocess.run(["git", "-C", str(cfg.clone), "merge-base", "--is-ancestor", parent, sha],
                                  capture_output=True).returncode != 0:
         raise rg.Refused("the commit does not descend from the release currently applied: nothing is built")
-    tar = rg.release_archive(cfg.clone, sha)          # P2-5: the shipped bytes are refused before a build
-    digest = rg.inputs_digest(tar)
+    digest = rg.verified_release(cfg.clone, sha)      # P2-5: the shipped bytes are refused before a build
     path = _build_record_path(digest)
     attempt = 1
     if path.exists():
@@ -860,6 +893,8 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
         if previous_problem or not isinstance(previous, dict):
             raise rg.Refused(f"BLOCKED: {previous_problem or 'the existing build record is unreadable'}")
         if not retry and _recipe_changed(cfg, state, sha):
+            if previous.get("built_from_sha") == sha:
+                _write_index(sha, digest)             # a record from before the index: found by the timer from now on
             done = _complete_inventory(path, previous, docker)   # built, inventory pending: measure, no rebuild
             if done is not None:
                 return done
@@ -879,6 +914,7 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
             "recipe": "founder" if founder else "auto", "bootstrap": bool(bootstrap), "attempt": attempt,
             "built_at": now.isoformat(), "status": "building"}
     rg._write_atomic(path, base)                      # published BEFORE the first build command
+    _write_index(sha, digest)
     cfg.run_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     d = cfg.run_root / _release_dir_name(sha)
     d.mkdir(mode=0o700)
@@ -913,14 +949,13 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
 
 def _pending_inventory_record(sha: str) -> dict | None:
     """The trusted, ready build record that `prepare` wrote for `sha` and that still lacks its inventory, or None.
-    Reads only the records directory (each record bounded by MAX_BUILD_RECORD), never the candidate's archive."""
-    if untrusted_path(BUILDS) or not BUILDS.is_dir():
-        return None
-    for path in sorted(BUILDS.glob("*.json"))[:1000]:
-        record, problem = read_build_record(path.stem)
-        if (not problem and isinstance(record, dict) and record.get("built_from_sha") == sha
-                and record.get("status") == "ready" and "installed" not in record):
-            return record
+    One bounded read of builds/by-sha/<sha> and of the record it names (O(1), never a directory scan, never the
+    candidate's archive). A record without an index entry (written before the index) is not found here: the
+    founder's prepare for that commit measures it and backfills the entry."""
+    record, problem = _indexed_record(sha)
+    if (not problem and isinstance(record, dict) and record.get("built_from_sha") == sha
+            and record.get("status") == "ready" and "installed" not in record):
+        return record
     return None
 
 

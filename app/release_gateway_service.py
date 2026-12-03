@@ -17,6 +17,7 @@ everything.
 """
 import fcntl
 import hashlib
+import io
 import http.client
 import json
 import re
@@ -66,8 +67,17 @@ FOUNDER_ACTION = "founder action: "   # dependency_facts' marker for FOUNDER_ACT
 # A hard wall-clock bound on the whole evidence phase (PyPI provenance + OSV): a SIGALRM timer in the gateway's main
 # thread interrupts even a blocking socket read, so the tick lock is never held longer than this by outbound queries.
 EVIDENCE_HARD_DEADLINE_S = PROVENANCE_BUDGET_S + OSV_BUDGET_S + 60
-# A fixed version as OSV states it: printable, no whitespace or control characters, bounded.
-_FIXED_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!-]{0,63}")
+# A PEP 440 version (Appendix B of the PEP, case-insensitive), checked against the fixed length cap first. The
+# gateway is stdlib-only (it runs on the host, which has no `packaging`), so this is a regex: every part is a fixed
+# alternative or a digit run, there is no nested quantifier, and the input is at most 64 characters.
+_PEP440 = re.compile(r"""v?(?:(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*
+    (?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?
+    (?:-[0-9]+|[-_.]?(?:post|rev|r)[-_.]?[0-9]*)?
+    (?:[-_.]?dev[-_.]?[0-9]*)?)(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?""", re.VERBOSE | re.IGNORECASE)
+
+
+def _is_pep440(value: str) -> bool:
+    return len(value) <= 64 and _PEP440.fullmatch(value) is not None
 _PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 _EVENT_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!:-]{0,127}")   # any OSV event value (SEMVER/GIT included)
 
@@ -261,35 +271,100 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+def _budget(per_call: float, what: str = "evidence") -> float:
+    """The timeout for the next blocking call: at most `per_call`, at most what is left of the current deadline."""
+    deadline = _DEADLINE.get()
+    if deadline is None:
+        return per_call
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"the {what} queries ran out of time")
+    return min(per_call, remaining)
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Every receive of the response (status line, headers, chunk framing, body) sets the socket timeout from the
+    remaining budget first, so a peer drip-feeding any part of the answer cannot outlast the deadline."""
+
+    def __init__(self, sock, per_call: float):
+        super().__init__()
+        self.sock, self.per_call = sock, per_call
+        self.raw = sock.makefile("rb", buffering=0)    # the socket's own file object keeps its close accounting
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.sock.settimeout(_budget(self.per_call))
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class _DeadlineSocket:
+    """The connection's socket as http.client sees it: reads go through _DeadlineReader, everything else passes."""
+
+    def __init__(self, sock, per_call: float):
+        self._sock, self._per_call = sock, per_call
+
+    def makefile(self, mode="r", *args, **kwargs):
+        return io.BufferedReader(_DeadlineReader(self._sock, self._per_call), 1 << 16)
+
+    def sendall(self, data):
+        self._sock.settimeout(_budget(self._per_call))
+        return self._sock.sendall(data)
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+class _DeadlineConnection:
+    """Mixin for http.client connections: the connect uses the timeout urllib was given (`_fetch` computes it from the
+    remaining budget), then the socket is wrapped so that no later blocking call can exceed the deadline."""
+
+    def connect(self):
+        super().connect()
+        self.sock = _DeadlineSocket(self.sock, self.timeout)
+
+
+class _HTTP(_DeadlineConnection, http.client.HTTPConnection):
+    pass
+
+
+class _HTTPS(_DeadlineConnection, http.client.HTTPSConnection):
+    pass
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_HTTP, req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_HTTPS, req, context=self._context)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect, _HTTPHandler, _HTTPSHandler)
 # The deadline of the evidence check in progress (provenance_evidence, osv_evidence): every read of every answer is
 # bounded by it, and an answer that completes after it is rejected.
 _DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("evidence_deadline", default=None)
 
 
 def _fetch(request, timeout_s: float, cap: int, what: str) -> bytes:
-    """One answer, read in chunks under the current deadline (each socket wait is at most what is left of it, and at
-    most `timeout_s`); the final URL must be the requested one; at most `cap` bytes."""
-    deadline = _DEADLINE.get()
-
-    def left() -> float:
-        if deadline is None:
-            return timeout_s
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"the {what} queries ran out of time")
-        return min(timeout_s, remaining)
+    """One answer under the current deadline: the connect, the header wait, the chunk framing and every body receive
+    each wait at most what is left of it (and at most `timeout_s`); the final URL must be the requested one; at most
+    `cap` bytes."""
     url = request.full_url if isinstance(request, urllib.request.Request) else request
-    with _OPENER.open(request, timeout=left()) as response:
+    with _OPENER.open(request, timeout=_budget(timeout_s, what)) as response:
         if response.status != 200 or response.geturl() != url:
             raise RuntimeError(f"{what} answered HTTP {response.status} from another URL or with an error")
-        sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
         read = getattr(response, "read1", None) or response.read   # one receive at a time, never a 64 KiB drip
         chunks, size = [], 0
         while True:
-            remaining = left()
-            if sock is not None:       # every blocking receive waits at most what is left of the deadline
-                sock.settimeout(remaining)
+            _budget(timeout_s, what)                 # the receive itself is bounded in _DeadlineReader
             chunk = read(1 << 16)
             if not chunk:
                 break
@@ -297,7 +372,7 @@ def _fetch(request, timeout_s: float, cap: int, what: str) -> bytes:
             if size > cap:
                 raise RuntimeError(f"{what} answered more than {cap} bytes")
             chunks.append(chunk)
-    left()                                       # an answer that completed after the deadline is not used
+    _budget(timeout_s, what)                         # an answer that completed after the deadline is not used
     return b"".join(chunks)
 
 
@@ -375,7 +450,8 @@ OSV_EVENT_KINDS = {"introduced", "fixed", "last_affected", "limit"}
 def _osv_fixed(a, vid: str) -> dict | None:
     """One vulns/{id} answer as {PyPI name: fixed versions}, or None when any part of it is not understood: not the
     advisory with that id, an error, no `affected`, a PyPI entry without a name or without an ECOSYSTEM range, a
-    range of another type or without `introduced`, an event that is not exactly one known kind with a string. Fixed
+    range of another type, an event that is not exactly one known kind with a string, or ECOSYSTEM events that are
+    not valid intervals (see below: `introduced` "0"/PEP 440 opens, one PEP 440 closing event ends it). Fixed
     versions come only from ECOSYSTEM ranges (a GIT range's `fixed` is a commit). Entries without a package (a
     repository) or of another ecosystem are about other things and skipped."""
     if not (isinstance(a, dict) and a.get("id") == vid and not {"error", "code", "message"} & set(a)
@@ -402,11 +478,16 @@ def _osv_fixed(a, vid: str) -> dict | None:
                     for e in events):
                 return None
             if r.get("type") == "ECOSYSTEM":
-                # The range must open with `introduced` (a version or "0"); a fixed/last_affected/limit before any
-                # introduced, or a malformed version, is not understood: the whole advisory gives no evidence.
-                if "introduced" not in events[0] or not all(_FIXED_VERSION.fullmatch(next(iter(e.values())))
-                                                            for e in events):
-                    return None
+                # Per range, in order: `introduced` ("0" or a PEP 440 version) opens an interval; fixed,
+                # last_affected or limit (a PEP 440 version) closes the open one; nothing may follow a closing event
+                # except a new `introduced`. An interval with no closing event is valid: that vulnerability is
+                # unfixed (it adds no fixed version and is never read as safe). Anything else is not understood.
+                is_open = False
+                for e in events:
+                    kind, value = next(iter(e.items()))
+                    if not _is_pep440(value) or (kind == "introduced") == is_open:
+                        return None            # bad version; introduced while open; a closing event with none open
+                    is_open = kind == "introduced"
                 versions = (versions or []) + [e["fixed"] for e in events if "fixed" in e]
             elif r.get("type") not in ("SEMVER", "GIT"):
                 return None
@@ -475,9 +556,12 @@ def default_checks(cfg: Config, sha: str) -> dict:
     (an offline, read-only container, H5). Exit 0 is the only pass. Output is summarised, never stored raw."""
     import tempfile
     with tempfile.TemporaryDirectory(prefix="gateway-checks-") as d:
-        archive = subprocess.run(["git", "-C", str(cfg.clone), "archive", "--format=tar", sha], check=True,
-                                 capture_output=True).stdout
-        subprocess.run(["tar", "-x", "-C", d], input=archive, check=True, capture_output=True)
+        git = subprocess.Popen(["git", "-C", str(cfg.clone), "archive", "--format=tar", sha],   # piped, not held
+                               stdout=subprocess.PIPE)
+        subprocess.run(["tar", "-x", "-C", d], stdin=git.stdout, check=True, capture_output=True)
+        git.stdout.close()
+        if git.wait() != 0:
+            raise subprocess.CalledProcessError(git.returncode, "git archive")
         try:
             r = subprocess.run([*cfg.checks_command, d], capture_output=True, text=True, timeout=1800)
         except subprocess.TimeoutExpired:
@@ -646,7 +730,7 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
     except subprocess.CalledProcessError:      # e.g. a submodule entry: counted, bounded, never silent
         return _infra(cfg, state, sha, attempts, "could not compute the release content", now)
     try:
-        tar = rg.release_archive(cfg.clone, sha)  # never sign bytes that would ship differently from those reviewed
+        inputs = rg.verified_release(cfg.clone, sha)  # never sign bytes that would ship differently from reviewed
     except rg.Refused as refused:
         return _decide(cfg, state, sha, "REFUSED", str(refused), now)
     except subprocess.CalledProcessError:
@@ -662,10 +746,6 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
     # §4.1: what may run is decided by the image inputs, BEFORE any check or model call. A gateway release may only
     # reuse the running bound set when nothing it builds from changed; anything else needs the host's pre-sign build
     # record. Without usable images the tick waits: the attempt is not counted and the reviewer is not asked.
-    try:
-        inputs = rg.inputs_digest(tar)
-    except rg.Refused as refused:
-        return _decide(cfg, state, sha, "REFUSED", str(refused), now)
     gateway_ok = (risk == "low" and not migration and policy["auto_release"] and not reviewer_already_rejected
                   and not ledger.get("chain_base") and rg.images_ok(ledger.get("bound_images"))
                   and inputs == ledger.get("bound_inputs"))

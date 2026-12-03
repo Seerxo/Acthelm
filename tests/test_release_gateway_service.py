@@ -952,3 +952,52 @@ def test_osv_fails_closed_on_anything_but_a_clean_well_formed_answer(bad):
     clean = svc.osv_evidence(facts, NOW, lambda path, body=None: json.dumps(
         {"results": [{}, {"vulns": []}, {}]}).encode())
     assert clean["vulnerable"] == {} and clean["fixed"] == {}
+
+
+FACTS_A = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+           "pins_changed": [["a", "0.9", "1.0"]]}
+
+
+def _osv_with(*events):
+    advisory = {"id": "GHSA-x", "affected": [PYPI_A | {"ranges": [{"type": "ECOSYSTEM", "events": list(events)}]}]}
+    return lambda path, body=None: json.dumps(
+        {"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]} if path == "querybatch" else advisory).encode()
+
+
+@pytest.mark.parametrize("events", [
+    [{"introduced": "0"}, {"fixed": "banana"}],                       # not a version
+    [{"introduced": "banana"}, {"fixed": "1.0"}],
+    [{"fixed": "1.0"}, {"introduced": "0"}],                          # closing before any introduced
+    [{"introduced": "0"}, {"fixed": "1.0"}, {"fixed": "2.0"}],        # two closings after one introduced
+    [{"introduced": "0"}, {"fixed": "1.0"}, {"last_affected": "2.0"}],
+    [{"introduced": "0"}, {"introduced": "0.5"}, {"fixed": "1.0"}],   # introduced while one is open
+    [{"introduced": "0"}, {"limit": ""}],                             # empty value
+    [{"introduced": ""}],
+    [{"introduced": "1.0.0.0.x"}],
+    [{"introduced": "0"}, {"fixed": "1.0 "}],
+])
+def test_osv_ecosystem_events_must_be_valid_intervals(events):
+    with pytest.raises(ValueError):
+        svc.osv_evidence(FACTS_A, NOW, _osv_with(*events))
+
+
+@pytest.mark.parametrize("events, fixed", [
+    ([{"introduced": "0"}], []),                                      # open-ended: unfixed, still VULNERABLE
+    ([{"introduced": "0"}, {"fixed": "1.0"}], ["1.0"]),
+    ([{"introduced": "0.5"}, {"fixed": "1.0"}, {"introduced": "2.0"}, {"fixed": "2.1.post1"}], ["1.0", "2.1.post1"]),
+    ([{"introduced": "1!1.0rc1"}, {"last_affected": "1.4"}, {"introduced": "2.0"}], []),
+    ([{"introduced": "0"}, {"limit": "2.0.dev1"}], []),
+])
+def test_osv_valid_intervals_and_open_ended_ranges_stay_vulnerable(events, fixed):
+    out = svc.osv_evidence(FACTS_A, NOW, _osv_with(*events))
+    assert out["vulnerable"] == {"a==0.9": ["GHSA-x"]} and out["fixed"] == {"GHSA-x": {"a": fixed}}
+
+
+def test_the_pep440_check_is_linear_on_hostile_input():
+    import time
+    begun = time.monotonic()
+    for hostile in ("1" + ".1" * 31 + "x", "1" + "a" * 63, "1!" * 30 + "x", "1" + "-1" * 31 + "z", "1+" + "a." * 30 + "!"):
+        assert not svc._is_pep440(hostile)
+    assert time.monotonic() - begun < 0.5
+    assert svc._is_pep440("0") and svc._is_pep440("2.0.0rc1") and not svc._is_pep440("banana")
+    assert svc._is_pep440("1" + ".1" * 31) and not svc._is_pep440("1" + ".1" * 33)       # 63 vs 67 characters

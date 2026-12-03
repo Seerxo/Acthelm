@@ -18,7 +18,8 @@ from app import release_gateway as rg, release_gateway_service as svc  # noqa: E
 def main(argv: list[str], fetch=svc._pypi_fetch) -> int:
     path = argv[1] if len(argv) > 1 else "requirements.txt"
     try:
-        out = svc.provenance_evidence(Path(path).read_text(encoding="utf-8"), datetime.now(timezone.utc), fetch)
+        with svc._hard_deadline(svc.PROVENANCE_BUDGET_S + 60):   # the gateway's own hard bound
+            out = svc.provenance_evidence(Path(path).read_text(encoding="utf-8"), datetime.now(timezone.utc), fetch)
     except rg.Refused as refused:
         print(f"refused: {refused}")
         return 1

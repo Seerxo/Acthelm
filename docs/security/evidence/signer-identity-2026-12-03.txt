@@ -1,0 +1,34 @@
+Production facts collected read-only over `ssh seerxo-admin` (founder Touch ID) on 2026-12-02/03. Copied from the command output; nothing inferred.
+
+1. Policy (/etc/release-host/config.json -> /etc/release-host/policy.v6.json)
+   version: 6
+   reviewer_keys (identities): ['codex']
+   coders: ['claude']
+   config: repository 'seerxo/seerxo-os', branch 'release/next'
+
+2. Running review signer container `company-review-signer` (docker inspect)
+   image tag : company-os-review-signer:b90b008d09d86b27d9a125a28cb2ce6b7372d30c
+   image id  : sha256:90a8ad93f6f0baf0e0d6e762f287373c93e4af47b372f19e3493ec601ae9f1ef
+   state     : running, StartedAt 2026-11-26T13:11:10.253419618Z
+   in-container: `import app.review_signer as s; print(s.REVIEWER_ID, s.REVIEW_PROVIDER)` -> "REVIEWER_ID codex PROVIDER codex"
+
+3. Last signer findings.jsonl entry before 2026-12-03 for the applied release (/var/lib/review-signer/findings.jsonl)
+   at: 2026-11-30T21:43:31.320628+00:00
+   base: c2ee78a7709f07b7309a5b6d5a7ee2c1214162a8
+   sha : 6f6bd9a231af0de210f6e00dc16aabfff722562b
+   verdict: APPROVE, reviewer: codex, findings: []
+   fingerprint : c2280cb069f146b3fd027897ae35ce82d8979c54e00d365d9908d719c856ff0c
+   packet_sha256: 601b963106449430e9669a701128a7d3599706de036e2881f2c7c5769af7c2db
+   nonce: 2300cdd2d63308f534e1d5d50bff1f32
+
+4. Gateway tick 2026-12-03 for main 00c7c80 (#112 as merged), journal line and signer entry
+   gateway journal: {"at": "2026-12-03T07:56:41.069573+00:00", "detail": "review does not approve this exact diff", "outcome": "REVIEW_REFUSED", "sha": "00c7c806c6cb7b1b1a01c752d449b25171e352a0"}
+   signer entry   : at 2026-12-03T07:56:41.020205+00:00, base 6f6bd9a231af0de210f6e00dc16aabfff722562b, reviewer codex, verdict REJECT,
+                    fingerprint 09077f1c48b169b8f6fdc0d2596fb9887ea1bcf117f7ee0efb6bc8896a78c627,
+                    packet_sha256 dbd06d8617016ec816a7058ec730faaeba489e0bf268991b8e33568fac6f3765, nonce a22a76cbc4c41560a15f58a6a01318c1
+
+5. Ledger at 2026-12-02 23:16 (prepare precondition output): seq 10, last_sha 6f6bd9a, pending=False; Alembic head f6c8a2d9e410; identity ok.
+
+6. Repo state for comparison: main app/review_signer.py (6f6bd9a and 00c7c80) still has REVIEWER_ID = "claude-reviewer" and REVIEW_PROVIDER "claude"; the running image b90b008 was built from a different branch (obs/findings-codex, 2026-11-26) with codex.
+
+The only valid image tag is the one in item 2. Any other string that looks like a tag in earlier messages was a transcription error.
