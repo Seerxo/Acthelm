@@ -304,3 +304,15 @@ repository for the control plane only, golden tasks, then wiring into the worker
   recovered once → backoff respected → single successful re-run.
 - **Image:** builds on `<production-host>`, runs as non-root, CLIs at pinned versions;
   `ANTHROPIC_API_KEY` in the environment makes every provider `METERED_BLOCKED`.
+
+## Objective planner (C3)
+
+`app/planner.py` splits one founder objective for a code change into at most 8 ordered Stage C subtasks. The founder
+task carries `context.plan_request = {"paths": [...]}` (exact files, or directories ending in `/`). A reasoner proposes;
+deterministic validation decides, and any violation (cycle, forward dependency, duplicate, oversize, path escape,
+secret path, infra path not listed exactly in the scope) refuses the whole plan with a visible reason in
+`context.planning`. A valid plan creates BACKLOG, approval-required, non-autonomous subtasks linked through
+`task_dependencies`; planning never starts a run, grants authority, publishes or merges. The founder releases each
+subtask; `worker.ready_refusal` refuses a planner subtask while an earlier one is not DONE. Failures are counted with
+backoff and end in FAILED after 3; model calls are capped at 10 per day; the pause fence and
+`RECONCILER_AUTONOMOUS_PLANNING` (unattended sweep `planner.run_pending`) are honored.

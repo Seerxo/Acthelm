@@ -554,6 +554,12 @@ def ready_refusal(db: Session, task: models.Task) -> str | None:
                                                   models.AgentRun.status == enums.AgentRunStatus.STARTED).limit(1)):
         return "an agent run for it is still open; making it READY would start a second run"
     ctx = task.context if isinstance(task.context, dict) else {}
+    # A planner subtask (app/planner.py) is ordered: releasing it before its predecessors are DONE is refused.
+    if isinstance(ctx.get("planner"), dict) and (open_deps := db.scalars(
+            select(models.Task.key).join(models.TaskDependency, models.Task.id == models.TaskDependency.depends_on_id)
+            .where(models.TaskDependency.task_id == task.id, models.Task.status != enums.TaskStatus.DONE)
+            .order_by(models.Task.key)).all()):
+        return f"earlier planned subtasks are not DONE: {', '.join(open_deps)}"
     if ctx.get("write") is True:
         if control.agents_paused(db):
             return "agents are paused"
