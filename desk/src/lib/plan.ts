@@ -64,4 +64,25 @@ export function stateLine(p: Pick<Plan, "state" | "outcome" | "failures" | "reas
 }
 
 /** What releasing a subtask does, said before the founder confirms. */
-export const RELEASE_NOTE = "Releasing issues a one-task Stage C authorization for this subtask and makes it READY. It is refused unless every earlier subtask is DONE."
+export const RELEASE_NOTE = "Release sends this subtask to the Stage C host (the founder-only handoff). It is refused unless every earlier subtask is DONE. Nothing runs until you also authorize it on Stage C."
+
+/** Said after a successful release: the next founder act is Stage C's own per-task grant. */
+export const GRANT_STEP = "Released to Stage C. Next: authorize this subtask on the Stage C Desk (Start Pilot); the coder cannot run without that grant."
+
+/** The view the release digest covers: the same values the API's view_digest hashes (app/stage_c_handoff.py), taken from
+ *  one read of the task. `project` is the project key. Pinned by plan.test.ts against the Python digest. */
+export interface ShownTask { title: string; objective: string | null; success_criteria: string | null; project: string | null; context: unknown }
+export function releaseView(t: ShownTask): Record<string, unknown> {
+  const ctx = (t.context && typeof t.context === "object" ? t.context : {}) as Record<string, unknown>
+  const scope = (ctx.stage_c && typeof ctx.stage_c === "object" ? ctx.stage_c : {}) as Record<string, unknown>
+  return { title: t.title, objective: t.objective, success_criteria: t.success_criteria, paths: scope.paths ?? null,
+    project: t.project, repository: ctx.repository ?? null, branch: ctx.branch ?? null }
+}
+export async function releaseDigest(view: Record<string, unknown>): Promise<string> {
+  const json = JSON.stringify(Object.fromEntries(Object.keys(view).sort().map(k => [k, view[k]])))
+  const d = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(json))
+  return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, "0")).join("")
+}
+
+/** Waiting for Stage C: released, not yet granted/run. */
+export const awaitingGrant = (s: Pick<PlanSubtask, "status">) => s.status === "WAITING_EXTERNAL"

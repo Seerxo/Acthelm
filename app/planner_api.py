@@ -1,10 +1,11 @@
 """C3 Desk surface: request a plan, read it, release one planned subtask. Founder identity comes from the verified
 principal (approval_identity.require_founder), never from the body. Nothing here runs a coder: planning creates
-BACKLOG tasks; release issues the existing one-task Stage C grant (control.authorize_pilot) and makes ONE subtask READY.
+BACKLOG tasks. A subtask is RELEASED through the existing founder-only production -> Stage C handoff
+(POST /tasks/{key}/handoff: DEPENDENCIES_OPEN refuses it while an earlier subtask is not DONE); the Stage C per-task
+founder grant is the execution gate. There is deliberately no second release route.
 
     POST /tasks/{key}/plan                     {"paths": [...]}  -> plan view (founder)
     GET  /tasks/{key}/plan                                       -> plan view
-    POST /tasks/{key}/release-plan-subtask                       -> {"task", "status", "grant"} (founder)
 
 Plan view (schema "plan.v1", stable): see docs/AUTONOMOUS_AGENT_ARCHITECTURE.md, "Objective planner (C3)".
 """
@@ -15,7 +16,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import approval_identity, audit, business_reconciler, control, enums, models, planner, worker
+from app import approval_identity, audit, business_reconciler, enums, models, planner
 from app.db import get_db
 
 router = APIRouter()
@@ -109,58 +110,3 @@ def request_plan(key: str, body: PlanBody, request: Request, db: Session = Depen
     outcome = "no_reasoner" if reasoner is None else planner.plan(db, task, reasoner)["state"]
     db.refresh(task)
     return view(db, task, outcome)
-
-
-def _refuse(db: Session, code: int, why: str):
-    db.rollback()
-    raise HTTPException(code, why)
-
-
-@router.post("/tasks/{key}/release-plan-subtask")
-def release_plan_subtask(key: str, request: Request, db: Session = Depends(get_db)) -> dict:
-    """Founder only. Releases ONE planned subtask: all dependencies DONE, write paths revalidated against the founder
-    scope, the existing per-task Stage C grant issued in the same action (autonomous only together with it), then READY
-    behind the same worker.ready_refusal guard as the status route. Any refusal leaves task and grant as they were."""
-    who = approval_identity.require_founder(request)
-    task = _task(db, key, lock=True)
-    ctx = _ctx(task)
-    if not isinstance(ctx.get("planner"), dict):
-        _refuse(db, 422, f"{key} is not a planned subtask")
-    if task.status != enums.TaskStatus.BACKLOG:
-        _refuse(db, 409, f"{key} is {task.status.value}, not BACKLOG: nothing to release")
-    open_deps = db.scalars(select(models.Task.key).join(
-        models.TaskDependency, models.Task.id == models.TaskDependency.depends_on_id).where(
-        models.TaskDependency.task_id == task.id, models.Task.status != enums.TaskStatus.DONE).order_by(models.Task.key)).all()
-    if open_deps:
-        _refuse(db, 409, f"earlier planned subtasks are not DONE: {', '.join(open_deps)}")
-    try:
-        paths = planner.revalidate_paths(db, task)
-    except planner.PlanRefused as exc:
-        _refuse(db, 422, str(exc))
-    sha = os.environ.get("COMPANY_OS_GIT_SHA") or ""
-    if not sha or sha != ((worker.worker_state(db).get("runtime") or {}).get("git_sha") or ""):
-        _refuse(db, 409, "the API and the worker do not report the same deployed source SHA")
-    pending = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
-    value = pending.value if pending is not None and isinstance(pending.value, dict) else {}
-    if value and value.get("consumed_at") is None and value.get("task_key") != task.key \
-            and control.pilot_authorization_denial(db, value.get("task_key") or "", sha) is None:
-        _refuse(db, 409, f"another Stage C authorization ({value.get('task_key')}) is still pending")
-    before_ctx, before_approval = task.context, task.approval_required
-    task.context, task.approval_required = {**ctx, "autonomous": True}, False
-    db.flush()
-    try:
-        grant = control.authorize_pilot(db, task.key, sha, founder=who.id)   # commits the flip and the grant together
-    except (ValueError, PermissionError) as exc:
-        _refuse(db, 422, str(exc))
-    if refusal := worker.ready_refusal(db, task):
-        task.context, task.approval_required = before_ctx, before_approval
-        control.revoke_pilot_authorization(db, actor=who.id, reason=f"release of {task.key} refused: {refusal}")
-        raise HTTPException(409, f"{task.key} cannot be made READY: {refusal}")
-    before = audit.snapshot(task)
-    task.status = enums.TaskStatus.READY
-    audit.record(db, actor=who.id, action="task.status", entity_type="task", entity_key=task.key, task_id=task.id,
-                 reason=f"founder released planned subtask {task.key} with a Stage C grant", before=before,
-                 after={**audit.snapshot(task), "paths": paths})
-    db.commit()
-    return {"task": task.key, "status": enums.TaskStatus.READY.value,
-            "grant": {k: grant[k] for k in ("task_key", "source_sha", "expires_at", "issued_by", "action")}}

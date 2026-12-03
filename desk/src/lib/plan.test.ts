@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { canRelease, canRequestPlan, parsePlan, parseScope, stateLine } from "./plan.ts"
+import { awaitingGrant, canRelease, canRequestPlan, parsePlan, parseScope, releaseDigest, releaseView, stateLine } from "./plan.ts"
 
 const sub = (o = {}) => ({ key: "TASK-1", ref: "a", index: 1, title: "t", objective: "o", success_criteria: "s", status: "BACKLOG", paths: ["app/a.py"],
   depends_on: [], blocked_by: [], releasable: true, released: false, ...o })
@@ -49,4 +49,15 @@ test("state lines say what happens next and never claim success for a refusal", 
   assert.match(stateLine({ ...base, state: "RETRY" }), /refused \(1 of 3\): plan_refused: cycle/)
   assert.match(stateLine({ ...base, state: "FAILED", failures: 3 }), /A person decides/)
   assert.match(stateLine({ ...base, state: "WAT" }), /Unknown plan state/)
+})
+
+test("the release digest equals the API's view_digest (vector computed with app/stage_c_handoff.canonical)", async () => {
+  const view = releaseView({ title: "Make the metrics test pass", objective: "tests/test_metrics.py asserts the right value",
+    success_criteria: "tests/test_metrics.py passes", project: null, context: { write: true, stage_c: { paths: ["tests/test_metrics.py"] } } })
+  assert.equal(await releaseDigest(view), "5a3cb44a85cb7d0d1ff235a34dad1bd2bc8878d51d97d018d8179a7f1f7ee8ed")
+})
+
+test("a released subtask waits for the Stage C grant", () => {
+  assert.equal(awaitingGrant({ status: "WAITING_EXTERNAL" }), true)
+  assert.equal(awaitingGrant({ status: "BACKLOG" }), false)
 })

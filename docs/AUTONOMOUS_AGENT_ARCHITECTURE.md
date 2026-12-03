@@ -321,7 +321,6 @@ backoff (15 min, 1 h) and end in FAILED after 3; model calls are capped at 10 pe
 | --- | --- | --- |
 | `POST /tasks/{key}/plan` `{"paths": [...]}` | verified founder | Validates the scope (422 on a bad one), records `plan_request`, runs `planner.plan` once when a reasoner is reachable from the API (`REASONER_URL`), otherwise leaves it REQUESTED for the worker tick. Re-posting the same scope never calls the model again; a different scope is 409. |
 | `GET /tasks/{key}/plan` | any authenticated caller (Desk scope) | The plan view below. Read-only. |
-| `POST /tasks/{key}/release-plan-subtask` | verified founder | Releases ONE planned subtask (below). |
 
 The Desk token may read the plan (`api_auth.DESK`); both POSTs are founder-scope and `ENFORCE_ALWAYS`, and the handlers
 re-check the verified founder principal, so `API_AUTH_MODE=log` cannot widen them.
@@ -334,23 +333,24 @@ model call, no heartbeat key) unless `RECONCILER_AUTONOMOUS_PLANNING=true`; it n
 tick. The result is recorded in the worker heartbeat as `planner: {"ran": bool, "plans": [{"task", "state"}], "why"?}`.
 The tick lives in the worker because only the worker holds providers (the API reaches a model only via `REASONER_URL`).
 
-### Subtask release (FOUNDER POLICY APPROVAL REQUIRED BEFORE IT SHIPS)
+### Subtask release = the production handoff (FOUNDER POLICY, approved 2026-12-03)
 
 Founder approval (2026-12-03, relayed by the coordinator from the founder's written message; the verbatim text is in
 that message, not reproduced here): planned subtasks are released by the founder only, through the Desk; release needs a
 per-task Stage C grant, all dependencies DONE, and repo/task-scoped write paths; the operator and the admin credential
 are refused. API-side planning (`REASONER_URL` on the API process) stays OFF by default and is a deployment choice.
 
-- A planned subtask (`context.planner`) can be made READY by the verified founder only. A host operator or the admin
-  credential gets 403 on the status route, the run-report requeue refuses it, and the dependency-wait release skips it.
-- `release-plan-subtask` refuses unless: the caller is the founder, the task is a BACKLOG planned subtask, every
-  dependency is DONE, its write paths still pass the founder scope (`planner.revalidate_paths`, the parent's
-  `plan_request.paths`; the single plug point for the repo/task-scoped scope that will replace `SAFE_FILES`), the API and
-  worker report the same deployed SHA, and no other unconsumed Stage C authorization is pending.
-- It then sets `autonomous=True` and `approval_required=False` together with issuing the existing one-task authorization
-  (`control.authorize_pilot`, one commit), then applies the same `worker.ready_refusal` guard as the status route
-  (Stage C admission incl. `SAFE_FILES`/project profile, host acceptance, flag, owner). If that refuses, the grant is
-  revoked and the task is restored; nothing stays half-released.
+There is no separate release route. In the real two-host topology production never writes code
+(`ENABLE_AUTONOMOUS_CODE_WRITE=false`), so a planned subtask is released with the existing founder-only
+`POST /tasks/{key}/handoff` (the Desk's Release button on the plan panel calls it with the digest of the task as shown):
+- it refuses `DEPENDENCIES_OPEN` while an earlier subtask is not DONE (DONE is the founder's close after the merge);
+- the subtask's `context.stage_c.paths` become the packet's write paths; production refuses `SCOPE_REFUSED` outside the
+  Stage C allow-list (`stage_c_worker.SAFE_FILES`, to become the repo/task-scoped scope) and Stage C's import validates
+  them again (scope, project profile);
+- `approval_required` is false on planned subtasks because the handoff refuses approval-gated tasks; the gates are the
+  founder-only handoff and then the Stage C per-task founder grant (nothing runs without it);
+- a host operator or the admin credential gets 403 on the handoff, and 403 on the status route (`READY`), where the
+  founder-only refusal for planned subtasks and the ordering gate (`worker.ready_refusal`) still apply.
 
 ### Plan view, schema `plan.v1` (stable)
 

@@ -16,9 +16,10 @@ is OFF by default: a deployment choice.
 4. PLANNED: up to 8 BACKLOG subtasks, in order, each with its own file list and `depends_on`.
 
 ## Release subtasks, in order
-Release subtask 1 in the panel (or `POST /tasks/{subtask}/release-plan-subtask`). It issues a one-task Stage C
-authorization for that subtask and makes it READY; the worker then codes it. Subtask 2 is refused until subtask 1 is
-DONE and the previous authorization was consumed. DONE is still your decision after review.
+Release subtask 1 in the panel (Release calls `POST /tasks/{subtask}/handoff`, the same founder-only route as Send to
+Stage C). It sends the subtask to the Stage C host; then authorize it there (the per-task Stage C grant, Start Pilot)
+so the coder may run. Subtask 2 is refused (`DEPENDENCIES_OPEN`) until subtask 1 is DONE, which is your close after
+the merge.
 
 ## When something is refused
 | Message | Meaning / action |
@@ -26,9 +27,8 @@ DONE and the previous authorization was consumed. DONE is still your decision af
 | `scope_invalid: ...` (422) | The scope has a secret, infra directory, glob, absolute or parent path. Fix the list. |
 | `plan_refused: ...` state RETRY | The model's plan broke a rule (cycle, forward dependency, path outside scope, ...). It retries after 15 min, then 1 h. |
 | state FAILED | 3 refused or failed attempts. Nothing more is tried; rewrite the objective or split it yourself. |
-| `earlier planned subtasks are not DONE` | Finish the earlier subtask first. |
-| `another Stage C authorization (...) is still pending` | Wait for it to be consumed or revoke it (`/stage-c/authorization/revoke`). |
-| `cannot be made READY: stage_c_...` | A Stage C condition (host acceptance, flag, profile, file allow-list) is not met. The grant was rolled back. |
+| `DEPENDENCIES_OPEN` (409) | Close the earlier subtask DONE first. |
+| `NOT_ELIGIBLE` / `SCOPE_REFUSED` (handoff) | The subtask is not a LOW-risk developer code task, or a path is outside the Stage C allow-list. |
 | `only the verified founder` (403) | Operators and the admin credential cannot release planned subtasks. |
 
 ## Stop everything

@@ -1,11 +1,12 @@
-// C3 objective planner panel for ONE task (GET/POST /tasks/{key}/plan, POST /tasks/{key}/release-plan-subtask). The
+// C3 objective planner panel for ONE task (GET/POST /tasks/{key}/plan; Release = the founder-only POST /tasks/{key}/handoff). The
 // backend owns every rule; this panel parses the stable plan.v1 shape (lib/plan.ts), offers "Request plan" before a
 // plan exists and "Release" only for a subtask the API marked releasable, and shows the API's refusal verbatim.
 // Mounted by the task detail view: <PlanPanel taskKey={task.key} />.
 import { useCallback, useEffect, useState } from "react"
 import { toast } from "sonner"
 import { api, ApiError } from "@/lib/api"
-import { canRelease, canRequestPlan, parsePlan, parseScope, RELEASE_NOTE, stateLine, type Plan } from "@/lib/plan"
+import { awaitingGrant, canRelease, canRequestPlan, GRANT_STEP, parsePlan, parseScope, RELEASE_NOTE, releaseDigest, releaseView, stateLine, type Plan } from "@/lib/plan"
+import type { TaskDetail } from "@/lib/api"
 import { Muted, Panel, PanelEmpty, Status } from "@/components/desk"
 import { Button } from "@/components/ui/button"
 
@@ -36,8 +37,10 @@ export function PlanPanel({ taskKey, onChange }: { taskKey: string; onChange?: (
   const release = async (key: string) => {
     setBusy(key); setConfirming(null)
     try {
-      await api<unknown>(`/tasks/${key}/release-plan-subtask`, {})
-      toast.success(`${key} released and READY`)
+      // The digest of the task as stored now: the API refuses (409) if it changed since.
+      const task = await api<TaskDetail>(`/tasks/${key}`)
+      await api<unknown>(`/tasks/${key}/handoff`, { source_sha256: await releaseDigest(releaseView(task)) })
+      toast.success(`${key} released to Stage C`)
       await read(); onChange?.()
     } catch (e) { setError(`${key}: ${message(e)}`) } finally { setBusy(null) }
   }
@@ -68,6 +71,7 @@ export function PlanPanel({ taskKey, onChange }: { taskKey: string; onChange?: (
               {s.depends_on.length > 0 && (
                 <p className="text-xs text-muted-foreground">after {s.depends_on.join(", ")}{s.blocked_by.length > 0 && <> (waiting for {s.blocked_by.join(", ")})</>}</p>
               )}
+              {awaitingGrant(s) && <p className="text-xs text-muted-foreground">{GRANT_STEP}</p>}
               {canRelease(s) && (confirming === s.key ? (
                 <div className="grid gap-1.5">
                   <p className="text-xs text-muted-foreground">{RELEASE_NOTE}</p>

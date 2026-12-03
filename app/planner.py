@@ -369,7 +369,7 @@ def run_pending(db: Session, reasoner: Reasoner, now: datetime | None = None) ->
     return out
 
 
-# ---------------------------------------------------------------- tick, founder-only gate, release scope
+# ---------------------------------------------------------------- tick, founder-only gate
 
 def founder_only_refusal(task: models.Task, who) -> str | None:
     """Planned subtasks are released by the verified founder only: not a host operator, not the admin credential."""
@@ -377,29 +377,6 @@ def founder_only_refusal(task: models.Task, who) -> str | None:
     if isinstance(ctx.get("planner"), dict) and not getattr(who, "is_founder", False):
         return "a planned subtask is released by the verified founder only"
     return None
-
-
-def release_scope(db: Session, task: models.Task) -> list[str]:
-    """The founder scope a planned subtask is revalidated against at release: its parent's plan_request.paths.
-    ponytail: the one plug point for the repo/task-scoped write scope that replaces SAFE_FILES; admission still applies."""
-    ctx = task.context if isinstance(task.context, dict) else {}
-    parent = db.scalar(select(models.Task).where(models.Task.key == (ctx.get("planner") or {}).get("parent")))
-    pctx = parent.context if parent is not None and isinstance(parent.context, dict) else {}
-    request = pctx.get("plan_request")
-    return parse_scope(request.get("paths") if isinstance(request, dict) else None)
-
-
-def revalidate_paths(db: Session, task: models.Task) -> list[str]:
-    """The subtask's write paths, each re-checked against the founder scope now; PlanRefused otherwise."""
-    ctx = task.context if isinstance(task.context, dict) else {}
-    paths = (ctx.get("stage_c") or {}).get("paths")
-    if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_PATHS or not all(isinstance(p, str) for p in paths):
-        raise PlanRefused("path_refused: the subtask has no valid write path list")
-    scope = release_scope(db, task)
-    for p in paths:
-        if why := check_write_path(p, scope):
-            raise PlanRefused(f"path_refused: {p!r}: {why}")
-    return paths
 
 
 def tick(db: Session, providers: dict, now: datetime | None = None) -> dict | None:

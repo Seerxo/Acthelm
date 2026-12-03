@@ -165,7 +165,7 @@ Touches `app/main.py`, `app/worker.py`, `app/api_auth.py` (high), new `app/plann
 | 1 | P1-P3 after #110 (so Desk and handoff exist) | CI | |
 | 2 | P4 (recipe-neutral), P5-P7 | | ledger next; `GET /tasks/{key}/plan` with the Desk token: `{"schema":"plan.v1","state":"NONE",...}` |
 | 3 | Flags (all default OFF) | `RECONCILER_AUTONOMOUS_PLANNING=true` on the **worker** only to let the tick plan unattended; `REASONER_URL` on the API only if API-side planning is wanted (default OFF, deployment choice). Stage `.env`, let the next release recreate (env digest rule) | worker heartbeat shows `planner: {"ran": true, ...}` after a tick |
-| 4 | Per planned subtask (founder, Desk) | `POST /tasks/{subtask}/release-plan-subtask` (needs API and worker same SHA, no other pending Stage C authorization, Stage C acceptance + fresh preflight, flag `ENABLE_AUTONOMOUS_CODE_WRITE` on the Stage C worker) | one `stage-c.authorization.issue` audit row; status READY; later subtask refused until earlier is DONE |
+| 4 | Per planned subtask (founder, Desk Release = `POST /tasks/{subtask}/handoff`, then the Stage C grant) | handoff needs the sender flags (section 5); `DEPENDENCIES_OPEN` while an earlier subtask is not DONE | Stage C import `BACKLOG`; grant then claim as in the handoff pilot |
 
 Rollback: forward-revert; flags off stops the tick; BACKLOG subtasks stay inert. Migration none.
 
