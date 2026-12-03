@@ -30,6 +30,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -96,75 +97,206 @@ def _missing_required(present: list[str], paths: tuple[str, ...]) -> list[str]:
 BUILD_TARGETS = {"api": "api", "worker": "worker", "reasoner": "reasoner", "egress": "egress"}
 
 
-def payload_listing(git_dir: Path, sha: str, paths: tuple[str, ...] = DEPLOY_PATHS) -> str:
-    """`sha256  path` per shipped file at `sha`, the listing deploy-company-os.sh builds as main.sha256."""
-    tree = subprocess.run(["git", "-C", str(git_dir), "-c", "core.quotePath=false", "ls-tree", "-r", "-z",
-                           "--format=%(objectname) %(path)", sha, "--", *paths],
-                          check=True, capture_output=True).stdout
+# Every git read below is streamed through a bounded loop (never `capture_output` of git's whole answer): the bytes
+# actually transferred are counted and git is killed past the cap, a hard wall-clock budget kills a stalled git, and
+# the entry count is capped, so memory never grows with the input (only with MAX_PAYLOAD_ENTRIES short lines).
+class _GitStream:
+    """One git process read incrementally. `read`/`readline` raise Refused (and kill git) once more than `cap` bytes
+    were transferred or the shared `deadline` passed; `finish` raises CalledProcessError on a failing git."""
+
+    def __init__(self, git_dir: Path, args: list[str], deadline: float, cap: int, stdin: bool = False):
+        self.cap, self.total, self.expired = cap, 0, threading.Event()
+        self.proc = subprocess.Popen(["git", "-C", str(git_dir), *args], stdout=subprocess.PIPE,
+                                     stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        self.timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._expire)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def _expire(self):
+        self.expired.set()
+        self.proc.kill()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.timer.cancel()
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+        for pipe in (self.proc.stdout, self.proc.stdin):
+            if pipe:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    def _count(self, data: bytes) -> bytes:
+        if self.expired.is_set():
+            raise Refused(f"git did not answer within the {ARCHIVE_BUDGET_S}s release-read budget")
+        self.total += len(data)
+        if self.total > self.cap:
+            self.proc.kill()
+            raise Refused(f"the release payload is more than {self.cap} bytes")
+        return data
+
+    def read(self, n: int = 1 << 16) -> bytes:
+        return self._count(self.proc.stdout.read(n))
+
+    def readline(self) -> bytes:
+        return self._count(self.proc.stdout.readline(1 << 16))
+
+    def records(self, sep: bytes = b"\0"):
+        """Separator-terminated records, assembled from bounded reads; a record over 64 KiB is refused."""
+        pending = b""
+        while chunk := self.read():
+            pending += chunk
+            *whole, pending = pending.split(sep)
+            for record in whole:
+                if record:
+                    yield record
+            if len(pending) > 1 << 16:
+                raise Refused("a release path is longer than 64 KiB")
+        if pending:
+            yield pending
+
+    def finish(self):
+        if self.expired.is_set():
+            raise Refused(f"git did not answer within the {ARCHIVE_BUDGET_S}s release-read budget")
+        if self.proc.wait() != 0:
+            raise subprocess.CalledProcessError(self.proc.returncode, "git")
+
+
+def _tree_paths(git_dir: Path, sha: str, deadline: float) -> list[str]:
+    with _GitStream(git_dir, ["-c", "core.quotePath=false", "ls-tree", "-z", "--name-only", sha, "--", *DEPLOY_PATHS],
+                    deadline, MAX_PAYLOAD_BYTES) as git:
+        paths = [p.decode("utf-8", "surrogateescape") for p in git.records()]
+        git.finish()
+    return paths
+
+
+def payload_listing(git_dir: Path, sha: str, paths: tuple[str, ...] = DEPLOY_PATHS, deadline: float | None = None) -> str:
+    """`sha256  path` per shipped file at `sha`, the listing deploy-company-os.sh builds as main.sha256. Blobs are
+    hashed through one `git cat-file --batch`, size first, in bounded chunks; the transferred bytes, the wall clock
+    and the entry count are all capped."""
+    deadline = deadline or time.monotonic() + ARCHIVE_BUDGET_S
     lines = []
-    for entry in (e for e in tree.split(b"\0") if e):
-        obj, path = entry.decode("utf-8", "surrogateescape").split(" ", 1)
-        blob = subprocess.run(["git", "-C", str(git_dir), "cat-file", "-p", obj], check=True,
-                              capture_output=True).stdout
-        lines.append(f"{hashlib.sha256(blob).hexdigest()}  {path}")
+    with _GitStream(git_dir, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z",
+                              "--format=%(objecttype) %(objectname) %(path)", sha, "--", *paths],
+                    deadline, MAX_PAYLOAD_BYTES) as tree, \
+            _GitStream(git_dir, ["cat-file", "--batch"], deadline, MAX_PAYLOAD_BYTES, stdin=True) as blobs:
+        for entry in tree.records():
+            kind, obj, path = entry.decode("utf-8", "surrogateescape").split(" ", 2)
+            if len(lines) >= MAX_PAYLOAD_ENTRIES:
+                raise Refused(f"the release payload has more than {MAX_PAYLOAD_ENTRIES} entries")
+            if kind != "blob":                       # a submodule (gitlink) is not a file git can hash
+                raise subprocess.CalledProcessError(1, "git ls-tree")
+            blobs.proc.stdin.write(obj.encode() + b"\n")
+            blobs.proc.stdin.flush()
+            header = blobs.readline().split()
+            if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
+                raise subprocess.CalledProcessError(1, "git cat-file")
+            left, digest = int(header[2]), hashlib.sha256()
+            while left:
+                chunk = blobs.read(min(left, 1 << 16))
+                if not chunk:
+                    raise subprocess.CalledProcessError(1, "git cat-file")
+                digest.update(chunk)
+                left -= len(chunk)
+            if blobs.read(1) != b"\n":               # the newline after every object
+                raise subprocess.CalledProcessError(1, "git cat-file")
+            lines.append(f"{digest.hexdigest()}  {path}")
+        tree.finish()
+        blobs.proc.stdin.close()                     # EOF ends cat-file; its exit status is part of the answer
+        blobs.finish()
     missing = _missing_required([line[66:] for line in lines], paths)
     if missing:
         raise Refused(f"the release payload lacks required paths: {', '.join(missing)}")
     return "\n".join(lines) + "\n"
 
 
-def archive_listing(tar: bytes) -> str:
-    """`sha256  path` for every member of a tar, the same form as payload_listing (a symlink hashes its target)."""
-    lines = []
-    with tarfile.open(fileobj=io.BytesIO(tar)) as archive:
-        for member in archive.getmembers():
+def _scan_tar(stream, sink=None) -> tuple[list[str], list[list]]:
+    """Read a tar incrementally (mode r|): (listing lines `sha256  path` for every non-directory member, a symlink
+    hashing its target; [name, mode, kind, sha256] rows for the image inputs, docker-compose.yml excepted). Every
+    file is hashed in chunks; nothing is kept whole. The entry count is capped."""
+    lines, files = [], []
+    with tarfile.open(fileobj=stream, mode="r|") as archive:
+        for member in archive:
+            archive.members = []                     # tarfile would otherwise keep every TarInfo
             if member.isdir():
                 continue
+            if len(lines) >= MAX_PAYLOAD_ENTRIES:
+                raise Refused(f"the release payload has more than {MAX_PAYLOAD_ENTRIES} entries")
             if member.isfile():
-                data = archive.extractfile(member).read()
+                digest, source = hashlib.sha256(), archive.extractfile(member)
+                while chunk := source.read(1 << 16):
+                    digest.update(chunk)
+                hexdigest, kind = digest.hexdigest(), "file"
             elif member.issym():
-                data = member.linkname.encode("utf-8", "surrogateescape")
+                hexdigest, kind = hashlib.sha256(member.linkname.encode("utf-8", "surrogateescape")).hexdigest(), "symlink"
             else:
                 raise Refused(f"the release archive holds an unexpected entry: {member.name}")
-            lines.append(f"{hashlib.sha256(data).hexdigest()}  {member.name}")
-    return "\n".join(lines) + "\n"
+            lines.append(f"{hexdigest}  {member.name}")
+            if member.name != "docker-compose.yml":
+                files.append([member.name, member.mode & 0o777, kind, hexdigest])
+        while stream.read(1 << 16):                  # drain the end-of-archive padding so the byte count is complete
+            pass
+    return lines, files
 
 
-def release_archive(git_dir: Path, sha: str) -> bytes:
-    """The tar the deploy ships (same command as the driver), refused unless every member is byte-for-byte the
-    payload that was hashed and reviewed. `git archive` honours the commit's own .gitattributes (export-subst,
-    export-ignore), so without this check the shipped bytes could differ from the reviewed ones."""
-    present = subprocess.run(["git", "-C", str(git_dir), "-c", "core.quotePath=false", "ls-tree", "-z", "--name-only",
-                              sha, "--", *DEPLOY_PATHS], check=True, capture_output=True).stdout
-    paths = [p.decode("utf-8", "surrogateescape") for p in present.split(b"\0") if p]
+class _Tee:
+    """The tar stream, copied to `sink` as it is read (the build context is never held in memory)."""
+
+    def __init__(self, source: _GitStream, sink):
+        self.source, self.sink = source, sink
+
+    def read(self, n: int = 1 << 16) -> bytes:
+        data = self.source.read(n)
+        if self.sink is not None:
+            self.sink.write(data)
+        return data
+
+
+def _digest_of(files: list[list]) -> str:
+    return hashlib.sha256(canonical({"build": BUILD_TARGETS, "files": sorted(files)})).hexdigest()
+
+
+def verified_release(git_dir: Path, sha: str, sink=None) -> str:
+    """The `inputs_digest` of the tar the deploy ships (same command as the driver), refused unless every member is
+    byte-for-byte the payload that was hashed and reviewed (`git archive` honours the commit's .gitattributes:
+    export-subst, export-ignore). The tar is streamed through a counted, time-limited reader and written to `sink`
+    (a file object, e.g. the gzip of the build context) when given; the caller never holds it whole."""
+    deadline = time.monotonic() + ARCHIVE_BUDGET_S
+    paths = _tree_paths(git_dir, sha, deadline)
     missing = _missing_required(paths, DEPLOY_PATHS)
     if missing:   # as the driver: only desk/ and .dockerignore may be absent (a commit from before they shipped)
         raise Refused(f"the release payload lacks required paths: {', '.join(missing)}")
-    tar = subprocess.run(["git", "-C", str(git_dir), "-c", "tar.umask=0022", "archive", "--format=tar", sha,
-                          *paths], check=True, capture_output=True).stdout if paths else b"\0" * 1024
-    if payload_digest(archive_listing(tar)) != payload_digest(payload_listing(git_dir, sha)):
+    with _GitStream(git_dir, ["-c", "tar.umask=0022", "archive", "--format=tar", sha, *paths], deadline,
+                    MAX_PAYLOAD_BYTES) as git:
+        lines, files = _scan_tar(_Tee(git, sink))
+        git.finish()
+    if payload_digest("\n".join(lines) + "\n") != payload_digest(payload_listing(git_dir, sha, deadline=deadline)):
         raise Refused("the release archive differs from the hashed payload (.gitattributes export rules?)")
-    return tar
+    return _digest_of(files)
+
+
+def release_archive(git_dir: Path, sha: str) -> bytes:
+    """The verified tar as bytes. Only for the installed legacy host's builder (tests/fixtures/legacy_release_builder.py
+    calls exactly this) and tests; memory is bounded by MAX_PAYLOAD_BYTES. Everything in this module's own path uses
+    `verified_release`, which never holds the tar."""
+    buf = io.BytesIO()
+    verified_release(git_dir, sha, buf)
+    return buf.getvalue()
 
 
 def inputs_digest(tar: bytes) -> str:
     """What an image build consumes: every non-directory release-archive member (except docker-compose.yml, which is
     removed from the build context) with its mode and type, plus the fixed component -> Dockerfile target map. JSON,
-    so the encoding is unambiguous. `rg.inputs_digest` is embedded verbatim in the driver's PREPARE/bootstrap snippet;
-    a test asserts both copies agree on fixtures with an executable bit, a symlink and a non-ASCII path."""
-    files = []
-    with tarfile.open(fileobj=io.BytesIO(tar)) as archive:
-        for member in archive.getmembers():
-            if member.isdir() or member.name == "docker-compose.yml":
-                continue
-            if member.isfile():
-                data, kind = archive.extractfile(member).read(), "file"
-            elif member.issym():
-                data, kind = member.linkname.encode("utf-8", "surrogateescape"), "symlink"
-            else:
-                raise Refused(f"the release archive holds an unexpected entry: {member.name}")
-            files.append([member.name, member.mode & 0o777, kind, hashlib.sha256(data).hexdigest()])
-    return hashlib.sha256(canonical({"build": BUILD_TARGETS, "files": sorted(files)})).hexdigest()
+    so the encoding is unambiguous. This is the digest `verified_release` returns; the copy embedded verbatim in the
+    driver's PREPARE/bootstrap snippet is pinned equal by a test on fixtures with an executable bit, a symlink and a
+    non-ASCII path."""
+    return _digest_of(_scan_tar(io.BytesIO(tar))[1])
 
 
 def diff_scope(state: dict) -> tuple[str, ...]:
@@ -203,6 +335,23 @@ def git_release_diff(git_dir: Path, parent: str, sha: str, scope: tuple[str, ...
                           "--full-index", parent, sha, *scope],
                          check=True, capture_output=True).stdout
     return out.decode("utf-8", "surrogateescape")
+
+
+def git_blob_text(git_dir: Path, sha: str, path: str, cap: int) -> str | None:
+    """A file's text at `sha`, read only after Git reports its size (`cat-file -s`): None when it does not exist,
+    Refused when it is larger than `cap` (nothing of it is read). The object is content-addressed, so the read that
+    follows is exactly that size; it is checked again."""
+    size = subprocess.run(["git", "-C", str(git_dir), "cat-file", "-s", f"{sha}:{path}"], capture_output=True,
+                          text=True, timeout=GIT_READ_TIMEOUT_S)    # a hung git is killed and reaped by run()
+    if size.returncode != 0:
+        return None
+    if not size.stdout.strip().isdigit() or int(size.stdout) > cap:
+        raise Refused(f"{path} at {sha[:12]} is larger than {cap} bytes")
+    out = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{sha}:{path}"], capture_output=True,
+                         timeout=GIT_READ_TIMEOUT_S)
+    if out.returncode != 0 or len(out.stdout) > cap:
+        raise Refused(f"{path} at {sha[:12]} could not be read within {cap} bytes")
+    return out.stdout.decode("utf-8", "surrogateescape")
 
 
 def git_blob_sha256(git_dir: Path, sha: str, path: str) -> str | None:
@@ -505,8 +654,8 @@ alone). "installed" is the name and version each *.dist-info/METADATA states in 
 of the api image built from this commit's inputs (its image ID is the one the manifest binds), read by the host
 without running the image.
 MEASURED by the gateway and host for this release, each refused when it fails: (1) the lock carries a sha256 --hash
-on every pin; (2) every file in that site-packages matches the sha256 and size of one row of a pip RECORD in the same
-image, with no bytecode (.pyc), link, unrecorded file, egg or top-level .pth (bytecode a RECORD lists may only be
+on every pin; (2) every file in that site-packages, except the RECORD files themselves and the base image's own README.txt
+(pinned by content), matches the sha256 and size of one row of a pip RECORD in the same image, with no bytecode (.pyc), link, unrecorded file, egg or top-level .pth (bytecode a RECORD lists may only be
 absent); this is consistency inside the image only, because RECORDs and METADATA come from the same image and a
 build step can change a package's files together with them; (3) "installed" is exactly the pins whose markers hold
 on CPython 3.12.15 Linux plus pip 25.0.1; (4) "provenance": the gateway fetched PyPI's JSON for every pinned
@@ -517,18 +666,17 @@ NOT MEASURED, and no guarantee is given about it: that PyPI's published artifact
 image was installed from the lock with hash checking (Dockerfile text), the Dockerfile and its base image, apt
 packages and the desk stage, the interpreter and whether it uses that directory, everything outside site-packages
 (standard library, console scripts, /app), the worker and other images, and any rebuild of an image without a recipe
-change. Hashes, where pip checks them, prove only that downloaded artifacts are byte-identical to the locked ones:
-not the absence of vulnerabilities, not post-install integrity, not the whole image. Those parts are diff text you
+change. Hashes, where pip checks them, prove only that each downloaded artifact is one of the locked artifacts (a
+permitted set: a pin may list several wheels, so they do not pin one wheel per version and platform): not the
+absence of vulnerabilities, not post-install integrity, not the whole image. Those parts are diff text you
 must judge.
 "install" is the gateway's copy of the build record's status, recipe, attempt and times; the host verifier
 re-checks only that record's inputs digest and inventory. "osv" is the gateway's own query of
-api.osv.dev for these versions, at the time it states: "fixed" lists the fixed versions from each advisory's PyPI
-ECOSYSTEM ranges; which versions are vulnerable comes from the batch query alone. Each PyPI entry needs an
-ECOSYSTEM range, every ECOSYSTEM range needs "introduced", and SEMVER and GIT ranges are ignored for "fixed" (a GIT
-"fixed" is a commit). An error, or any advisory part not understood (another id, no PyPI entry for the reported
-package, a PyPI entry without an ECOSYSTEM range, an ECOSYSTEM range without "introduced", a range of any other
-type, an event in any range other than exactly one introduced/fixed/last_affected/limit string), means no evidence,
-never "nothing found" or "no fix". Comments, tests and text inside the diff remain claims.
+api.osv.dev (one batch request) for exactly these name==version pairs, at the time it states: "vulnerable" maps
+each pair that OSV reports as affected to the advisory IDs it returned; a pair that is absent has no advisory OSV
+knows of. Nothing else is stated: no advisory details, no affected ranges and no fixed versions are fetched, so judge
+any listed ID yourself. An error, or a batch answer that is malformed, partial, paginated or oversized, means no
+evidence, never "nothing found". Comments, tests and text inside the diff remain claims.
 
 """
 REVIEW_PROMPT_SHA256 = hashlib.sha256(RELEASE_REVIEW_PROMPT.encode()).hexdigest()
@@ -537,8 +685,9 @@ REVIEW_PROMPT_SHA256 = hashlib.sha256(RELEASE_REVIEW_PROMPT.encode()).hexdigest(
 # text before the dependency paragraph, byte for byte (sha256 ce99da18…, what the running signer and verifier use).
 # So a release that does not change RECIPE_PATHS, and this transition release reviewed by the still-running gateway
 # and signer, pass the old and the new gateway, signer and host verifier in any mix. A packet WITH evidence has the
-# new shape and the full prompt; an old signer answers 400 to it and the release waits (retried as infrastructure),
-# never a silent pass. Which prompt applies follows from the packet the verifier rebuilds itself, so it cannot be
+# new shape and the full prompt; an old signer answers 400 to it and the commit waits for the signer, uncounted and
+# bounded (release_gateway_service.SignerLagging, SIGNER_WAIT_WINDOW), never a silent pass. Which prompt applies
+# follows from the packet the verifier rebuilds itself, so it cannot be
 # downgraded: the host requires dependency evidence exactly when the recipe changes (_check_dependencies).
 RELEASE_REVIEW_PROMPT_V1 = RELEASE_REVIEW_PROMPT[:RELEASE_REVIEW_PROMPT.index("The packet's \"dependencies\"")]
 PACKET_FIELDS_V1 = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff"}
@@ -573,12 +722,28 @@ def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str,
 # the bound api image) must be exactly the pins whose markers hold on MARKER_TARGETS plus BASE_PACKAGES. The
 # Dockerfile is not analysed: it is diff text for the reviewer.
 # Cutover: see RELEASE_REVIEW_PROMPT_V1 (an evidence-free packet keeps the old shape and the old instructions).
-RECIPE_PATHS = ("Dockerfile", "requirements.txt")
+RECIPE_PATHS = ("Dockerfile", "requirements.txt", "requirements.in", ".dockerignore")   # .dockerignore: what COPY sees
+
+
+def recipe_paths_changed(changed_paths) -> bool:
+    """THE decision "this release changes the image recipe", from git's own list of changed paths (git_changed_paths:
+    content, mode/exec bit, add, delete; a rename lists both paths). Used by the gateway, the verifier and the host's
+    prepare/inventory alike, never a content comparison in one place and a path list in another."""
+    return any(p in RECIPE_PATHS for p in changed_paths or [])
+
+
+def recipe_changed(git_dir: Path, parent: str, sha: str, scope: tuple[str, ...] = ()) -> bool:
+    return recipe_paths_changed(git_changed_paths(git_dir, parent, sha, scope))
 # What python:3.12-slim@sha256:02108f5d322dd89f1c9e552442c25acb0543dfdbc455693a5599624f20d9155d (the api stage's
 # pinned base) itself has in /usr/local/lib/python3.12/site-packages: its layers (amd64 e360d85f…, arm64 50a64a4c…)
 # hold one dist-info, pip-25.0.1. A base digest change must update this, or every inventory is refused.
 BASE_PACKAGES = {"pip": "25.0.1"}
 OSV_SOURCE = "api.osv.dev"
+GIT_READ_TIMEOUT_S = 60                 # one small git read (cat-file) of the lock or a recipe file
+MAX_PAYLOAD_BYTES = 256 << 20           # transferred bytes per git stream, counted while reading (payload ~6 MB)
+MAX_PAYLOAD_ENTRIES = 20_000            # entries in the payload (it has ~700 on 2026-12-03)
+ARCHIVE_BUDGET_S = 120                  # one hard wall-clock budget for every git read of one release
+MAX_LOCK_BYTES = 2 << 20                 # a requirements.txt larger than this is not read as a lock
 PROVENANCE_SOURCE = "pypi.org"
 MAX_DEPENDENCIES = 256 * 1024
 DEPENDENCY_FIELDS = {"sha", "inputs_digest", "install", "installed", "pins", "pins_changed", "osv", "provenance"}
@@ -586,7 +751,7 @@ DEPENDENCY_FIELDS = {"sha", "inputs_digest", "install", "installed", "pins", "pi
 # provenance_evidence): how many pins and hashes it checked, and a digest of PyPI's answers.
 PROVENANCE_FIELDS = {"source", "queried_at", "response_sha256", "pins", "hashes"}
 INSTALL_FIELDS = {"status", "recipe", "attempt", "built_at", "built_from_sha"}
-OSV_FIELDS = {"source", "queried_at", "response_sha256", "vulnerable", "fixed"}
+OSV_FIELDS = {"source", "queried_at", "response_sha256", "vulnerable"}
 # The api image's interpreter (python:3.12-slim@sha256:02108f5d… sets PYTHON_VERSION=3.12.15) on either host
 # architecture: a marker must give the same answer on both, or the lock is refused.
 MARKER_TARGETS = tuple({"python_version": "3.12", "python_full_version": "3.12.15", "sys_platform": "linux",
@@ -595,7 +760,9 @@ MARKER_TARGETS = tuple({"python_version": "3.12", "python_full_version": "3.12.1
                        for m in ("x86_64", "aarch64"))
 _MARKER_TOKEN = re.compile(r"\s*(?:(\(|\)|==|!=|<=|>=|<|>)|'([^']*)'|\"([^\"]*)\"|([a-z_]+))")
 _PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9.!+-]+)(?:\s*;\s*(\S.*))?")
-_HASHES = re.compile(r"(\S.*?)((?:\s+--hash=sha256:[0-9a-f]{64})*)")
+_HASH_OPTION = re.compile(r"--hash=sha256:([0-9a-f]{64})")
+_TOKEN = re.compile(r"\S+")
+MAX_LOCK_LINE = 64 * 1024                # one logical line (a pin and its hashes); uv's longest is ~5 KiB
 
 
 def pep503(name: str) -> str:
@@ -652,7 +819,7 @@ def _marker(marker: str, env: dict) -> bool:
 
     try:
         value, end = expr(0)
-    except (IndexError, ValueError):
+    except (IndexError, ValueError, RecursionError):   # nesting too deep for the parser is refused, never raised on
         raise Refused(f"unsupported environment marker: {marker[:80]}") from None
     if end != len(tokens):
         raise Refused(f"unsupported environment marker: {marker[:80]}")
@@ -683,14 +850,29 @@ def parse_pins(text: str, hashed: bool = False) -> list[list[str]]:
     return [row for row, _ in parse_lock(text, hashed)]
 
 
+def _split_hashes(line: str) -> tuple[str, list[str]]:
+    """(spec, [sha256 hex, ...]) of one logical lock line: the trailing `--hash=sha256:` tokens, found by one linear
+    scan over whitespace-separated tokens (no backtracking regex). The spec keeps its own text up to its last token."""
+    tokens = [(m.end(), m.group()) for m in _TOKEN.finditer(line)]
+    n = len(tokens)
+    while n and _HASH_OPTION.fullmatch(tokens[n - 1][1]):
+        n -= 1
+    spec = line[:tokens[n - 1][0]].strip() if n else ""
+    return spec, [_HASH_OPTION.fullmatch(t)[1] for _, t in tokens[n:]]
+
+
 def parse_lock(text: str, hashed: bool = False) -> list[tuple[list[str], list[str]]]:
     """requirements.txt as ([name, version, marker], [sha256 hex, ...]) per pin. Refused unless every logical line is
     one exact `==` pin (no extras, ranges, URLs or includes), optionally followed by `--hash=sha256:<64 hex>` options
     and nothing else, and each name appears once: anything else is not a lock. A line ending in `\\` continues on the
     next; a comment or blank line inside a continuation, or a file ending in one, is refused (not guessed). `hashed`:
     every pin must carry at least one hash (pip's hash-checking mode then requires them all at install)."""
+    if len(text) > MAX_LOCK_BYTES:
+        raise Refused(f"requirements.txt is larger than {MAX_LOCK_BYTES} bytes")
     pins, buf = [], None
     for raw in text.splitlines():
+        if len(raw) > MAX_LOCK_LINE or (buf is not None and len(buf) + len(raw) > MAX_LOCK_LINE):
+            raise Refused(f"requirements.txt has a line longer than {MAX_LOCK_LINE} characters")
         cont = raw.rstrip().endswith("\\")
         body = raw.rstrip()[:-1] if cont else raw
         if buf is not None:
@@ -706,13 +888,13 @@ def parse_lock(text: str, hashed: bool = False) -> list[tuple[list[str], list[st
         line, buf = buf, None
         if not line:
             continue
-        spec, hashes = _HASHES.fullmatch(line).groups()
+        spec, hashes = _split_hashes(line)
         m = _PIN.fullmatch(spec)
         if not m or "--" in spec:
             raise Refused(f"requirements.txt line is not an exact == pin: {line[:80]}")
         if hashed and not hashes:
             raise Refused(f"requirements.txt pins {m[1][:80]} without --hash: the lock is not hash-pinned")
-        pins.append(([pep503(m[1]), m[2], (m[3] or "").strip()], re.findall(r"[0-9a-f]{64}", hashes)))
+        pins.append(([pep503(m[1]), m[2], (m[3] or "").strip()], hashes))
     if buf is not None:
         raise Refused("requirements.txt ends inside a continued line")
     if not pins or len({p[0][0] for p in pins}) != len(pins):
@@ -769,10 +951,6 @@ def valid_dependencies(d, sha: str) -> bool:
               and isinstance(osv["queried_at"], str) and digest_ok(osv["response_sha256"])
               and isinstance(osv["vulnerable"], dict)
               and all(isinstance(k, str) and _str_list(v, nonempty=True) for k, v in osv["vulnerable"].items())
-              and isinstance(osv["fixed"], dict)
-              and all(isinstance(k, str) and isinstance(v, dict)
-                      and all(isinstance(n, str) and _str_list(x, nonempty=False) for n, x in v.items())
-                      for k, v in osv["fixed"].items())
               and isinstance(prov, dict) and set(prov) == PROVENANCE_FIELDS and prov["source"] == PROVENANCE_SOURCE
               and isinstance(prov["queried_at"], str) and digest_ok(prov["response_sha256"])
               and _int(prov["pins"]) and prov["pins"] >= 1 and _int(prov["hashes"]) and prov["hashes"] >= prov["pins"])
@@ -786,6 +964,28 @@ RELEASE_REVIEW_SCHEMA = {
     "properties": {"verdict": {"type": "string", "enum": ["APPROVE", "REJECT"]}, "fingerprint": {"type": "string"},
                    "findings": {"type": "array", "items": {"type": "string"}}},
 }
+# company-reasoner refuses a request body over this many bytes (app/reasoner.py MAX_BODY, a test keeps them equal)
+# before any model is asked. The signer sends reasoner_request(...) for every review; the gateway measures that same
+# body before it asks (REASONER_BODY_MARGIN covers the provider name and serialisation differences).
+REASONER_MAX_BODY, REASONER_BODY_MARGIN = 2_000_000, 4096
+
+
+def review_model_prompt(packet: dict) -> str:
+    """What the reviewer model reads: the constant instructions for this packet, then the packet as compact JSON."""
+    return review_prompt(packet) + json.dumps(packet, separators=(",", ":"))
+
+
+def reasoner_request(packet: dict, provider: str, timeout_s: int) -> dict:
+    """The exact body the review signer sends to company-reasoner /run for this packet."""
+    return {"provider": provider, "prompt": review_model_prompt(packet), "schema": RELEASE_REVIEW_SCHEMA,
+            "timeout_s": timeout_s, "max_turns": 1}
+
+
+def reasoner_request_bytes(packet: dict) -> int:
+    """Size of that body as sent (json.dumps, UTF-8), for the longest provider name in use."""
+    return len(json.dumps(reasoner_request(packet, "codex", 900)).encode())
+
+
 MAX_REVIEW_DIFF = 1_500_000
 PACKET_FIELDS = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff", "dependencies"}
 
@@ -879,7 +1079,7 @@ def _check_dependencies(m: dict, host_facts: dict) -> None:
     """The dependency evidence the review saw (already bound by packet_sha256) must exist exactly when the release
     changes the image recipe, and must be about this host's own image inputs, build record and bound api image."""
     deps = m["evidence"].get("dependencies")
-    recipe = any(p in RECIPE_PATHS for p in host_facts.get("changed_paths") or [])
+    recipe = recipe_paths_changed(host_facts.get("changed_paths"))
     if deps is None:
         if recipe:
             raise Refused("this release changes the image recipe but carries no dependency evidence")
@@ -892,6 +1092,7 @@ def _check_dependencies(m: dict, host_facts: dict) -> None:
         raise Refused("dependency evidence is for other image inputs than the host computed")
     record = host_facts.get("build_record")
     if not isinstance(record, dict) or record.get("inputs_digest") != deps["inputs_digest"] \
+            or record.get("status") != "ready" or record.get("built_from_sha") != m["sha"] \
             or record.get("installed") != deps["installed"]:
         raise Refused("dependency evidence differs from the host's own build record inventory")
     if deps["installed"]["image"] != m["images"]["api"]:

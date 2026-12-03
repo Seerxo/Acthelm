@@ -28,6 +28,7 @@ import socketserver
 import stat
 import sys
 import threading
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
@@ -37,11 +38,20 @@ from app import release_gateway as rg
 
 MAX_BODY = 4_000_000
 REVIEW_TIMEOUT_S = 900
-REVIEW_PROVIDER = "claude"            # the model CLI company-reasoner runs for the review
-REVIEWER_ID = "claude-reviewer"       # the identity signed into the attestation; never a coder identity
+# The reviewer is the one the release policy enrolls: agents/release_policy.json (the template the founder signs)
+# lists "codex" under reviewer_keys and "claude" as the only coder, and the gateway accepts an attestation only from
+# an enrolled reviewer that is not a coder (release_gateway.verify_review). tests/test_review_signer.py pins this
+# constant to that file, so the signer and the policy cannot drift apart unnoticed. A host whose signed policy
+# enrolled another reviewer would refuse these attestations (fail closed) until its policy is re-signed.
+REVIEW_PROVIDER = "codex"             # the model CLI company-reasoner runs for the review
+REVIEWER_ID = "codex"                 # the identity signed into the attestation; never a coder identity
 MAX_FINDINGS, MAX_FINDING_CHARS = 50, 4000
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer
 REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
+# The packet shapes this signer accepts, stated in every 400 it answers: the gateway reads a 400 WITHOUT this field,
+# carrying the older signer's exact refusal, for a packet this module calls well-formed, as "the signer predates the
+# packet" (release_gateway_service.SignerLagging), and any other 400 as a malformed request.
+PACKET_FORMATS = ["release", "release+dependencies"]
 
 
 class Signer:
@@ -105,7 +115,8 @@ class Signer:
         if problem:
             return 503, {"error": problem}
         if not isinstance(body, dict) or set(body) != REQUEST_FIELDS or not rg.valid_packet(body["packet"]):
-            return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed"}
+            return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed",
+                         "packet_formats": PACKET_FORMATS}
         packet, asked_at, now = body["packet"], body["issued_at"], self.clock()
         try:
             age = (now - datetime.fromisoformat(asked_at)).total_seconds()
@@ -123,8 +134,11 @@ class Signer:
                 return 409, {"error": "nonce already used"}
             self.nonces[packet["nonce"]] = stamp
         try:
-            result = self.ask({"provider": self.provider, "prompt": rg.review_prompt(packet) + json.dumps(packet),
-                               "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1})
+            result = self.ask(rg.reasoner_request(packet, self.provider, REVIEW_TIMEOUT_S))
+        except urllib.error.HTTPError as error:
+            if error.code == 413:   # the reasoner refused the body before asking any model: said so, never unknown
+                return 413, {"error": "review request too large for the reasoner", "reason": "packet_too_large"}
+            return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
@@ -210,7 +224,7 @@ def handler(signer: Signer):
             try:
                 body = json.loads(self.rfile.read(length))
             except (ValueError, UnicodeError):
-                return self._send(400, {"error": "body is not JSON"})
+                return self._send(400, {"error": "body is not JSON", "packet_formats": PACKET_FORMATS})
             self._send(*signer.handle(body))
 
         def log_message(self, fmt, *args):   # never the packet, never a key path

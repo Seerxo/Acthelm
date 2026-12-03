@@ -141,7 +141,7 @@ class World:
         if self.osv_error:
             raise self.osv_error
         return {"source": "api.osv.dev", "queried_at": now.isoformat(), "response_sha256": "ab" * 32,
-                "vulnerable": {"a==0.9": ["GHSA-x"]}, "fixed": {"GHSA-x": {"a": ["1.0"]}}}
+                "vulnerable": {"a==0.9": ["GHSA-x"]}}
 
     def provenance(self, lock_text, now):
         """The gateway's PyPI check with every lock hash taken as published (provenance_evidence is tested offline in
@@ -149,9 +149,9 @@ class World:
         self.provenance_calls.append(lock_text)
         if self.provenance_error:
             raise self.provenance_error
+        hashes = [{"digests": {"sha256": h}} for _, hs in rg.parse_lock(lock_text) for h in hs]
         return svc.provenance_evidence(lock_text, now, lambda name, version: json.dumps({
-            "info": {"version": version}, "urls": [{"digests": {"sha256": h}} for _, hs in rg.parse_lock(lock_text)
-                                                   for h in hs]}).encode())
+            "info": {"name": name, "version": version}, "urls": hashes}).encode())
 
     def review(self, packet):
         self.review_calls.append(packet["nonce"])
@@ -162,8 +162,8 @@ class World:
         att = rg.attestation("codex", packet, out, NOW.isoformat())
         return {"attestation": att, "signature": rg.sign(rg.canonical(att), self.keys[self.review_key][0], rg.NS_REVIEW)}
 
-    def tick(self, clock=None):
-        return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=self.checks, review=self.review,
+    def tick(self, clock=None, now=NOW):
+        return svc.tick(self.cfg, now=now, clock=clock or (lambda: now), checks=self.checks, review=self.review,
                         osv=self.osv, provenance=self.provenance)
 
     def host_verify(self, name):
@@ -471,7 +471,8 @@ def test_signer_statuses_are_classified(monkeypatch, w, status, kind):
     expected = svc.ReviewNotAsked if kind == "not asked" else RuntimeError
     with pytest.raises(expected) as raised:
         svc.default_review(w.cfg, packet)
-    assert (type(raised.value) is svc.ReviewNotAsked) == (kind == "not asked")
+    assert isinstance(raised.value, svc.ReviewNotAsked) == (kind == "not asked")
+    assert isinstance(raised.value, svc.SignerUnavailable) == (status == 503)   # only 503 waits uncounted
 
 
 def test_a_missing_signer_socket_means_the_review_was_not_asked(w):
@@ -540,14 +541,86 @@ def test_deps_tick_ok(w):
     assert w.host_verify("x")["sha"] == sha and running != sha
 
 
-def test_deps_wait(w):
-    """A record without an inventory (built under the old host bundle) waits before any attempt is counted."""
+def test_deps_missing_foreign(w):
+    """prepare is the only place that measures: a record with no inventory, or one built from another commit, is a
+    FOUNDER_ACTION_REQUIRED naming `prepare --founder` (not counted, not final: after prepare the same commit goes on)."""
     running_lock(w)
     sha = bump(w, packages=None)
+    path = w.builds / f"{w.inputs_of(sha)}.json"
     out = w.tick()
-    assert out["outcome"] == "WAITING" and "inventory" in out["reason"]
-    assert w.check_calls == [] and w.osv_calls == []
-    assert sha not in json.loads(w.cfg.state.read_text()).get("attempts", {})
+    assert out["outcome"] == "FOUNDER_ACTION_REQUIRED" and f"prepare --founder {sha}" in out["reason"]
+    assert w.check_calls == [] and w.osv_calls == [] and sha not in json.loads(w.cfg.state.read_text()).get("done", {})
+    assert sha not in json.loads(w.cfg.state.read_text()).get("attempts", {})        # not counted
+    record = json.loads(path.read_text())
+    measured = {"installed": {"image": record["images"]["api"], "packages": [["a", "1.0"], ["pip", "25.0.1"]]}}
+    path.write_text(json.dumps(record | measured | {"built_from_sha": "9" * 40}))
+    out = w.tick()
+    assert out["outcome"] == "FOUNDER_ACTION_REQUIRED" and "another commit" in out["reason"] and w.check_calls == []
+    path.write_text(json.dumps(record | measured))
+    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"                  # the record prepare wrote proceeds
+
+
+def test_deps_failed_build(w):
+    """r112fix4 rehearsal: a refused inventory stored only status failed and the gateway kept saying the host was
+    preparing. A failed record is FOUNDER_ACTION_REQUIRED with its recorded reason (not counted, not final)."""
+    running_lock(w)
+    sha = bump(w, packages=None)
+    path = w.builds / f"{w.inputs_of(sha)}.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"status": "failed",
+                                                              "problem": "the api image inventory failed: .pth"}))
+    out = w.tick()
+    assert out["outcome"] == "FOUNDER_ACTION_REQUIRED" and ".pth" in out["reason"]
+    assert "prepare --retry" in out["reason"]
+    assert w.check_calls == [] and sha not in json.loads(w.cfg.state.read_text()).get("done", {})
+
+
+def test_realistic_113_packet():
+    """r112fix4 rehearsal: evidence can push a packet past company-reasoner's request limit. A #113-shaped packet
+    (51 pins x 22 hashes as a lock diff, the measured evidence) is measured the way the signer sends it and fits with a
+    wide margin (the real b644714..47b8461 request measured 125,456 bytes on 2026-12-03)."""
+    from app import reasoner
+    assert rg.REASONER_MAX_BODY == reasoner.MAX_BODY                    # the gateway measures against the real limit
+    lock = "".join(f"pkg-{i}==1.0.{i} ; python_full_version < '3.14' and platform_machine == 'x86_64' \\\n"
+                   + "".join(f"    --hash=sha256:{(f'{i:02d}{j:02d}' * 16)} \\\n" for j in range(21))
+                   + f"    --hash=sha256:{'ab' * 32}\n" for i in range(51))
+    diff = "diff --git a/requirements.txt b/requirements.txt\n"
+    diff += "".join("+" + line + "\n" for line in lock.splitlines())
+    pins = [row for row, _ in rg.parse_lock(lock, hashed=True)]
+    deps = {"sha": "a" * 40, "inputs_digest": "b" * 64,
+            "install": {"status": "ready", "recipe": "founder", "attempt": 1, "built_at": NOW.isoformat(),
+                        "built_from_sha": "a" * 40},
+            "installed": {"image": "sha256:" + "c" * 64,
+                          "packages": sorted([r[0], r[1]] for r in pins) + [["pip", "25.0.1"]]},
+            "pins": pins, "pins_changed": [["pkg-1", "1.0.0", "1.0.1"]],
+            "osv": {"source": "api.osv.dev", "queried_at": NOW.isoformat(), "response_sha256": "d" * 64,
+                    "vulnerable": {"pkg-1==1.0.0": ["GHSA-x"]}},
+            "provenance": {"source": "pypi.org", "queried_at": NOW.isoformat(), "response_sha256": "e" * 64,
+                           "pins": 51, "hashes": 51 * 22}}
+    packet = rg.review_packet("seerxo/os", "1" * 40, "a" * 40, diff, "ab" * 16, deps)
+    assert rg.valid_packet(packet)
+    size = rg.reasoner_request_bytes(packet)
+    assert 100_000 < size < (rg.REASONER_MAX_BODY - rg.REASONER_BODY_MARGIN) // 8, size
+
+
+def test_packet_too_large(w, monkeypatch):
+    """r112fix4 rehearsal: a 413 before the model was asked became a final REVIEW_UNKNOWN that also sent later
+    candidates on the same base to the founder. The gateway measures the request first (PACKET_TOO_LARGE, not sent),
+    and a 413 from the signer/reasoner is the same explicit outcome; neither counts as a rejection."""
+    running_lock(w)
+    bump(w)
+    monkeypatch.setattr(rg, "REASONER_MAX_BODY", 5_000)
+    out = w.tick()
+    assert out["outcome"] == "PACKET_TOO_LARGE" and w.review_calls == []
+    assert not json.loads(w.cfg.state.read_text()).get("rejected_on")
+    monkeypatch.undo()                                  # the real limit: the packet is sent, the signer answers 413
+    (w.tmp / "b").mkdir()
+    w2 = World(w.tmp / "b")
+    running_lock(w2)
+    bump(w2)
+    w2.review_error = svc.PacketTooLarge("HTTP 413")
+    out = w2.tick()
+    assert out["outcome"] == "PACKET_TOO_LARGE" and len(w2.review_calls) == 1
+    assert not json.loads(w2.cfg.state.read_text()).get("rejected_on")
 
 
 def test_deps_refused(tmp_path):
@@ -637,134 +710,135 @@ def test_deps_osv():
 
     def fetch(path, body=None):
         calls.append(path)
-        if path == "querybatch":
-            assert [q["version"] for q in body["queries"]] == ["0.9", "1.0", "25.0.1"]
-            return json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]}).encode()
-        return json.dumps({"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosystem": "PyPI"},
-                                         "ranges": [{"type": "ECOSYSTEM",
-                                                     "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]},
-                                        {"package": {"name": "a", "ecosystem": "npm"}}]}).encode()
+        assert [q["version"] for q in body["queries"]] == ["0.9", "1.0", "25.0.1"]
+        return json.dumps({"results": [{"vulns": [{"id": "GHSA-x", "modified": "2026-01-01T00:00:00Z"}]}, {}, {}]}).encode()
     out = svc.osv_evidence(facts, NOW, fetch)
-    assert out["vulnerable"] == {"a==0.9": ["GHSA-x"]} and out["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
-    assert calls == ["querybatch", "vulns/GHSA-x"] and rg.digest_ok(out["response_sha256"])
-    for answer in ({"results": []}, {"results": [{"next_page_token": "t"}] * 3},      # short, paginated, strange
-                   {"results": [{"vulns": [{"id": "../x"}]}] * 3}):
+    assert out == {"source": rg.OSV_SOURCE, "queried_at": NOW.isoformat(), "response_sha256": out["response_sha256"],
+                   "vulnerable": {"a==0.9": ["GHSA-x"]}}              # advisory IDs per pin; no detail, no fixed versions
+    assert calls == ["querybatch"] and rg.digest_ok(out["response_sha256"])
+    many = {"results": [{"vulns": [{"id": f"GHSA-{i}", "modified": "m"} for i in range(svc.MAX_OSV_VULNS + 1)]}, {}, {}]}
+    for answer in ({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]},                  # `modified` is part of the format
+                   {"results": [{"vulns": [{"id": "GHSA-x", "modified": 1}]}, {}, {}]},
+                   {"results": [{"vulns": [{"id": "GHSA-x", "modified": "m", "x": 1}]}, {}, {}]},
+                   many, {"results": []}, {"results": [{"next_page_token": "t"}] * 3},   # too many, short, paginated
+                   {"results": [{"vulns": [{"id": "../x", "modified": "m"}]}] * 3}):
         with pytest.raises(ValueError):
             svc.osv_evidence(facts, NOW, lambda path, body=None, a=answer: json.dumps(a).encode())
 
 
-GOOD_ADVISORY = {"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosystem": "PyPI"}, "ranges": [
-    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]}]}
-PYPI_A = {"package": {"name": "a", "ecosystem": "PyPI"}}
+def _signer_answer(monkeypatch, status, body):
+    """default_review against a signer that answers `status` with `body` (bytes)."""
+    class Resp:
+        def __init__(self):
+            self.status = status
+
+        def read(self):
+            return body
+
+    class Conn:
+        def __init__(self, *a, **k):
+            pass
+
+        def connect(self):
+            pass
+
+        def request(self, *a, **k):
+            pass
+
+        def getresponse(self):
+            return Resp()
+
+        def close(self):
+            pass
+    monkeypatch.setattr(svc, "_UnixConnection", Conn)
 
 
-@pytest.mark.parametrize("bad", [
-    {"error": "not found"}, {"code": 5, "message": "not found"}, GOOD_ADVISORY | {"error": "x"},
-    {"id": "GHSA-x"}, GOOD_ADVISORY | {"affected": []}, GOOD_ADVISORY | {"affected": None},
-    GOOD_ADVISORY | {"id": "GHSA-y"}, GOOD_ADVISORY | {"affected": ["x"]},
-    GOOD_ADVISORY | {"affected": [{"package": {"ecosystem": "PyPI"}}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": None}]}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "b", "ecosystem": "PyPI"}}]},      # not the reported package
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "npm"}}]}, [], "x",
-    # rev6: a PyPI entry without usable ranges is missing evidence, never "no fixed versions"
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": []}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": []}]}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{}]}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": ["x"]}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": [{}]}]}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"},
-                                   "ranges": [{"events": [{"fixed": 1}]}]}]},
-    # rev7 finding 1 (I2): only OSV's event kinds, one per event; an ECOSYSTEM range with `introduced` is required
-    *[GOOD_ADVISORY | {"affected": [PYPI_A | {"ranges": [r]}]} for r in (
-        {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"unexpected": "value"}]},
-        {"type": "ECOSYSTEM", "events": [{"introduced": "0", "fixed": "1.0"}]},
-        {"events": [{"introduced": "0"}, {"fixed": "1.0"}]},                                     # no type
-        {"type": "GIT", "repo": "r", "events": [{"introduced": "0"}, {"fixed": "abc123"}]},         # GIT only
-        {"type": "ECOSYSTEM", "events": [{"fixed": "1.0"}]},                                     # no introduced
-        {"type": "SEMVER", "events": [{"introduced": "0"}]},                                      # no ECOSYSTEM
-        {"type": "OTHER", "events": [{"introduced": "0"}]})],
-    GOOD_ADVISORY | {"affected": [{"package": "a"}] + GOOD_ADVISORY["affected"]},                 # package not object
-], ids=["err", "grpc", "errbeside", "noaffected", "empty", "null", "otherid", "notobj", "noname", "eventsnull",
-        "otherpkg", "nopypi", "list", "str", "noranges", "emptyranges", "emptyevents", "rangenoevents",
-        "rangenotobj", "emptyevent", "fixednotstr"] + [f"rev7-{i}" for i in range(8)])
-def test_osv_advisory_detail_fails_closed(bad):
-    """rev5 stage-2 finding 2: {"error": ...} used to read as an advisory with no fixed versions (a missing
-    `affected` defaulted to []). An advisory detail is validated like the batch: anything else raises
-    (counted infrastructure), never "no fixed versions"."""
-    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
-             "pins_changed": [["a", "0.9", "1.0"]]}
-
-    def fetch(answer):
-        return lambda path, body=None: json.dumps(
-            {"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]} if path == "querybatch" else answer).encode()
-    with pytest.raises(ValueError):
-        svc.osv_evidence(facts, NOW, fetch(bad))
-    assert svc.osv_evidence(facts, NOW, fetch(GOOD_ADVISORY))["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
-    unfixed = GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"},
-                                             "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]}]}
-    assert svc.osv_evidence(facts, NOW, fetch(unfixed))["fixed"] == {"GHSA-x": {"a": []}}   # stated, not missing
-    # A GIT range's `fixed` is a commit, never a version; a repository-only entry is skipped.
-    mixed = GOOD_ADVISORY | {"affected": [{"ranges": [{"type": "GIT", "events": [{"introduced": "0"}]}]}, PYPI_A | {
-        "ranges": [{"type": "GIT", "repo": "r", "events": [{"introduced": "0"}, {"fixed": "abc123"}]},
-                   {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]}]}
-    assert svc.osv_evidence(facts, NOW, fetch(mixed))["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
+OLD_400 = json.dumps(svc.OLD_SIGNER_REFUSAL).encode()
+DEPS = {"sha": "", "inputs_digest": "ab" * 32}      # only its presence matters to the packet shape check below
 
 
-def test_ignored_semver_and_git_ranges_never_turn_osv_into_a_pass(tmp_path):
-    """rev9 (prompt aligned with _osv_fixed): ignoring SEMVER/GIT ranges can never produce a pass. Which versions are
-    vulnerable comes from the fail-closed batch query alone; an advisory whose PyPI entry has only SEMVER/GIT ranges
-    (no ECOSYSTEM range with `introduced`) is no evidence; ECOSYSTEM + GIT still reports the vulnerability, with fixed
-    versions from ECOSYSTEM only (the GIT `fixed` commit is not a version)."""
-    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
-             "pins_changed": [["a", "0.9", "1.0"]]}
-    eco = {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}
-    git = {"type": "GIT", "repo": "https://example.invalid/a", "events": [{"introduced": "0"}, {"fixed": "c0ffee"}]}
-    semver = {"type": "SEMVER", "events": [{"introduced": "0.0.0"}, {"fixed": "1.0.0"}]}
+@pytest.mark.parametrize("body, deps, valid, lagging", [
+    (OLD_400, True, True, True),                                   # the older signer's exact refusal: lagging
+    (json.dumps({**svc.OLD_SIGNER_REFUSAL, "packet_formats": ["release", "release+dependencies"]}).encode(), True,
+     True, False),                                                 # a signer that knows the shape refused it: malformed
+    (OLD_400, False, True, False),                                 # an evidence-free packet the old signer refused
+    (OLD_400, True, False, False),                                 # a packet this gateway itself calls malformed
+    (b'{"error": "something else"}', True, True, False), (b"not json", True, True, False),
+], ids=["old-signer", "states-formats", "no-evidence", "invalid-packet", "other-error", "not-json"])
+def test_explicit_old_signer(monkeypatch, w, body, deps, valid, lagging):
+    """Founder addendum: a 400 is not version skew by its status alone. Lagging needs the older signer's exact refusal
+    (no packet_formats), a packet with dependency evidence, and rg.valid_packet accepting the packet."""
+    _signer_answer(monkeypatch, 400, body)
+    packet = {"kind": "release", "dependencies": DEPS} if deps else {"kind": "release"}
+    monkeypatch.setattr(rg, "valid_packet", lambda p: valid)
+    with pytest.raises(svc.ReviewNotAsked) as raised:
+        svc.default_review(w.cfg, packet)
+    assert isinstance(raised.value, svc.SignerLagging) == lagging
 
-    def fetch(*ranges):
-        advisory = {"id": "GHSA-x", "affected": [PYPI_A | {"ranges": list(ranges)}]}
-        return lambda path, body=None: json.dumps(
-            {"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]} if path == "querybatch" else advisory).encode()
-    for ranges in ([git], [semver], [git, semver], [{"type": "SEMVER", "events": [{"fixed": "1.0.0"}]}]):
-        with pytest.raises(ValueError):                           # no ECOSYSTEM range: no evidence at all
-            svc.osv_evidence(facts, NOW, fetch(*ranges))
-    for ranges, fixed in (([eco, git], ["1.0"]), ([git, eco, semver], ["1.0"]),
-                          ([{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}, git], [])):
-        out = svc.osv_evidence(facts, NOW, fetch(*ranges))
-        assert out["vulnerable"] == {"a==0.9": ["GHSA-x"]}         # presence: the batch query, never the ranges
-        assert out["fixed"] == {"GHSA-x": {"a": fixed}} and "c0ffee" not in json.dumps(out)
-    # End to end: an advisory with only GIT/SEMVER ranges is counted infrastructure; the reviewer is never asked.
-    w = World(tmp_path)
+
+def test_deps_lagging_signer(w):
+    """#112 production review finding: a new gateway paired with the older signer spent its attempts on 400s and
+    GAVE UP, so rebuilding the signer did not let the same commit proceed. Now: WAITING_FOR_SIGNER, attempts refunded,
+    asked again at most every SIGNER_RETRY_INTERVAL; after the rebuild the same commit is reviewed and queued."""
+    running = running_lock(w)
+    sha = bump(w)
+
+    def at(t):                                  # the host's identity report stays fresh while time passes
+        w.report(running, at=t)
+        return w.tick(now=t, clock=lambda: t)
+    w.review_error = svc.SignerLagging("review signer declined before review: HTTP 400 from a signer that predates")
+    first = w.tick()
+    assert first["outcome"] == "WAITING_FOR_SIGNER" and first["declines"] == 1
+    state = json.loads(w.cfg.state.read_text())
+    assert state["attempts"].get(sha, 0) == 0 and sha not in state.get("done", {})
+    assert at(NOW + timedelta(minutes=5))["outcome"] == "WAITING_FOR_SIGNER"            # not asked again yet
+    assert len(w.review_calls) == 1
+    for i in range(1, svc.MAX_ATTEMPTS + 3):                            # many retries: never GIVEN_UP by attempts
+        out = at(NOW + i * svc.SIGNER_RETRY_INTERVAL)
+        assert out["outcome"] == "WAITING_FOR_SIGNER" and out["declines"] == i + 1
+    assert json.loads(w.cfg.state.read_text())["attempts"].get(sha, 0) == 0
+    w.review_error = None                                               # the founder rebuilds the signer
+    later = NOW + (svc.MAX_ATTEMPTS + 3) * svc.SIGNER_RETRY_INTERVAL
+    assert at(later)["outcome"] == "FOUNDER_REQUIRED"
+    assert "dependencies" in w.packets[-1] and any(w.cfg.founder_queue.iterdir())
+    assert sha not in json.loads(w.cfg.state.read_text()).get("signer_wait", {})
+
+
+def test_signer_decline_timed(w):
+    """r112fix2 rehearsal: the decline was stamped with the tick's start, before checks and queries ran, so retries
+    could be less than SIGNER_RETRY_INTERVAL apart and the window began early. It is stamped with clock() at the
+    decline."""
     running_lock(w)
+    sha = bump(w)
+    w.review_error = svc.SignerLagging("lagging")
+    decline = NOW + timedelta(minutes=20)                # checks and queries took 20 minutes
+    w.tick(now=NOW, clock=lambda: decline)
+    wait = json.loads(w.cfg.state.read_text())["signer_wait"][sha]
+    assert wait["first"] == wait["last"] == decline.isoformat()
+
+
+def test_deps_signer_catches_up(w):
+    """A signer that keeps refusing (lagging forever, or a packet it can never accept) is not an unbounded wait: after
+    SIGNER_WAIT_WINDOW from the first decline the commit is GIVEN_UP for the founder."""
+    running = running_lock(w)
     bump(w)
-    w.osv = lambda f, now: svc.osv_evidence(f, now, fetch(git, semver))
-    assert w.tick()["outcome"] == "RETRY_LATER" and w.review_calls == [] and not w.cfg.founder_queue.exists()
+    w.review_error = svc.SignerUnavailable("review signer unreachable: FileNotFoundError")
+    assert w.tick()["outcome"] == "WAITING_FOR_SIGNER"
+    late = NOW + svc.SIGNER_WAIT_WINDOW + timedelta(minutes=1)
+    w.report(running, at=late)
+    out = w.tick(now=late, clock=lambda: late)
+    assert out["outcome"] == "GIVEN_UP" and "declined" in out["reason"] and len(w.review_calls) == 1
 
 
-def test_deps_old_signer_400_is_bounded_and_stops(w):
-    """Partial switch: a new gateway sends a recipe-changing packet (with evidence) to a signer still on the old
-    format, which answers 400 every time. That is counted infrastructure: MAX_ATTEMPTS retries, then GIVEN_UP for
-    the founder; the reviewer is never treated as having answered and nothing is signed."""
+def test_malformed_request(w):
+    """A 400 from a signer that states its packet_formats (or 403/409) is a malformed or refused request: counted toward
+    MAX_ATTEMPTS, then GIVEN_UP; never a wait."""
     running_lock(w)
     bump(w)
     w.review_error = svc.ReviewNotAsked("review signer declined before review: HTTP 400")
     outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 2)]
     assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] * 2
-    assert len(w.review_calls) == svc.MAX_ATTEMPTS and "dependencies" in w.packets[0]
-    assert not w.cfg.founder_queue.exists() and not w.cfg.outbox.exists()
-
-
-def test_deps_cutover_interrupted_then_completed_recovers(w):
-    """Interrupted cutover (gateway new, signer still old): fail closed (RETRY_LATER, nothing signed); once the
-    signer is upgraded, the same commit continues and is signed with the full evidence."""
-    running_lock(w)
-    bump(w)
-    w.review_error = svc.ReviewNotAsked("review signer declined before review: HTTP 400")
-    assert w.tick()["outcome"] == "RETRY_LATER" and not w.cfg.founder_queue.exists()
-    w.review_error = None                                     # the founder rebuilds the signer: cutover completes
-    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"          # a recipe change: reviewed, queued for the founder
-    assert "dependencies" in w.packets[-1] and len(w.review_calls) == 2 and any(w.cfg.founder_queue.iterdir())
+    assert len(w.review_calls) == svc.MAX_ATTEMPTS and not w.cfg.outbox.exists()
 
 
 @pytest.mark.parametrize("bad", [
@@ -782,4 +856,33 @@ def test_osv_fails_closed_on_anything_but_a_clean_well_formed_answer(bad):
         svc.osv_evidence(facts, NOW, lambda path, body=None: json.dumps(bad).encode())
     clean = svc.osv_evidence(facts, NOW, lambda path, body=None: json.dumps(
         {"results": [{}, {"vulns": []}, {}]}).encode())
-    assert clean["vulnerable"] == {} and clean["fixed"] == {}
+    assert clean["vulnerable"] == {}
+
+
+def test_external_answers():
+    """json.loads keeps the last duplicate silently: `{"vulns": [..], "vulns": []}` would read as clean. OSV and PyPI
+    answers with a duplicate key anywhere raise (counted infrastructure), never evidence."""
+    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+             "pins_changed": [["a", "0.9", "1.0"]]}
+    vuln = '{"id": "GHSA-x", "modified": "m"}'
+    for raw in (f'{{"results": [{{"vulns": [{vuln}], "vulns": []}}, {{}}, {{}}]}}',
+                '{"results": [{}, {}, {}], "results": [{}, {}, {}]}',
+                '{"results": [{"vulns": [{"id": "GHSA-x", "id": "GHSA-y", "modified": "m"}]}, {}, {}]}'):
+        with pytest.raises(ValueError, match="duplicate key"):
+            svc.osv_evidence(facts, NOW, lambda path, body=None, r=raw: r.encode())
+    lock = "x==1.0 --hash=sha256:" + "ab" * 32 + "\n"
+    with pytest.raises(ValueError, match="duplicate key"):
+        svc.provenance_evidence(lock, NOW, lambda name, version: b'{"info": {"name": "x"}, "urls": [], "urls": []}')
+
+
+def test_dockerignore_change(w):
+    """.dockerignore decides what a Dockerfile COPY sees: one rule (rg.recipe_paths_changed) makes it a recipe change
+    for the gateway (dependency evidence is required, so the unhashed lock is refused) and for rg.recipe_changed."""
+    parent = running_lock(w)
+    sha = w.commit("ignore", **{".dockerignore": "node_modules\n"})
+    w.push()
+    assert rg.recipe_changed(w.work, parent, sha) and rg.recipe_paths_changed([".dockerignore"])
+    out = w.tick()
+    # the dependency path was entered: the running lock here is unhashed, which a recipe change refuses
+    assert out["outcome"] == "REFUSED" and "without --hash" in out["detail"], out
+    assert w.check_calls == [] and w.review_calls == []

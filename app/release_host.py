@@ -347,10 +347,14 @@ def observe_bound(docker=subprocess.run) -> dict | None:
 
 SITE_PACKAGES = "/usr/local/lib/python3.12/site-packages"    # python:3.12-slim's; a Python bump must change it
 MAX_SITE_PACKAGES, MAX_METADATA, MAX_RECORD, COPY_TIMEOUT_S = 1 << 30, 1 << 20, 4 << 20, 300
+# What the inventory keeps while the copy streams, bounded besides the bytes read: members (each kept as a path and a
+# digest) and all RECORD text together. The lock installs ~50 distributions and ~20k files (2026-12-02).
+MAX_SITE_MEMBERS, MAX_RECORD_TOTAL = 200_000, 64 << 20
+# RECORD rows kept as claims (path -> hash, size) until checked, absent files included: per RECORD and in total.
+MAX_RECORD_ROWS, MAX_RECORD_CLAIMS = 50_000, 300_000
 # The one unrecorded file python:3.12-slim@sha256:02108f5d… itself ships in site-packages (CPython's `make install`
 # README, not importable), pinned by content: anything else unrecorded is refused.
 BASE_UNRECORDED = {"README.txt": "sha256=y6j-zo9iw2MGuiehKPEkoldxDkH8YZMB7pe-k1hpF8s"}
-INVENTORY_ATTEMPTS = 3   # transient Docker failures re-measured (no rebuild) at most this often, then the founder
 _DIST_NAME, _DIST_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*"), re.compile(r"[A-Za-z0-9.!+-]+")
 
 
@@ -383,7 +387,7 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
     a .pth (it could put unmeasured directories on
     sys.path), a dist-info without one regular, bounded, well-formed METADATA and RECORD, a duplicate name.
     Docker itself failing (create, cp or rm exiting non-zero, a cp timeout) is RetryLater: infrastructure,
-    re-measured without a rebuild, never a verdict."""
+    never a verdict. Only `prepare` calls this (synchronously); it fails the build record with the reason."""
     made = _bounded_call(docker, ["create", "--network", "none", image_id])
     ctr = made.stdout.strip()
     if made.returncode != 0:
@@ -403,8 +407,10 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
         try:
             stream = _Capped(proc.stdout, MAX_SITE_PACKAGES)
             with tarfile.open(fileobj=stream, mode="r|") as tar:
-                seen = set()
+                seen, record_bytes = set(), 0
                 for member in tar:
+                    if len(seen) >= MAX_SITE_MEMBERS:
+                        raise rg.Refused(f"the api image's site-packages has more than {MAX_SITE_MEMBERS} entries")
                     parts = member.name.rstrip("/").split("/")
                     if parts[0] != "site-packages" or {"", ".", ".."} & set(parts) or "/".join(parts) in seen:
                         raise rg.Refused(f"unexpected member in the site-packages copy: {member.name[:80]}")
@@ -434,9 +440,14 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
                         "sha256=" + base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode(), size)
                     if kind == "METADATA":
                         head = HeaderParser().parsestr(b"".join(kept).decode("utf-8"))
+                        if len(head.get_all("Name") or []) > 1 or len(head.get_all("Version") or []) > 1:
+                            raise rg.Refused(f"{parts[1]} METADATA has a duplicate Name or Version header")
                         found[parts[1]] = [str(head.get("Name") or "").strip(),
                                            str(head.get("Version") or "").strip()]
                     elif kind == "RECORD":
+                        record_bytes += sum(map(len, kept))
+                        if record_bytes > MAX_RECORD_TOTAL:
+                            raise rg.Refused(f"the api image's RECORD files exceed {MAX_RECORD_TOTAL} bytes together")
                         records[parts[1]] = b"".join(kept).decode("utf-8")
             while stream.read(1 << 16):     # drain the tar's padding so docker cp exits on its own, still bounded
                 pass
@@ -463,10 +474,15 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
         if stream_error is not None:
             raise rg.Refused(f"the api image's site-packages is unreadable ({type(stream_error).__name__})")
     finally:
-        removed = _bounded_call(docker, ["rm", ctr])
+        removed = _bounded_call(docker, ["rm", "-v", ctr])   # -v: an image VOLUME leaves no anonymous volume
         if removed.returncode != 0:       # fail closed: the record must not be ready while a container lingers
             print(f"release-host: docker rm {ctr} exited {removed.returncode}", file=sys.stderr)
             raise RetryLater(f"could not remove the inventory container {ctr[:12]}")
+    for dist, (name, version) in found.items():   # the directory names the distribution its METADATA states
+        stem, _, dir_version = dist.removesuffix(".dist-info").rpartition("-")
+        if rg.pep503(stem) != rg.pep503(name) or dir_version != version:
+            raise rg.Refused(f"{dist[:80]} does not name the distribution its METADATA states "
+                             f"({name[:40]} {version[:20]})")
     rows = sorted([rg.pep503(n), v] for n, v in found.values())
     if set(found) != dists or set(records) != dists or not rows or len({r[0] for r in rows}) != len(rows) \
             or not all(_DIST_NAME.fullmatch(n) and _DIST_VERSION.fullmatch(v) for n, v in rows):
@@ -483,19 +499,42 @@ def _record_problem(files: dict, records: dict) -> str | None:
     site-packages is present unless it is bytecode (refused when present: api_inventory)."""
     claimed = {}
     for dist, text in records.items():
+        rows = csv.reader(io.StringIO(text))        # streamed, never materialised whole
         try:
-            rows = list(csv.reader(io.StringIO(text)))
+            for n, row in enumerate(rows):
+                if n >= MAX_RECORD_ROWS or len(claimed) >= MAX_RECORD_CLAIMS:
+                    return f"{dist}/RECORD has more rows than the inventory keeps ({MAX_RECORD_ROWS} per RECORD, " \
+                           f"{MAX_RECORD_CLAIMS} in total)"
+                problem = _claim(claimed, dist, row)
+                if problem:
+                    return problem
         except csv.Error:
             return f"{dist}/RECORD is not CSV"
-        for row in rows:
-            if len(row) != 3 or not row[0]:
-                return f"{dist}/RECORD has a malformed row"
-            path = posixpath.normpath(row[0])
-            if path.startswith(("../", "/")) or path == "..":
-                continue                           # outside site-packages (console scripts): not measured here
-            if path in claimed:
-                return f"{path[:80]} is claimed twice"
-            claimed[path] = None if path == f"{dist}/RECORD" else (row[1], row[2])
+    return _unclaimed(files, claimed)
+
+
+def _claim(claimed: dict, dist: str, row: list) -> str | None:
+    """Record one RECORD row in `claimed`; a problem string for a malformed row or a path claimed twice."""
+    if len(row) != 3 or not row[0]:
+        return f"{dist}/RECORD has a malformed row"
+    # An absolute RECORD path inside the measured site-packages is verified like any other row; an absolute path
+    # outside it is refused (fail closed). Relative paths that leave it (`../../../bin/uvicorn`, pip's console
+    # scripts) are not measured here: every file inside site-packages must be claimed, so they claim nothing in it.
+    path = posixpath.normpath(posixpath.join(SITE_PACKAGES, row[0]))
+    prefix = SITE_PACKAGES + "/"
+    if path.startswith(prefix):
+        path = path[len(prefix):]
+    elif row[0].startswith("/"):
+        return f"{dist}/RECORD claims {row[0][:80]}, an absolute path outside site-packages"
+    else:
+        return None
+    if path in claimed:
+        return f"{path[:80]} is claimed twice"
+    claimed[path] = None if path == f"{dist}/RECORD" else (row[1], row[2])
+    return None
+
+
+def _unclaimed(files: dict, claimed: dict) -> str | None:
     for path, (digest, size) in sorted(files.items()):
         if path in claimed:
             want = claimed.pop(path)
@@ -516,10 +555,11 @@ def images_anchored(ids: dict, docker=subprocess.run) -> bool:
 
 
 def _lock_text(cfg: Config, sha: str) -> str | None:
-    """requirements.txt at `sha` in the host's own clone (None when absent): the host parses the lock itself."""
+    """requirements.txt at `sha` in the host's own clone (None when absent or larger than rg.MAX_LOCK_BYTES, which
+    Git reports before anything is read): the host parses the lock itself."""
     try:
-        return _git(cfg, "show", f"{sha}:requirements.txt")
-    except (OSError, subprocess.CalledProcessError):
+        return rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES)
+    except (OSError, subprocess.SubprocessError, rg.Refused):
         return None
 
 
@@ -545,8 +585,7 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
     # What changes is computed from what RUNS (ledger last_sha), never from the manifest's word; after a rebase the
     # running commit comes from the other history (fetched into this clone by the cutover) and only the payload counts.
     running, scope = ledger.get("last_sha") or parent, rg.diff_scope(ledger)
-    tar = rg.release_archive(cfg.clone, sha)           # shipped bytes == hashed bytes, refused BEFORE pending
-    digest = rg.inputs_digest(tar)
+    digest = rg.verified_release(cfg.clone, sha)       # shipped bytes == hashed bytes, refused BEFORE pending
     try:
         host_compose = hashlib.sha256(HOST_COMPOSE.read_bytes()).hexdigest()
     except OSError:
@@ -561,9 +600,11 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
         record, _ = read_build_record(digest)
         wanted = record.get("images") if isinstance(record, dict) else None
     record, record_problem = read_build_record(digest)
+    changed = rg.git_changed_paths(cfg.clone, running, sha, scope)
+    recipe = rg.recipe_paths_changed(changed)                # only a recipe change reads the lock blobs at all
     facts = {"repository": cfg.repository if on_branch else None, "branch": cfg.branch if on_branch else None,
              "sha": sha, "payload_digest": rg.payload_digest(rg.payload_listing(cfg.clone, sha)),
-             "changed_paths": rg.git_changed_paths(cfg.clone, running, sha, scope), "ancestor_of_parent": descends,
+             "changed_paths": changed, "ancestor_of_parent": descends,
              "diff": rg.git_release_diff(cfg.clone, running, sha, scope),
              "compose": {"host": host_compose, "parent": rg.git_blob_sha256(cfg.clone, running, "docker-compose.yml"),
                          "release": rg.git_blob_sha256(cfg.clone, sha, "docker-compose.yml")},
@@ -571,7 +612,7 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
              "parent_migration_heads": sorted(rg.alembic_heads(cfg.clone, running)),
              "nonregular_paths": rg.git_nonregular_paths(cfg.clone, running, sha, scope),
              "inputs_digest": digest, "build_record": record, "build_record_problem": record_problem,
-             "requirements": {"running": _lock_text(cfg, running), "release": _lock_text(cfg, sha)},
+             "requirements": {"running": _lock_text(cfg, running), "release": _lock_text(cfg, sha)} if recipe else None,
              "driver_bound": bound, "driver_sha256": rg.git_blob_sha256(cfg.clone, sha, "scripts/deploy-company-os.sh"),
              "images_present": images_present(wanted, docker) if rg.images_ok(wanted) else False,
              "anchored_images": images_anchored(wanted, docker) if rg.images_ok(wanted) else False}
@@ -612,15 +653,13 @@ def build_release(cfg: Config, sha: str, directory: Path) -> None:
     """The staged transport's three files, from the host clone at exactly `sha` (same commands as the driver).
     The root-side driver comes from the installed bundle, never the candidate tree. Only the explicit founder
     `prepare --bootstrap` operation may execute staged code; applying a release always uses the installed bundle."""
-    try:
-        tar = rg.release_archive(cfg.clone, sha)      # checked in host_facts already; again here, after pending
+    try:                                              # checked in host_facts already; again here, after pending
+        with open(directory / "src.tgz", "wb") as out, gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as gz:
+            rg.verified_release(cfg.clone, sha, gz)   # streamed into the gzip: the tar is never held whole
+        listing = rg.payload_listing(cfg.clone, sha)
     except rg.Refused as error:
+        (directory / "src.tgz").unlink(missing_ok=True)   # a refused archive leaves nothing to ship
         raise RuntimeError(str(error)) from None      # after `pending`: APPLY_FAILED, never a silent reject
-    listing = rg.payload_listing(cfg.clone, sha)
-    buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
-        gz.write(tar)
-    (directory / "src.tgz").write_bytes(buf.getvalue())
     (directory / "main.sha256").write_text(listing)
     try:
         driver = _bounded_read(BUNDLE.resolve(strict=True) / "scripts" / "deploy-company-os.sh", 64 << 20,
@@ -746,13 +785,10 @@ def _lock(path: Path, *, shared: bool = False):
 
 # --------------------------------------------------------------------------- prepare (pre-sign builds)
 
-def _recipe_changed(cfg: Config, running: str, sha: str) -> bool:
-    """The timer builds only when the RUN steps are the reviewed recipe production runs: Dockerfile and
-    requirements.txt byte-identical between the running release and the candidate (design §4.2)."""
-    for path in ("Dockerfile", "requirements.txt"):
-        if rg.git_blob_sha256(cfg.clone, running, path) != rg.git_blob_sha256(cfg.clone, sha, path):
-            return True
-    return False
+def _recipe_changed(cfg: Config, state: dict, sha: str) -> bool:
+    """Whether `sha` changes the image recipe against what runs, by the one shared rule (rg.recipe_changed: any git
+    change to a RECIPE_PATHS file, exec bit included) with the same diff scope the gateway and verifier use."""
+    return rg.recipe_changed(cfg.clone, state["last_sha"], sha, rg.diff_scope(state))
 
 
 def _bounds_line(output: str) -> dict | None:
@@ -806,8 +842,8 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
         raise rg.Refused("a release is pending: the founder must reconcile it before prepare")
     if not state.get("last_sha"):
         raise rg.Refused("host is not bootstrapped: the founder must sign the production baseline first")
-    if not founder and _recipe_changed(cfg, state["last_sha"], sha):
-        raise rg.Refused("this commit changes Dockerfile or requirements.txt: only the founder may build it "
+    if not founder and _recipe_changed(cfg, state, sha):
+        raise rg.Refused("this commit changes the image recipe (rg.RECIPE_PATHS): only the founder may build it "
                          "(`python3 -m app.release_host prepare --founder <sha>`)")
     try:
         _git(cfg, "fetch", "--no-tags", "--quiet", cfg.fetch_url,
@@ -821,18 +857,13 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
     if parent and subprocess.run(["git", "-C", str(cfg.clone), "merge-base", "--is-ancestor", parent, sha],
                                  capture_output=True).returncode != 0:
         raise rg.Refused("the commit does not descend from the release currently applied: nothing is built")
-    tar = rg.release_archive(cfg.clone, sha)          # P2-5: the shipped bytes are refused before a build
-    digest = rg.inputs_digest(tar)
+    digest = rg.verified_release(cfg.clone, sha)      # P2-5: the shipped bytes are refused before a build
     path = _build_record_path(digest)
     attempt = 1
     if path.exists():
         previous, previous_problem = read_build_record(digest)
         if previous_problem or not isinstance(previous, dict):
             raise rg.Refused(f"BLOCKED: {previous_problem or 'the existing build record is unreadable'}")
-        if not retry and _recipe_changed(cfg, state["last_sha"], sha):
-            done = _complete_inventory(path, previous, docker)   # built, inventory pending: measure, no rebuild
-            if done is not None:
-                return done
         if not retry:
             raise rg.Refused(f"a build record already exists for these image inputs (attempt {previous['attempt']}); "
                              "the founder may run prepare --retry")
@@ -864,49 +895,30 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
         if d.exists():
             shutil.rmtree(d)
     if code != 0:
-        rg._write_atomic(path, {**base, "status": "failed"})
-        raise rg.Refused(f"the pre-sign build failed (driver exited {code})")
+        _fail(path, base, f"the pre-sign build failed (driver exited {code})")
     bounds = _bounds_line(output or "")
     if not bounds or bounds["inputs"] != digest or not rg.images_ok({name: bounds[name] for name in rg.BOUND}):
-        rg._write_atomic(path, {**base, "status": "failed"})
-        raise rg.Refused("the pre-sign build printed no usable image binding")
+        _fail(path, base, "the pre-sign build printed no usable image binding")
     images = {name: bounds[name] for name in rg.BOUND}
     if not images_present(images, docker):
-        rg._write_atomic(path, {**base, "status": "failed"})
-        raise rg.Refused("a built image is not present locally")
+        _fail(path, base, "a built image is not present locally")
     ready = {**base, "status": "ready", "images": images}
-    rg._write_atomic(path, ready)                     # the images are built and bound whatever the inventory does
-    if not _recipe_changed(cfg, state["last_sha"], sha):
-        # No inventory: only a recipe-changing release carries dependency evidence (the gateway's dependency_facts
-        # and the host's _check_dependencies read `installed` only then), so an unchanged-recipe release, which is
-        # all the automatic timer builds, never depends on Docker reads beyond the build itself.
-        return {"outcome": "PREPARED", "inputs_digest": digest, "images": images, "attempt": attempt}
-    return _complete_inventory(path, ready, docker)
+    if _recipe_changed(cfg, state, sha):
+        # Only a recipe-changing release carries dependency evidence, and prepare is the one place that measures it:
+        # synchronously, before the record says `ready`. A refusal or a Docker failure fails the record with its
+        # reason (nothing is recorded as success); the founder reruns `prepare --founder --retry`.
+        try:
+            ready["installed"] = api_inventory(images["api"], docker)
+        except (rg.Refused, RetryLater) as error:
+            _fail(path, base, f"the api image inventory failed: {error}")
+    rg._write_atomic(path, ready)
+    return {"outcome": "PREPARED", "inputs_digest": digest, "images": images, "attempt": attempt}
 
 
-def _complete_inventory(path: Path, record: dict, docker) -> dict | None:
-    """Measure the api inventory of a built, ready record that lacks one (recipe-changing releases only), without a
-    rebuild. A transient Docker failure keeps the record ready-without-inventory (the gateway waits, uncounted) and
-    is retried by the next prepare or timer tick, at most INVENTORY_ATTEMPTS times; a content refusal fails the
-    record. None when there is nothing to measure."""
-    if record.get("status") != "ready" or "installed" in record or not rg.images_ok(record.get("images")):
-        return None
-    tries = record.get("inventory_attempts", 0)
-    if not rg._int(tries) or tries >= INVENTORY_ATTEMPTS:
-        raise rg.Refused(f"the api image inventory failed {INVENTORY_ATTEMPTS} times: the founder may run "
-                         "prepare --retry")
-    try:
-        installed = api_inventory(record["images"]["api"], docker)
-    except RetryLater as error:
-        rg._write_atomic(path, {**record, "inventory_attempts": tries + 1})
-        raise RetryLater(f"the api image inventory will be retried ({tries + 1}/{INVENTORY_ATTEMPTS}): "
-                         f"{error}") from None
-    except rg.Refused as error:
-        rg._write_atomic(path, {**record, "status": "failed"})
-        raise rg.Refused(f"the api image inventory failed: {error}") from None
-    rg._write_atomic(path, {**record, "installed": installed})
-    return {"outcome": "PREPARED", "inputs_digest": record["inputs_digest"], "images": record["images"],
-            "attempt": record["attempt"]}
+def _fail(path: Path, record: dict, problem: str):
+    """A failed build record always says why (the gateway shows it to the founder), then the refusal."""
+    rg._write_atomic(path, {**record, "status": "failed", "problem": problem[:300]})
+    raise rg.Refused(problem) from None
 
 
 def _auto_prepare(cfg: Config, *, now: datetime, run, docker) -> None:
@@ -921,11 +933,7 @@ def _auto_prepare(cfg: Config, *, now: datetime, run, docker) -> None:
         sha = _git(cfg, "rev-parse", f"refs/remotes/origin/{cfg.branch}^{{commit}}").strip()
         if sha == rg.chain_parent(state):
             return
-        if _recipe_changed(cfg, state["last_sha"], sha):   # never built here; a pending inventory is re-measured
-            digest = rg.inputs_digest(rg.release_archive(cfg.clone, sha))
-            record, problem = read_build_record(digest)
-            if not problem and isinstance(record, dict):
-                _complete_inventory(_build_record_path(digest), record, docker)
+        if _recipe_changed(cfg, state, sha):   # never built or measured here: only `prepare --founder` does that
             return
         _prepare_locked(cfg, sha, founder=False, retry=False, bootstrap=False, now=now, run=run, docker=docker)
     except (rg.Refused, RetryLater, OSError, subprocess.SubprocessError, ValueError):

@@ -87,9 +87,18 @@ public source → CI runner → artifact → release gateway → production host
   harmful change in a scoped path.
 - **Dependency evidence limits** (recipe-changing releases; `docs/security/RELEASE_GATEWAY.md`, evidence
   `dependencies`). Each item is stated to the reviewer as not measured.
+  - *Hard bounds on external input* (gateway tick lock and host memory): the evidence phase (OSV + PyPI) is cut by
+    a SIGALRM wall-clock deadline that interrupts a blocked read (counted retry); redirects are refused; answers,
+    RECORD text, RECORD rows, site-packages entries and `requirements.txt` (size from Git before reading) are
+    capped; lock lines are capped and parsed linearly; the review request is measured against the reasoner's limit
+    before it is sent; the OSV batch answer must be exactly well-formed (advisory IDs per pin only: no advisory detail or fixed version is fetched) or there is no evidence. Not bounded here: the
+    release diff, which the gateway and host read whole before checking `MAX_REVIEW_DIFF` (pre-existing review
+    path).
   - *R1 In-image consistency, not wheel authenticity.* A build step after the install could change a package's
     files together with its RECORD and METADATA. Bound: such a step is a Dockerfile change, hence a recipe change
-    with evidence and review; `.pyc`, links, unrecorded files and `.pth` are refused; installed set == lock.
+    with evidence and review (`.dockerignore` counts as recipe: it decides what COPY sees); `.pyc`, links, unrecorded files
+    and `.pth` are refused; every file except the RECORD files and the pinned base-image README.txt must match a RECORD row;
+    duplicate METADATA `Name`/`Version` headers are refused; installed set == lock.
     Removing it needs the host to fetch each wheel and compare (new machinery). Control: CODEOWNERS on
     `/Dockerfile`; `tests/test_release_host.py::test_inventory_verifies_every_file_against_its_record`.
   - *R2 Rebuilds without a recipe change are not measured* (apt packages, desk stage). Bound: the base image is pinned
@@ -104,6 +113,13 @@ public source → CI runner → artifact → release gateway → production host
     `tests/test_release_gateway_service.py::test_deps_a_lock_hash_pypi_does_not_publish_is_refused_and_never_reviewed`.
   - *R4 A malicious artifact on PyPI with no published advisory.* Bound: exact versions and hashes; OSV reports
     only known advisories. Not removable by a lock. Control: one reviewed pin bump per release.
+  - *R6 Rolling back an applied recipe-changing release needs full evidence* (founder decision 2026-12-03). It is a
+    new reviewed forward commit that re-pins in hashed form; restoring an earlier unhashed recipe is refused. Each failed
+    PyPI or OSV query counts toward 3 attempts per commit; after the third that commit is `GIVEN_UP` and is never
+    retried, so recovery of the services does not revive it: only a NEW commit (new SHA) gets a fresh budget. There is
+    no emergency bypass. Control: a ready, pre-verified hashed "last known good"
+    lock commit. Recovery of an interrupted or failed apply is separate (anchored images restore the previous images;
+    they never undo an applied release).
   - *R5 The release that introduces dependency evidence carries none.* It changes no recipe file (Dockerfile,
     requirements.txt and requirements.in are production's), so it takes the unchanged path under the old and the new
     verifier and is reviewed in the running packet format. The first recipe-changing release after it (the hashed
