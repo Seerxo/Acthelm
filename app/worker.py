@@ -27,7 +27,7 @@ from sqlalchemy import func, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, registry, stage_c,
+from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, planner, registry, stage_c,
                  stage_c_ci, stage_c_runner, stage_c_worker, task_materializer)
 from app.notify import fingerprint, notifier
 from app.providers import (FALLBACK_HEALTH, RUNNABLE_HEALTH, Health, Provider,
@@ -435,8 +435,8 @@ def release_dependency_waits(db: Session) -> list[str]:
             .execution_options(populate_existing=True)).all()
         for task in parked:
             ctx = task.context if isinstance(task.context, dict) else {}
-            if ctx.get("release_on_dependencies") is not True:
-                continue
+            if ctx.get("release_on_dependencies") is not True or isinstance(ctx.get("planner"), dict):
+                continue   # a planned subtask is released by the founder only (app/planner.py)
             project = db.get(models.Project, task.project_id) if task.project_id else None
             if project and project.status != enums.ProjectStatus.ACTIVE:
                 continue
@@ -1265,6 +1265,8 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
         return {"paused": True, "model_calls": 0}
     release_external_waits(db, specs)
     release_dependency_waits(db)
+    if (planned := planner.tick(db, providers)) is not None:   # RECONCILER_AUTONOMOUS_PLANNING only; BACKLOG output
+        _heartbeat(db, planner=planned)
     tracked = stage_c_worker.reconcile(db)
     recovered = recover_stale(db, specs)
     # A finite snapshot: unavailable work cannot monopolize a tick or admit an endless stream of new tasks.

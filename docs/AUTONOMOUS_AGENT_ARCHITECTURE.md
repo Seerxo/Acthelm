@@ -312,7 +312,54 @@ task carries `context.plan_request = {"paths": [...]}` (exact files, or director
 deterministic validation decides, and any violation (cycle, forward dependency, duplicate, oversize, path escape,
 secret path, infra path not listed exactly in the scope) refuses the whole plan with a visible reason in
 `context.planning`. A valid plan creates BACKLOG, approval-required, non-autonomous subtasks linked through
-`task_dependencies`; planning never starts a run, grants authority, publishes or merges. The founder releases each
-subtask; `worker.ready_refusal` refuses a planner subtask while an earlier one is not DONE. Failures are counted with
-backoff and end in FAILED after 3; model calls are capped at 10 per day; the pause fence and
-`RECONCILER_AUTONOMOUS_PLANNING` (unattended sweep `planner.run_pending`) are honored.
+`task_dependencies`; planning never starts a run, grants authority, publishes or merges. Failures are counted with
+backoff (15 min, 1 h) and end in FAILED after 3; model calls are capped at 10 per day; the pause fence is honored.
+
+### Surface (`app/planner_api.py`, included from `app/main.py` with one line)
+
+| Route | Who | Effect |
+| --- | --- | --- |
+| `POST /tasks/{key}/plan` `{"paths": [...]}` | verified founder | Validates the scope (422 on a bad one), records `plan_request`, runs `planner.plan` once when a reasoner is reachable from the API (`REASONER_URL`), otherwise leaves it REQUESTED for the worker tick. Re-posting the same scope never calls the model again; a different scope is 409. |
+| `GET /tasks/{key}/plan` | any authenticated caller (Desk scope) | The plan view below. Read-only. |
+| `POST /tasks/{key}/release-plan-subtask` | verified founder | Releases ONE planned subtask (below). |
+
+The Desk token may read the plan (`api_auth.DESK`); both POSTs are founder-scope and `ENFORCE_ALWAYS`, and the handlers
+re-check the verified founder principal, so `API_AUTH_MODE=log` cannot widen them.
+
+### Worker tick
+
+`worker.run_once` calls `planner.tick` after the dependency-wait release. It does nothing (no provider health probe, no
+model call, no heartbeat key) unless `RECONCILER_AUTONOMOUS_PLANNING=true`; it needs the `claude` provider runnable;
+`planner.run_pending` plans at most 1 parent per tick and skips PLANNED/FAILED ones. A paused worker returns before the
+tick. The result is recorded in the worker heartbeat as `planner: {"ran": bool, "plans": [{"task", "state"}], "why"?}`.
+The tick lives in the worker because only the worker holds providers (the API reaches a model only via `REASONER_URL`).
+
+### Subtask release (FOUNDER POLICY APPROVAL REQUIRED BEFORE IT SHIPS)
+
+The founder policy decisions below were relayed as approved on 2026-12-03; confirm them in writing before this ships.
+
+- A planned subtask (`context.planner`) can be made READY by the verified founder only. A host operator or the admin
+  credential gets 403 on the status route, the run-report requeue refuses it, and the dependency-wait release skips it.
+- `release-plan-subtask` refuses unless: the caller is the founder, the task is a BACKLOG planned subtask, every
+  dependency is DONE, its write paths still pass the founder scope (`planner.revalidate_paths`, the parent's
+  `plan_request.paths`; the single plug point for the repo/task-scoped scope that will replace `SAFE_FILES`), the API and
+  worker report the same deployed SHA, and no other unconsumed Stage C authorization is pending.
+- It then sets `autonomous=True` and `approval_required=False` together with issuing the existing one-task authorization
+  (`control.authorize_pilot`, one commit), then applies the same `worker.ready_refusal` guard as the status route
+  (Stage C admission incl. `SAFE_FILES`/project profile, host acceptance, flag, owner). If that refuses, the grant is
+  revoked and the task is restored; nothing stays half-released.
+
+### Plan view, schema `plan.v1` (stable)
+
+```json
+{"schema": "plan.v1", "task": "TASK-0500",
+ "state": "NONE | REQUESTED | RETRY | PLANNED | FAILED", "outcome": "string|null (this call: PLANNED, no_reasoner, paused, backoff, ...)",
+ "scope": ["app/"], "failures": 0, "reason": "string|null", "next_attempt_at": "ISO|null",
+ "autonomous_planning": false, "max_subtasks": 8,
+ "subtasks": [{"key": "TASK-0501", "ref": "a", "index": 1, "title": "", "objective": "", "success_criteria": "",
+               "status": "BACKLOG", "paths": ["app/a.py"], "depends_on": [], "blocked_by": [],
+               "releasable": true, "released": false}]}
+```
+
+New fields may be added; existing ones keep their meaning. `releasable` = BACKLOG and `blocked_by` empty. Desk code:
+`desk/src/lib/plan.ts` (parser, offers), `desk/src/pages/plan.tsx` (`<PlanPanel taskKey=... />`).
