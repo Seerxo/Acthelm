@@ -232,3 +232,66 @@ def test_an_answer_that_completes_after_the_budget_is_not_used():
     clock = iter([0, svc.OSV_BUDGET_S + 1])                # start, after the batch (late)
     with pytest.raises(TimeoutError):
         svc.osv_evidence(facts, NOW, lambda path, body=None: b'{"results": [{}]}', monotonic=lambda: next(clock))
+
+
+def test_the_hard_deadline_interrupts_a_read_stalled_mid_body(monkeypatch):
+    """r112fix3 rehearsal: the budget was not applied to a blocking socket read. A real local HTTP server sends the
+    headers and part of the body, then stalls; the hard deadline (SIGALRM) interrupts the blocked read within its
+    budget plus a small slack, long before the 5 s socket timeout."""
+    import socket
+    import threading
+    import time
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    stop = threading.Event()
+
+    def serve():
+        conn, _ = server.accept()
+        conn.recv(65536)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + b"x" * 10)
+        stop.wait(10)                                   # stall mid-body
+        conn.close()
+    threading.Thread(target=serve, daemon=True).start()
+    url = f"http://127.0.0.1:{server.getsockname()[1]}/stall"
+    started = time.monotonic()
+    try:
+        with pytest.raises(svc.EvidenceTimeout):
+            with svc._hard_deadline(1.0):
+                svc._fetch(url, 5, 1 << 20, "test")
+    finally:
+        stop.set()
+        server.close()
+    assert time.monotonic() - started < 2.5               # 1 s budget + slack; the socket timeout alone is 5 s
+
+
+def test_an_evidence_phase_past_the_hard_deadline_is_counted_infrastructure(monkeypatch, tmp_path):
+    """The tick converts the alarm into the existing counted retry; the lock is released (the next tick runs)."""
+    from tests.test_release_gateway_service import World, bump, running_lock
+    import time
+    w = World(tmp_path)
+    running_lock(w)
+    bump(w)
+    monkeypatch.setattr(svc, "EVIDENCE_HARD_DEADLINE_S", 0.3)
+    w.osv = lambda facts, now: (time.sleep(5), None)[1]
+    started = time.monotonic()
+    out = w.tick()
+    assert out["outcome"] == "RETRY_LATER" and "EvidenceTimeout" in out["detail"]
+    assert time.monotonic() - started < 3 and w.review_calls == []
+    w.osv_error = OSError("still down")
+    assert w.tick()["outcome"] == "RETRY_LATER"           # a later tick took the lock again
+
+
+@pytest.mark.parametrize("fixed", ["", " 1.0", "1.0 ", "1.0\n", "1\x00", "x" * 65, "-1.0", "1 .0"])
+def test_a_fixed_version_must_be_a_well_formed_version_string(fixed):
+    """r112fix3 rehearsal: an empty "fixed" was published as evidence. Any fixed value that is not a printable,
+    bounded version string without whitespace makes the advisory not understood: no evidence (retry later)."""
+    facts = {"installed": {"packages": [["a", "1.0"]]}, "pins": [["a", "1.0", ""]], "pins_changed": []}
+    advisory = {"id": "GHSA-x", "affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [
+        {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": fixed}]}]}]}
+    fetch = lambda path, body=None: json.dumps(
+        {"results": [{"vulns": [{"id": "GHSA-x"}]}]} if path == "querybatch" else advisory).encode()
+    with pytest.raises(ValueError):
+        svc.osv_evidence(facts, NOW, fetch)
+    advisory["affected"][0]["ranges"][0]["events"][1]["fixed"] = "1.0.post1"
+    assert svc.osv_evidence(facts, NOW, fetch)["fixed"] == {"GHSA-x": {"a": ["1.0.post1"]}}

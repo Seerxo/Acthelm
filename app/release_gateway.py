@@ -205,6 +205,22 @@ def git_release_diff(git_dir: Path, parent: str, sha: str, scope: tuple[str, ...
     return out.decode("utf-8", "surrogateescape")
 
 
+def git_blob_text(git_dir: Path, sha: str, path: str, cap: int) -> str | None:
+    """A file's text at `sha`, read only after Git reports its size (`cat-file -s`): None when it does not exist,
+    Refused when it is larger than `cap` (nothing of it is read). The object is content-addressed, so the read that
+    follows is exactly that size; it is checked again."""
+    size = subprocess.run(["git", "-C", str(git_dir), "cat-file", "-s", f"{sha}:{path}"], capture_output=True,
+                          text=True)
+    if size.returncode != 0:
+        return None
+    if not size.stdout.strip().isdigit() or int(size.stdout) > cap:
+        raise Refused(f"{path} at {sha[:12]} is larger than {cap} bytes")
+    out = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{sha}:{path}"], capture_output=True)
+    if out.returncode != 0 or len(out.stdout) > cap:
+        raise Refused(f"{path} at {sha[:12]} could not be read within {cap} bytes")
+    return out.stdout.decode("utf-8", "surrogateescape")
+
+
 def git_blob_sha256(git_dir: Path, sha: str, path: str) -> str | None:
     """sha256 of one file at `sha` (None when it does not exist there)."""
     out = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{sha}:{path}"], capture_output=True)
