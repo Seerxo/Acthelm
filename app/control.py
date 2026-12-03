@@ -266,13 +266,12 @@ def revoke_pilot_authorization(db: Session, *, actor: str, reason: str = "revoke
             continue
         run_id = (before or {}).get("consumed_by_run_id")
         run = db.get(models.AgentRun, run_id) if type(run_id) is int else None
-        at = after_locks(None).isoformat()   # the decision time, after the locks (not the transaction start)
-        after = {"revoked_at": at, "deleted": True}
+        after = None
         if (before or {}).get("handoff_id") and run is not None and run.status == enums.AgentRunStatus.STARTED:
             # An import's grant whose run is still going: keep the consumed binding (authorize_pilot's in-flight guard
             # reads it) and mark it revoked, which the import's run checks at every step (stage_c_handoff.run_denial).
             # Consumed, it authorizes no new claim. A native grant is deleted as before.
-            row.value = after = {**before, "revoked_at": at, "revoked_by": actor}
+            row.value = after = {**before, "revoked_at": after_locks(None).isoformat(), "revoked_by": actor}
         else:
             db.delete(row)
         audit.record(db, actor=actor, action="stage-c.authorization.revoke", entity_type="control_state",

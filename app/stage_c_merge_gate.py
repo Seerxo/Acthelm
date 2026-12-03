@@ -95,6 +95,11 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict) -> dic
     if not decision.eligible:
         raise ValueError("merge refused: " + "; ".join(decision.reasons or ["task is not merge eligible"]))
     if prior is not None:
+        # The re-check right before the merge call (scripts/merge-pr calls authorize again after the prompt): recorded,
+        # so an import's merge counts as authorized only after it passed (stage_c_handoff.merge_after_authority).
+        audit.record(db, actor=ACTOR, action="improvement.merge_rechecked", entity_type="task", entity_key=task.key,
+                     reason="re-checked right before the merge call", task_id=task.id,
+                     after={"authorization_id": prior.id, "head_sha": head})
         db.commit()
         return {"authorization_id": prior.id, **after}
 
@@ -127,9 +132,9 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
             or facts.get("draft") or not SHA.fullmatch(facts.get("merge_commit") or "")):
         raise ValueError("GitHub does not prove the authorized founder merge")
 
-    from app import stage_c_handoff   # B5: a merge after the handoff's authority ended is never completed under it
-    if late := stage_c_handoff.merge_after_authority(db, task, facts.get("merged_at")):
-        raise ValueError(f"merged after the production handoff's authority ended ({late}): not completed under this "
+    from app import stage_c_handoff   # B5: a merge outside the handoff's authority is never completed under it
+    if late := stage_c_handoff.merge_after_authority(db, task, head):
+        raise ValueError(f"merged outside the production handoff's authority ({late}): not completed under this "
                          "authorization; the reconcile records it, flagged for the founder")
     policy = _policy()
     branch = repo_guardian_github.tracked_branch(policy, REPOSITORY)

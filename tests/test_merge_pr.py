@@ -37,6 +37,11 @@ def count(name):
 if args[:2] == ["pr", "view"]:
     field = args[args.index("--json") + 1]
     if field == "state":
+        if os.environ.get("FAKE_PR_STATE_FAIL"):   # GitHub outage for state reads: these read numbers fail
+            n = sum(1 for line in open(os.environ["GH_LOG"]) if json.loads(line)[:2] == ["pr", "view"]
+                    and "state" in json.loads(line))
+            if str(n) in os.environ["FAKE_PR_STATE_FAIL"].split(","):
+                sys.exit(1)
         seq = os.environ.get("FAKE_PR_STATE_SEQ")   # one state per state read, the last one repeats
         if seq:
             n = sum(1 for line in open(os.environ["GH_LOG"]) if json.loads(line)[:2] == ["pr", "view"]
@@ -158,7 +163,7 @@ if "merge-authorize" in args:
     print(json.dumps({"authorization_id": authorization_id, "pr_number": pr_number,
                       "head_sha": os.environ["FAKE_HEAD"]}))
 elif "merge-complete" in args and os.environ.get("FAKE_SSH_COMPLETE_LATE"):
-    print("ValueError: merged after the production handoff's authority ended (withdrawn): not completed",
+    print("ValueError: merged outside the production handoff's authority (stage_c_handoff_withdrawn): not completed",
           file=sys.stderr)
     sys.exit(1)
 elif "merge-complete" in args:
@@ -342,6 +347,18 @@ def test_merge_command_failure_is_not_reported_as_success(env):
     res = run(env, {"FAKE_MERGE_RC": "1", "FAKE_PR_STATE": "OPEN", "MERGE_PR_DELETE_BRANCH": "0"})
     assert res.returncode != 0
     assert "merged at" not in res.stdout
+
+
+def test_an_unreadable_pr_state_is_unknown(env):
+    """A failed state lookup is never read as "not merged" and never aborts the report: before the merge call it
+    refuses (no merge call); after it, the outcome is UNKNOWN (exit 3), nothing recorded."""
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_PR_STATE_FAIL": "1"})
+    assert res.returncode == 1 and "cannot be read; refusing merge" in res.stderr and not merged(env), res.stderr
+    env["log"].unlink()
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_MERGE_RC": "1", "FAKE_PR_STATE_SEQ": "OPEN",
+                    "FAKE_PR_STATE_FAIL": "2,3,4,5,6,7,8"})
+    assert res.returncode == 3 and "merge outcome UNKNOWN" in res.stderr and "unreadable" in res.stderr, res.stderr
+    assert len(merged(env)) == 1 and _ssh_calls(env, "merge-complete") == 0
 
 
 def test_a_non_timeout_failure_is_unknown_never_not_merged(env):
@@ -610,7 +627,7 @@ def test_a_late_merge_is_reported_with_its_real_reason(env):
     """A merge made after the handoff's authority ended is never completed under the old authorization; merge-pr says
     so instead of a generic audit failure."""
     res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_SSH_COMPLETE_LATE": "1"})
-    assert res.returncode != 0 and "merged after the Stage C handoff's authority ended" in res.stderr
+    assert res.returncode != 0 and "merged outside the Stage C handoff's authority" in res.stderr
     assert "MERGE_AFTER_AUTHORITY" in res.stderr and "audit verification failed" not in res.stderr
 
 

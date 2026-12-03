@@ -102,24 +102,26 @@ public source → CI runner → artifact → release gateway → production host
       that timed out, and any other failure after GitHub accepted the request (an error exit, a dropped connection).
       This is detected and resolved, not prevented:
       - After any failed or timed-out merge call, merge-pr re-reads the PR state a bounded number of times. If it is
-        still not merged, it exits UNKNOWN (code 3) and records nothing either way.
+        still not merged, or the state cannot be read, it exits UNKNOWN (code 3) and records nothing either way.
+      - An unreadable state before the merge call refuses the merge.
       - The Stage C reconcile reads GitHub's PR state on every pass and records the merge when GitHub shows it, whatever
         merge-pr saw.
       - Recording a merge needs no current authority, only the immutable binding: the merged head is the delivery
         evidence commit (`merge_denial(recording=True)` in `complete`, `ingest` and the MERGE_NOT_RECORDED recovery).
         A withdrawal, close or lease lapse after the merge never leaves it unrecorded.
       - A re-run never merges a PR GitHub already merged; it only verifies and records it.
-      - A merge GitHub made outside the authority is late. That covers a merge after a withdrawal, a revocation or the
-        lease end, a merge before the current lease began, and an unknown merge time.
-        - The current lease began after a lapse a later renewal covered. Each lapse a renewal ends is kept
-          (`lease_gaps`), so a merge inside any earlier lapse stays late after the renewal. An authorized merge from an
-          earlier lease that is recorded only after a renewal is flagged as well; that is the safe direction.
-        - A revocation's boundary is the decision time it recorded after its locks, not the audit row's
-          transaction-start time.
-        - Each is compared with GitHub's `merged_at`. CLOCK_SKEW is allowed only against production's signed times
-          (lease end, lease start).
-        - The withdrawal and the revocation are Stage C's own records. A merge at or after them is late with no
-          allowance: there is no documented GitHub-to-Stage C clock bound, so none is assumed.
+      - A merge counts as authorized only when all three hold. No GitHub timestamp is compared with any clock.
+        - merge-pr authorized exactly this head (`improvement.merge_authorized`).
+        - Its re-check right before the merge call passed (`improvement.merge_rechecked`).
+        - Stage C observed the merge (merge-complete, or the reconcile) while the authority still stood by Stage C's
+          own current state: not withdrawn, no revocation after the delivery evidence, the lease current, and the
+          head equal to the evidence commit (`stage_c_handoff.merge_after_authority`).
+      - Every other merge is late: a GitHub UI merge, or a merge observed after a withdrawal, revocation or lease
+        lapse.
+      - Gives up: a merge made in time but observed only after the authority ended is flagged too. That is fail-safe,
+        and it needs a founder look. Detection latency is the reconcile interval.
+      - merge-pr completing at once (merge-complete) is Stage C's own observation, so a later close does not
+        reclassify it.
       - A late merge is never shown as authorized:
         - It carries no merge authorization id and gets an `improvement.merge_after_authority` audit.
         - Stage C's Desk shows MERGE_AFTER_AUTHORITY and needs-founder. Both derive from the durable record (the MERGED

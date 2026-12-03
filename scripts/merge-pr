@@ -338,9 +338,15 @@ if [ "$typed" != "$head" ]; then
 fi
 command -v timeout >/dev/null || {
   echo "merge-pr: timeout(1) is required to bound the merge call; refusing merge" >&2; exit 1; }
+# The PR's state on GitHub, or empty when it cannot be read (never aborts the script under set -e).
+pr_state() { gh pr view "$pr" --json state -q .state 2>/dev/null || true; }
 # An earlier attempt whose outcome was unknown may have completed on GitHub since: never merge it again, verify it.
-# Recording a merge that happened needs no current authority (stage_c_handoff.merge_denial recording).
-if [ "$(gh pr view "$pr" --json state -q .state)" = "MERGED" ]; then
+# An unreadable state is unknown: no merge call is made.
+pre_state=$(pr_state)
+if [ -z "$pre_state" ]; then
+  echo "merge-pr: the state of #$pr cannot be read; refusing merge (nothing was merged)" >&2; exit 1
+fi
+if [ "$pre_state" = "MERGED" ]; then
   merge_out="#$pr already merged (an earlier attempt completed); verifying"
 else
   if [ -n "$stage_c_task" ]; then
@@ -357,19 +363,19 @@ else
 fi
 [ -n "$merge_out" ] && echo "$merge_out"
 
-state=$(gh pr view "$pr" --json state -q .state)
-if [ "$state" != "MERGED" ] && [ "$merge_rc" -ne 0 ]; then
+state=$(pr_state)
+if [ "$state" != "MERGED" ] && { [ "$merge_rc" -ne 0 ] || [ -z "$state" ]; }; then
   # Timed out or failed (a dropped connection after GitHub accepted it, any error exit): the request may still
   # complete on GitHub. A failed call never means "not merged": the PR state decides, checked a bounded number of
   # times; then the outcome stays UNKNOWN and nothing is recorded either way.
   for _attempt in 1 2 3 4 5 6; do
     sleep "${MERGE_PR_VERIFY_INTERVAL:-5}"
-    state=$(gh pr view "$pr" --json state -q .state)
+    state=$(pr_state)
     [ "$state" = "MERGED" ] && break
   done
   if [ "$state" != "MERGED" ]; then
     echo "merge-pr: merge outcome UNKNOWN for #$pr: the call failed or timed out (rc=$merge_rc) and GitHub still" \
-      "shows $state. Nothing is recorded as merged or not merged. If GitHub completes it, the Stage C reconcile" \
+      "shows ${state:-an unreadable state}. Nothing is recorded as merged or not merged. If GitHub completes it, the Stage C reconcile" \
       "records the merge; run merge-pr again to verify (it never merges a PR GitHub already merged)." >&2
     exit 3
   fi
@@ -381,10 +387,10 @@ if [ -n "$stage_c_task" ]; then
   complete_err=$(mktemp)
   receipt=$(ssh "${COMPANY_SERVER:-company-os-host}" sudo companyctl stage-c merge-complete \
     "$pr" "$head" "$authorization_id" 2>"$complete_err") || {
-    if grep -q "merged after the production handoff's authority ended" "$complete_err"; then
-      echo "merge-pr: #$pr was merged after the Stage C handoff's authority ended (withdrawal, revocation or lease" \
-        "end): it is not completed under this authorization; the Stage C reconcile records it as MERGED, flagged" \
-        "MERGE_AFTER_AUTHORITY for the founder" >&2
+    if grep -q "merged outside the production handoff's authority" "$complete_err"; then
+      echo "merge-pr: #$pr was merged outside the Stage C handoff's authority (no passed re-check for this head, or" \
+        "a withdrawal, revocation or lease end before Stage C observed it): it is not completed under this" \
+        "authorization; the Stage C reconcile records it as MERGED, flagged MERGE_AFTER_AUTHORITY for the founder" >&2
     else
       cat "$complete_err" >&2
       echo "merge-pr: GitHub state alone is not Stage C merge evidence; audit verification failed" >&2

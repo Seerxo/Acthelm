@@ -34,11 +34,12 @@ from app.commit_statuses import (STATUS_FAILED, STATUS_PAGE, STATUS_QUERY, lates
 
 ACTOR = "stage-c-ci"
 MERGE_NOT_RECORDED = "Merge not recorded: "
-# B5: an import merged on GitHub after its handoff authority ended (stage_c_handoff.merge_after_authority): recorded as
-# MERGED, never as authorized, and flagged for the founder (Desk failure category MERGE_AFTER_AUTHORITY).
+# B5: an import merge Stage C observed that was not merge-pr's re-checked merge under a still-standing authority
+# (stage_c_handoff.merge_after_authority): recorded as MERGED, never as authorized, and flagged for the founder (Desk
+# failure category MERGE_AFTER_AUTHORITY).
 MERGE_AFTER_AUTHORITY = "Merge after authority: "
 # The same, before the task was ever READY_TO_MERGE: never recorded (BLOCKED for the founder), and said so.
-LATE_BEFORE_READY = "merged after the handoff's authority ended, before READY_TO_MERGE"
+LATE_BEFORE_READY = "merged outside the handoff's authority, before READY_TO_MERGE"
 MAX_REPAIRS = 2
 FAILED = {"failure", "timed_out", "startup_failure"}
 # A fork PR's workflow run that waits for the founder's "Approve and run workflows" has not run: it is pending, never a
@@ -246,8 +247,8 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
     login = facts.get("merged_by")
     problems = _merge_problems(stage, facts, base, founder_login, tracked_branch)
     from app import stage_c_handoff   # late: stage_c_handoff imports modules that import this one
-    late = stage_c_handoff.merge_after_authority(db, task, facts.get("merged_at"))
-    if late and stage != "READY_TO_MERGE":   # say why: the authority ended before the task was ever ready to merge
+    late = stage_c_handoff.merge_after_authority(db, task, facts.get("head_sha"))
+    if late and stage != "READY_TO_MERGE":   # say why: not an authorized merge, and the task was never ready to merge
         problems = [LATE_BEFORE_READY + f" ({late})"] + [p for p in problems if not p.startswith("merged at ")]
     if problems:
         # Never recorded as MERGED: a human decides what this merge was.
@@ -365,9 +366,9 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
         # it only from complete exact-head CI timestamps and the persisted independent review.
         completed, merged_at = _timestamp(facts.get("ci_completed_at")), _timestamp(facts.get("merged_at"))
         from app import stage_c_handoff   # late: stage_c_handoff imports modules that import this one
-        # Never a READY_TO_MERGE written after the fact for a merge made after the handoff's authority ended.
+        # Never a READY_TO_MERGE written after the fact for a merge outside the handoff's authority.
         if (stage in ("PR_OPEN", "CI") and completed and merged_at and completed <= merged_at
-                and not stage_c_handoff.merge_after_authority(db, task, facts.get("merged_at"))):
+                and not stage_c_handoff.merge_after_authority(db, task, facts.get("head_sha"))):
             context = {**(task.context or {}), "improvement": {
                 **((task.context or {}).get("improvement") or {}), "stage": "READY_TO_MERGE"}}
             premerge_facts = {**facts, "state": "open", "merged": False}
