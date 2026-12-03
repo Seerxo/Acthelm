@@ -263,6 +263,7 @@ def _task(db, task, runs):
                 ci_state = "STALE"  # CI about other bytes than the published head is never success
 
     repairs = stage_c_ci.repairs_used(task) if intact and hist else None
+    late = stage_c_ci.late_merge(db, task)
     last = runs[0] if runs else None
     outcome = (last.tool_calls or {}).get("outcome") if last is not None and isinstance(last.tool_calls, dict) else None
     started = task.started_at or (runs[-1].started_at if runs else None)
@@ -277,8 +278,10 @@ def _task(db, task, runs):
         if opened_at is not None else None,
         "ci": {"state": ci_state, "sha": ci_sha} if opened_at is not None else None,
         "last_outcome": (outcome if isinstance(outcome, str) and outcome in OUTCOMES else "OTHER") if outcome else None,
-        "failure_category": _failure(task),
-        "needs_founder": (task.status in NEEDS_FOUNDER or stage == "READY_TO_MERGE") if task.status else None,
+        # A late merge (stage_c_ci.late_merge: durable, never task.error) stays visible whatever error comes later.
+        "failure_category": "MERGE_AFTER_AUTHORITY" if late else _failure(task),
+        "needs_founder": (late is not None or task.status in NEEDS_FOUNDER or stage == "READY_TO_MERGE")
+        if task.status else None,
         "history": [{"stage": h["stage"], "at": _ts(h.get("at"))} for h in hist if h["stage"] in stage_c.STAGES][-MAX_HISTORY:],
     }
 

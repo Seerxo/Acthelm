@@ -301,6 +301,21 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
     return {"outcome": "MERGED"}
 
 
+def late_merge(db: Session, task: models.Task) -> str | None:
+    """The durable late-merge flag of a task, or None: the MERGED evidence's merge_after_authority (written once,
+    with the merge), else the newest improvement.merge_after_authority audit (append-only; a late merge never
+    recorded as MERGED). The Desk derives MERGE_AFTER_AUTHORITY from this, never from task.error, which a later step
+    (e.g. a main-CI failure) may overwrite."""
+    late = _evidence(task, "MERGED").get("merge_after_authority")
+    if isinstance(late, str) and late:
+        return late
+    entry = db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == "improvement.merge_after_authority", models.AuditLog.entity_type == "task",
+        models.AuditLog.entity_key == task.key, models.AuditLog.task_id == task.id)
+        .order_by(models.AuditLog.id.desc()).limit(1)).first()
+    return entry.reason if entry is not None and isinstance(entry.reason, str) and entry.reason else None
+
+
 def _late_audit(db: Session, task: models.Task, base: dict, facts: dict, login, late: str) -> None:
     audit.record(db, actor=ACTOR, action="improvement.merge_after_authority", entity_type="task",
                  entity_key=task.key, task_id=task.id, reason=late,

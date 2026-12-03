@@ -1720,9 +1720,12 @@ def merge_after_authority(db: Session, task, merged_at) -> str | None:
     recording), but a late one is never shown as authorized: stage_c_ci records it MERGED and flagged, without the
     earlier merge authorization. Authority ended at the first of: production's withdrawal, a revocation of this task's
     grant (or of the delivery's grant nonce) after the newest delivery evidence, and the lease end (last signed "open"
-    + OPEN_WINDOW). Only a merge whose time, less CLOCK_SKEW, is at or after that end counts as late. A merge before
-    the current lease began (lease_since: a lapse a later renewal covered) or at an unknown time is late too (fail
-    closed: it cannot be shown to fall inside a lease)."""
+    + OPEN_WINDOW). CLOCK_SKEW is allowed only across systems whose clocks the handoff bounds: production's signed
+    times (lease end, lease_since). The withdrawal and the revocation are Stage C's own records; a merge at or after
+    them is late with no allowance (GitHub's and Stage C's clocks have no documented bound, so none is assumed). A
+    merge before the current lease began (lease_since) or at an unknown time is late too (fail closed: it cannot be
+    shown to fall inside the lease the authorization belongs to; an authorized merge of an earlier lease recorded only
+    after a renewal is flagged as well, the safe direction)."""
     rec = import_record(db, task)
     if rec is None:
         return None
@@ -1733,9 +1736,10 @@ def merge_after_authority(db: Session, task, merged_at) -> str | None:
     since = _utc(hv.get("lease_since"))
     if since is None or at + CLOCK_SKEW < since:
         return "lease_lapsed"
-    ends = [("withdrawn", _utc(hv.get("withdrawn_at")))]
+    # (why, end, allowance): Stage C's own records, none; production's signed lease end, CLOCK_SKEW.
+    ends = [("withdrawn", _utc(hv.get("withdrawn_at")), timedelta(0))]
     last = _utc(hv.get("last_open_at"))
-    ends.append(("lease_ended", last + OPEN_WINDOW if last else datetime.min.replace(tzinfo=timezone.utc)))
+    ends.append(("lease_ended", last + OPEN_WINDOW if last else datetime.min.replace(tzinfo=timezone.utc), CLOCK_SKEW))
     entry = db.scalars(select(models.AuditLog).where(
         models.AuditLog.action == DELIVERY_EVIDENCE, models.AuditLog.entity_key == task.key,
         models.AuditLog.task_id == task.id).order_by(models.AuditLog.id.desc()).limit(1)).first()
@@ -1746,8 +1750,8 @@ def merge_after_authority(db: Session, task, merged_at) -> str | None:
         before = r.before or {}
         if before.get("task_key") == task.key or (nonce and before.get("claim_nonce") == nonce):
             ends.append(("revoked", _utc(r.occurred_at if r.occurred_at.tzinfo else
-                                         r.occurred_at.replace(tzinfo=timezone.utc))))
-    return next((why for why, end in ends if end is not None and at - CLOCK_SKEW >= end), None)
+                                         r.occurred_at.replace(tzinfo=timezone.utc)), timedelta(0)))
+    return next((why for why, end, allow in ends if end is not None and at - allow >= end), None)
 
 
 def publish_grant(db: Session, task, run_id: int) -> str | None:

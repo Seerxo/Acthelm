@@ -16,22 +16,26 @@ async def verify_founder(token: str, *, client=None) -> bool:
 async def verify_founder_identity(token: str, *, client=None) -> str | None:
     """The verified founder's lowercase email, or None. The email is the identity api_auth records."""
     emails = {e.strip().lower() for e in os.environ.get("CF_ACCESS_DESK_EMAILS", "").split(",") if e.strip()}
-    claims = await _claims(token, client=client) if emails else None
+    claims = await _claims(token, "CF_ACCESS_DESK_AUD", client=client) if emails else None
     ok = (claims is not None and claims.get("type") == "app" and bool(claims["sub"])
           and isinstance(claims.get("email"), str) and claims["email"].lower() in emails)
     return claims["email"].lower() if ok else None
 
 
 async def verify_service(token: str, common_name: str | None, *, client=None) -> bool:
-    """A Cloudflare Access service-token assertion for exactly `common_name` (the service token's client id)."""
-    claims = await _claims(token, client=client) if common_name else None
+    """A Cloudflare Access service-token assertion for exactly `common_name` (the service token's client id), issued
+    for the handoff machine routes' own path-scoped Access application (STAGE_C_HANDOFF_ACCESS_AUD), never the Desk's:
+    the service token reaches only those paths at the edge, and a Desk assertion is never accepted there. Unset: no
+    assertion verifies (the machine routes stay off)."""
+    claims = await _claims(token, "STAGE_C_HANDOFF_ACCESS_AUD", client=client) if common_name else None
     return bool(claims is not None and claims.get("common_name") == common_name and not claims.get("email"))
 
 
-async def _claims(token: str, *, client=None) -> dict | None:
-    """The verified claims of an Access assertion for this team and application, or None."""
+async def _claims(token: str, audience_env: str, *, client=None) -> dict | None:
+    """The verified claims of an Access assertion for this team and the application whose AUD is in `audience_env`,
+    or None."""
     team = os.environ.get("CF_ACCESS_TEAM_DOMAIN", "")
-    audience = os.environ.get("CF_ACCESS_DESK_AUD", "")
+    audience = os.environ.get(audience_env, "")
     if not (re.fullmatch(r"[a-zA-Z0-9-]+\.cloudflareaccess\.com", team)
             and audience and isinstance(token, str) and len(token) <= 16384):
         return None

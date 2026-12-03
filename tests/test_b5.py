@@ -9,6 +9,7 @@ conftest byte budget)."""
 import asyncio
 import json
 import subprocess
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -2257,7 +2258,7 @@ def _stages(w, key):
 @pytest.mark.parametrize("case", ["merge", "other_head", "revoked", "withdrawn", "private", "revoke_mid",
                                   "publish_first", "unrecorded", "reset_head", "revoke_after_push",
                                   "recover_revoked", "merged_withdrawn", "blocked_withdrawn", "late_ui",
-                                  "late_rerun", "late_before_ready", "lapse_renewed"])
+                                  "late_rerun", "late_before_ready", "lapse_renewed", "late_45s", "revoked_45s"])
 def test_first_desk_chain(w, tmp_path, case):
     """The whole first-Desk chain, nothing written by hand past the founder's own acts (no direct PR_OPEN, no stage
     advance): Desk release -> signed import on Stage C -> founder coding grant (confirmed by production) -> claim and
@@ -2425,10 +2426,13 @@ def test_first_desk_chain(w, tmp_path, case):
             assert "READY_TO_MERGE" not in _stages(w, imp.key) and task.status == enums.TaskStatus.BLOCKED
             assert task.error == stage_c_ci.MERGE_NOT_RECORDED + stage_c_ci.LATE_BEFORE_READY + " (withdrawn)"
             assert stage_c_state._failure(task) == "MERGE_AFTER_AUTHORITY"   # the truth, on the Desk
+            task.error = "a later, unrelated error"   # the durable record (audit) still says it
+            assert stage_c_state._task(s, task, [])["failure_category"] == "MERGE_AFTER_AUTHORITY"
             assert s.scalars(select(models.AuditLog).where(
                 models.AuditLog.action == "improvement.merge_after_authority")).one().reason == "withdrawn"
             return
-        if case not in ("merge", "merged_withdrawn", "blocked_withdrawn", "late_ui", "late_rerun", "lapse_renewed"):
+        if case not in ("merge", "merged_withdrawn", "blocked_withdrawn", "late_ui", "late_rerun", "lapse_renewed",
+                        "late_45s", "revoked_45s"):
             reason = {"other_head": "stage_c_handoff_merge_commit_mismatch", "revoked": "stage_c_authorization_revoked",
                       "withdrawn": "stage_c_handoff_withdrawn"}[case]
             with pytest.raises(ValueError, match=f"production handoff of this task does not stand: {reason}"):
@@ -2454,8 +2458,15 @@ def test_first_desk_chain(w, tmp_path, case):
                 stage_c_merge_gate.complete(s, task, 999, commit, receipt["authorization_id"], merged)
             s.rollback()
             task = stage_c_merge_gate.task_for_pr(s, 999, merged)
+        elif case == "revoked_45s":
+            s.commit()
+            with w.on("sc"), Session(w.sc) as s2:
+                assert control.revoke_pilot_authorization(s2, actor=FID)
+            s.expire_all()
+            task = stage_c_merge_gate.task_for_pr(s, 999, merged)
         elif case != "merge":   # the founder closes the task in production; Stage C's import is withdrawn
             s.commit()
+            time.sleep(1.1)   # the merge precedes the withdrawal: SQLite stores audit times to the second only
             _withdraw_now(w)
             s.expire_all()
             task = stage_c_merge_gate.task_for_pr(s, 999, merged)
@@ -2465,6 +2476,14 @@ def test_first_desk_chain(w, tmp_path, case):
             task = stage_c_merge_gate.task_for_pr(s, 999, merged)
         if case in ("late_ui", "late_rerun"):   # GitHub merged after the withdrawal (the founder's UI, or a re-run)
             merged["merged_at"] = (datetime.now(timezone.utc) + h.CLOCK_SKEW + timedelta(seconds=30)).isoformat()
+        if case == "late_45s":   # 45 s after Stage C's own withdrawal record: no cross-clock allowance applies
+            withdrawn = datetime.fromisoformat(_hv(w, hid)["withdrawn_at"])
+            merged["merged_at"] = (withdrawn + timedelta(seconds=45)).isoformat()
+        if case == "revoked_45s":   # 45 s after the founder's revocation (Stage C's record), lease still current
+            revoked = s.scalars(select(models.AuditLog).where(
+                models.AuditLog.action == "stage-c.authorization.revoke")).one().occurred_at
+            merged["merged_at"] = (revoked.replace(tzinfo=revoked.tzinfo or timezone.utc)
+                                   + timedelta(seconds=45)).isoformat()
         if case == "late_rerun":   # merge-pr re-run: the PR is merged, so it only records; never under the old receipt
             assert stage_c_merge_gate.authorize(s, task, 999, commit, merged) == receipt
             with pytest.raises(ValueError, match="merged after the production handoff's authority ended"):
@@ -2490,14 +2509,23 @@ def test_first_desk_chain(w, tmp_path, case):
                                 head_repository=fork)
         s.commit()
         merged_ev = next(x["evidence"] for x in reversed(task.context["improvement"]["history"]) if x["stage"] == "MERGED")
-        if case in ("late_ui", "late_rerun", "lapse_renewed"):   # recorded, flagged, never as authorized
-            why = "lease_lapsed" if case == "lapse_renewed" else "withdrawn"
+        if case in ("late_ui", "late_rerun", "lapse_renewed", "late_45s", "revoked_45s"):   # flagged, not authorized
+            why = {"lapse_renewed": "lease_lapsed", "revoked_45s": "revoked"}.get(case, "withdrawn")
             assert out == {"outcome": "MERGED", "merge_after_authority": why}, out
             assert merged_ev["merge_after_authority"] == why and merged_ev["merge_authorization_id"] is None
             assert task.error.startswith(stage_c_ci.MERGE_AFTER_AUTHORITY)
             assert stage_c_state._failure(task) == "MERGE_AFTER_AUTHORITY"   # on the Desk
             assert s.scalars(select(models.AuditLog).where(
                 models.AuditLog.action == "improvement.merge_after_authority")).one().reason == why
+            row = stage_c_state._task(s, task, [])   # the founder must look at it, though the task is not BLOCKED
+            assert task.status == enums.TaskStatus.REVIEW and row["needs_founder"] is True
+            # Durable: a later step that overwrites task.error (main CI failing on the merge commit) never hides it.
+            from app import stage_c_verify
+            assert stage_c_verify.step(s, task, {"main_ci": "failure"})["outcome"] == "MAIN_CI_FAILED"
+            s.commit()
+            assert not task.error.startswith(stage_c_ci.MERGE_AFTER_AUTHORITY)
+            row = stage_c_state._task(s, task, [])
+            assert row["failure_category"] == "MERGE_AFTER_AUTHORITY" and row["needs_founder"] is True
         else:
             assert out == {"outcome": "MERGED"} and task.status == enums.TaskStatus.REVIEW and not task.error, out
             assert merged_ev["merge_authorization_id"] == receipt["authorization_id"]

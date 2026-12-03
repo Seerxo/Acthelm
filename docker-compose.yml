@@ -69,6 +69,9 @@ services:
       STAGE_C_HANDOFF_RELEASE_PUBKEY: ${STAGE_C_HANDOFF_RELEASE_PUBKEY:-}
       # Stage C: the Access service token production uses (its client id, not the secret) for the machine routes.
       STAGE_C_HANDOFF_ACCESS_CLIENT_ID: ${STAGE_C_HANDOFF_ACCESS_CLIENT_ID:-}
+      # Stage C: the AUD of the path-scoped Access application for /stage-c/handoff-api/* (never the Desk's AUD).
+      # Unset: the machine routes stay off.
+      STAGE_C_HANDOFF_ACCESS_AUD: ${STAGE_C_HANDOFF_ACCESS_AUD:-}
       # Optional direct Founder Desk Access identity; API only, no worker credentials.
       CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN:-}
       CF_ACCESS_DESK_AUD: ${CF_ACCESS_DESK_AUD:-}

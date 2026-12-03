@@ -58,6 +58,7 @@ public source → CI runner → artifact → release gateway → production host
 | Threat | Control | Evidence |
 |---|---|---|
 | Unauthenticated access to the API or Desk | Production is reachable only through an authenticated tunnel; routes have scoped policies; founder-only actions require a verified identity assertion | Tested: `tests/test_api_auth.py`, `tests/test_approval_identity.py` |
+| The B5 handoff service token reaches the Desk or other routes | The handoff machine routes (`/stage-c/handoff-api/*`) have their own path-scoped Access application. `verify_service` accepts only assertions for its AUD (`STAGE_C_HANDOFF_ACCESS_AUD`), never the Desk's; founder routes accept only the Desk AUD. Without the handoff AUD the machine routes stay off | Tested: `tests/test_cloudflare_access.py::test_handoff_service_and_founder_use_separate_access_applications`. Not verified: the Cloudflare Access application and its path scope (edge configuration) |
 | Model/provider text exposes data through the Desk | `app/redact.py` masks credential shapes at write and read boundaries, with fixed placeholders on errors or oversized input; `app/worker.py` redacts stored output and audits, and `app/desk.py` filters legacy reads and allowlists task-detail context/artifacts. `app/main.py` sets security headers and a script-hash CSP, discovering inline scripts with `html.parser` | Coverage: `tests/test_desk_data_exposure.py`. Not verified: complete detection of secrets or private prose, every browser's CSP enforcement, or live deployment configuration. Inline styles remain allowed; parser/browser script-data escape differences are bounded by a built-bundle test, not a general HTML parsing guarantee |
 | Cross-site writes or DNS rebinding inherit a trusted peer's authority | `app/api_auth.py` checks Origin/Sec-Fetch-Site on writes before dispatch, including log mode. Browser writes require the configured Desk Host or a fixed loopback endpoint, so a matching attacker Host/Origin pair is refused | Coverage: `tests/test_api_auth.py`, `tests/test_desk_data_exposure.py`. Not verified: live DNS, tunnel/proxy configuration or real-browser behavior. Requests with neither browser header use caller authentication instead; same-origin malicious scripts are outside this control |
 | An agent or operator tampers with goals to steer planning | `app/main.py` requires the verified founder for goal creation and editing and audits that principal, treating supplied actor fields as metadata; `app/api_auth.py` enforces founder scope even in log mode. The agent pause also stops `app/business_reconciler.py` and `app/experiment_scheduler.py` | Coverage: `tests/test_founder_authorization.py`, `tests/test_goals.py`, `tests/test_business_reconciler.py`, `tests/test_experiment_scheduler.py`. Not verified: compromised founder sessions, direct database writes, production identity configuration or live pause behavior; read access to goals is not made founder-only |
@@ -97,21 +98,32 @@ public source → CI runner → artifact → release gateway → production host
       call run under `timeout -k 2`: the re-check's answer arrives within 22 s and the merge call ends within 32 s,
       and only a local receipt comparison separates them. The local call ends at most 294 s after that "open".
       Production applies a close only after 360 s (OPEN_WINDOW + CLOCK_SKEW), which leaves at least 66 s.
-    - Remaining case: GitHub completes a call that timed out, after the timeout. This is detected and resolved, not
-      prevented:
+    - Remaining case: GitHub completes a merge it accepted although merge-pr did not see it succeed. That covers a call
+      that timed out, and any other failure after GitHub accepted the request (an error exit, a dropped connection).
+      This is detected and resolved, not prevented:
       - merge-pr re-reads the PR state a bounded number of times. If it is still not merged, it exits UNKNOWN (code 3)
         and records nothing either way.
-      - The Stage C reconcile records the merge when GitHub completes it.
+      - The Stage C reconcile reads GitHub's PR state on every pass and records the merge when GitHub shows it, whatever
+        merge-pr saw.
       - Recording a merge needs no current authority, only the immutable binding: the merged head is the delivery
         evidence commit (`merge_denial(recording=True)` in `complete`, `ingest` and the MERGE_NOT_RECORDED recovery).
         A withdrawal, close or lease lapse after the merge never leaves it unrecorded.
       - A re-run never merges a PR GitHub already merged; it only verifies and records it.
       - A merge GitHub made outside the authority is late. That covers a merge after a withdrawal, a revocation or the
-        lease end, and a merge before the current lease began (a lapse a later renewal covered). Each is compared with
-        GitHub's `merged_at`, allowing CLOCK_SKEW; an unknown merge time is late too.
+        lease end, a merge before the current lease began, and an unknown merge time.
+        - The current lease began after a lapse a later renewal covered. An authorized merge from an earlier lease that
+          is recorded only after a renewal is flagged as well; that is the safe direction.
+        - Each is compared with GitHub's `merged_at`. CLOCK_SKEW is allowed only against production's signed times
+          (lease end, lease start).
+        - The withdrawal and the revocation are Stage C's own records. A merge at or after them is late with no
+          allowance: there is no documented GitHub-to-Stage C clock bound, so none is assumed.
       - A late merge is never shown as authorized:
         - It carries no merge authorization id and gets an `improvement.merge_after_authority` audit.
-        - The Desk shows MERGE_AFTER_AUTHORITY.
+        - Stage C's Desk shows MERGE_AFTER_AUTHORITY and needs-founder. Both derive from the durable record (the MERGED
+          evidence, else the append-only audit), never from `task.error`, so a later error such as a main-CI failure
+          cannot hide it.
+        - Production's Desk does not see the flag once the task is closed there: production stops reading Stage C's
+          report after the close. That visibility comes with #109/#110.
         - `merge-complete` refuses it, and merge-pr says why.
       - Where it ends depends on whether the task was ever ready to merge:
         - Merged at READY_TO_MERGE: recorded as MERGED, flagged.
