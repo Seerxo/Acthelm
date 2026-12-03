@@ -484,21 +484,38 @@ def test_scope_b_founder_desk_actions_that_exist(j):
     assert all(api_auth._match(api_auth.FOUNDER_SCOPE, m, p) for m, p in needed)
 
 
-@pytest.mark.xfail(strict=True, reason="C9 missing: agent dispatch is only attended (GET /tasks/{key}/dispatch and "
-                                       "POST /dispatch/run return a herdr `next_command` for a terminal); there is no "
-                                       "founder-only server-side dispatch action")
 def test_scope_b_desk_dispatch_is_server_side():
+    """C9: a founder-only server-side dispatch exists (POST /tasks/{key}/dispatch asks the worker's own gate; no herdr next_command)."""
     assert api_auth._match(api_auth.FOUNDER_SCOPE, "POST", "/tasks/TASK-0001/dispatch")
+    assert api_auth._match(api_auth.ENFORCE_ALWAYS, "POST", "/tasks/TASK-0001/dispatch")
+    assert any(getattr(r, "path", "") == "/tasks/{key}/dispatch" and "POST" in r.methods for r in main.app.routes)
 
 
-@pytest.mark.xfail(strict=True, reason="SAFE_FILES replacement missing: Stage C admission still uses the fixed file list "
-                                       "(stage_c_worker.SAFE_FILES, project profile allowed_paths); a founder-granted "
-                                       "task/repo-scoped write scope in the release packet is not enforced instead")
-def test_scope_a_task_scoped_write_scope_replaces_the_fixed_list(j):
+def test_scope_a_task_scoped_write_scope_replaces_the_fixed_list(j, monkeypatch, tmp_path):
+    """SAFE_FILES replacement: with a repository profile that lists directories, a task-scoped path the old fixed list never
+    contained is released and imported; authority-bearing files stay refused by the hard-deny set whatever the profile says."""
+    from app import project_profiles
+    profile = tmp_path / "profiles.yaml"
+    profile.write_text("version: 1\nprojects:\n  company-os:\n    business_unit: null\n    repositories:\n      seerxo/acthelm:\n"
+                       "        target_branch: main\n        write_authorized: true\n        allowed_paths:\n          - app/\n"
+                       "          - tests/\n        execution_profile: sez-company\n")
+    monkeypatch.setattr(project_profiles, "PROFILE_PATH", profile)
     j.desk_objective()
-    plan = {"subtasks": [{**PLAN["subtasks"][0], "write_paths": ["app/notebook.py"]}]}
-    view = j.plan(plan, ["app/notebook.py"])
-    assert j.handoff(view["subtasks"][0]["key"]).status_code == 201          # inside the founder's scope, not in SAFE_FILES
+    view = j.plan({"subtasks": [{**PLAN["subtasks"][0], "write_paths": ["app/notebook.py"]}]}, ["app/notebook.py"])
+    assert j.handoff(view["subtasks"][0]["key"]).status_code == 201          # inside the profile and the founder's scope
+    packet = j.ptask(view["subtasks"][0]["key"]).context["remote_stage_c"]["packet"]
+    assert packet["task"]["paths"] == ["app/notebook.py"]
+def test_scope_a_the_hard_deny_set_holds_under_a_directory_profile(j, monkeypatch, tmp_path):
+    from app import project_profiles
+    profile = tmp_path / "profiles.yaml"
+    profile.write_text("version: 1\nprojects:\n  company-os:\n    business_unit: null\n    repositories:\n      seerxo/acthelm:\n"
+                       "        target_branch: main\n        write_authorized: true\n        allowed_paths:\n          - app/\n"
+                       "          - tests/\n        execution_profile: sez-company\n")
+    monkeypatch.setattr(project_profiles, "PROFILE_PATH", profile)
+    j.desk_objective()
+    view = j.plan({"subtasks": [{**PLAN["subtasks"][0], "write_paths": ["app/api_auth.py"]}]}, ["app/api_auth.py"])
+    r = j.handoff(view["subtasks"][0]["key"])
+    assert r.status_code == 422 and r.json()["detail"] == "SCOPE_REFUSED" and not j.w.calls      # nothing is sent
 
 
 def test_scope_a_out_of_scope_stays_refused_today(j):

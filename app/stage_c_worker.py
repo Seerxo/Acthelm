@@ -15,13 +15,14 @@ from pathlib import Path
 from sqlalchemy import func, select
 
 from app import (audit, control, coder_source, enums, models, project_profiles, providers, repo_guardian,
-                 repo_guardian_github, stage_c, stage_c_ci, stage_c_credential_boundary, stage_c_handoff,
+                 repo_guardian_github, stage_c, stage_c_ci, stage_c_credential_boundary, stage_c_scope, stage_c_handoff,
                  stage_c_merge_gate, stage_c_runner, stage_c_verify)
 from app.redact import redact
 
 REPOSITORY = "seerxo/acthelm"
 POLICY = Path(__file__).resolve().parents[1] / "agents/repository_guardian.yaml"
-# Start with the product logic whose boundaries are known. Scope expansion is a human PR.
+# The DEFAULT profile content (agents/stage_c_profiles.yaml lists the same files). No longer a gate: the write scope is the
+# repository profile plus the task's own paths, both under stage_c_scope.HARD_DENY. Kept so older callers keep importing it.
 CODE_FILES = {"app/goals.py", "app/metrics_store.py", "app/packaging.py"}
 # What each provider may do in Stage C. Codex cannot code: its own sandbox (bubblewrap) cannot start
 # inside the hardened coder container, and the founder declined loosening it (2026-10-07). Giving
@@ -98,7 +99,7 @@ def admission(db, task, read_only=False):
     if repository != REPOSITORY or profile["execution_profile"] != "sez-company":
         return "stage_c_execution_profile_unsupported"
     profile_paths = set(profile["allowed_paths"])
-    if not profile_paths or not profile_paths <= SAFE_FILES:
+    if stage_c_scope.profile_refused(profile["allowed_paths"]):
         return "stage_c_profile_unknown"
     try:
         policy = repo_guardian_github.load_policy(POLICY)
@@ -122,10 +123,11 @@ def _scope_path(p) -> bool:
 
 
 def scope_refused(scope, profile_paths) -> bool:
-    """A task's `context.stage_c` is refused: write paths outside the profile, or read-only context that is not."""
+    """A task's `context.stage_c` is refused: write paths outside the repository profile (`profile_paths`: files or
+    directory prefixes) or hard-denied (stage_c_scope.HARD_DENY), or read-only context that is not."""
     paths = scope.get("paths") if isinstance(scope, dict) else None
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 20
-            or not all(_scope_path(p) and p in profile_paths for p in paths) or len(set(paths)) != len(paths)
+            or not all(stage_c_scope.path_allowed(p, profile_paths) for p in paths) or len(set(paths)) != len(paths)
             or not {"paths"} <= set(scope) <= {"paths", "context"}):
         return True
     # Read-only context: any safe repository file the coder may read; never write scope (run() refuses edits).
@@ -137,12 +139,13 @@ def scope_refused(scope, profile_paths) -> bool:
 
 
 def task_paths() -> list[str]:
-    """The files a Stage C code task may name as its write scope: the current executor profile ∩ SAFE_FILES."""
+    """What a Stage C code task may name as its write scope: the current executor profile's allowed paths (files or
+    directory prefixes), each still checked against the hard-deny set (stage_c_scope)."""
     try:
         executor = project_profiles.current_executor(project_profiles.load(), REPOSITORY, "sez-company")
     except Exception:
         return []
-    return sorted(set(executor["allowed_paths"]) & SAFE_FILES) if executor else []
+    return stage_c_scope.allow_patterns() if executor else []
 
 
 def delivery_commit(task, job, diff: bytes, worktree: Path) -> str:
@@ -160,6 +163,11 @@ def delivery_commit(task, job, diff: bytes, worktree: Path) -> str:
         git(worktree, "read-tree", job.base, index=index)
         git(worktree, "apply", "--cached", "--whitespace=nowarn", stdin=diff, index=index)
         expected = git(worktree, "write-tree", index=index)
+    # The delivery tree differs from the base only in the task's granted files, none of them hard-denied.
+    touched = [p for p in git(worktree, "diff-tree", "-r", "--name-only", "--no-renames", job.base, expected).split("\n") if p]
+    granted = set(((task.context or {}).get("stage_c") or {}).get("paths") or [])
+    if not touched or stage_c_scope.outside(touched, granted):
+        raise ValueError("the delivery tree changes files outside the granted write scope")
     git(worktree, "add", "-A")
     if git(worktree, "symbolic-ref", "--short", "HEAD") != f"task/{task.key}" or git(worktree, "write-tree") != expected:
         raise ValueError(f"worktree is not task/{task.key} at base + the approved diff")
@@ -220,7 +228,7 @@ def host_ready(db):
         executor = project_profiles.current_executor(profiles, REPOSITORY, "sez-company")
     except Exception:
         return "stage_c_profile_unknown"
-    if executor is None or not set(executor["allowed_paths"]) <= SAFE_FILES:
+    if executor is None or stage_c_scope.profile_refused(executor["allowed_paths"]):
         return "stage_c_profile_not_supported"
     if not runtime_ready(db):
         return "stage_c_runtime_not_ready"

@@ -392,3 +392,41 @@ retried 3 times; a failed revocation is recorded as `token_revoke_failed` and sh
 Nothing is cached across ticks, and any App-auth error means no merge (never a fallback to another token). Config, all
 default off: `ENABLE_STAGE_C_MERGE_EXECUTOR`, `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
 `STAGE_C_MERGE_APP_KEY_FILE`.
+
+**Founder decision required before it can run:** today's Stage C tokens are upstream read-only (`GH_TOKEN` pushes to the
+fork, `GH_PR_TOKEN` opens PRs; `seerxo-agent` is `pull` on Seerxo/Acthelm, so no existing token can merge). The executor
+reads `STAGE_C_MERGE_GH_TOKEN` (Pull requests: write plus the Write role on Seerxo/Acthelm, subject to main's protection)
+and `STAGE_C_MERGE_GH_LOGIN` (that credential's GitHub login, accepted as merger), only for the merge call, and runs only
+with `ENABLE_STAGE_C_MERGE_EXECUTOR=true`. All three default off (docker-compose.yml); unset = disabled.
+
+
+## Stage C write scope: repository and task scoped (REQUIRES FOUNDER POLICY APPROVAL BEFORE SHIPPING)
+
+This moves an authority boundary. `app/stage_c_scope.py` replaces the fixed six-file list (`stage_c_worker.SAFE_FILES`) as the
+gate. The default profile (`agents/stage_c_profiles.yaml`) still lists exactly those six files, so shipping this code changes
+nothing until the profile is edited in a signed release.
+
+| Layer | Rule |
+|---|---|
+| Repository | the project profile's `allowed_paths` for that repository: exact files or directory prefixes ending in `/`; at most 20 entries in the profile file; a profile that names a hard-denied file grants nothing |
+| Task | `context.stage_c.paths`, carried in the founder-released packet (digest-bound by the Stage C grant): 1 to 20 distinct exact files, each covered by the profile and none hard-denied; plain identifier paths only (`app/` or `tests/`, lowercase words, `.py`, unchanged by the secret scanner): no absolute, parent, glob, backslash, dot-segment, space or non-ASCII form |
+| Enforcement | the coder sandbox is handed exactly the task's files (`coder_source.export_source`); the imported diff must touch only those files (`stage_c_scope.outside`, also in the runner); the delivery commit tree may differ from the base only in them (`delivery_commit`); admission, the handoff release, the receiver, the Desk view, standing authorizations and the materializer all use the same functions |
+| Never | unlimited filesystem access: there is no directory-wide write for the coder; a directory prefix only widens what a task may NAME, each name is still checked |
+
+**Hard-deny set (for the founder's review; no profile entry, task or grant can include these):**
+`.github/*`, `scripts/*`, `ops/*`, `agents/*`, `migrations/*`, `desk/*`, `docs/*`, `docker-compose*`, `Dockerfile*`,
+`requirements*`, `alembic.ini`, `conftest.py` (any), `app/release_*`, `app/review_signer.py`, `app/api_auth.py`,
+`app/approval_identity.py`, `app/cloudflare_access.py`, `app/merge_authorization.py`, `app/control.py`, `app/stage_c.py`,
+`app/stage_c_*`, `app/repo_guardian*`, `app/providers.py`, `app/reasoner.py`, `app/redact.py`, `app/coder_*`,
+`app/project_profiles.py`, `app/main.py`, `app/worker.py`, `app/audit.py`, `app/db.py`, `app/models.py`, `app/config.py`,
+`app/planner*`, `app/watchdog.py`, `app/notify.py`, `app/task_policy.py`, `app/dispatch.py`, `app/registry.py`, and the tests that
+guard authority: `tests/test_stage_c*`, `tests/test_release*`, `tests/test_api_auth.py`, `tests/test_trust_boundary.py`,
+`tests/test_founder*`, `tests/test_b5*`, `tests/test_acceptance*`, `tests/test_merge*`, `tests/test_review_signer.py`.
+Plan paths for C3 subtasks are validated by the same rules at the handoff (`SCOPE_REFUSED`) and again at the Stage C import.
+
+## Server-side dispatch (C9)
+
+`POST /tasks/{key}/dispatch` (verified founder only) asks the worker's own execution gate (`worker._eligible`: READY, opted in to
+unattended work, LOW risk, no approval gate, dependencies DONE, owner in the registry, write authorization for a code task, daily
+budget, backoff). If the worker would run the task it records `task.dispatch` and the worker's next tick runs it; otherwise 409 with
+the gate's reason. It returns no herdr `next_command`, starts no service, and grants no autonomy, authorization or READY.

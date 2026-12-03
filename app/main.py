@@ -1046,6 +1046,27 @@ def dispatch_plan(key: str, db: Session = Depends(get_db)) -> dict:
     return plan.as_dict()
 
 
+@app.post("/tasks/{key}/dispatch")
+def dispatch_task(key: str, request: Request, db: Session = Depends(get_db)) -> dict:
+    """C9: the verified founder dispatches ONE task to the server-side worker, with no terminal and no herdr `next_command`.
+    It asks the worker's own execution gate (worker._eligible: READY, opted in to unattended work, LOW risk, no approval gate,
+    dependencies DONE, owner in the registry, write authorization for a code task, daily budget, backoff) and, only if the
+    worker would run it, records the dispatch; the worker's next tick (about a minute) runs it. It never grants autonomy,
+    authorization or READY: a task that is not already eligible is refused with the gate's reason."""
+    who = approval_identity.require_founder(request)
+    task = _by_key(db, models.Task, key)
+    from app import registry   # late: the registry loads the agent specs from disk
+    reason, _spec = worker._eligible(db, task, registry.load())
+    if reason:
+        db.rollback()
+        raise HTTPException(409, reason)
+    audit.record(db, actor=who.id, action="task.dispatch", entity_type="task", entity_key=task.key, task_id=task.id,
+                 reason="founder dispatched the task to the server-side worker", after={"executor": "company-worker"})
+    db.commit()
+    return {"task": task.key, "dispatched": True, "executor": "company-worker", "next_command": None,
+            "runs": "on the worker's next tick"}
+
+
 @app.post("/dispatch/run")
 def run_outer_loop(db: Session = Depends(get_db)) -> dict:
     """Run the deterministic half of `companyctl run`.

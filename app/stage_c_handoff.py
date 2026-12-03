@@ -469,7 +469,7 @@ def _eligible_text(db: Session, task: models.Task) -> dict:
     if db.scalar(select(func.count()).select_from(models.AgentRun).where(
             models.AgentRun.task_id == task.id, models.AgentRun.status == enums.AgentRunStatus.STARTED)):
         raise HandoffError(409, "RUN_IN_PROGRESS")
-    if stage_c_worker.scope_refused({"paths": scope.get("paths")}, set(stage_c_worker.SAFE_FILES)):
+    if stage_c_worker.scope_refused({"paths": scope.get("paths")}, set(stage_c_worker.task_paths())):
         raise HandoffError(422, "SCOPE_REFUSED")
     if _open_dependencies(db, task):
         raise HandoffError(409, "DEPENDENCIES_OPEN")
