@@ -590,7 +590,18 @@ def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str,
 # the bound api image) must be exactly the pins whose markers hold on MARKER_TARGETS plus BASE_PACKAGES. The
 # Dockerfile is not analysed: it is diff text for the reviewer.
 # Cutover: see RELEASE_REVIEW_PROMPT_V1 (an evidence-free packet keeps the old shape and the old instructions).
-RECIPE_PATHS = ("Dockerfile", "requirements.txt")
+RECIPE_PATHS = ("Dockerfile", "requirements.txt", "requirements.in")
+
+
+def recipe_paths_changed(changed_paths) -> bool:
+    """THE decision "this release changes the image recipe", from git's own list of changed paths (git_changed_paths:
+    content, mode/exec bit, add, delete; a rename lists both paths). Used by the gateway, the verifier and the host's
+    prepare/inventory alike, never a content comparison in one place and a path list in another."""
+    return any(p in RECIPE_PATHS for p in changed_paths or [])
+
+
+def recipe_changed(git_dir: Path, parent: str, sha: str, scope: tuple[str, ...] = ()) -> bool:
+    return recipe_paths_changed(git_changed_paths(git_dir, parent, sha, scope))
 # What python:3.12-slim@sha256:02108f5d322dd89f1c9e552442c25acb0543dfdbc455693a5599624f20d9155d (the api stage's
 # pinned base) itself has in /usr/local/lib/python3.12/site-packages: its layers (amd64 e360d85f…, arm64 50a64a4c…)
 # hold one dist-info, pip-25.0.1. A base digest change must update this, or every inventory is refused.
@@ -616,7 +627,9 @@ MARKER_TARGETS = tuple({"python_version": "3.12", "python_full_version": "3.12.1
                        for m in ("x86_64", "aarch64"))
 _MARKER_TOKEN = re.compile(r"\s*(?:(\(|\)|==|!=|<=|>=|<|>)|'([^']*)'|\"([^\"]*)\"|([a-z_]+))")
 _PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9.!+-]+)(?:\s*;\s*(\S.*))?")
-_HASHES = re.compile(r"(\S.*?)((?:\s+--hash=sha256:[0-9a-f]{64})*)")
+_HASH_OPTION = re.compile(r"--hash=sha256:([0-9a-f]{64})")
+_TOKEN = re.compile(r"\S+")
+MAX_LOCK_LINE = 64 * 1024                # one logical line (a pin and its hashes); uv's longest is ~5 KiB
 
 
 def pep503(name: str) -> str:
@@ -704,6 +717,17 @@ def parse_pins(text: str, hashed: bool = False) -> list[list[str]]:
     return [row for row, _ in parse_lock(text, hashed)]
 
 
+def _split_hashes(line: str) -> tuple[str, list[str]]:
+    """(spec, [sha256 hex, ...]) of one logical lock line: the trailing `--hash=sha256:` tokens, found by one linear
+    scan over whitespace-separated tokens (no backtracking regex). The spec keeps its own text up to its last token."""
+    tokens = [(m.end(), m.group()) for m in _TOKEN.finditer(line)]
+    n = len(tokens)
+    while n and _HASH_OPTION.fullmatch(tokens[n - 1][1]):
+        n -= 1
+    spec = line[:tokens[n - 1][0]].strip() if n else ""
+    return spec, [_HASH_OPTION.fullmatch(t)[1] for _, t in tokens[n:]]
+
+
 def parse_lock(text: str, hashed: bool = False) -> list[tuple[list[str], list[str]]]:
     """requirements.txt as ([name, version, marker], [sha256 hex, ...]) per pin. Refused unless every logical line is
     one exact `==` pin (no extras, ranges, URLs or includes), optionally followed by `--hash=sha256:<64 hex>` options
@@ -714,6 +738,8 @@ def parse_lock(text: str, hashed: bool = False) -> list[tuple[list[str], list[st
         raise Refused(f"requirements.txt is larger than {MAX_LOCK_BYTES} bytes")
     pins, buf = [], None
     for raw in text.splitlines():
+        if len(raw) > MAX_LOCK_LINE or (buf is not None and len(buf) + len(raw) > MAX_LOCK_LINE):
+            raise Refused(f"requirements.txt has a line longer than {MAX_LOCK_LINE} characters")
         cont = raw.rstrip().endswith("\\")
         body = raw.rstrip()[:-1] if cont else raw
         if buf is not None:
@@ -729,13 +755,13 @@ def parse_lock(text: str, hashed: bool = False) -> list[tuple[list[str], list[st
         line, buf = buf, None
         if not line:
             continue
-        spec, hashes = _HASHES.fullmatch(line).groups()
+        spec, hashes = _split_hashes(line)
         m = _PIN.fullmatch(spec)
         if not m or "--" in spec:
             raise Refused(f"requirements.txt line is not an exact == pin: {line[:80]}")
         if hashed and not hashes:
             raise Refused(f"requirements.txt pins {m[1][:80]} without --hash: the lock is not hash-pinned")
-        pins.append(([pep503(m[1]), m[2], (m[3] or "").strip()], re.findall(r"[0-9a-f]{64}", hashes)))
+        pins.append(([pep503(m[1]), m[2], (m[3] or "").strip()], hashes))
     if buf is not None:
         raise Refused("requirements.txt ends inside a continued line")
     if not pins or len({p[0][0] for p in pins}) != len(pins):
@@ -809,6 +835,28 @@ RELEASE_REVIEW_SCHEMA = {
     "properties": {"verdict": {"type": "string", "enum": ["APPROVE", "REJECT"]}, "fingerprint": {"type": "string"},
                    "findings": {"type": "array", "items": {"type": "string"}}},
 }
+# company-reasoner refuses a request body over this many bytes (app/reasoner.py MAX_BODY, a test keeps them equal)
+# before any model is asked. The signer sends reasoner_request(...) for every review; the gateway measures that same
+# body before it asks (REASONER_BODY_MARGIN covers the provider name and serialisation differences).
+REASONER_MAX_BODY, REASONER_BODY_MARGIN = 2_000_000, 4096
+
+
+def review_model_prompt(packet: dict) -> str:
+    """What the reviewer model reads: the constant instructions for this packet, then the packet as compact JSON."""
+    return review_prompt(packet) + json.dumps(packet, separators=(",", ":"))
+
+
+def reasoner_request(packet: dict, provider: str, timeout_s: int) -> dict:
+    """The exact body the review signer sends to company-reasoner /run for this packet."""
+    return {"provider": provider, "prompt": review_model_prompt(packet), "schema": RELEASE_REVIEW_SCHEMA,
+            "timeout_s": timeout_s, "max_turns": 1}
+
+
+def reasoner_request_bytes(packet: dict) -> int:
+    """Size of that body as sent (json.dumps, UTF-8), for the longest provider name in use."""
+    return len(json.dumps(reasoner_request(packet, "codex", 900)).encode())
+
+
 MAX_REVIEW_DIFF = 1_500_000
 PACKET_FIELDS = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff", "dependencies"}
 
@@ -902,7 +950,7 @@ def _check_dependencies(m: dict, host_facts: dict) -> None:
     """The dependency evidence the review saw (already bound by packet_sha256) must exist exactly when the release
     changes the image recipe, and must be about this host's own image inputs, build record and bound api image."""
     deps = m["evidence"].get("dependencies")
-    recipe = any(p in RECIPE_PATHS for p in host_facts.get("changed_paths") or [])
+    recipe = recipe_paths_changed(host_facts.get("changed_paths"))
     if deps is None:
         if recipe:
             raise Refused("this release changes the image recipe but carries no dependency evidence")

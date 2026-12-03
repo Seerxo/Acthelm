@@ -477,6 +477,11 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
         if removed.returncode != 0:       # fail closed: the record must not be ready while a container lingers
             print(f"release-host: docker rm {ctr} exited {removed.returncode}", file=sys.stderr)
             raise RetryLater(f"could not remove the inventory container {ctr[:12]}")
+    for dist, (name, version) in found.items():   # the directory names the distribution its METADATA states
+        stem, _, dir_version = dist.removesuffix(".dist-info").rpartition("-")
+        if rg.pep503(stem) != rg.pep503(name) or dir_version != version:
+            raise rg.Refused(f"{dist[:80]} does not name the distribution its METADATA states "
+                             f"({name[:40]} {version[:20]})")
     rows = sorted([rg.pep503(n), v] for n, v in found.values())
     if set(found) != dists or set(records) != dists or not rows or len({r[0] for r in rows}) != len(rows) \
             or not all(_DIST_NAME.fullmatch(n) and _DIST_VERSION.fullmatch(v) for n, v in rows):
@@ -588,7 +593,7 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
         wanted = record.get("images") if isinstance(record, dict) else None
     record, record_problem = read_build_record(digest)
     changed = rg.git_changed_paths(cfg.clone, running, sha, scope)
-    recipe = any(p in rg.RECIPE_PATHS for p in changed)     # only a recipe change reads the lock blobs at all
+    recipe = rg.recipe_paths_changed(changed)                # only a recipe change reads the lock blobs at all
     facts = {"repository": cfg.repository if on_branch else None, "branch": cfg.branch if on_branch else None,
              "sha": sha, "payload_digest": rg.payload_digest(rg.payload_listing(cfg.clone, sha)),
              "changed_paths": changed, "ancestor_of_parent": descends,
@@ -774,13 +779,10 @@ def _lock(path: Path, *, shared: bool = False):
 
 # --------------------------------------------------------------------------- prepare (pre-sign builds)
 
-def _recipe_changed(cfg: Config, running: str, sha: str) -> bool:
-    """The timer builds only when the RUN steps are the reviewed recipe production runs: Dockerfile and
-    requirements.txt byte-identical between the running release and the candidate (design §4.2)."""
-    for path in ("Dockerfile", "requirements.txt"):
-        if rg.git_blob_sha256(cfg.clone, running, path) != rg.git_blob_sha256(cfg.clone, sha, path):
-            return True
-    return False
+def _recipe_changed(cfg: Config, state: dict, sha: str) -> bool:
+    """Whether `sha` changes the image recipe against what runs, by the one shared rule (rg.recipe_changed: any git
+    change to a RECIPE_PATHS file, exec bit included) with the same diff scope the gateway and verifier use."""
+    return rg.recipe_changed(cfg.clone, state["last_sha"], sha, rg.diff_scope(state))
 
 
 def _bounds_line(output: str) -> dict | None:
@@ -834,8 +836,8 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
         raise rg.Refused("a release is pending: the founder must reconcile it before prepare")
     if not state.get("last_sha"):
         raise rg.Refused("host is not bootstrapped: the founder must sign the production baseline first")
-    if not founder and _recipe_changed(cfg, state["last_sha"], sha):
-        raise rg.Refused("this commit changes Dockerfile or requirements.txt: only the founder may build it "
+    if not founder and _recipe_changed(cfg, state, sha):
+        raise rg.Refused("this commit changes the image recipe (rg.RECIPE_PATHS): only the founder may build it "
                          "(`python3 -m app.release_host prepare --founder <sha>`)")
     try:
         _git(cfg, "fetch", "--no-tags", "--quiet", cfg.fetch_url,
@@ -857,7 +859,7 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
         previous, previous_problem = read_build_record(digest)
         if previous_problem or not isinstance(previous, dict):
             raise rg.Refused(f"BLOCKED: {previous_problem or 'the existing build record is unreadable'}")
-        if not retry and _recipe_changed(cfg, state["last_sha"], sha):
+        if not retry and _recipe_changed(cfg, state, sha):
             done = _complete_inventory(path, previous, docker)   # built, inventory pending: measure, no rebuild
             if done is not None:
                 return done
@@ -892,24 +894,27 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
         if d.exists():
             shutil.rmtree(d)
     if code != 0:
-        rg._write_atomic(path, {**base, "status": "failed"})
-        raise rg.Refused(f"the pre-sign build failed (driver exited {code})")
+        _fail(path, base, f"the pre-sign build failed (driver exited {code})")
     bounds = _bounds_line(output or "")
     if not bounds or bounds["inputs"] != digest or not rg.images_ok({name: bounds[name] for name in rg.BOUND}):
-        rg._write_atomic(path, {**base, "status": "failed"})
-        raise rg.Refused("the pre-sign build printed no usable image binding")
+        _fail(path, base, "the pre-sign build printed no usable image binding")
     images = {name: bounds[name] for name in rg.BOUND}
     if not images_present(images, docker):
-        rg._write_atomic(path, {**base, "status": "failed"})
-        raise rg.Refused("a built image is not present locally")
+        _fail(path, base, "a built image is not present locally")
     ready = {**base, "status": "ready", "images": images}
     rg._write_atomic(path, ready)                     # the images are built and bound whatever the inventory does
-    if not _recipe_changed(cfg, state["last_sha"], sha):
+    if not _recipe_changed(cfg, state, sha):
         # No inventory: only a recipe-changing release carries dependency evidence (the gateway's dependency_facts
         # and the host's _check_dependencies read `installed` only then), so an unchanged-recipe release, which is
         # all the automatic timer builds, never depends on Docker reads beyond the build itself.
         return {"outcome": "PREPARED", "inputs_digest": digest, "images": images, "attempt": attempt}
     return _complete_inventory(path, ready, docker)
+
+
+def _fail(path: Path, record: dict, problem: str):
+    """A failed build record always says why (the gateway shows it to the founder), then the refusal."""
+    rg._write_atomic(path, {**record, "status": "failed", "problem": problem[:300]})
+    raise rg.Refused(problem) from None
 
 
 def _complete_inventory(path: Path, record: dict, docker) -> dict | None:
@@ -930,8 +935,7 @@ def _complete_inventory(path: Path, record: dict, docker) -> dict | None:
         raise RetryLater(f"the api image inventory will be retried ({tries + 1}/{INVENTORY_ATTEMPTS}): "
                          f"{error}") from None
     except rg.Refused as error:
-        rg._write_atomic(path, {**record, "status": "failed"})
-        raise rg.Refused(f"the api image inventory failed: {error}") from None
+        _fail(path, record, f"the api image inventory failed: {error}")
     rg._write_atomic(path, {**record, "installed": installed})
     return {"outcome": "PREPARED", "inputs_digest": record["inputs_digest"], "images": record["images"],
             "attempt": record["attempt"]}
@@ -949,7 +953,7 @@ def _auto_prepare(cfg: Config, *, now: datetime, run, docker) -> None:
         sha = _git(cfg, "rev-parse", f"refs/remotes/origin/{cfg.branch}^{{commit}}").strip()
         if sha == rg.chain_parent(state):
             return
-        if _recipe_changed(cfg, state["last_sha"], sha):   # never built here; a pending inventory is re-measured
+        if _recipe_changed(cfg, state, sha):   # never built here; a pending inventory is re-measured
             digest = rg.inputs_digest(rg.release_archive(cfg.clone, sha))
             record, problem = read_build_record(digest)
             if not problem and isinstance(record, dict):

@@ -62,7 +62,7 @@ MAX_PROVENANCE_PINS = 512            # PyPI requests per release; a bigger lock 
 # tick holds the gateway lock, so a slow but responsive service may not hold it for hours. Exceeded: an infrastructure
 # failure (counted), never a pass. Each request still has its own timeout, so the overshoot is at most one timeout.
 PROVENANCE_BUDGET_S, OSV_BUDGET_S = 600, 300
-INVENTORY_EXHAUSTED = "inventory exhausted: "
+FOUNDER_ACTION = "founder action: "   # dependency_facts' marker for FOUNDER_ACTION_REQUIRED (never a silent wait)
 # A hard wall-clock bound on the whole evidence phase (PyPI provenance + OSV): a SIGALRM timer in the gateway's main
 # thread interrupts even a blocking socket read, so the tick lock is never held longer than this by outbound queries.
 EVIDENCE_HARD_DEADLINE_S = PROVENANCE_BUDGET_S + OSV_BUDGET_S + 60
@@ -202,6 +202,9 @@ def release_images(cfg: Config, ledger: dict, digest: str) -> tuple[dict | None,
         return None, f"the build record cannot be trusted: {problem}"
     if not isinstance(record, dict):
         return None, "images not prepared by this host: the founder must run prepare"
+    if record.get("status") == "failed":    # the founder's, with the host's reason: never "still preparing"
+        return None, (f"{FOUNDER_ACTION}the build record failed: "
+                      f"{str(record.get('problem') or 'no reason recorded')[:300]}; the founder runs prepare --retry")
     if record.get("status") != "ready":
         return None, f"the host is still preparing these images (build record status {record.get('status')!r})"
     if not rg.images_ok(record.get("images")):
@@ -226,6 +229,10 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
     pins = rg.parse_pins(_blob(cfg, sha, "requirements.txt"), hashed=True)
     old = rg.parse_pins(_blob(cfg, running, "requirements.txt"))
     record, problem = read_build_record(cfg.builds, inputs)
+    if not problem and isinstance(record, dict) and record.get("status") == "failed":
+        # A failed build or a refused inventory is the founder's (prepare --retry after fixing it): never "preparing".
+        return None, (f"{FOUNDER_ACTION}the build record failed: "
+                      f"{str(record.get('problem') or 'no reason recorded')[:300]}; the founder runs prepare --retry")
     if problem or not isinstance(record, dict) or record.get("status") != "ready":
         return None, f"no ready build record for the dependency evidence: {problem or 'the founder must run prepare'}"
     installed = record.get("installed")
@@ -233,7 +240,7 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
             or installed["image"] != record["images"]["api"]:
         tries = record.get("inventory_attempts", 0)
         if not rg._int(tries) or tries >= rg.INVENTORY_ATTEMPTS:
-            return None, (f"{INVENTORY_EXHAUSTED}the api image inventory failed {tries} times; the host no longer "
+            return None, (f"{FOUNDER_ACTION}the api image inventory failed {tries} times; the host no longer "
                           "re-measures it: the founder runs prepare --retry")
         return None, (f"the build record has no api image inventory yet: the host re-measures it "
                       f"({tries}/{rg.INVENTORY_ATTEMPTS} attempts used)")
@@ -488,6 +495,12 @@ class SignerLagging(ReviewNotAsked):
     counted."""
 
 
+class PacketTooLarge(ReviewNotAsked):
+    """The review request is larger than company-reasoner accepts (rg.REASONER_MAX_BODY): measured by the gateway
+    before asking, or answered 413 by the signer or reasoner before any model was asked. A final PACKET_TOO_LARGE
+    decision for the founder; never a REVIEW_UNKNOWN (which would count against later candidates on the same base)."""
+
+
 # What the signer before packet_formats (b90b008) answers to any packet its rg.valid_packet refuses, byte for byte.
 OLD_SIGNER_REFUSAL = {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed"}
 
@@ -531,6 +544,8 @@ def default_review(cfg: Config, packet: dict) -> dict:
         data = resp.read()
     finally:
         conn.close()
+    if resp.status == 413:
+        raise PacketTooLarge("the review signer or reasoner refused the request as too large (HTTP 413)")
     if resp.status == 503:
         raise SignerUnavailable("review signer declined before review: HTTP 503 (not ready)")
     if (resp.status == 400 and "dependencies" in packet and rg.valid_packet(packet)
@@ -650,9 +665,10 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
     else:
         images, wait = release_images(cfg, ledger, inputs)
         if images is None:
-            return record("WAITING", sha=sha, reason=wait)
+            return record("FOUNDER_ACTION_REQUIRED" if wait.startswith(FOUNDER_ACTION) else "WAITING",
+                          sha=sha, reason=wait.removeprefix(FOUNDER_ACTION))
     facts = None                                # dependency evidence: only for a release that changes the recipe
-    if any(p in rg.RECIPE_PATHS for p in paths):
+    if rg.recipe_paths_changed(paths):
         try:
             facts, wait = dependency_facts(cfg, running, sha, inputs)
         except rg.Refused as refused:
@@ -660,8 +676,8 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         except subprocess.CalledProcessError:
             return _infra(cfg, state, sha, attempts, "could not read the recipe files", now)
         if facts is None:      # an exhausted inventory is the founder's (explicit status, never a silent wait)
-            return record("FOUNDER_ACTION_REQUIRED" if wait.startswith(INVENTORY_EXHAUSTED) else "WAITING",
-                          sha=sha, reason=wait.removeprefix(INVENTORY_EXHAUSTED))
+            return record("FOUNDER_ACTION_REQUIRED" if wait.startswith(FOUNDER_ACTION) else "WAITING",
+                          sha=sha, reason=wait.removeprefix(FOUNDER_ACTION))
 
     # The attempt is recorded durably BEFORE the checks and the reviewer run: whatever fails afterwards (the
     # founder-queue or outbox write, signing, a crash) has already been counted, so the model is asked at most
@@ -689,8 +705,14 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
             return _decide(cfg, state, sha, "REFUSED", "the dependency evidence is malformed or too large", now)
     nonce = secrets.token_hex(16)
     packet = rg.review_packet(cfg.repository, running, sha, diff, nonce, dependencies)   # base: what runs
+    size = rg.reasoner_request_bytes(packet)
+    if size > rg.REASONER_MAX_BODY - rg.REASONER_BODY_MARGIN:     # never sent: the reasoner would refuse it
+        return _decide(cfg, state, sha, "PACKET_TOO_LARGE", f"the review request would be {size} bytes; the reasoner "
+                       f"accepts {rg.REASONER_MAX_BODY}", now)
     try:
         answer = review(packet)
+    except PacketTooLarge as error:   # before any model was asked: final, but never counted as a rejection
+        return _decide(cfg, state, sha, "PACKET_TOO_LARGE", str(error), now)
     except (SignerUnavailable, SignerLagging) as error:
         # The model was not asked: refund the attempt and wait for the signer on its own bound (SIGNER_WAIT_WINDOW).
         prior = state.get("signer_wait", {}).get(sha) or {}

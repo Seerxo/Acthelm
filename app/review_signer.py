@@ -28,6 +28,7 @@ import socketserver
 import stat
 import sys
 import threading
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
@@ -133,8 +134,11 @@ class Signer:
                 return 409, {"error": "nonce already used"}
             self.nonces[packet["nonce"]] = stamp
         try:
-            result = self.ask({"provider": self.provider, "prompt": rg.review_prompt(packet) + json.dumps(packet),
-                               "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1})
+            result = self.ask(rg.reasoner_request(packet, self.provider, REVIEW_TIMEOUT_S))
+        except urllib.error.HTTPError as error:
+            if error.code == 413:   # the reasoner refused the body before asking any model: said so, never unknown
+                return 413, {"error": "review request too large for the reasoner", "reason": "packet_too_large"}
+            return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);

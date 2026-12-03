@@ -1640,6 +1640,20 @@ def test_a_false_marker_never_drops_a_base_package():
     assert rg.inventory_problem([["a", "1.0"], ["pip", "26.0"]], [["a", "1.0", ""], ["pip", "26.0", ""]]) is None
 
 
+def test_a_pathological_lock_line_is_parsed_in_linear_time():
+    """r112fix4 rehearsal: a malformed line with a long whitespace run made the hash-splitting regex backtrack
+    quadratically while the gateway holds its tick lock. Lines are capped (MAX_LOCK_LINE) and split by a linear token
+    scan: a 60 KiB whitespace line is refused in milliseconds, a longer one before any parsing."""
+    import time
+    started = time.monotonic()
+    for line in ("a==1" + " " * 60_000 + "x", "a==1 ;" + " " * 60_000 + "x --y",
+                 " " * 60_000 + "--hash=sha256:" + "ab" * 32, "a==1" + " \t" * 30_000 + "--hash=sha256:zz"):
+        with pytest.raises(rg.Refused):
+            rg.parse_pins(line + "\n")
+    assert time.monotonic() - started < 0.5
+    refused("longer than", rg.parse_pins, "a==1" + " " * (rg.MAX_LOCK_LINE + 1) + "\n")
+
+
 def test_a_lock_larger_than_the_cap_is_not_read():
     """Sibling sweep: requirements.txt is read whole from git; one larger than MAX_LOCK_BYTES is refused."""
     refused("larger than", rg.parse_pins, "a==1\n" + "#" * rg.MAX_LOCK_BYTES)
@@ -1686,7 +1700,8 @@ def test_deps_signer_takes_the_running_gateways_request(keys, tmp_path):
     old = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)
     sig = rg.sign(rg.review_request(old, NOW.isoformat()), keys["gateway"][0], rg.NS_REVIEW_REQUEST)
     status, answer = signer.handle({"packet": old, "issued_at": NOW.isoformat(), "request_signature": sig})
-    assert status == 200 and asked[0]["prompt"] == rg.RELEASE_REVIEW_PROMPT_V1 + json.dumps(old)
+    assert status == 200 and asked[0]["prompt"] == rg.review_model_prompt(old)
+    assert asked[0]["prompt"].startswith(rg.RELEASE_REVIEW_PROMPT_V1 + '{"kind"')
     assert answer["attestation"]["prompt_sha256"] == PROD_PROMPT_SHA256
 
 

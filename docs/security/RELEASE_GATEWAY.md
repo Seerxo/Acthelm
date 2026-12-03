@@ -116,7 +116,18 @@ path or a migration, because the host re-classifies the change from its own diff
      without whitespace, or the advisory is not understood (no evidence). `requirements.txt` is read only after Git
      reports its size (`cat-file -s`, at most `MAX_LOCK_BYTES`), by the gateway and the host, and the host reads the
      lock blobs only for a recipe-changing release. The inventory container is removed with its volumes
-     (`docker rm -v`).
+     (`docker rm -v`). Lock lines are capped (`MAX_LOCK_LINE`) and split by a linear token scan (no backtracking).
+   - Recipe change: one rule, `rg.recipe_paths_changed` / `rg.recipe_changed`, decides it for the gateway, the
+     verifier and the host's prepare and inventory alike: any git change (content, exec bit, add, delete) to
+     `Dockerfile`, `requirements.txt` or `requirements.in`, with the same diff scope everywhere.
+   - Capacity: the gateway measures the exact request the signer sends to company-reasoner
+     (`rg.reasoner_request_bytes`, the reasoner's `MAX_BODY` = `rg.REASONER_MAX_BODY`) before asking. Too large: a
+     final PACKET_TOO_LARGE for the founder, not sent; a 413 from the signer or reasoner before any model is asked is
+     the same outcome. Neither counts as a reviewer rejection on the base. A #113-shaped packet measured 125,456
+     bytes.
+   - Each `*.dist-info` directory must name the distribution and version its METADATA states.
+   - A failed build record carries its reason (`problem`); the gateway shows it as FOUNDER_ACTION_REQUIRED, never
+     as "still preparing".
      A hash PyPI does not publish is REFUSED (never reviewed); a network, HTTP, size, budget or format failure is a
      counted infrastructure retry, never a pass. The evidence states `pins`, `hashes`, `queried_at` and a digest of
      the answers; the host recounts pins and hashes from its own clone. `scripts/verify-lock-hashes.py` runs the
