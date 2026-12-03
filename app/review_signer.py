@@ -42,6 +42,10 @@ REVIEWER_ID = "claude-reviewer"       # the identity signed into the attestation
 MAX_FINDINGS, MAX_FINDING_CHARS = 50, 4000
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer
 REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
+# The packet shapes this signer accepts, stated in every 400 it answers: the gateway reads a 400 WITHOUT this field,
+# carrying the older signer's exact refusal, for a packet this module calls well-formed, as "the signer predates the
+# packet" (release_gateway_service.SignerLagging), and any other 400 as a malformed request.
+PACKET_FORMATS = ["release", "release+dependencies"]
 
 
 class Signer:
@@ -105,7 +109,8 @@ class Signer:
         if problem:
             return 503, {"error": problem}
         if not isinstance(body, dict) or set(body) != REQUEST_FIELDS or not rg.valid_packet(body["packet"]):
-            return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed"}
+            return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed",
+                         "packet_formats": PACKET_FORMATS}
         packet, asked_at, now = body["packet"], body["issued_at"], self.clock()
         try:
             age = (now - datetime.fromisoformat(asked_at)).total_seconds()
@@ -210,7 +215,7 @@ def handler(signer: Signer):
             try:
                 body = json.loads(self.rfile.read(length))
             except (ValueError, UnicodeError):
-                return self._send(400, {"error": "body is not JSON"})
+                return self._send(400, {"error": "body is not JSON", "packet_formats": PACKET_FORMATS})
             self._send(*signer.handle(body))
 
         def log_message(self, fmt, *args):   # never the packet, never a key path

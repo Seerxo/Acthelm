@@ -537,8 +537,9 @@ REVIEW_PROMPT_SHA256 = hashlib.sha256(RELEASE_REVIEW_PROMPT.encode()).hexdigest(
 # text before the dependency paragraph, byte for byte (sha256 ce99da18…, what the running signer and verifier use).
 # So a release that does not change RECIPE_PATHS, and this transition release reviewed by the still-running gateway
 # and signer, pass the old and the new gateway, signer and host verifier in any mix. A packet WITH evidence has the
-# new shape and the full prompt; an old signer answers 400 to it and the release waits (retried as infrastructure),
-# never a silent pass. Which prompt applies follows from the packet the verifier rebuilds itself, so it cannot be
+# new shape and the full prompt; an old signer answers 400 to it and the commit waits for the signer, uncounted and
+# bounded (release_gateway_service.SignerLagging, SIGNER_WAIT_WINDOW), never a silent pass. Which prompt applies
+# follows from the packet the verifier rebuilds itself, so it cannot be
 # downgraded: the host requires dependency evidence exactly when the recipe changes (_check_dependencies).
 RELEASE_REVIEW_PROMPT_V1 = RELEASE_REVIEW_PROMPT[:RELEASE_REVIEW_PROMPT.index("The packet's \"dependencies\"")]
 PACKET_FIELDS_V1 = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff"}

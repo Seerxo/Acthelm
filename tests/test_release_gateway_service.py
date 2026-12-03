@@ -162,8 +162,8 @@ class World:
         att = rg.attestation("codex", packet, out, NOW.isoformat())
         return {"attestation": att, "signature": rg.sign(rg.canonical(att), self.keys[self.review_key][0], rg.NS_REVIEW)}
 
-    def tick(self, clock=None):
-        return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=self.checks, review=self.review,
+    def tick(self, clock=None, now=NOW):
+        return svc.tick(self.cfg, now=now, clock=clock or (lambda: now), checks=self.checks, review=self.review,
                         osv=self.osv, provenance=self.provenance)
 
     def host_verify(self, name):
@@ -471,7 +471,8 @@ def test_signer_statuses_are_classified(monkeypatch, w, status, kind):
     expected = svc.ReviewNotAsked if kind == "not asked" else RuntimeError
     with pytest.raises(expected) as raised:
         svc.default_review(w.cfg, packet)
-    assert (type(raised.value) is svc.ReviewNotAsked) == (kind == "not asked")
+    assert isinstance(raised.value, svc.ReviewNotAsked) == (kind == "not asked")
+    assert isinstance(raised.value, svc.SignerUnavailable) == (status == 503)   # only 503 waits uncounted
 
 
 def test_a_missing_signer_socket_means_the_review_was_not_asked(w):
@@ -742,29 +743,106 @@ def test_ignored_semver_and_git_ranges_never_turn_osv_into_a_pass(tmp_path):
     assert w.tick()["outcome"] == "RETRY_LATER" and w.review_calls == [] and not w.cfg.founder_queue.exists()
 
 
-def test_deps_old_signer_400_is_bounded_and_stops(w):
-    """Partial switch: a new gateway sends a recipe-changing packet (with evidence) to a signer still on the old
-    format, which answers 400 every time. That is counted infrastructure: MAX_ATTEMPTS retries, then GIVEN_UP for
-    the founder; the reviewer is never treated as having answered and nothing is signed."""
+def _signer_answer(monkeypatch, status, body):
+    """default_review against a signer that answers `status` with `body` (bytes)."""
+    class Resp:
+        def __init__(self):
+            self.status = status
+
+        def read(self):
+            return body
+
+    class Conn:
+        def __init__(self, *a, **k):
+            pass
+
+        def connect(self):
+            pass
+
+        def request(self, *a, **k):
+            pass
+
+        def getresponse(self):
+            return Resp()
+
+        def close(self):
+            pass
+    monkeypatch.setattr(svc, "_UnixConnection", Conn)
+
+
+OLD_400 = json.dumps(svc.OLD_SIGNER_REFUSAL).encode()
+DEPS = {"sha": "", "inputs_digest": "ab" * 32}      # only its presence matters to the packet shape check below
+
+
+@pytest.mark.parametrize("body, deps, valid, lagging", [
+    (OLD_400, True, True, True),                                   # the older signer's exact refusal: lagging
+    (json.dumps({**svc.OLD_SIGNER_REFUSAL, "packet_formats": ["release", "release+dependencies"]}).encode(), True,
+     True, False),                                                 # a signer that knows the shape refused it: malformed
+    (OLD_400, False, True, False),                                 # an evidence-free packet the old signer refused
+    (OLD_400, True, False, False),                                 # a packet this gateway itself calls malformed
+    (b'{"error": "something else"}', True, True, False), (b"not json", True, True, False),
+], ids=["old-signer", "states-formats", "no-evidence", "invalid-packet", "other-error", "not-json"])
+def test_only_an_explicit_old_signer_refusal_reads_as_a_lagging_signer(monkeypatch, w, body, deps, valid, lagging):
+    """Founder addendum: a 400 is not version skew by its status alone. Lagging needs the older signer's exact refusal
+    (no packet_formats), a packet with dependency evidence, and rg.valid_packet accepting the packet."""
+    _signer_answer(monkeypatch, 400, body)
+    packet = {"kind": "release", "dependencies": DEPS} if deps else {"kind": "release"}
+    monkeypatch.setattr(rg, "valid_packet", lambda p: valid)
+    with pytest.raises(svc.ReviewNotAsked) as raised:
+        svc.default_review(w.cfg, packet)
+    assert isinstance(raised.value, svc.SignerLagging) == lagging
+
+
+def test_deps_lagging_signer_waits_uncounted_and_the_same_commit_proceeds_after_the_rebuild(w):
+    """#112 production review finding: a new gateway paired with the older signer spent its attempts on 400s and
+    GAVE UP, so rebuilding the signer did not let the same commit proceed. Now: WAITING_FOR_SIGNER, attempts refunded,
+    asked again at most every SIGNER_RETRY_INTERVAL; after the rebuild the same commit is reviewed and queued."""
+    running = running_lock(w)
+    sha = bump(w)
+
+    def at(t):                                  # the host's identity report stays fresh while time passes
+        w.report(running, at=t)
+        return w.tick(now=t, clock=lambda: t)
+    w.review_error = svc.SignerLagging("review signer declined before review: HTTP 400 from a signer that predates")
+    first = w.tick()
+    assert first["outcome"] == "WAITING_FOR_SIGNER" and first["declines"] == 1
+    state = json.loads(w.cfg.state.read_text())
+    assert state["attempts"].get(sha, 0) == 0 and sha not in state.get("done", {})
+    assert at(NOW + timedelta(minutes=5))["outcome"] == "WAITING_FOR_SIGNER"            # not asked again yet
+    assert len(w.review_calls) == 1
+    for i in range(1, svc.MAX_ATTEMPTS + 3):                            # many retries: never GIVEN_UP by attempts
+        out = at(NOW + i * svc.SIGNER_RETRY_INTERVAL)
+        assert out["outcome"] == "WAITING_FOR_SIGNER" and out["declines"] == i + 1
+    assert json.loads(w.cfg.state.read_text())["attempts"].get(sha, 0) == 0
+    w.review_error = None                                               # the founder rebuilds the signer
+    later = NOW + (svc.MAX_ATTEMPTS + 3) * svc.SIGNER_RETRY_INTERVAL
+    assert at(later)["outcome"] == "FOUNDER_REQUIRED"
+    assert "dependencies" in w.packets[-1] and any(w.cfg.founder_queue.iterdir())
+    assert sha not in json.loads(w.cfg.state.read_text()).get("signer_wait", {})
+
+
+def test_deps_a_signer_that_never_catches_up_ends_bounded(w):
+    """A signer that keeps refusing (lagging forever, or a packet it can never accept) is not an unbounded wait: after
+    SIGNER_WAIT_WINDOW from the first decline the commit is GIVEN_UP for the founder."""
+    running = running_lock(w)
+    bump(w)
+    w.review_error = svc.SignerUnavailable("review signer unreachable: FileNotFoundError")
+    assert w.tick()["outcome"] == "WAITING_FOR_SIGNER"
+    late = NOW + svc.SIGNER_WAIT_WINDOW + timedelta(minutes=1)
+    w.report(running, at=late)
+    out = w.tick(now=late, clock=lambda: late)
+    assert out["outcome"] == "GIVEN_UP" and "declined" in out["reason"] and len(w.review_calls) == 1
+
+
+def test_a_malformed_request_is_counted_and_bounded_as_before(w):
+    """A 400 from a signer that states its packet_formats (or 403/409) is a malformed or refused request: counted toward
+    MAX_ATTEMPTS, then GIVEN_UP; never a wait."""
     running_lock(w)
     bump(w)
     w.review_error = svc.ReviewNotAsked("review signer declined before review: HTTP 400")
     outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 2)]
     assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] * 2
-    assert len(w.review_calls) == svc.MAX_ATTEMPTS and "dependencies" in w.packets[0]
-    assert not w.cfg.founder_queue.exists() and not w.cfg.outbox.exists()
-
-
-def test_deps_cutover_interrupted_then_completed_recovers(w):
-    """Interrupted cutover (gateway new, signer still old): fail closed (RETRY_LATER, nothing signed); once the
-    signer is upgraded, the same commit continues and is signed with the full evidence."""
-    running_lock(w)
-    bump(w)
-    w.review_error = svc.ReviewNotAsked("review signer declined before review: HTTP 400")
-    assert w.tick()["outcome"] == "RETRY_LATER" and not w.cfg.founder_queue.exists()
-    w.review_error = None                                     # the founder rebuilds the signer: cutover completes
-    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"          # a recipe change: reviewed, queued for the founder
-    assert "dependencies" in w.packets[-1] and len(w.review_calls) == 2 and any(w.cfg.founder_queue.iterdir())
+    assert len(w.review_calls) == svc.MAX_ATTEMPTS and not w.cfg.outbox.exists()
 
 
 @pytest.mark.parametrize("bad", [
