@@ -2022,6 +2022,36 @@ def test_a_dist_info_must_name_the_distribution_its_metadata_states():
     assert inventory(ok)["packages"] == [["python-dateutil", "2.9.0.post0"], ["typing-extensions", "4.16.0"]]
 
 
+def test_duplicate_name_or_version_headers_in_metadata_refuse_the_inventory():
+    """The first header was used silently: conflicting identity headers could pass the directory-name and RECORD checks.
+    Any duplicate Name or Version is refused (fail closed)."""
+    for meta in ("Name: a\nName: b\nVersion: 1\n", "Name: a\nVersion: 1\nVersion: 2\n"):
+        with pytest.raises(rg.Refused, match="duplicate Name or Version"):
+            inventory(site_tar({"a-1.dist-info": meta}))
+    assert inventory(site_tar({"a-1.dist-info": "Name: a\nVersion: 1\nSummary: x\n"}))["packages"] == [["a", "1"]]
+
+
+def test_a_dockerignore_only_change_is_a_recipe_change_for_the_hosts_prepare(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*a):
+        return subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    (repo / "Dockerfile").write_text("FROM x\n")
+    git("add", "-A")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    (repo / ".dockerignore").write_text("node_modules\n")
+    git("add", "-A")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ignore")
+    sha = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/main", sha)
+    cfg = type("C", (), {"run_root": tmp_path / "run", "clone": repo, "fetch_url": "x", "branch": "main",
+                         "ledger": None, "repository": "seerxo/os"})()
+    assert host._recipe_changed(cfg, {"last_sha": base}, sha)
+
+
 def test_the_timer_never_builds_or_measures_a_recipe_change(tmp_path, monkeypatch):
     """Only `prepare --founder` measures. A recipe-changing candidate on the timer reads no archive, builds nothing and
     measures nothing, whether or not a record exists for it."""

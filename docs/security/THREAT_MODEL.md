@@ -96,7 +96,9 @@ public source → CI runner → artifact → release gateway → production host
     path).
   - *R1 In-image consistency, not wheel authenticity.* A build step after the install could change a package's
     files together with its RECORD and METADATA. Bound: such a step is a Dockerfile change, hence a recipe change
-    with evidence and review; `.pyc`, links, unrecorded files and `.pth` are refused; installed set == lock.
+    with evidence and review (`.dockerignore` counts as recipe: it decides what COPY sees); `.pyc`, links, unrecorded files
+    and `.pth` are refused; every file except the RECORD files and the pinned base-image README.txt must match a RECORD row;
+    duplicate METADATA `Name`/`Version` headers are refused; installed set == lock.
     Removing it needs the host to fetch each wheel and compare (new machinery). Control: CODEOWNERS on
     `/Dockerfile`; `tests/test_release_host.py::test_inventory_verifies_every_file_against_its_record`.
   - *R2 Rebuilds without a recipe change are not measured* (apt packages, desk stage). Bound: the base image is pinned

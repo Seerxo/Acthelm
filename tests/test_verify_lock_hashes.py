@@ -96,7 +96,7 @@ def test_answers_are_hashed_as_they_arrive_never_kept():
     osv_raws = []
 
     def osv_fetch(path, body=None):
-        osv_raws.append(json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]}).encode())
+        osv_raws.append(json.dumps({"results": [{"vulns": [{"id": "GHSA-x", "modified": "2026-01-01T00:00:00Z"}]}, {}, {}]}).encode())
         return osv_raws[-1]
     wrapped, peak = _counted(osv_fetch)
     out = svc.osv_evidence(facts, NOW, wrapped)
@@ -115,7 +115,7 @@ def test_the_dependency_queries_have_a_total_time_budget():
     facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
              "pins_changed": [["a", "0.9", "1.0"]]}
     clock = iter([0, svc.OSV_BUDGET_S + 1])
-    batch = json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]}).encode()
+    batch = json.dumps({"results": [{"vulns": [{"id": "GHSA-x", "modified": "2026-01-01T00:00:00Z"}]}, {}, {}]}).encode()
     with pytest.raises(TimeoutError):
         svc.osv_evidence(facts, NOW, lambda path, body=None: batch, monotonic=lambda: next(clock))
 
@@ -465,29 +465,52 @@ def test_a_complete_answer_is_returned_whole(raw):
     assert svc._fetch(_serve_once(raw), 5, 1 << 20, "test") == b"abcdef"
 
 
-def test_default_checks_never_leaves_git_or_its_pipe_behind(tmp_path, monkeypatch):
-    """A tar that fails or hangs must neither hang the gateway (bounded) nor leave `git archive` running or its pipe
-    open; and a failing git is an error even when tar is satisfied."""
+def _repo_with_files(tmp_path, n=3):
+    root = tmp_path / "r"
+    root.mkdir()
+    for args in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                 ["config", "commit.gpgsign", "false"]):
+        subprocess.run(["git", "-C", str(root), *args], check=True)
+    for i in range(n):
+        (root / f"f{i}.txt").write_text("x" * 100)
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "c"], check=True)
+    return root, subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True, capture_output=True,
+                                text=True).stdout.strip()
+
+
+def test_default_checks_exports_the_tree_and_is_bounded_three_ways(tmp_path, monkeypatch):
+    """The export is capped in bytes, entries and wall clock; each cap refuses (never a pass) and git is reaped."""
     import types
+    root, sha = _repo_with_files(tmp_path)
+    marker = tmp_path / "seen"
+    cfg = types.SimpleNamespace(clone=root, checks_command=["sh", "-c", f'ls "$0" > {marker}'])
+    assert svc.default_checks(cfg, sha) == {"passed": True, "summary": "exit 0"}
+    assert marker.read_text().split() == ["f0.txt", "f1.txt", "f2.txt"]
+    with monkeypatch.context() as m:
+        m.setattr(svc, "MAX_EXPORT_ENTRIES", 2)
+        with pytest.raises(rg.Refused, match="more than 2 entries"):
+            svc.default_checks(cfg, sha)
+    with monkeypatch.context() as m:
+        m.setattr(svc, "MAX_EXPORT_BYTES", 1000)
+        with pytest.raises(rg.Refused, match="more than 1000 bytes"):
+            svc.default_checks(cfg, sha)
+    # wall clock: a git that never answers is killed and reaped, never waited for
     shim = tmp_path / "bin"
     shim.mkdir()
     real_git = subprocess.run(["which", "git"], capture_output=True, text=True).stdout.strip()
     (shim / "git").write_text(f'#!/bin/sh\ncase " $* " in *" archive "*) exec sleep 60;; esac\nexec {real_git} "$@"\n')
-    (shim / "tar").write_text("#!/bin/sh\nexec sleep 60\n")
-    for name in ("git", "tar"):
-        (shim / name).chmod(0o755)
+    (shim / "git").chmod(0o755)
     monkeypatch.setenv("PATH", f"{shim}:{os.environ['PATH']}")
     monkeypatch.setattr(svc, "EXPORT_TIMEOUT_S", 1)
     started, real = [], subprocess.Popen
-    monkeypatch.setattr(svc.subprocess, "Popen", lambda *a, **k: (started.append(real(*a, **k)), started[-1])[1])
-    cfg = types.SimpleNamespace(clone=tmp_path, checks_command=["false"])
+    monkeypatch.setattr(rg.subprocess, "Popen", lambda *a, **k: (started.append(real(*a, **k)), started[-1])[1])
     begun = time.monotonic()
-    with pytest.raises(subprocess.TimeoutExpired):
-        svc.default_checks(cfg, "0" * 40)
+    with pytest.raises(rg.Refused, match="budget"):
+        svc.default_checks(cfg, sha)
     assert time.monotonic() - begun < 10
-    assert started[0].args[0] == "git" and started[0].poll() is not None and started[0].stdout.closed
-    # tar succeeds on an empty stream but git exits non-zero: the export is an error, never a passing check
-    (shim / "tar").write_text("#!/bin/sh\ncat >/dev/null\n")
+    assert started[0].poll() is not None and started[0].stdout.closed
+    # a failing git is the error, never a passing check on an empty tree
     (shim / "git").write_text("#!/bin/sh\nexit 3\n")
     with pytest.raises(subprocess.CalledProcessError):
-        svc.default_checks(cfg, "0" * 40)
+        svc.default_checks(cfg, sha)
