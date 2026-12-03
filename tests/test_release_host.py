@@ -807,6 +807,40 @@ def test_a_symlinked_report_or_ledger_directory_blocks_before_anything_is_writte
     assert not (victim / "identity.json").exists() and not (victim / "ledger.json.lock").exists()
 
 
+def test_lock_blobs_are_size_checked_before_reading_and_only_for_a_recipe_change(hw, monkeypatch):
+    """r112fix3 rehearsal: requirements.txt was read whole before its size was checked, also for releases that change
+    no recipe. Git reports the size first and an oversized blob is never read; a non-recipe release reads no lock."""
+    sha = hw.commit("docs", **{"docs/x.md": "x\n"})
+    hw.push()
+    sh(hw.hcfg.clone, "git", "fetch", "-q", "origin", "main")
+    calls = []
+    monkeypatch.setattr(host, "_lock_text", lambda cfg, s: calls.append(s))
+    facts = host.host_facts(hw.hcfg, {"sha": sha, "parent_sha": hw.base}, json.loads(hw.hcfg.ledger.read_text()),
+                            docker=hw.docker)
+    assert facts["requirements"] is None and calls == []
+    big = hw.commit("big lock", **{"requirements.txt": "a==1\n" + "#" * 100})
+    hw.push()
+    sh(hw.hcfg.clone, "git", "fetch", "-q", "origin", "main")
+    monkeypatch.setattr(rg, "MAX_LOCK_BYTES", 50)
+    reads = []
+    real_run = rg.subprocess.run
+    monkeypatch.setattr(rg.subprocess, "run", lambda argv, **kw: (reads.append(argv), real_run(argv, **kw))[1])
+    with pytest.raises(rg.Refused, match="larger than 50 bytes"):
+        rg.git_blob_text(hw.hcfg.clone, big, "requirements.txt", rg.MAX_LOCK_BYTES)
+    assert [a[3:5] for a in reads] == [["cat-file", "-s"]]          # the blob itself was never read
+    monkeypatch.setattr(rg.subprocess, "run", real_run)
+
+
+def test_the_host_lock_reader_refuses_an_oversized_blob(hw, monkeypatch):
+    big = hw.commit("big lock", **{"requirements.txt": "a==1\n" + "#" * 100})
+    hw.push()
+    sh(hw.hcfg.clone, "git", "fetch", "-q", "origin", "main")
+    monkeypatch.setattr(rg, "MAX_LOCK_BYTES", 50)
+    assert host._lock_text(hw.hcfg, big) is None
+    monkeypatch.setattr(rg, "MAX_LOCK_BYTES", 2 << 20)
+    assert host._lock_text(hw.hcfg, big).startswith("a==1")
+
+
 def test_an_export_rule_is_rejected_before_the_ledger_goes_pending(hw):
     sha = hw.commit("import os", **{".gitattributes": "app/x.py export-subst\n", "app/x.py": "$Format:%s$\n"})
     hw.push()
@@ -1974,6 +2008,18 @@ def test_record_claims_are_capped_per_record_and_in_total(monkeypatch):
         inventory(site_tar(dist, rows=rows))
 
 
+def test_the_inventory_container_is_removed_with_its_volumes():
+    """r112fix3 rehearsal: `docker rm` left an image VOLUME's anonymous volume behind on every inventory."""
+    calls = []
+
+    def docker(argv, **kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=CTR + "\n" if argv[1] == "create" else "", stderr="")
+    good = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n"})
+    host.api_inventory(API, docker, lambda argv, **kw: Copy(good))
+    assert calls[-1] == ["docker", "rm", "-v", CTR]
+
+
 def test_inventory_bounded(monkeypatch):
     """The copy is read through a cap and killed past it: never buffered whole."""
     tar = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n" + "x" * 50_000})
@@ -2002,7 +2048,7 @@ def test_inventory_docker_commands_and_transient_failures(monkeypatch):
         return Copy(good)
     assert host.api_inventory(API, docker, popen)["packages"] == [["pip", "25.0.1"]]
     assert seen == [["docker", "create", "--network", "none", API],
-                    ["docker", "cp", f"{CTR}:{host.SITE_PACKAGES}", "-"], ["docker", "rm", CTR]]
+                    ["docker", "cp", f"{CTR}:{host.SITE_PACKAGES}", "-"], ["docker", "rm", "-v", CTR]]
 
     def broken(argv, **kw):
         raise OSError("daemon gone")

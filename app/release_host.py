@@ -473,7 +473,7 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
         if stream_error is not None:
             raise rg.Refused(f"the api image's site-packages is unreadable ({type(stream_error).__name__})")
     finally:
-        removed = _bounded_call(docker, ["rm", ctr])
+        removed = _bounded_call(docker, ["rm", "-v", ctr])   # -v: an image VOLUME leaves no anonymous volume
         if removed.returncode != 0:       # fail closed: the record must not be ready while a container lingers
             print(f"release-host: docker rm {ctr} exited {removed.returncode}", file=sys.stderr)
             raise RetryLater(f"could not remove the inventory container {ctr[:12]}")
@@ -541,10 +541,11 @@ def images_anchored(ids: dict, docker=subprocess.run) -> bool:
 
 
 def _lock_text(cfg: Config, sha: str) -> str | None:
-    """requirements.txt at `sha` in the host's own clone (None when absent): the host parses the lock itself."""
+    """requirements.txt at `sha` in the host's own clone (None when absent or larger than rg.MAX_LOCK_BYTES, which
+    Git reports before anything is read): the host parses the lock itself."""
     try:
-        return _git(cfg, "show", f"{sha}:requirements.txt")
-    except (OSError, subprocess.CalledProcessError):
+        return rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES)
+    except (OSError, subprocess.SubprocessError, rg.Refused):
         return None
 
 
@@ -586,9 +587,11 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
         record, _ = read_build_record(digest)
         wanted = record.get("images") if isinstance(record, dict) else None
     record, record_problem = read_build_record(digest)
+    changed = rg.git_changed_paths(cfg.clone, running, sha, scope)
+    recipe = any(p in rg.RECIPE_PATHS for p in changed)     # only a recipe change reads the lock blobs at all
     facts = {"repository": cfg.repository if on_branch else None, "branch": cfg.branch if on_branch else None,
              "sha": sha, "payload_digest": rg.payload_digest(rg.payload_listing(cfg.clone, sha)),
-             "changed_paths": rg.git_changed_paths(cfg.clone, running, sha, scope), "ancestor_of_parent": descends,
+             "changed_paths": changed, "ancestor_of_parent": descends,
              "diff": rg.git_release_diff(cfg.clone, running, sha, scope),
              "compose": {"host": host_compose, "parent": rg.git_blob_sha256(cfg.clone, running, "docker-compose.yml"),
                          "release": rg.git_blob_sha256(cfg.clone, sha, "docker-compose.yml")},
@@ -596,7 +599,7 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
              "parent_migration_heads": sorted(rg.alembic_heads(cfg.clone, running)),
              "nonregular_paths": rg.git_nonregular_paths(cfg.clone, running, sha, scope),
              "inputs_digest": digest, "build_record": record, "build_record_problem": record_problem,
-             "requirements": {"running": _lock_text(cfg, running), "release": _lock_text(cfg, sha)},
+             "requirements": {"running": _lock_text(cfg, running), "release": _lock_text(cfg, sha)} if recipe else None,
              "driver_bound": bound, "driver_sha256": rg.git_blob_sha256(cfg.clone, sha, "scripts/deploy-company-os.sh"),
              "images_present": images_present(wanted, docker) if rg.images_ok(wanted) else False,
              "anchored_images": images_anchored(wanted, docker) if rg.images_ok(wanted) else False}

@@ -110,7 +110,13 @@ path or a migration, because the host re-classifies the change from its own diff
      digests, from an answer about that project (`info.name`) and version served by `https://pypi.org/pypi/` (a
      redirect is refused before it is followed, for OSV too), within `PROVENANCE_BUDGET_S` for all requests together
      (OSV: `OSV_BUDGET_S`); every read waits at most what is left of that budget and an answer that completes after
-     it is not used.
+     it is not used. Hard bound: the whole evidence phase (OSV + PyPI) runs under a SIGALRM timer in the gateway's
+     main thread (`EVIDENCE_HARD_DEADLINE_S`) that interrupts even a blocked socket read; it ends as the counted
+     infrastructure retry and releases the tick lock. A fixed version must be a printable, bounded version string
+     without whitespace, or the advisory is not understood (no evidence). `requirements.txt` is read only after Git
+     reports its size (`cat-file -s`, at most `MAX_LOCK_BYTES`), by the gateway and the host, and the host reads the
+     lock blobs only for a recipe-changing release. The inventory container is removed with its volumes
+     (`docker rm -v`).
      A hash PyPI does not publish is REFUSED (never reviewed); a network, HTTP, size, budget or format failure is a
      counted infrastructure retry, never a pass. The evidence states `pins`, `hashes`, `queried_at` and a digest of
      the answers; the host recounts pins and hashes from its own clone. `scripts/verify-lock-hashes.py` runs the

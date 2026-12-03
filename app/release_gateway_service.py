@@ -23,7 +23,9 @@ import re
 import socket
 import os
 import secrets
+import signal
 import stat
+import threading
 import subprocess
 import sys
 import contextvars
@@ -60,7 +62,43 @@ MAX_PROVENANCE_PINS = 512            # PyPI requests per release; a bigger lock 
 # tick holds the gateway lock, so a slow but responsive service may not hold it for hours. Exceeded: an infrastructure
 # failure (counted), never a pass. Each request still has its own timeout, so the overshoot is at most one timeout.
 PROVENANCE_BUDGET_S, OSV_BUDGET_S = 600, 300
-INVENTORY_EXHAUSTED = "inventory exhausted: "   # dependency_facts' marker for FOUNDER_ACTION_REQUIRED
+INVENTORY_EXHAUSTED = "inventory exhausted: "
+# A hard wall-clock bound on the whole evidence phase (PyPI provenance + OSV): a SIGALRM timer in the gateway's main
+# thread interrupts even a blocking socket read, so the tick lock is never held longer than this by outbound queries.
+EVIDENCE_HARD_DEADLINE_S = PROVENANCE_BUDGET_S + OSV_BUDGET_S + 60
+# A fixed version as OSV states it: printable, no whitespace or control characters, bounded.
+_FIXED_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!-]{0,63}")
+_PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+
+
+class EvidenceTimeout(Exception):
+    """The evidence phase ran past EVIDENCE_HARD_DEADLINE_S (interrupted by the alarm): infrastructure, counted."""
+
+
+class _hard_deadline:
+    """`with _hard_deadline(s):` raises EvidenceTimeout in the main thread after `s` seconds, interrupting a blocking
+    read (signal.setitimer, SIGALRM). Outside the main thread no signal can be used: the per-request and per-read
+    budgets still apply (ponytail: the gateway runs single-threaded from its timer; a thread pool would need another
+    mechanism)."""
+
+    def __init__(self, seconds: float):
+        self.seconds, self.armed = seconds, False
+
+    def _fire(self, signum, frame):
+        raise EvidenceTimeout(f"the dependency evidence took longer than {self.seconds} s")
+
+    def __enter__(self):
+        if threading.current_thread() is threading.main_thread():
+            self.previous = signal.signal(signal.SIGALRM, self._fire)
+            signal.setitimer(signal.ITIMER_REAL, self.seconds)
+            self.armed = True
+        return self
+
+    def __exit__(self, *exc):
+        if self.armed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, self.previous)
+        return False   # dependency_facts' marker for FOUNDER_ACTION_REQUIRED
 
 
 class Config:
@@ -172,8 +210,12 @@ def release_images(cfg: Config, ledger: dict, digest: str) -> tuple[dict | None,
 
 
 def _blob(cfg: Config, sha: str, path: str) -> str:
-    return subprocess.run(["git", "-C", str(cfg.clone), "cat-file", "blob", f"{sha}:{path}"], check=True,
-                          capture_output=True).stdout.decode("utf-8", "surrogateescape")
+    """A recipe file at `sha`, size-checked by Git before any byte is read (rg.git_blob_text, rg.MAX_LOCK_BYTES):
+    Refused when too large, CalledProcessError when missing (as before)."""
+    text = rg.git_blob_text(cfg.clone, sha, path, rg.MAX_LOCK_BYTES)
+    if text is None:
+        raise subprocess.CalledProcessError(128, ["git", "cat-file", "blob", f"{sha}:{path}"])
+    return text
 
 
 def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[dict | None, str | None]:
@@ -336,7 +378,8 @@ def _osv_fixed(a, vid: str) -> dict | None:
         if pkg is None or pkg["ecosystem"] != "PyPI":
             continue
         ranges, versions = entry.get("ranges"), None
-        if not isinstance(pkg.get("name"), str) or not isinstance(ranges, list):
+        if not isinstance(pkg.get("name"), str) or not _PACKAGE_NAME.fullmatch(pkg["name"]) \
+                or not isinstance(ranges, list):
             return None
         for r in ranges:
             events = r.get("events") if isinstance(r, dict) else None
@@ -345,7 +388,10 @@ def _osv_fixed(a, vid: str) -> dict | None:
                     and isinstance(next(iter(e.values())), str) for e in events):
                 return None
             if r.get("type") == "ECOSYSTEM" and any("introduced" in e for e in events):
-                versions = (versions or []) + [e["fixed"] for e in events if "fixed" in e]
+                fixes = [e["fixed"] for e in events if "fixed" in e]
+                if not all(_FIXED_VERSION.fullmatch(v) for v in fixes):
+                    return None                   # an empty or malformed fixed version is not understood
+                versions = (versions or []) + fixes
             elif r.get("type") not in ("SEMVER", "GIT"):
                 return None
         if versions is None:                      # no ECOSYSTEM range: what is fixed is not stated
@@ -632,8 +678,9 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
     dependencies = None
     if facts is not None:
         try:
-            dependencies = {**facts, "osv": osv(facts, clock()),
-                            "provenance": provenance(_blob(cfg, sha, "requirements.txt"), clock())}
+            with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):   # a hard bound: interrupts even a blocking read
+                dependencies = {**facts, "osv": osv(facts, clock()),
+                                "provenance": provenance(_blob(cfg, sha, "requirements.txt"), clock())}
         except rg.Refused as refused:   # a lock hash PyPI does not publish: never reviewed
             return _decide(cfg, state, sha, "REFUSED", str(refused), now)
         except Exception as error:   # OSV or PyPI unreachable or malformed: infrastructure; the reviewer is never asked
