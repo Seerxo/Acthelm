@@ -1737,9 +1737,10 @@ def test_deps_host_refusals(keys, policy):
 PROD_PROMPT_SHA256 = "ce99da189a9dcf20331a3d1fb068e65366441cf22a8d9881fd9aad8d4732598d"   # running signer/verifier
 
 
-def _signed(packet, prompt_sha256, keys):
-    """An APPROVE attestation as a signer built it, with the given prompt digest (old signer: PROD_PROMPT_SHA256)."""
-    att = {"version": 1, "reviewer": "codex", "packet_sha256": __import__("hashlib").sha256(
+def _signed(packet, prompt_sha256, keys, reviewer="codex"):
+    """An APPROVE attestation as a signer built it, with the given prompt digest (old signer: PROD_PROMPT_SHA256) and
+    identity: the new signer signs `codex`; the pre-change signer in main (6f6bd9a) signed `claude-reviewer`."""
+    att = {"version": 1, "reviewer": reviewer, "packet_sha256": __import__("hashlib").sha256(
         rg.canonical(packet)).hexdigest(), "prompt_sha256": prompt_sha256, "verdict": "APPROVE",
         "fingerprint": packet["fingerprint"], "issued_at": NOW.isoformat()}
     return {"nonce": packet["nonce"], "attestation": att,
@@ -1756,11 +1757,33 @@ def test_deps_cutover_old_to_new_transition(keys, policy):
                   "fingerprint": __import__("hashlib").sha256(DIFF.encode()).hexdigest(), "diff": DIFF}
     assert rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE) == old_packet and rg.valid_packet(old_packet)
     m = manifest()
-    m["evidence"]["review"] = _signed(old_packet, PROD_PROMPT_SHA256, keys)       # old gateway + old signer
-    release(keys, policy, m)                                                       # new host verifier: accepted
+    old_policy = rg.load_policy(*signed_policy(keys, reviewer_keys={"claude-reviewer": keys["reviewer"][1]}),
+                                keys["founder"][1])                              # a policy enrolling the old identity
+    m["evidence"]["review"] = _signed(old_packet, PROD_PROMPT_SHA256, keys, "claude-reviewer")   # old gateway + signer
+    release(keys, old_policy, m)                                                   # new host verifier: accepted
+    refused("enrolled", release, keys, policy, m)                                  # ... but not under a codex-only one
     att = rg.attestation("codex", old_packet, {"verdict": "APPROVE", "fingerprint": old_packet["fingerprint"]},
                          NOW.isoformat())                                          # new signer, old-format request
     assert att == _signed(old_packet, PROD_PROMPT_SHA256, keys)["attestation"]     # what an old verifier expects
+    assert att == {**_signed(old_packet, PROD_PROMPT_SHA256, keys, "claude-reviewer")["attestation"],
+                   "reviewer": "codex"}                                            # the identity is the only difference
+
+
+def test_signer_identity_is_checked_in_both_directions(keys):
+    """r112p7 finding: the identity switch claude-reviewer -> codex was only documented. Same key, two identities:
+    a policy enrolling only `codex` accepts the new signer's attestation and refuses `claude-reviewer`; a policy
+    enrolling only `claude-reviewer` refuses the new signer's. A host must be re-signed to the new identity first."""
+    from app import review_signer
+    packet = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)
+    codex_only = rg.load_policy(*signed_policy(keys), keys["founder"][1])
+    claude_only = rg.load_policy(*signed_policy(keys, reviewer_keys={"claude-reviewer": keys["reviewer"][1]}),
+                                 keys["founder"][1])
+    assert review_signer.REVIEWER_ID == "codex" and list(codex_only["reviewer_keys"]) == ["codex"]
+    new_signer, old_signer = (_signed(packet, PROD_PROMPT_SHA256, keys, who) for who in ("codex", "claude-reviewer"))
+    assert rg.verify_review(new_signer, packet, codex_only, NOW)["reviewer"] == "codex"
+    refused("enrolled", rg.verify_review, old_signer, packet, codex_only, NOW)
+    assert rg.verify_review(old_signer, packet, claude_only, NOW)["reviewer"] == "claude-reviewer"
+    refused("enrolled", rg.verify_review, new_signer, packet, claude_only, NOW)
 
 
 def test_deps_cutover_partial_switch_fails_closed_and_recovers(keys, policy):

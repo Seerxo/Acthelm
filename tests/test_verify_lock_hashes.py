@@ -388,3 +388,84 @@ def test_the_reviewer_prompt_loses_nothing_in_compact_json():
             hashlib.sha256(rg.canonical(packet)).hexdigest()
     assert hashlib.sha256(rg.RELEASE_REVIEW_PROMPT_V1.encode()).hexdigest() == PROD_PROMPT_SHA256
     assert PROD_PROMPT_SHA256.startswith("ce99da18")
+
+
+def _drip_server(payload_for):
+    """A local server that answers each connection with `payload_for()`: an iterable of byte strings, each sent after
+    a 0.5 s pause (so every single receive completes well inside any per-socket timeout)."""
+    import socket
+    import threading
+    import time
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            conn.recv(65536)
+            for piece in payload_for():
+                if stop.is_set():
+                    break
+                try:
+                    conn.sendall(piece)
+                except OSError:
+                    break
+                time.sleep(0.5)
+            conn.close()
+    threading.Thread(target=serve, daemon=True).start()
+    return server, stop, f"http://127.0.0.1:{server.getsockname()[1]}/x"
+
+
+@pytest.mark.parametrize("phase", ["headers", "chunk-framing", "body"])
+def test_every_phase_of_a_fetch_is_bounded_by_the_deadline_not_only_the_body(phase):
+    """r112p7 finding: only body reads recomputed the remaining time. A peer dripping the header block or the chunked
+    framing, one byte per 0.5 s (each receive inside the 30 s socket timeout), outlasted the budget. Without any
+    SIGALRM: the fetch ends at the 1.5 s deadline plus slack."""
+    import time
+    pieces = {"headers": lambda: (b"HTTP/1.1 200 OK\r\n", *(b"X-Slow: 1\r\n" for _ in range(60))),
+              "chunk-framing": lambda: (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                                        *(b"1\r\nx\r\n" for _ in range(60))),
+              "body": lambda: (b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n", *(b"x" for _ in range(60)))}[phase]
+    server, stop, url = _drip_server(pieces)
+    token = svc._DEADLINE.set(time.monotonic() + 1.5)
+    started = time.monotonic()
+    try:
+        with pytest.raises((TimeoutError, OSError)):
+            svc._fetch(url, 30, 1 << 20, "test")
+    finally:
+        svc._DEADLINE.reset(token)
+        stop.set()
+        server.close()
+    assert time.monotonic() - started < 3.0
+
+
+def test_a_normal_chunked_answer_is_still_read_whole():
+    import time
+    server, stop, url = _drip_server(lambda: (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                                              b"3\r\nabc\r\n", b"3\r\ndef\r\n", b"0\r\n\r\n"))
+    token = svc._DEADLINE.set(time.monotonic() + 10)
+    try:
+        assert svc._fetch(url, 30, 1 << 20, "test") == b"abcdef"
+    finally:
+        svc._DEADLINE.reset(token)
+        stop.set()
+        server.close()
+
+
+def test_the_cli_main_runs_under_the_hard_deadline(monkeypatch, tmp_path):
+    seen = []
+
+    class Recorder(svc._hard_deadline):
+        def __init__(self, seconds):
+            super().__init__(seconds)
+            seen.append(seconds)
+    monkeypatch.setattr(svc, "_hard_deadline", Recorder)
+    lock = tmp_path / "r.txt"
+    lock.write_text(f"x==1.0 --hash=sha256:{A}\n")
+    vlh.main(["x", str(lock)], fetch=pypi())
+    assert seen == [svc.PROVENANCE_BUDGET_S + 60]

@@ -30,6 +30,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -96,82 +97,203 @@ def _missing_required(present: list[str], paths: tuple[str, ...]) -> list[str]:
 BUILD_TARGETS = {"api": "api", "worker": "worker", "reasoner": "reasoner", "egress": "egress"}
 
 
-def payload_listing(git_dir: Path, sha: str, paths: tuple[str, ...] = DEPLOY_PATHS) -> str:
-    """`sha256  path` per shipped file at `sha`, the listing deploy-company-os.sh builds as main.sha256."""
-    tree = subprocess.run(["git", "-C", str(git_dir), "-c", "core.quotePath=false", "ls-tree", "-r", "-z",
-                           "--format=%(objectname) %(path)", sha, "--", *paths],
-                          check=True, capture_output=True).stdout
+# Every git read below is streamed through a bounded loop (never `capture_output` of git's whole answer): the bytes
+# actually transferred are counted and git is killed past the cap, a hard wall-clock budget kills a stalled git, and
+# the entry count is capped, so memory never grows with the input (only with MAX_PAYLOAD_ENTRIES short lines).
+class _GitStream:
+    """One git process read incrementally. `read`/`readline` raise Refused (and kill git) once more than `cap` bytes
+    were transferred or the shared `deadline` passed; `finish` raises CalledProcessError on a failing git."""
+
+    def __init__(self, git_dir: Path, args: list[str], deadline: float, cap: int, stdin: bool = False):
+        self.cap, self.total, self.expired = cap, 0, threading.Event()
+        self.proc = subprocess.Popen(["git", "-C", str(git_dir), *args], stdout=subprocess.PIPE,
+                                     stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        self.timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._expire)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def _expire(self):
+        self.expired.set()
+        self.proc.kill()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.timer.cancel()
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+        for pipe in (self.proc.stdout, self.proc.stdin):
+            if pipe:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    def _count(self, data: bytes) -> bytes:
+        if self.expired.is_set():
+            raise Refused(f"git did not answer within the {ARCHIVE_BUDGET_S}s release-read budget")
+        self.total += len(data)
+        if self.total > self.cap:
+            self.proc.kill()
+            raise Refused(f"the release payload is more than {self.cap} bytes")
+        return data
+
+    def read(self, n: int = 1 << 16) -> bytes:
+        return self._count(self.proc.stdout.read(n))
+
+    def readline(self) -> bytes:
+        return self._count(self.proc.stdout.readline(1 << 16))
+
+    def records(self, sep: bytes = b"\0"):
+        """Separator-terminated records, assembled from bounded reads; a record over 64 KiB is refused."""
+        pending = b""
+        while chunk := self.read():
+            pending += chunk
+            *whole, pending = pending.split(sep)
+            for record in whole:
+                if record:
+                    yield record
+            if len(pending) > 1 << 16:
+                raise Refused("a release path is longer than 64 KiB")
+        if pending:
+            yield pending
+
+    def finish(self):
+        if self.expired.is_set():
+            raise Refused(f"git did not answer within the {ARCHIVE_BUDGET_S}s release-read budget")
+        if self.proc.wait() != 0:
+            raise subprocess.CalledProcessError(self.proc.returncode, "git")
+
+
+def _tree_paths(git_dir: Path, sha: str, deadline: float) -> list[str]:
+    with _GitStream(git_dir, ["-c", "core.quotePath=false", "ls-tree", "-z", "--name-only", sha, "--", *DEPLOY_PATHS],
+                    deadline, MAX_PAYLOAD_BYTES) as git:
+        paths = [p.decode("utf-8", "surrogateescape") for p in git.records()]
+        git.finish()
+    return paths
+
+
+def payload_listing(git_dir: Path, sha: str, paths: tuple[str, ...] = DEPLOY_PATHS, deadline: float | None = None) -> str:
+    """`sha256  path` per shipped file at `sha`, the listing deploy-company-os.sh builds as main.sha256. Blobs are
+    hashed through one `git cat-file --batch`, size first, in bounded chunks; the transferred bytes, the wall clock
+    and the entry count are all capped."""
+    deadline = deadline or time.monotonic() + ARCHIVE_BUDGET_S
     lines = []
-    for entry in (e for e in tree.split(b"\0") if e):
-        obj, path = entry.decode("utf-8", "surrogateescape").split(" ", 1)
-        blob = subprocess.run(["git", "-C", str(git_dir), "cat-file", "-p", obj], check=True,
-                              capture_output=True).stdout
-        lines.append(f"{hashlib.sha256(blob).hexdigest()}  {path}")
+    with _GitStream(git_dir, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z",
+                              "--format=%(objecttype) %(objectname) %(path)", sha, "--", *paths],
+                    deadline, MAX_PAYLOAD_BYTES) as tree, \
+            _GitStream(git_dir, ["cat-file", "--batch"], deadline, MAX_PAYLOAD_BYTES, stdin=True) as blobs:
+        for entry in tree.records():
+            kind, obj, path = entry.decode("utf-8", "surrogateescape").split(" ", 2)
+            if len(lines) >= MAX_PAYLOAD_ENTRIES:
+                raise Refused(f"the release payload has more than {MAX_PAYLOAD_ENTRIES} entries")
+            if kind != "blob":                       # a submodule (gitlink) is not a file git can hash
+                raise subprocess.CalledProcessError(1, "git ls-tree")
+            blobs.proc.stdin.write(obj.encode() + b"\n")
+            blobs.proc.stdin.flush()
+            header = blobs.readline().split()
+            if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
+                raise subprocess.CalledProcessError(1, "git cat-file")
+            left, digest = int(header[2]), hashlib.sha256()
+            while left:
+                chunk = blobs.read(min(left, 1 << 16))
+                if not chunk:
+                    raise subprocess.CalledProcessError(1, "git cat-file")
+                digest.update(chunk)
+                left -= len(chunk)
+            blobs.read(1)                            # the newline after every object
+            lines.append(f"{digest.hexdigest()}  {path}")
+        tree.finish()
     missing = _missing_required([line[66:] for line in lines], paths)
     if missing:
         raise Refused(f"the release payload lacks required paths: {', '.join(missing)}")
     return "\n".join(lines) + "\n"
 
 
-def archive_listing(tar: bytes) -> str:
-    """`sha256  path` for every member of a tar, the same form as payload_listing (a symlink hashes its target)."""
-    lines = []
-    with tarfile.open(fileobj=io.BytesIO(tar)) as archive:
-        for member in archive.getmembers():
+def _scan_tar(stream, sink=None) -> tuple[list[str], list[list]]:
+    """Read a tar incrementally (mode r|): (listing lines `sha256  path` for every non-directory member, a symlink
+    hashing its target; [name, mode, kind, sha256] rows for the image inputs, docker-compose.yml excepted). Every
+    file is hashed in chunks; nothing is kept whole. The entry count is capped."""
+    lines, files = [], []
+    with tarfile.open(fileobj=stream, mode="r|") as archive:
+        for member in archive:
+            archive.members = []                     # tarfile would otherwise keep every TarInfo
             if member.isdir():
                 continue
+            if len(lines) >= MAX_PAYLOAD_ENTRIES:
+                raise Refused(f"the release payload has more than {MAX_PAYLOAD_ENTRIES} entries")
             if member.isfile():
-                data = archive.extractfile(member).read()
+                digest, source = hashlib.sha256(), archive.extractfile(member)
+                while chunk := source.read(1 << 16):
+                    digest.update(chunk)
+                hexdigest, kind = digest.hexdigest(), "file"
             elif member.issym():
-                data = member.linkname.encode("utf-8", "surrogateescape")
+                hexdigest, kind = hashlib.sha256(member.linkname.encode("utf-8", "surrogateescape")).hexdigest(), "symlink"
             else:
                 raise Refused(f"the release archive holds an unexpected entry: {member.name}")
-            lines.append(f"{hashlib.sha256(data).hexdigest()}  {member.name}")
-    return "\n".join(lines) + "\n"
+            lines.append(f"{hexdigest}  {member.name}")
+            if member.name != "docker-compose.yml":
+                files.append([member.name, member.mode & 0o777, kind, hexdigest])
+        while stream.read(1 << 16):                  # drain the end-of-archive padding so the byte count is complete
+            pass
+    return lines, files
 
 
-def release_archive(git_dir: Path, sha: str) -> bytes:
-    """The tar the deploy ships (same command as the driver), refused unless every member is byte-for-byte the
-    payload that was hashed and reviewed. `git archive` honours the commit's own .gitattributes (export-subst,
-    export-ignore), so without this check the shipped bytes could differ from the reviewed ones."""
-    present = subprocess.run(["git", "-C", str(git_dir), "-c", "core.quotePath=false", "ls-tree", "-z", "--name-only",
-                              sha, "--", *DEPLOY_PATHS], check=True, capture_output=True).stdout
-    paths = [p.decode("utf-8", "surrogateescape") for p in present.split(b"\0") if p]
-    # Bounded before anything is archived: the tar is held in memory, so the payload's blob sizes (git ls-tree -l,
-    # metadata only) must stay under MAX_PAYLOAD_BYTES (the payload is ~6 MB on 2026-12-03).
-    sizes = subprocess.run(["git", "-C", str(git_dir), "ls-tree", "-r", "-l", "-z", sha, "--", *DEPLOY_PATHS],
-                           check=True, capture_output=True).stdout
-    total = sum(int(e.split(None, 4)[3]) for e in sizes.split(b"\0") if e and e.split(None, 4)[3].isdigit())
-    if total > MAX_PAYLOAD_BYTES:
-        raise Refused(f"the release payload is {total} bytes, more than {MAX_PAYLOAD_BYTES}")
+class _Tee:
+    """The tar stream, copied to `sink` as it is read (the build context is never held in memory)."""
+
+    def __init__(self, source: _GitStream, sink):
+        self.source, self.sink = source, sink
+
+    def read(self, n: int = 1 << 16) -> bytes:
+        data = self.source.read(n)
+        if self.sink is not None:
+            self.sink.write(data)
+        return data
+
+
+def _digest_of(files: list[list]) -> str:
+    return hashlib.sha256(canonical({"build": BUILD_TARGETS, "files": sorted(files)})).hexdigest()
+
+
+def verified_release(git_dir: Path, sha: str, sink=None) -> str:
+    """The `inputs_digest` of the tar the deploy ships (same command as the driver), refused unless every member is
+    byte-for-byte the payload that was hashed and reviewed (`git archive` honours the commit's .gitattributes:
+    export-subst, export-ignore). The tar is streamed through a counted, time-limited reader and written to `sink`
+    (a file object, e.g. the gzip of the build context) when given; the caller never holds it whole."""
+    deadline = time.monotonic() + ARCHIVE_BUDGET_S
+    paths = _tree_paths(git_dir, sha, deadline)
     missing = _missing_required(paths, DEPLOY_PATHS)
     if missing:   # as the driver: only desk/ and .dockerignore may be absent (a commit from before they shipped)
         raise Refused(f"the release payload lacks required paths: {', '.join(missing)}")
-    tar = subprocess.run(["git", "-C", str(git_dir), "-c", "tar.umask=0022", "archive", "--format=tar", sha,
-                          *paths], check=True, capture_output=True).stdout if paths else b"\0" * 1024
-    if payload_digest(archive_listing(tar)) != payload_digest(payload_listing(git_dir, sha)):
+    with _GitStream(git_dir, ["-c", "tar.umask=0022", "archive", "--format=tar", sha, *paths], deadline,
+                    MAX_PAYLOAD_BYTES) as git:
+        lines, files = _scan_tar(_Tee(git, sink))
+        git.finish()
+    if payload_digest("\n".join(lines) + "\n") != payload_digest(payload_listing(git_dir, sha, deadline=deadline)):
         raise Refused("the release archive differs from the hashed payload (.gitattributes export rules?)")
-    return tar
+    return _digest_of(files)
+
+
+def release_archive(git_dir: Path, sha: str) -> bytes:
+    """The verified tar as bytes. Only for the installed legacy host's builder (tests/fixtures/legacy_release_builder.py
+    calls exactly this) and tests; memory is bounded by MAX_PAYLOAD_BYTES. Everything in this module's own path uses
+    `verified_release`, which never holds the tar."""
+    buf = io.BytesIO()
+    verified_release(git_dir, sha, buf)
+    return buf.getvalue()
 
 
 def inputs_digest(tar: bytes) -> str:
     """What an image build consumes: every non-directory release-archive member (except docker-compose.yml, which is
     removed from the build context) with its mode and type, plus the fixed component -> Dockerfile target map. JSON,
-    so the encoding is unambiguous. `rg.inputs_digest` is embedded verbatim in the driver's PREPARE/bootstrap snippet;
-    a test asserts both copies agree on fixtures with an executable bit, a symlink and a non-ASCII path."""
-    files = []
-    with tarfile.open(fileobj=io.BytesIO(tar)) as archive:
-        for member in archive.getmembers():
-            if member.isdir() or member.name == "docker-compose.yml":
-                continue
-            if member.isfile():
-                data, kind = archive.extractfile(member).read(), "file"
-            elif member.issym():
-                data, kind = member.linkname.encode("utf-8", "surrogateescape"), "symlink"
-            else:
-                raise Refused(f"the release archive holds an unexpected entry: {member.name}")
-            files.append([member.name, member.mode & 0o777, kind, hashlib.sha256(data).hexdigest()])
-    return hashlib.sha256(canonical({"build": BUILD_TARGETS, "files": sorted(files)})).hexdigest()
+    so the encoding is unambiguous. This is the digest `verified_release` returns; the copy embedded verbatim in the
+    driver's PREPARE/bootstrap snippet is pinned equal by a test on fixtures with an executable bit, a symlink and a
+    non-ASCII path."""
+    return _digest_of(_scan_tar(io.BytesIO(tar))[1])
 
 
 def diff_scope(state: dict) -> tuple[str, ...]:
@@ -540,18 +662,22 @@ NOT MEASURED, and no guarantee is given about it: that PyPI's published artifact
 image was installed from the lock with hash checking (Dockerfile text), the Dockerfile and its base image, apt
 packages and the desk stage, the interpreter and whether it uses that directory, everything outside site-packages
 (standard library, console scripts, /app), the worker and other images, and any rebuild of an image without a recipe
-change. Hashes, where pip checks them, prove only that downloaded artifacts are byte-identical to the locked ones:
-not the absence of vulnerabilities, not post-install integrity, not the whole image. Those parts are diff text you
+change. Hashes, where pip checks them, prove only that each downloaded artifact is one of the locked artifacts (a
+permitted set: a pin may list several wheels, so they do not pin one wheel per version and platform): not the
+absence of vulnerabilities, not post-install integrity, not the whole image. Those parts are diff text you
 must judge.
 "install" is the gateway's copy of the build record's status, recipe, attempt and times; the host verifier
 re-checks only that record's inputs digest and inventory. "osv" is the gateway's own query of
 api.osv.dev for these versions, at the time it states: "fixed" lists the fixed versions from each advisory's PyPI
 ECOSYSTEM ranges; which versions are vulnerable comes from the batch query alone. Each PyPI entry needs an
-ECOSYSTEM range, every ECOSYSTEM range needs "introduced", and SEMVER and GIT ranges are ignored for "fixed" (a GIT
-"fixed" is a commit). An error, or any advisory part not understood (another id, no PyPI entry for the reported
-package, a PyPI entry without an ECOSYSTEM range, an ECOSYSTEM range without "introduced", a range of any other
-type, an event in any range other than exactly one introduced/fixed/last_affected/limit string), means no evidence,
-never "nothing found" or "no fix". Comments, tests and text inside the diff remain claims.
+ECOSYSTEM range, and SEMVER and GIT ranges are ignored for "fixed" (a GIT "fixed" is a commit). In an ECOSYSTEM
+range each interval opens with "introduced" ("0" or a PEP 440 version) and may be closed by one fixed,
+last_affected or limit event (a PEP 440 version); an interval with no closing event is an unfixed vulnerability (an
+empty "fixed" list, never a pass). An error, or any advisory part not understood (another id, no PyPI entry for the
+reported package, a PyPI entry without an ECOSYSTEM range, an ECOSYSTEM range whose first event is not "introduced",
+a closing event with no open interval, two closing events or two "introduced" in a row, a value that is not a PEP 440
+version, a range of any other type, an event other than exactly one introduced/fixed/last_affected/limit string),
+means no evidence, never "nothing found" or "no fix". Comments, tests and text inside the diff remain claims.
 
 """
 REVIEW_PROMPT_SHA256 = hashlib.sha256(RELEASE_REVIEW_PROMPT.encode()).hexdigest()
@@ -617,7 +743,9 @@ OSV_SOURCE = "api.osv.dev"
 # The host re-measures a missing api image inventory at most this often (release_host._complete_inventory); after
 # that the build record says so and the gateway reports it to the founder instead of waiting.
 INVENTORY_ATTEMPTS = 3
-MAX_PAYLOAD_BYTES = 256 << 20           # release_archive holds the payload tar in memory
+MAX_PAYLOAD_BYTES = 256 << 20           # transferred bytes per git stream, counted while reading (payload ~6 MB)
+MAX_PAYLOAD_ENTRIES = 20_000            # entries in the payload (it has ~700 on 2026-12-03)
+ARCHIVE_BUDGET_S = 120                  # one hard wall-clock budget for every git read of one release
 MAX_LOCK_BYTES = 2 << 20                 # a requirements.txt larger than this is not read as a lock
 PROVENANCE_SOURCE = "pypi.org"
 MAX_DEPENDENCIES = 256 * 1024

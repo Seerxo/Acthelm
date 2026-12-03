@@ -869,7 +869,7 @@ def test_an_archive_with_an_unexpected_member_type_is_refused():
         fifo.type = tarfile.FIFOTYPE
         t.addfile(fifo)
     with pytest.raises(rg.Refused, match="unexpected entry"):
-        rg.archive_listing(buf.getvalue())
+        rg.inputs_digest(buf.getvalue())
 
 
 
@@ -2048,7 +2048,7 @@ def test_an_idle_timer_tick_reads_no_candidate_archive(tmp_path, monkeypatch):
     monkeypatch.setattr(host, "BUILDS", tmp_path / "builds")
     (tmp_path / "builds").mkdir(mode=0o755)
     monkeypatch.setattr(host, "untrusted_path", lambda p: None)
-    monkeypatch.setattr(rg, "release_archive", lambda *a: pytest.fail("no archive on an idle tick"))
+    monkeypatch.setattr(rg, "verified_release", lambda *a, **k: pytest.fail("no archive on an idle tick"))
     monkeypatch.setattr(rg, "read_ledger", lambda path: {"last_sha": "1" * 40})
     monkeypatch.setattr(rg, "chain_parent", lambda state: "1" * 40)
     monkeypatch.setattr(host, "_git", lambda cfg, *a: "2" * 40)
@@ -2061,22 +2061,13 @@ def test_an_idle_timer_tick_reads_no_candidate_archive(tmp_path, monkeypatch):
     digest = "ab" * 32
     (tmp_path / "builds" / f"{digest}.json").write_text(json.dumps(
         {"inputs_digest": digest, "built_from_sha": "2" * 40, "status": "ready", "attempt": 1}))
+    host._auto_prepare(cfg, now=NOW, run=None, docker=None)
+    assert measured == []                                   # a record without an index entry is not found
+    host._write_index("2" * 40, digest)
     monkeypatch.setattr(host, "read_build_record", lambda d: (json.loads((tmp_path / "builds" / f"{d}.json")
                                                                           .read_text()), None))
     host._auto_prepare(cfg, now=NOW, run=None, docker=None)
     assert [r["built_from_sha"] for r in measured] == ["2" * 40]
-
-
-def test_a_payload_over_the_cap_is_refused_before_it_is_archived(hw, monkeypatch):
-    """The payload tar is held in memory: its blob sizes (ls-tree -l) are summed first and a payload over
-    MAX_PAYLOAD_BYTES is refused before `git archive` runs."""
-    calls = []
-    real = rg.subprocess.run
-    monkeypatch.setattr(rg.subprocess, "run", lambda argv, **kw: (calls.append(argv), real(argv, **kw))[1])
-    monkeypatch.setattr(rg, "MAX_PAYLOAD_BYTES", 10)
-    with pytest.raises(rg.Refused, match="more than 10"):
-        rg.release_archive(hw.hcfg.clone, hw.base)
-    assert not any("archive" in a for a in calls)
 
 
 def test_inventory_bounded(monkeypatch):
@@ -2196,8 +2187,9 @@ def test_an_exec_bit_only_recipe_change_is_a_recipe_change_everywhere(tmp_path, 
     monkeypatch.setattr(host, "_git", lambda *a: "")
     monkeypatch.setattr(host.subprocess, "run", lambda argv, **k: real_run(argv, **k) if argv[0] == "git"
                         else subprocess.CompletedProcess(argv, 0))
-    monkeypatch.setattr(rg, "release_archive", lambda clone, s: b"tar")
-    monkeypatch.setattr(rg, "inputs_digest", lambda tar: digest)
+    monkeypatch.setattr(rg, "verified_release", lambda clone, sha, sink=None: digest)
+    monkeypatch.setattr(host, "BUILDS", tmp_path / "builds")
+    (tmp_path / "builds").mkdir(exist_ok=True)
     monkeypatch.setattr(host, "_build_record_path", lambda d: tmp_path / f"{d}.json")
     monkeypatch.setattr(host, "build_release", lambda cfg, s, d: None)
     monkeypatch.setattr(host, "_bounds_line", lambda out: {"inputs": digest, **images})
@@ -2223,8 +2215,9 @@ def test_prepare_measures_the_inventory_only_for_a_recipe_change(tmp_path, monke
     monkeypatch.setattr(host, "_recipe_changed", lambda cfg, a, b: recipe)
     monkeypatch.setattr(host, "_git", lambda *a: "")
     monkeypatch.setattr(host.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
-    monkeypatch.setattr(rg, "release_archive", lambda clone, sha: b"tar")
-    monkeypatch.setattr(rg, "inputs_digest", lambda tar: digest)
+    monkeypatch.setattr(rg, "verified_release", lambda clone, sha, sink=None: digest)
+    monkeypatch.setattr(host, "BUILDS", tmp_path / "builds")
+    (tmp_path / "builds").mkdir(exist_ok=True)
     monkeypatch.setattr(host, "_build_record_path", lambda d: tmp_path / f"{d}.json")
     monkeypatch.setattr(host, "build_release", lambda cfg, sha, d: None)
     monkeypatch.setattr(host, "_bounds_line", lambda out: {"inputs": digest, **images})
@@ -2241,3 +2234,73 @@ def test_prepare_measures_the_inventory_only_for_a_recipe_change(tmp_path, monke
         assert call()["outcome"] == "PREPARED"
     record = json.loads((tmp_path / f"{digest}.json").read_text())
     assert record["status"] == "ready" and record["images"] == images and "installed" not in record
+    assert host._indexed_record("2" * 40)[0]["inputs_digest"] == digest        # prepare indexed it by commit
+
+
+def test_the_pending_record_is_found_directly_among_thousands(tmp_path, monkeypatch):
+    """r112p7 finding: a 1000-record scan cap skipped a valid pending record forever. builds/by-sha/<sha> names the
+    record: one bounded read, no directory listing, whatever the number of records."""
+    builds = tmp_path / "builds"
+    builds.mkdir()
+    monkeypatch.setattr(host, "BUILDS", builds)
+    monkeypatch.setattr(host, "untrusted_path", lambda p: None)
+    for i in range(3000):
+        d = f"{i:064x}"
+        (builds / f"{d}.json").write_text(json.dumps({"inputs_digest": d, "built_from_sha": f"{i:040x}",
+                                                      "status": "ready", "attempt": 1}))
+    target = "f" * 64
+    sha = "e" * 40
+    (builds / f"{target}.json").write_text(json.dumps({"inputs_digest": target, "built_from_sha": sha,
+                                                       "status": "ready", "attempt": 1}))
+    assert host._pending_inventory_record(sha) is None                 # no index entry: bounded refusal, no scan
+    host._write_index(sha, target)
+    monkeypatch.setattr(Path, "glob", lambda *a, **k: pytest.fail("no directory scan"))
+    monkeypatch.setattr(Path, "iterdir", lambda *a, **k: pytest.fail("no directory scan"))
+    assert host._pending_inventory_record(sha)["inputs_digest"] == target
+    # a record that already has its inventory, a different commit, or a damaged index entry is not pending
+    (builds / f"{target}.json").write_text(json.dumps({"inputs_digest": target, "built_from_sha": sha,
+                                                       "status": "ready", "attempt": 1, "installed": {}}))
+    assert host._pending_inventory_record(sha) is None
+    (builds / "by-sha" / sha).write_text("not json")
+    assert host._pending_inventory_record(sha) is None
+    assert host._pending_inventory_record("nothex") is None
+
+
+def test_prepare_backfills_the_index_for_a_record_that_predates_it(tmp_path, monkeypatch):
+    digest, sha = "ab" * 32, "2" * 40
+    images = {n: "sha256:" + str(i) * 64 for i, n in enumerate(rg.BOUND, 1)}
+    builds = tmp_path / "builds"
+    builds.mkdir()
+    (builds / f"{digest}.json").write_text(json.dumps({"inputs_digest": digest, "built_from_sha": sha, "attempt": 1,
+                                                       "status": "ready", "images": images}))
+    monkeypatch.setattr(host, "BUILDS", builds)
+    monkeypatch.setattr(host, "untrusted_path", lambda p: None)
+    monkeypatch.setattr(host, "bundle_problem", lambda **k: None)
+    monkeypatch.setattr(rg, "read_ledger", lambda path: {"last_sha": "1" * 40})
+    monkeypatch.setattr(rg, "chain_parent", lambda state: None)
+    monkeypatch.setattr(host, "_recipe_changed", lambda cfg, a, b: True)
+    monkeypatch.setattr(host, "_git", lambda *a: "")
+    monkeypatch.setattr(host.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
+    monkeypatch.setattr(rg, "verified_release", lambda clone, s, sink=None: digest)
+    monkeypatch.setattr(host, "api_inventory", lambda image, docker: {"image": image, "packages": [["pip", "25.0.1"]]})
+    cfg = type("C", (), {"run_root": tmp_path / "run", "clone": tmp_path, "fetch_url": "x", "branch": "main",
+                         "ledger": None, "repository": "seerxo/os"})()
+    out = host._prepare_locked(cfg, sha, founder=True, retry=False, bootstrap=False, now=NOW,
+                               run=lambda env, script: (0, ""), docker=None)
+    assert out["outcome"] == "PREPARED"
+    assert (builds / "by-sha" / sha).exists()
+
+
+def test_record_rows_with_absolute_paths_are_verified_or_refused():
+    """r112p7 finding: absolute RECORD paths were skipped unmeasured. Inside the measured site-packages they are
+    verified like any other row; outside it they are refused."""
+    dist = {"a-1.dist-info": "Name: a\nVersion: 1\n"}
+    inside = host.SITE_PACKAGES + "/a/__init__.py"
+    body = b"x = 1\n"
+    tar = lambda row: site_tar(dist, extra=[("a/__init__.py", body)], unrecorded={"a/__init__.py"}, rows=[row])  # noqa: E731
+    assert inventory(tar(f"{inside},{_rec(body)},{len(body)}"))["packages"] == [["a", "1"]]
+    with pytest.raises(rg.Refused, match="differs from its RECORD"):
+        inventory(tar(f"{inside},{_rec(b'other')},{len(body)}"))
+    for outside in ("/usr/bin/a", host.SITE_PACKAGES, "/etc/passwd"):
+        with pytest.raises(rg.Refused, match="absolute path outside site-packages"):
+            inventory(tar(f"{outside},sha256=abc,9"))
