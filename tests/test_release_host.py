@@ -2042,6 +2042,43 @@ def test_a_refused_inventory_records_why(tmp_path, monkeypatch):
     assert saved["status"] == "failed" and ".pth found" in saved["problem"]
 
 
+def test_an_idle_timer_tick_reads_no_candidate_archive(tmp_path, monkeypatch):
+    """r112fix5 rehearsal: the timer archived and hashed a recipe-changing candidate on every idle tick. It now only
+    looks for a record the founder's prepare wrote for that commit (built_from_sha) and reads no archive."""
+    monkeypatch.setattr(host, "BUILDS", tmp_path / "builds")
+    (tmp_path / "builds").mkdir(mode=0o755)
+    monkeypatch.setattr(host, "untrusted_path", lambda p: None)
+    monkeypatch.setattr(rg, "release_archive", lambda *a: pytest.fail("no archive on an idle tick"))
+    monkeypatch.setattr(rg, "read_ledger", lambda path: {"last_sha": "1" * 40})
+    monkeypatch.setattr(rg, "chain_parent", lambda state: "1" * 40)
+    monkeypatch.setattr(host, "_git", lambda cfg, *a: "2" * 40)
+    monkeypatch.setattr(host, "_recipe_changed", lambda cfg, state, sha: True)
+    measured = []
+    monkeypatch.setattr(host, "_complete_inventory", lambda path, record, docker: measured.append(record))
+    cfg = type("C", (), {"ledger": None, "fetch_url": "x", "branch": "main", "clone": tmp_path})()
+    host._auto_prepare(cfg, now=NOW, run=None, docker=None)
+    assert measured == []                                   # nobody prepared it: nothing read, nothing measured
+    digest = "ab" * 32
+    (tmp_path / "builds" / f"{digest}.json").write_text(json.dumps(
+        {"inputs_digest": digest, "built_from_sha": "2" * 40, "status": "ready", "attempt": 1}))
+    monkeypatch.setattr(host, "read_build_record", lambda d: (json.loads((tmp_path / "builds" / f"{d}.json")
+                                                                          .read_text()), None))
+    host._auto_prepare(cfg, now=NOW, run=None, docker=None)
+    assert [r["built_from_sha"] for r in measured] == ["2" * 40]
+
+
+def test_a_payload_over_the_cap_is_refused_before_it_is_archived(hw, monkeypatch):
+    """The payload tar is held in memory: its blob sizes (ls-tree -l) are summed first and a payload over
+    MAX_PAYLOAD_BYTES is refused before `git archive` runs."""
+    calls = []
+    real = rg.subprocess.run
+    monkeypatch.setattr(rg.subprocess, "run", lambda argv, **kw: (calls.append(argv), real(argv, **kw))[1])
+    monkeypatch.setattr(rg, "MAX_PAYLOAD_BYTES", 10)
+    with pytest.raises(rg.Refused, match="more than 10"):
+        rg.release_archive(hw.hcfg.clone, hw.base)
+    assert not any("archive" in a for a in calls)
+
+
 def test_inventory_bounded(monkeypatch):
     """The copy is read through a cap and killed past it: never buffered whole."""
     tar = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n" + "x" * 50_000})

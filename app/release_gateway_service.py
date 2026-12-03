@@ -69,6 +69,7 @@ EVIDENCE_HARD_DEADLINE_S = PROVENANCE_BUDGET_S + OSV_BUDGET_S + 60
 # A fixed version as OSV states it: printable, no whitespace or control characters, bounded.
 _FIXED_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!-]{0,63}")
 _PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+_EVENT_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!:-]{0,127}")   # any OSV event value (SEMVER/GIT included)
 
 
 class EvidenceTimeout(Exception):
@@ -282,10 +283,14 @@ def _fetch(request, timeout_s: float, cap: int, what: str) -> bytes:
     with _OPENER.open(request, timeout=left()) as response:
         if response.status != 200 or response.geturl() != url:
             raise RuntimeError(f"{what} answered HTTP {response.status} from another URL or with an error")
+        sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+        read = getattr(response, "read1", None) or response.read   # one receive at a time, never a 64 KiB drip
         chunks, size = [], 0
         while True:
-            left()
-            chunk = response.read(1 << 16)
+            remaining = left()
+            if sock is not None:       # every blocking receive waits at most what is left of the deadline
+                sock.settimeout(remaining)
+            chunk = read(1 << 16)
             if not chunk:
                 break
             size += len(chunk)
@@ -390,15 +395,19 @@ def _osv_fixed(a, vid: str) -> dict | None:
             return None
         for r in ranges:
             events = r.get("events") if isinstance(r, dict) else None
+            # Every event: exactly one known kind, a non-empty value without whitespace (a version, "0" or a commit).
             if not isinstance(events, list) or not events or not all(
                     isinstance(e, dict) and len(e) == 1 and set(e) <= OSV_EVENT_KINDS
-                    and isinstance(next(iter(e.values())), str) for e in events):
+                    and isinstance(next(iter(e.values())), str) and _EVENT_VALUE.fullmatch(next(iter(e.values())))
+                    for e in events):
                 return None
-            if r.get("type") == "ECOSYSTEM" and any("introduced" in e for e in events):
-                fixes = [e["fixed"] for e in events if "fixed" in e]
-                if not all(_FIXED_VERSION.fullmatch(v) for v in fixes):
-                    return None                   # an empty or malformed fixed version is not understood
-                versions = (versions or []) + fixes
+            if r.get("type") == "ECOSYSTEM":
+                # The range must open with `introduced` (a version or "0"); a fixed/last_affected/limit before any
+                # introduced, or a malformed version, is not understood: the whole advisory gives no evidence.
+                if "introduced" not in events[0] or not all(_FIXED_VERSION.fullmatch(next(iter(e.values())))
+                                                            for e in events):
+                    return None
+                versions = (versions or []) + [e["fixed"] for e in events if "fixed" in e]
             elif r.get("type") not in ("SEMVER", "GIT"):
                 return None
         if versions is None:                      # no ECOSYSTEM range: what is fixed is not stated

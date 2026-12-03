@@ -137,6 +137,13 @@ def release_archive(git_dir: Path, sha: str) -> bytes:
     present = subprocess.run(["git", "-C", str(git_dir), "-c", "core.quotePath=false", "ls-tree", "-z", "--name-only",
                               sha, "--", *DEPLOY_PATHS], check=True, capture_output=True).stdout
     paths = [p.decode("utf-8", "surrogateescape") for p in present.split(b"\0") if p]
+    # Bounded before anything is archived: the tar is held in memory, so the payload's blob sizes (git ls-tree -l,
+    # metadata only) must stay under MAX_PAYLOAD_BYTES (the payload is ~6 MB on 2026-12-03).
+    sizes = subprocess.run(["git", "-C", str(git_dir), "ls-tree", "-r", "-l", "-z", sha, "--", *DEPLOY_PATHS],
+                           check=True, capture_output=True).stdout
+    total = sum(int(e.split(None, 4)[3]) for e in sizes.split(b"\0") if e and e.split(None, 4)[3].isdigit())
+    if total > MAX_PAYLOAD_BYTES:
+        raise Refused(f"the release payload is {total} bytes, more than {MAX_PAYLOAD_BYTES}")
     missing = _missing_required(paths, DEPLOY_PATHS)
     if missing:   # as the driver: only desk/ and .dockerignore may be absent (a commit from before they shipped)
         raise Refused(f"the release payload lacks required paths: {', '.join(missing)}")
@@ -610,6 +617,7 @@ OSV_SOURCE = "api.osv.dev"
 # The host re-measures a missing api image inventory at most this often (release_host._complete_inventory); after
 # that the build record says so and the gateway reports it to the founder instead of waiting.
 INVENTORY_ATTEMPTS = 3
+MAX_PAYLOAD_BYTES = 256 << 20           # release_archive holds the payload tar in memory
 MAX_LOCK_BYTES = 2 << 20                 # a requirements.txt larger than this is not read as a lock
 PROVENANCE_SOURCE = "pypi.org"
 MAX_DEPENDENCIES = 256 * 1024

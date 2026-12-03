@@ -295,3 +295,96 @@ def test_a_fixed_version_must_be_a_well_formed_version_string(fixed):
         svc.osv_evidence(facts, NOW, fetch)
     advisory["affected"][0]["ranges"][0]["events"][1]["fixed"] = "1.0.post1"
     assert svc.osv_evidence(facts, NOW, fetch)["fixed"] == {"GHSA-x": {"a": ["1.0.post1"]}}
+
+
+@pytest.mark.parametrize("events", [
+    [{"introduced": ""}, {"fixed": "1.0"}],                    # empty introduced
+    [{"fixed": "1.0"}, {"introduced": "0"}],                   # a fix before any introduced
+    [{"last_affected": "0.9"}, {"introduced": "0"}],
+    [{"introduced": "0"}, {"fixed": ""}], [{"introduced": "0"}, {"limit": " "}],
+], ids=["empty-introduced", "fixed-first", "last-affected-first", "empty-fixed", "blank-limit"])
+def test_malformed_osv_ranges_give_no_evidence(events):
+    """r112fix5 rehearsal: an empty introduced produced an empty fix list and a fix before any introduced was reported
+    as a fix. An ECOSYSTEM range must open with introduced and every value be a well-formed version: else no
+    evidence (retry later)."""
+    facts = {"installed": {"packages": [["a", "1.0"]]}, "pins": [["a", "1.0", ""]], "pins_changed": []}
+    advisory = {"id": "GHSA-x", "affected": [{"package": {"name": "a", "ecosystem": "PyPI"},
+                                             "ranges": [{"type": "ECOSYSTEM", "events": events}]}]}
+    fetch = lambda path, body=None: json.dumps(
+        {"results": [{"vulns": [{"id": "GHSA-x"}]}]} if path == "querybatch" else advisory).encode()
+    with pytest.raises(ValueError):
+        svc.osv_evidence(facts, NOW, fetch)
+
+
+def test_the_cli_is_bounded_by_its_budget_against_a_slow_drip_server(monkeypatch, capsys, tmp_path):
+    """r112fix5 rehearsal: a peer sending small chunks forever kept a read alive past the budget, and the CLI has no
+    outer alarm. Every receive now waits at most what is left of the deadline: the CLI returns (unverified, exit 2)
+    within its budget plus a small slack."""
+    import socket
+    import threading
+    import time
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+            while not stop.is_set():
+                try:
+                    conn.sendall(b"x")
+                except OSError:
+                    break
+                time.sleep(2.0)                         # one byte, then nothing for 2 s
+            conn.close()
+    threading.Thread(target=serve, daemon=True).start()
+    monkeypatch.setattr(svc, "PYPI_URL", f"http://127.0.0.1:{server.getsockname()[1]}/pypi")
+    monkeypatch.setattr(svc, "PROVENANCE_BUDGET_S", 2.5)
+    lock = tmp_path / "r.txt"
+    lock.write_text(f"x==1.0 --hash=sha256:{A}\n")
+    started = time.monotonic()
+    try:
+        assert vlh.main(["x", str(lock)]) == 2 and "unverified" in capsys.readouterr().out
+    finally:
+        stop.set()
+        server.close()
+    # Without a per-receive timeout the receive started at ~2 s would wait for the next byte at ~4 s.
+    assert time.monotonic() - started < 3.4
+
+
+def test_an_ignored_range_with_a_malformed_value_also_gives_no_evidence():
+    """Sweep: every OSV event value is validated (non-empty, no whitespace), in SEMVER and GIT ranges too, even though
+    their values are not published as fixes."""
+    facts = {"installed": {"packages": [["a", "1.0"]]}, "pins": [["a", "1.0", ""]], "pins_changed": []}
+    for bad in ("", "abc def", "x" * 200):
+        advisory = {"id": "GHSA-x", "affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [
+            {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]},
+            {"type": "GIT", "repo": "r", "events": [{"introduced": "0"}, {"fixed": bad}]}]}]}
+        fetch = lambda path, body=None, a=advisory: json.dumps(
+            {"results": [{"vulns": [{"id": "GHSA-x"}]}]} if path == "querybatch" else a).encode()
+        with pytest.raises(ValueError):
+            svc.osv_evidence(facts, NOW, fetch)
+
+
+def test_the_reviewer_prompt_loses_nothing_in_compact_json():
+    """The model reads review_model_prompt: the constant instructions, unchanged, then the packet as compact JSON. The
+    JSON parses back to exactly the packet the attestation digest covers; the V1 instructions and their pinned digest
+    are unchanged."""
+    import hashlib
+    from tests.test_release_gateway import PROD_PROMPT_SHA256
+    deps = {"sha": "a" * 40, "x": [1, {"y": "z"}]}
+    for packet in (rg.review_packet("seerxo/os", "1" * 40, "2" * 40, "diff --git a b\n+x \"q\"\n", "ab" * 16),
+                   rg.review_packet("seerxo/os", "1" * 40, "2" * 40, "d", "ab" * 16, deps)):
+        prompt = rg.review_model_prompt(packet)
+        instructions = rg.review_prompt(packet)
+        assert prompt.startswith(instructions) and json.loads(prompt[len(instructions):]) == packet
+        assert hashlib.sha256(rg.canonical(json.loads(prompt[len(instructions):]))).hexdigest() == \
+            hashlib.sha256(rg.canonical(packet)).hexdigest()
+    assert hashlib.sha256(rg.RELEASE_REVIEW_PROMPT_V1.encode()).hexdigest() == PROD_PROMPT_SHA256
+    assert PROD_PROMPT_SHA256.startswith("ce99da18")
