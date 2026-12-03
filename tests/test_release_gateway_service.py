@@ -141,7 +141,7 @@ class World:
         if self.osv_error:
             raise self.osv_error
         return {"source": "api.osv.dev", "queried_at": now.isoformat(), "response_sha256": "ab" * 32,
-                "vulnerable": {"a==0.9": ["GHSA-x"]}, "fixed": {"GHSA-x": {"a": ["1.0"]}}}
+                "vulnerable": {"a==0.9": ["GHSA-x"]}}
 
     def provenance(self, lock_text, now):
         """The gateway's PyPI check with every lock hash taken as published (provenance_evidence is tested offline in
@@ -541,19 +541,23 @@ def test_deps_tick_ok(w):
     assert w.host_verify("x")["sha"] == sha and running != sha
 
 
-def test_deps_an_exhausted_inventory_is_the_founders_not_a_silent_wait(w):
-    """r112fix2 rehearsal: after INVENTORY_ATTEMPTS failed measurements the host stops re-measuring, but the gateway
-    kept saying "the host re-measures it". Now an explicit FOUNDER_ACTION_REQUIRED (not counted, not final: after the
-    founder's prepare --retry the same commit continues)."""
+def test_deps_a_missing_or_foreign_inventory_is_the_founders_never_a_wait(w):
+    """prepare is the only place that measures: a record with no inventory, or one built from another commit, is a
+    FOUNDER_ACTION_REQUIRED naming `prepare --founder` (not counted, not final: after prepare the same commit goes on)."""
     running_lock(w)
     sha = bump(w, packages=None)
     path = w.builds / f"{w.inputs_of(sha)}.json"
-    path.write_text(json.dumps(json.loads(path.read_text()) | {"inventory_attempts": rg.INVENTORY_ATTEMPTS}))
     out = w.tick()
-    assert out["outcome"] == "FOUNDER_ACTION_REQUIRED" and "prepare --retry" in out["reason"]
-    assert w.check_calls == [] and sha not in json.loads(w.cfg.state.read_text()).get("done", {})
-    path.write_text(json.dumps(json.loads(path.read_text()) | {"inventory_attempts": 1}))
-    assert w.tick()["outcome"] == "WAITING" and "1/3" in w.tick()["reason"]
+    assert out["outcome"] == "FOUNDER_ACTION_REQUIRED" and f"prepare --founder {sha}" in out["reason"]
+    assert w.check_calls == [] and w.osv_calls == [] and sha not in json.loads(w.cfg.state.read_text()).get("done", {})
+    assert sha not in json.loads(w.cfg.state.read_text()).get("attempts", {})        # not counted
+    record = json.loads(path.read_text())
+    measured = {"installed": {"image": record["images"]["api"], "packages": [["a", "1.0"], ["pip", "25.0.1"]]}}
+    path.write_text(json.dumps(record | measured | {"built_from_sha": "9" * 40}))
+    out = w.tick()
+    assert out["outcome"] == "FOUNDER_ACTION_REQUIRED" and "another commit" in out["reason"] and w.check_calls == []
+    path.write_text(json.dumps(record | measured))
+    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"                  # the record prepare wrote proceeds
 
 
 def test_deps_a_failed_build_record_is_the_founders_with_its_reason(w):
@@ -589,7 +593,7 @@ def test_a_realistic_113_packet_fits_the_reasoner_with_margin():
                           "packages": sorted([r[0], r[1]] for r in pins) + [["pip", "25.0.1"]]},
             "pins": pins, "pins_changed": [["pkg-1", "1.0.0", "1.0.1"]],
             "osv": {"source": "api.osv.dev", "queried_at": NOW.isoformat(), "response_sha256": "d" * 64,
-                    "vulnerable": {"pkg-1==1.0.0": ["GHSA-x"]}, "fixed": {"GHSA-x": {"pkg-1": ["1.0.1"]}}},
+                    "vulnerable": {"pkg-1==1.0.0": ["GHSA-x"]}},
             "provenance": {"source": "pypi.org", "queried_at": NOW.isoformat(), "response_sha256": "e" * 64,
                            "pins": 51, "hashes": 51 * 22}}
     packet = rg.review_packet("seerxo/os", "1" * 40, "a" * 40, diff, "ab" * 16, deps)
@@ -617,16 +621,6 @@ def test_a_packet_too_large_for_the_reasoner_is_never_sent_and_never_poisons_the
     out = w2.tick()
     assert out["outcome"] == "PACKET_TOO_LARGE" and len(w2.review_calls) == 1
     assert not json.loads(w2.cfg.state.read_text()).get("rejected_on")
-
-
-def test_deps_wait(w):
-    """A record without an inventory (built under the old host bundle) waits before any attempt is counted."""
-    running_lock(w)
-    sha = bump(w, packages=None)
-    out = w.tick()
-    assert out["outcome"] == "WAITING" and "inventory" in out["reason"]
-    assert w.check_calls == [] and w.osv_calls == []
-    assert sha not in json.loads(w.cfg.state.read_text()).get("attempts", {})
 
 
 def test_deps_refused(tmp_path):
@@ -716,109 +710,17 @@ def test_deps_osv():
 
     def fetch(path, body=None):
         calls.append(path)
-        if path == "querybatch":
-            assert [q["version"] for q in body["queries"]] == ["0.9", "1.0", "25.0.1"]
-            return json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]}).encode()
-        return json.dumps({"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosystem": "PyPI"},
-                                         "ranges": [{"type": "ECOSYSTEM",
-                                                     "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]},
-                                        {"package": {"name": "a", "ecosystem": "npm"}}]}).encode()
+        assert [q["version"] for q in body["queries"]] == ["0.9", "1.0", "25.0.1"]
+        return json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]}).encode()
     out = svc.osv_evidence(facts, NOW, fetch)
-    assert out["vulnerable"] == {"a==0.9": ["GHSA-x"]} and out["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
-    assert calls == ["querybatch", "vulns/GHSA-x"] and rg.digest_ok(out["response_sha256"])
-    for answer in ({"results": []}, {"results": [{"next_page_token": "t"}] * 3},      # short, paginated, strange
+    assert out == {"source": rg.OSV_SOURCE, "queried_at": NOW.isoformat(), "response_sha256": out["response_sha256"],
+                   "vulnerable": {"a==0.9": ["GHSA-x"]}}              # advisory IDs per pin; no detail, no fixed versions
+    assert calls == ["querybatch"] and rg.digest_ok(out["response_sha256"])
+    many = {"results": [{"vulns": [{"id": f"GHSA-{i}"} for i in range(svc.MAX_OSV_VULNS + 1)]}, {}, {}]}
+    for answer in (many, {"results": []}, {"results": [{"next_page_token": "t"}] * 3},   # too many, short, paginated
                    {"results": [{"vulns": [{"id": "../x"}]}] * 3}):
         with pytest.raises(ValueError):
             svc.osv_evidence(facts, NOW, lambda path, body=None, a=answer: json.dumps(a).encode())
-
-
-GOOD_ADVISORY = {"id": "GHSA-x", "affected": [{"package": {"name": "A", "ecosystem": "PyPI"}, "ranges": [
-    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]}]}
-PYPI_A = {"package": {"name": "a", "ecosystem": "PyPI"}}
-
-
-@pytest.mark.parametrize("bad", [
-    {"error": "not found"}, {"code": 5, "message": "not found"}, GOOD_ADVISORY | {"error": "x"},
-    {"id": "GHSA-x"}, GOOD_ADVISORY | {"affected": []}, GOOD_ADVISORY | {"affected": None},
-    GOOD_ADVISORY | {"id": "GHSA-y"}, GOOD_ADVISORY | {"affected": ["x"]},
-    GOOD_ADVISORY | {"affected": [{"package": {"ecosystem": "PyPI"}}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": None}]}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "b", "ecosystem": "PyPI"}}]},      # not the reported package
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "npm"}}]}, [], "x",
-    # rev6: a PyPI entry without usable ranges is missing evidence, never "no fixed versions"
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": []}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": []}]}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{}]}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": ["x"]}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [{"events": [{}]}]}]},
-    GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"},
-                                   "ranges": [{"events": [{"fixed": 1}]}]}]},
-    # rev7 finding 1 (I2): only OSV's event kinds, one per event; an ECOSYSTEM range with `introduced` is required
-    *[GOOD_ADVISORY | {"affected": [PYPI_A | {"ranges": [r]}]} for r in (
-        {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"unexpected": "value"}]},
-        {"type": "ECOSYSTEM", "events": [{"introduced": "0", "fixed": "1.0"}]},
-        {"events": [{"introduced": "0"}, {"fixed": "1.0"}]},                                     # no type
-        {"type": "GIT", "repo": "r", "events": [{"introduced": "0"}, {"fixed": "abc123"}]},         # GIT only
-        {"type": "ECOSYSTEM", "events": [{"fixed": "1.0"}]},                                     # no introduced
-        {"type": "SEMVER", "events": [{"introduced": "0"}]},                                      # no ECOSYSTEM
-        {"type": "OTHER", "events": [{"introduced": "0"}]})],
-    GOOD_ADVISORY | {"affected": [{"package": "a"}] + GOOD_ADVISORY["affected"]},                 # package not object
-], ids=["err", "grpc", "errbeside", "noaffected", "empty", "null", "otherid", "notobj", "noname", "eventsnull",
-        "otherpkg", "nopypi", "list", "str", "noranges", "emptyranges", "emptyevents", "rangenoevents",
-        "rangenotobj", "emptyevent", "fixednotstr"] + [f"rev7-{i}" for i in range(8)])
-def test_osv_advisory_detail_fails_closed(bad):
-    """rev5 stage-2 finding 2: {"error": ...} used to read as an advisory with no fixed versions (a missing
-    `affected` defaulted to []). An advisory detail is validated like the batch: anything else raises
-    (counted infrastructure), never "no fixed versions"."""
-    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
-             "pins_changed": [["a", "0.9", "1.0"]]}
-
-    def fetch(answer):
-        return lambda path, body=None: json.dumps(
-            {"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]} if path == "querybatch" else answer).encode()
-    with pytest.raises(ValueError):
-        svc.osv_evidence(facts, NOW, fetch(bad))
-    assert svc.osv_evidence(facts, NOW, fetch(GOOD_ADVISORY))["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
-    unfixed = GOOD_ADVISORY | {"affected": [{"package": {"name": "a", "ecosystem": "PyPI"},
-                                             "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]}]}
-    assert svc.osv_evidence(facts, NOW, fetch(unfixed))["fixed"] == {"GHSA-x": {"a": []}}   # stated, not missing
-    # A GIT range's `fixed` is a commit, never a version; a repository-only entry is skipped.
-    mixed = GOOD_ADVISORY | {"affected": [{"ranges": [{"type": "GIT", "events": [{"introduced": "0"}]}]}, PYPI_A | {
-        "ranges": [{"type": "GIT", "repo": "r", "events": [{"introduced": "0"}, {"fixed": "abc123"}]},
-                   {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]}]}
-    assert svc.osv_evidence(facts, NOW, fetch(mixed))["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
-
-
-def test_ignored_semver_and_git_ranges_never_turn_osv_into_a_pass(tmp_path):
-    """rev9 (prompt aligned with _osv_fixed): ignoring SEMVER/GIT ranges can never produce a pass. Which versions are
-    vulnerable comes from the fail-closed batch query alone; an advisory whose PyPI entry has only SEMVER/GIT ranges
-    (no ECOSYSTEM range with `introduced`) is no evidence; ECOSYSTEM + GIT still reports the vulnerability, with fixed
-    versions from ECOSYSTEM only (the GIT `fixed` commit is not a version)."""
-    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
-             "pins_changed": [["a", "0.9", "1.0"]]}
-    eco = {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}
-    git = {"type": "GIT", "repo": "https://example.invalid/a", "events": [{"introduced": "0"}, {"fixed": "c0ffee"}]}
-    semver = {"type": "SEMVER", "events": [{"introduced": "0.0.0"}, {"fixed": "1.0.0"}]}
-
-    def fetch(*ranges):
-        advisory = {"id": "GHSA-x", "affected": [PYPI_A | {"ranges": list(ranges)}]}
-        return lambda path, body=None: json.dumps(
-            {"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]} if path == "querybatch" else advisory).encode()
-    for ranges in ([git], [semver], [git, semver], [{"type": "SEMVER", "events": [{"fixed": "1.0.0"}]}]):
-        with pytest.raises(ValueError):                           # no ECOSYSTEM range: no evidence at all
-            svc.osv_evidence(facts, NOW, fetch(*ranges))
-    for ranges, fixed in (([eco, git], ["1.0"]), ([git, eco, semver], ["1.0"]),
-                          ([{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}, git], [])):
-        out = svc.osv_evidence(facts, NOW, fetch(*ranges))
-        assert out["vulnerable"] == {"a==0.9": ["GHSA-x"]}         # presence: the batch query, never the ranges
-        assert out["fixed"] == {"GHSA-x": {"a": fixed}} and "c0ffee" not in json.dumps(out)
-    # End to end: an advisory with only GIT/SEMVER ranges is counted infrastructure; the reviewer is never asked.
-    w = World(tmp_path)
-    running_lock(w)
-    bump(w)
-    w.osv = lambda f, now: svc.osv_evidence(f, now, fetch(git, semver))
-    assert w.tick()["outcome"] == "RETRY_LATER" and w.review_calls == [] and not w.cfg.founder_queue.exists()
 
 
 def _signer_answer(monkeypatch, status, body):
@@ -951,53 +853,4 @@ def test_osv_fails_closed_on_anything_but_a_clean_well_formed_answer(bad):
         svc.osv_evidence(facts, NOW, lambda path, body=None: json.dumps(bad).encode())
     clean = svc.osv_evidence(facts, NOW, lambda path, body=None: json.dumps(
         {"results": [{}, {"vulns": []}, {}]}).encode())
-    assert clean["vulnerable"] == {} and clean["fixed"] == {}
-
-
-FACTS_A = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
-           "pins_changed": [["a", "0.9", "1.0"]]}
-
-
-def _osv_with(*events):
-    advisory = {"id": "GHSA-x", "affected": [PYPI_A | {"ranges": [{"type": "ECOSYSTEM", "events": list(events)}]}]}
-    return lambda path, body=None: json.dumps(
-        {"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]} if path == "querybatch" else advisory).encode()
-
-
-@pytest.mark.parametrize("events", [
-    [{"introduced": "0"}, {"fixed": "banana"}],                       # not a version
-    [{"introduced": "banana"}, {"fixed": "1.0"}],
-    [{"fixed": "1.0"}, {"introduced": "0"}],                          # closing before any introduced
-    [{"introduced": "0"}, {"fixed": "1.0"}, {"fixed": "2.0"}],        # two closings after one introduced
-    [{"introduced": "0"}, {"fixed": "1.0"}, {"last_affected": "2.0"}],
-    [{"introduced": "0"}, {"introduced": "0.5"}, {"fixed": "1.0"}],   # introduced while one is open
-    [{"introduced": "0"}, {"limit": ""}],                             # empty value
-    [{"introduced": ""}],
-    [{"introduced": "1.0.0.0.x"}],
-    [{"introduced": "0"}, {"fixed": "1.0 "}],
-])
-def test_osv_ecosystem_events_must_be_valid_intervals(events):
-    with pytest.raises(ValueError):
-        svc.osv_evidence(FACTS_A, NOW, _osv_with(*events))
-
-
-@pytest.mark.parametrize("events, fixed", [
-    ([{"introduced": "0"}], []),                                      # open-ended: unfixed, still VULNERABLE
-    ([{"introduced": "0"}, {"fixed": "1.0"}], ["1.0"]),
-    ([{"introduced": "0.5"}, {"fixed": "1.0"}, {"introduced": "2.0"}, {"fixed": "2.1.post1"}], ["1.0", "2.1.post1"]),
-    ([{"introduced": "1!1.0rc1"}, {"last_affected": "1.4"}, {"introduced": "2.0"}], []),
-    ([{"introduced": "0"}, {"limit": "2.0.dev1"}], []),
-])
-def test_osv_valid_intervals_and_open_ended_ranges_stay_vulnerable(events, fixed):
-    out = svc.osv_evidence(FACTS_A, NOW, _osv_with(*events))
-    assert out["vulnerable"] == {"a==0.9": ["GHSA-x"]} and out["fixed"] == {"GHSA-x": {"a": fixed}}
-
-
-def test_the_pep440_check_is_linear_on_hostile_input():
-    import time
-    begun = time.monotonic()
-    for hostile in ("1" + ".1" * 31 + "x", "1" + "a" * 63, "1!" * 30 + "x", "1" + "-1" * 31 + "z", "1+" + "a." * 30 + "!"):
-        assert not svc._is_pep440(hostile)
-    assert time.monotonic() - begun < 0.5
-    assert svc._is_pep440("0") and svc._is_pep440("2.0.0rc1") and not svc._is_pep440("banana")
-    assert svc._is_pep440("1" + ".1" * 31) and not svc._is_pep440("1" + ".1" * 33)       # 63 vs 67 characters
+    assert clean["vulnerable"] == {}

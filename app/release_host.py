@@ -274,35 +274,6 @@ def _build_record_path(digest: str) -> Path:
     return BUILDS / f"{digest}.json"
 
 
-def _write_index(sha: str, digest: str) -> None:
-    """builds/by-sha/<sha> -> the inputs digest of the record built from that commit: how the timer finds a pending
-    record in O(1), without listing the records directory. Written by prepare (and backfilled by it for a record
-    that predates the index)."""
-    directory = BUILDS / "by-sha"
-    directory.mkdir(mode=0o750, exist_ok=True)
-    os.chmod(directory, 0o750)
-    rg._write_atomic(directory / sha, {"inputs_digest": digest})
-
-
-def _indexed_record(sha: str) -> tuple[dict | None, str | None]:
-    """The build record that builds/by-sha/<sha> names, with read_build_record's problem string; (None, None) when
-    the commit has no index entry."""
-    directory = BUILDS / "by-sha"
-    problem = untrusted_path(directory)
-    if problem or not rg.SHA.fullmatch(sha):
-        return None, problem
-    try:
-        index = json.loads(_bounded_read(directory / sha, 256, trusted_file=True))
-    except FileNotFoundError:
-        return None, None
-    except (OSError, rg.Refused, ValueError):
-        return None, "the build index entry is unreadable"
-    digest = index.get("inputs_digest") if isinstance(index, dict) else None
-    if not isinstance(digest, str) or not rg.DIGEST.fullmatch(digest):
-        return None, "the build index entry is malformed"
-    return read_build_record(digest)
-
-
 def read_build_record(digest: str) -> tuple[dict | None, str | None]:
     """The root-written record for exactly these image inputs, or (None, None) when there is none. A symlink, a
     second hard link, another owner, a group-writable directory or a record whose inner digest differs is a problem,
@@ -384,7 +355,6 @@ MAX_RECORD_ROWS, MAX_RECORD_CLAIMS = 50_000, 300_000
 # The one unrecorded file python:3.12-slim@sha256:02108f5d… itself ships in site-packages (CPython's `make install`
 # README, not importable), pinned by content: anything else unrecorded is refused.
 BASE_UNRECORDED = {"README.txt": "sha256=y6j-zo9iw2MGuiehKPEkoldxDkH8YZMB7pe-k1hpF8s"}
-INVENTORY_ATTEMPTS = rg.INVENTORY_ATTEMPTS   # transient Docker failures re-measured (no rebuild), then the founder
 _DIST_NAME, _DIST_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*"), re.compile(r"[A-Za-z0-9.!+-]+")
 
 
@@ -417,7 +387,7 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
     a .pth (it could put unmeasured directories on
     sys.path), a dist-info without one regular, bounded, well-formed METADATA and RECORD, a duplicate name.
     Docker itself failing (create, cp or rm exiting non-zero, a cp timeout) is RetryLater: infrastructure,
-    re-measured without a rebuild, never a verdict."""
+    never a verdict. Only `prepare` calls this (synchronously); it fails the build record with the reason."""
     made = _bounded_call(docker, ["create", "--network", "none", image_id])
     ctr = made.stdout.strip()
     if made.returncode != 0:
@@ -892,12 +862,6 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
         previous, previous_problem = read_build_record(digest)
         if previous_problem or not isinstance(previous, dict):
             raise rg.Refused(f"BLOCKED: {previous_problem or 'the existing build record is unreadable'}")
-        if not retry and _recipe_changed(cfg, state, sha):
-            if previous.get("built_from_sha") == sha:
-                _write_index(sha, digest)             # a record from before the index: found by the timer from now on
-            done = _complete_inventory(path, previous, docker)   # built, inventory pending: measure, no rebuild
-            if done is not None:
-                return done
         if not retry:
             raise rg.Refused(f"a build record already exists for these image inputs (attempt {previous['attempt']}); "
                              "the founder may run prepare --retry")
@@ -914,7 +878,6 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
             "recipe": "founder" if founder else "auto", "bootstrap": bool(bootstrap), "attempt": attempt,
             "built_at": now.isoformat(), "status": "building"}
     rg._write_atomic(path, base)                      # published BEFORE the first build command
-    _write_index(sha, digest)
     cfg.run_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     d = cfg.run_root / _release_dir_name(sha)
     d.mkdir(mode=0o700)
@@ -938,55 +901,22 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
     if not images_present(images, docker):
         _fail(path, base, "a built image is not present locally")
     ready = {**base, "status": "ready", "images": images}
-    rg._write_atomic(path, ready)                     # the images are built and bound whatever the inventory does
-    if not _recipe_changed(cfg, state, sha):
-        # No inventory: only a recipe-changing release carries dependency evidence (the gateway's dependency_facts
-        # and the host's _check_dependencies read `installed` only then), so an unchanged-recipe release, which is
-        # all the automatic timer builds, never depends on Docker reads beyond the build itself.
-        return {"outcome": "PREPARED", "inputs_digest": digest, "images": images, "attempt": attempt}
-    return _complete_inventory(path, ready, docker)
-
-
-def _pending_inventory_record(sha: str) -> dict | None:
-    """The trusted, ready build record that `prepare` wrote for `sha` and that still lacks its inventory, or None.
-    One bounded read of builds/by-sha/<sha> and of the record it names (O(1), never a directory scan, never the
-    candidate's archive). A record without an index entry (written before the index) is not found here: the
-    founder's prepare for that commit measures it and backfills the entry."""
-    record, problem = _indexed_record(sha)
-    if (not problem and isinstance(record, dict) and record.get("built_from_sha") == sha
-            and record.get("status") == "ready" and "installed" not in record):
-        return record
-    return None
+    if _recipe_changed(cfg, state, sha):
+        # Only a recipe-changing release carries dependency evidence, and prepare is the one place that measures it:
+        # synchronously, before the record says `ready`. A refusal or a Docker failure fails the record with its
+        # reason (nothing is recorded as success); the founder reruns `prepare --founder --retry`.
+        try:
+            ready["installed"] = api_inventory(images["api"], docker)
+        except (rg.Refused, RetryLater) as error:
+            _fail(path, base, f"the api image inventory failed: {error}")
+    rg._write_atomic(path, ready)
+    return {"outcome": "PREPARED", "inputs_digest": digest, "images": images, "attempt": attempt}
 
 
 def _fail(path: Path, record: dict, problem: str):
     """A failed build record always says why (the gateway shows it to the founder), then the refusal."""
     rg._write_atomic(path, {**record, "status": "failed", "problem": problem[:300]})
     raise rg.Refused(problem) from None
-
-
-def _complete_inventory(path: Path, record: dict, docker) -> dict | None:
-    """Measure the api inventory of a built, ready record that lacks one (recipe-changing releases only), without a
-    rebuild. A transient Docker failure keeps the record ready-without-inventory (the gateway waits, uncounted) and
-    is retried by the next prepare or timer tick, at most INVENTORY_ATTEMPTS times; a content refusal fails the
-    record. None when there is nothing to measure."""
-    if record.get("status") != "ready" or "installed" in record or not rg.images_ok(record.get("images")):
-        return None
-    tries = record.get("inventory_attempts", 0)
-    if not rg._int(tries) or tries >= INVENTORY_ATTEMPTS:
-        raise rg.Refused(f"the api image inventory failed {INVENTORY_ATTEMPTS} times: the founder may run "
-                         "prepare --retry")
-    try:
-        installed = api_inventory(record["images"]["api"], docker)
-    except RetryLater as error:
-        rg._write_atomic(path, {**record, "inventory_attempts": tries + 1})
-        raise RetryLater(f"the api image inventory will be retried ({tries + 1}/{INVENTORY_ATTEMPTS}): "
-                         f"{error}") from None
-    except rg.Refused as error:
-        _fail(path, record, f"the api image inventory failed: {error}")
-    rg._write_atomic(path, {**record, "installed": installed})
-    return {"outcome": "PREPARED", "inputs_digest": record["inputs_digest"], "images": record["images"],
-            "attempt": record["attempt"]}
 
 
 def _auto_prepare(cfg: Config, *, now: datetime, run, docker) -> None:
@@ -1001,12 +931,7 @@ def _auto_prepare(cfg: Config, *, now: datetime, run, docker) -> None:
         sha = _git(cfg, "rev-parse", f"refs/remotes/origin/{cfg.branch}^{{commit}}").strip()
         if sha == rg.chain_parent(state):
             return
-        if _recipe_changed(cfg, state, sha):   # never built here; a pending inventory is re-measured
-            # Only a record the founder's prepare already wrote for exactly this commit is looked at, found by its
-            # built_from_sha: an idle tick (nobody prepared the candidate) reads and hashes no archive at all.
-            found = _pending_inventory_record(sha)
-            if found is not None:
-                _complete_inventory(_build_record_path(found["inputs_digest"]), found, docker)
+        if _recipe_changed(cfg, state, sha):   # never built or measured here: only `prepare --founder` does that
             return
         _prepare_locked(cfg, sha, founder=False, retry=False, bootstrap=False, now=now, run=run, docker=docker)
     except (rg.Refused, RetryLater, OSError, subprocess.SubprocessError, ValueError):

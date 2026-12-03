@@ -1517,7 +1517,7 @@ def deps(**over):
             "installed": {"image": bound(PARENT)["api"], "packages": GOOD},
             "pins": PINS, "pins_changed": [["a", "0.9", "1.0"]],
             "osv": {"source": "api.osv.dev", "queried_at": NOW.isoformat(), "response_sha256": "ab" * 32,
-                    "vulnerable": {"a==0.9": ["GHSA-x"]}, "fixed": {"GHSA-x": {"a": ["1.0"]}}},
+                    "vulnerable": {"a==0.9": ["GHSA-x"]}},
             "provenance": {"source": "pypi.org", "queried_at": NOW.isoformat(), "response_sha256": "cd" * 32,
                            "pins": 3, "hashes": 4}} | over
 
@@ -1528,7 +1528,8 @@ def dep_release(keys, policy, d, *, reviewed="same", paths=RECIPE, record=None, 
     m = manifest(changed_paths=paths, approver="founder")
     m["evidence"] |= {"review": signed_review(deps=seen), "dependencies": d}
     installed = (d or deps())["installed"]
-    rec = {"inputs_digest": INPUTS, "status": "ready", "installed": installed} if record is None else record
+    rec = {"inputs_digest": INPUTS, "status": "ready", "built_from_sha": m["sha"],
+           "installed": installed} if record is None else record
     lock = {"running": RUNNING_LOCK, "release": LOCK}
     return release(keys, policy, m, "founder",
                    host=facts(changed_paths=paths, build_record=rec, requirements=lock) | host)
@@ -1672,6 +1673,7 @@ def test_deps_packet():
               deps(install=deps()["install"] | {"status": "building"}),
               deps(installed={"image": "latest", "packages": []}), deps(inputs_digest="x"),
               deps(osv=deps()["osv"] | {"source": "elsewhere"}), deps(osv={}), _big(),
+              deps(osv=deps()["osv"] | {"fixed": {"GHSA-x": {"a": ["1.0"]}}}),             # advisory-detail hints are gone
               deps(provenance={}), deps(provenance=deps()["provenance"] | {"source": "elsewhere"}),
               deps(provenance=deps()["provenance"] | {"hashes": 0}),
               deps(provenance=deps()["provenance"] | {"pins": True}),
@@ -1718,6 +1720,12 @@ def test_deps_host_refusals(keys, policy):
          "other image inputs"),
         ({"d": deps(), "record": {"inputs_digest": INPUTS, "installed": None}}, "build record inventory"),
         ({"d": deps(), "build_record": None}, "build record inventory"),
+        # prepare's own record for exactly this commit and inputs, ready and measured, or nothing proceeds
+        *[({"d": deps(), "record": {"inputs_digest": INPUTS, "status": "ready", "installed": deps()["installed"]}
+            | over}, "build record inventory") for over in ({}, {"built_from_sha": OTHER},
+                                                              {"built_from_sha": SHA, "status": "failed"},
+                                                              {"built_from_sha": SHA, "status": "building"},
+                                                              {"built_from_sha": SHA, "installed": None})],
         ({"d": deps(installed={"image": bound(SHA)["api"], "packages": GOOD})},
          "another api image"),
         ({"d": deps(installed=deps()["installed"] | {"packages": GOOD + [["evil", "1"]]})}, "not exactly the lock"),
@@ -1878,3 +1886,56 @@ def test_the_dependency_facts_are_the_pinned_targets():
     """The installed set is judged for CPython 3.12.15 Linux plus the base image's pip 25.0.1 (the interpreter itself
     is not measured; the prompt says so)."""
     assert rg.MARKER_TARGETS[0]["python_full_version"] == "3.12.15" and rg.BASE_PACKAGES == {"pip": "25.0.1"}
+
+
+def _old_verifier():
+    """The verifier running on the host today (6f6bd9a's release_gateway), or a skip where that commit is absent."""
+    import importlib.util
+    try:
+        src = subprocess.run(["git", "-C", str(Path(__file__).parent), "show", "6f6bd9a:app/release_gateway.py"],
+                             check=True, capture_output=True, text=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("6f6bd9a (the running verifier) is not in this checkout")
+    spec = importlib.util.spec_from_loader("old_release_gateway", loader=None)
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(src, "old_release_gateway.py", "exec"), module.__dict__)
+    return module
+
+
+@pytest.mark.parametrize("shape", ["key_null", "key_absent"])
+def test_an_evidence_free_manifest_verifies_under_the_old_and_the_new_verifier(keys, policy, shape):
+    """Mixed versions: the new gateway writes `dependencies: null` for a release without recipe change, a running
+    gateway writes no such key. Both shapes, signed as is, are accepted by the new verifier and by 6f6bd9a's, and the
+    packet the review was bound to is byte-identical (no dependency evidence: the pre-dependency packet)."""
+    old = _old_verifier()
+    claude_policy = rg.load_policy(*signed_policy(keys, reviewer_keys={"claude-reviewer": keys["reviewer"][1]}),
+                                   keys["founder"][1])
+    m = manifest()
+    m["evidence"]["review"] = _signed(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE), PROD_PROMPT_SHA256,
+                                      keys, "claude-reviewer")
+    if shape == "key_null":
+        m["evidence"]["dependencies"] = None
+    raw = rg.canonical(m)
+    sig = rg.sign(raw, keys["gateway"][0], rg.NS_RELEASE)
+    for module, pol in ((rg, claude_policy), (old, old.load_policy(*signed_policy(
+            keys, reviewer_keys={"claude-reviewer": keys["reviewer"][1]}), keys["founder"][1]))):
+        m_ = module.verify_release(raw, sig, policy=pol, founder_key=keys["founder"][1],
+                                   host_facts=facts() | {"changed_paths": LOW}, state=STATE, now=NOW)
+        assert m_["sha"] == SHA
+    assert old.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE) == rg.review_packet(
+        "seerxo/os", PARENT, SHA, DIFF, NONCE, m["evidence"].get("dependencies"))
+
+
+def test_a_manifest_with_dependency_evidence_is_refused_by_the_old_verifier(keys, policy):
+    """The other direction stays closed: evidence changes the packet, so the running verifier cannot be fooled into
+    accepting a recipe-changing release (it recomputes the old packet and the attestation no longer matches)."""
+    old = _old_verifier()
+    d = deps()
+    m = manifest(changed_paths=RECIPE, approver="founder")
+    m["evidence"] |= {"review": signed_review(deps=d), "dependencies": d}
+    raw = rg.canonical(m)
+    sig = rg.sign(raw, keys["founder"][0], rg.NS_RELEASE)
+    old_policy = old.load_policy(*signed_policy(keys), keys["founder"][1])
+    with pytest.raises(old.Refused):
+        old.verify_release(raw, sig, policy=old_policy, founder_key=keys["founder"][1],
+                           host_facts=facts(changed_paths=RECIPE), state=STATE, now=NOW)

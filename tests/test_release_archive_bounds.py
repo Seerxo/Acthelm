@@ -97,3 +97,23 @@ def test_a_submodule_entry_is_an_infrastructure_error_not_a_hash(repo):
     sha = git(repo, "rev-parse", "HEAD")
     with pytest.raises(subprocess.CalledProcessError):
         rg.payload_listing(repo, sha)
+
+
+def test_payload_listing_requires_the_blob_reader_to_exit_cleanly_and_frame_every_object(repo, tmp_path, monkeypatch):
+    """A `git cat-file --batch` that exits non-zero, or that does not end an object with a newline, is an
+    infrastructure error, never a listing the gateway would sign over."""
+    sha = commit(repo)
+    assert rg.payload_listing(repo, sha)
+    real_read = rg._GitStream.read
+    monkeypatch.setattr(rg._GitStream, "read", lambda self, n=1 << 16: b"X" if n == 1 else real_read(self, n))
+    with pytest.raises(subprocess.CalledProcessError):
+        rg.payload_listing(repo, sha)
+    monkeypatch.setattr(rg._GitStream, "read", real_read)
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    real = subprocess.run(["which", "git"], capture_output=True, text=True).stdout.strip()
+    (shim / "git").write_text(f'#!/bin/sh\ncase " $* " in *" cat-file "*) {real} "$@"; exit 3;; esac\nexec {real} "$@"\n')
+    (shim / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim}:{os.environ['PATH']}")
+    with pytest.raises(subprocess.CalledProcessError):
+        rg.payload_listing(repo, sha)
