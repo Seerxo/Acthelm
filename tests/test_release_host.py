@@ -1960,6 +1960,20 @@ def test_inventory_keeps_bounded_state_while_streaming(monkeypatch):
         inventory(site_tar(dist, extra=[("a/x.py", b"x")]))
 
 
+def test_record_claims_are_capped_per_record_and_in_total(monkeypatch):
+    """r112fix2 rehearsal: every RECORD row (absent files included) was kept as a claim until the end. Rows are read
+    one at a time and capped per RECORD and in total: a content refusal, never unbounded memory."""
+    dist = {"a-1.dist-info": "Name: a\nVersion: 1\n"}
+    rows = [f"a/absent{i}.py,sha256=abc,1" for i in range(20)]
+    monkeypatch.setattr(host, "MAX_RECORD_ROWS", 10)
+    with pytest.raises(rg.Refused, match="more rows than the inventory keeps"):
+        inventory(site_tar(dist, rows=rows))
+    monkeypatch.setattr(host, "MAX_RECORD_ROWS", 50_000)
+    monkeypatch.setattr(host, "MAX_RECORD_CLAIMS", 10)
+    with pytest.raises(rg.Refused, match="more rows than the inventory keeps"):
+        inventory(site_tar(dist, rows=rows))
+
+
 def test_inventory_bounded(monkeypatch):
     """The copy is read through a cap and killed past it: never buffered whole."""
     tar = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n" + "x" * 50_000})

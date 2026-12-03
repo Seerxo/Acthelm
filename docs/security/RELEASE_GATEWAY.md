@@ -86,7 +86,8 @@ path or a migration, because the host re-classifies the change from its own diff
    - `installed`: the name and version each `*.dist-info/METADATA` states in the bound api image's
      `/usr/local/lib/python3.12/site-packages`, read by root in `prepare` or the timer
      (`release_host.api_inventory`: `docker create`, a streamed, size-bounded (also in entries kept,
-     `MAX_SITE_MEMBERS`, and RECORD text, `MAX_RECORD_TOTAL`)
+     `MAX_SITE_MEMBERS`, RECORD text, `MAX_RECORD_TOTAL`, and RECORD rows, `MAX_RECORD_ROWS` per RECORD and
+     `MAX_RECORD_CLAIMS` in total)
      `docker cp`, `docker rm`; never started). Every file streamed is hashed: each must match the sha256 and size
      of one row of a pip `RECORD` in the same image (the RECORD itself and the base's `README.txt`, pinned by
      hash, excepted). Any `.pyc`, link, unrecorded file, member outside site-packages or named twice, egg or
@@ -107,7 +108,9 @@ path or a migration, because the host re-classifies the change from its own diff
      `https://pypi.org/pypi/<name>/<version>/json` for every pin (stdlib, `PYPI_TIMEOUT_S`, `MAX_PYPI_RESPONSE`,
      at most `MAX_PROVENANCE_PINS`) and requires every lock hash to be one of that release's published sha256
      digests, from an answer about that project (`info.name`) and version served by `https://pypi.org/pypi/` (a
-     redirect elsewhere is refused), within `PROVENANCE_BUDGET_S` for all requests together (OSV: `OSV_BUDGET_S`).
+     redirect is refused before it is followed, for OSV too), within `PROVENANCE_BUDGET_S` for all requests together
+     (OSV: `OSV_BUDGET_S`); every read waits at most what is left of that budget and an answer that completes after
+     it is not used.
      A hash PyPI does not publish is REFUSED (never reviewed); a network, HTTP, size, budget or format failure is a
      counted infrastructure retry, never a pass. The evidence states `pins`, `hashes`, `queried_at` and a digest of
      the answers; the host recounts pins and hashes from its own clone. `scripts/verify-lock-hashes.py` runs the
@@ -131,7 +134,8 @@ path or a migration, because the host re-classifies the change from its own diff
    the older signer's refusal (`OLD_SIGNER_REFUSAL`, no `packet_formats`), for a packet with dependency evidence that
    the gateway's own `rg.valid_packet` accepts (`SignerLagging`). A missing or not-ready signer (`SignerUnavailable`:
    no socket, connect error, 503) is treated the same way. Then the commit waits for the signer
-   (`WAITING_FOR_SIGNER`, with the number of declines and since when): the attempt is refunded (MAX_ATTEMPTS is not
+   (`WAITING_FOR_SIGNER`, with the number of declines and since when, both stamped at the decline itself): the
+   attempt is refunded (MAX_ATTEMPTS is not
    spent), the signer is asked again at most every `SIGNER_RETRY_INTERVAL` (1 h, each try re-runs the checks), and
    after `SIGNER_WAIT_WINDOW` (72 h) from the first decline the commit is GIVEN_UP for the founder. Rebuilding the
    signer within that window lets the same commit proceed. Any other decline (a 400 from a signer that states its
@@ -149,9 +153,13 @@ path or a migration, because the host re-classifies the change from its own diff
    dependency evidence, and the release deploy never rebuilds the signer. Before that release, the founder rebuilds
    the signer from a commit that has the enrolled identity (`REVIEWER_ID = "codex"`, redaction) and per-packet prompt
    selection (`rg.review_prompt(packet)`), by the founder-GO manual procedure
-   (`artifacts/e2e-2026-11-19/observability/DEPLOY_PROCEDURE.md`; `SIGNER_REBUILD_FOR_113.md`). This repository's
-   signer has both (`REVIEWER_ID = "codex"`, as production's b90b008 signer and policy v6) and states
-   `packet_formats` in every 400.
+   (`artifacts/e2e-2026-11-19/observability/DEPLOY_PROCEDURE.md`; `SIGNER_REBUILD_FOR_113.md`). The image is built
+   from the branch `signer-build` (not main): this release's signer plus findings redaction and the signer COPY of
+   `app/redact.py`. In main now: `REVIEWER_ID = "codex"` (as production's b90b008 signer and policy v6),
+   `rg.review_prompt(packet)` and `packet_formats` in every 400; this release changes no recipe file, so the signer
+   stage of the Dockerfile is production's. Redaction and the COPY line reach main with #109; from then on main's
+   signer files (`app/review_signer.py`, `app/redact.py`, the Dockerfile `review-signer` stage) must equal
+   `signer-build`'s.
    Rolling back a recipe-changing release (for example the hashed lock) follows the existing rule: a new reviewed
    commit that descends from the applied release. Because it changes Dockerfile or requirements.txt it is itself a
    recipe change and must carry full evidence: a lock hashed on every pin with PyPI-published hashes (older versions
@@ -177,6 +185,7 @@ path or a migration, because the host re-classifies the change from its own diff
    (create/cp/rm exit, cp timeout, transport) is RetryLater: the built record stays ready without an inventory,
    the gateway waits uncounted, and the next prepare or timer tick re-measures it without a rebuild, at most
    INVENTORY_ATTEMPTS (3) times; a content refusal (.pth, egg, bad METADATA) still fails the record.
+   After that the gateway reports FOUNDER_ACTION_REQUIRED (prepare --retry), not a silent wait.
 5. `release_transaction` on the host, under one exclusive lock: refuse unless bootstrapped and production runs
    exactly the ledger's release (BLOCKED, nothing written); load the founder-signed policy (no older than the
    newest applied), `verify_release` against the host's own fetch (`git_changed_paths`: `--no-renames -z`, so a

@@ -541,6 +541,21 @@ def test_deps_tick_ok(w):
     assert w.host_verify("x")["sha"] == sha and running != sha
 
 
+def test_deps_an_exhausted_inventory_is_the_founders_not_a_silent_wait(w):
+    """r112fix2 rehearsal: after INVENTORY_ATTEMPTS failed measurements the host stops re-measuring, but the gateway
+    kept saying "the host re-measures it". Now an explicit FOUNDER_ACTION_REQUIRED (not counted, not final: after the
+    founder's prepare --retry the same commit continues)."""
+    running_lock(w)
+    sha = bump(w, packages=None)
+    path = w.builds / f"{w.inputs_of(sha)}.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"inventory_attempts": rg.INVENTORY_ATTEMPTS}))
+    out = w.tick()
+    assert out["outcome"] == "FOUNDER_ACTION_REQUIRED" and "prepare --retry" in out["reason"]
+    assert w.check_calls == [] and sha not in json.loads(w.cfg.state.read_text()).get("done", {})
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"inventory_attempts": 1}))
+    assert w.tick()["outcome"] == "WAITING" and "1/3" in w.tick()["reason"]
+
+
 def test_deps_wait(w):
     """A record without an inventory (built under the old host bundle) waits before any attempt is counted."""
     running_lock(w)
@@ -819,6 +834,19 @@ def test_deps_lagging_signer_waits_uncounted_and_the_same_commit_proceeds_after_
     assert at(later)["outcome"] == "FOUNDER_REQUIRED"
     assert "dependencies" in w.packets[-1] and any(w.cfg.founder_queue.iterdir())
     assert sha not in json.loads(w.cfg.state.read_text()).get("signer_wait", {})
+
+
+def test_a_signer_decline_is_timed_at_the_decline_not_the_tick_start(w):
+    """r112fix2 rehearsal: the decline was stamped with the tick's start, before checks and queries ran, so retries
+    could be less than SIGNER_RETRY_INTERVAL apart and the window began early. It is stamped with clock() at the
+    decline."""
+    running_lock(w)
+    sha = bump(w)
+    w.review_error = svc.SignerLagging("lagging")
+    decline = NOW + timedelta(minutes=20)                # checks and queries took 20 minutes
+    w.tick(now=NOW, clock=lambda: decline)
+    wait = json.loads(w.cfg.state.read_text())["signer_wait"][sha]
+    assert wait["first"] == wait["last"] == decline.isoformat()
 
 
 def test_deps_a_signer_that_never_catches_up_ends_bounded(w):

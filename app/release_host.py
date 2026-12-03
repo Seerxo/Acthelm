@@ -350,10 +350,12 @@ MAX_SITE_PACKAGES, MAX_METADATA, MAX_RECORD, COPY_TIMEOUT_S = 1 << 30, 1 << 20, 
 # What the inventory keeps while the copy streams, bounded besides the bytes read: members (each kept as a path and a
 # digest) and all RECORD text together. The lock installs ~50 distributions and ~20k files (2026-12-02).
 MAX_SITE_MEMBERS, MAX_RECORD_TOTAL = 200_000, 64 << 20
+# RECORD rows kept as claims (path -> hash, size) until checked, absent files included: per RECORD and in total.
+MAX_RECORD_ROWS, MAX_RECORD_CLAIMS = 50_000, 300_000
 # The one unrecorded file python:3.12-slim@sha256:02108f5d… itself ships in site-packages (CPython's `make install`
 # README, not importable), pinned by content: anything else unrecorded is refused.
 BASE_UNRECORDED = {"README.txt": "sha256=y6j-zo9iw2MGuiehKPEkoldxDkH8YZMB7pe-k1hpF8s"}
-INVENTORY_ATTEMPTS = 3   # transient Docker failures re-measured (no rebuild) at most this often, then the founder
+INVENTORY_ATTEMPTS = rg.INVENTORY_ATTEMPTS   # transient Docker failures re-measured (no rebuild), then the founder
 _DIST_NAME, _DIST_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*"), re.compile(r"[A-Za-z0-9.!+-]+")
 
 
@@ -491,19 +493,34 @@ def _record_problem(files: dict, records: dict) -> str | None:
     site-packages is present unless it is bytecode (refused when present: api_inventory)."""
     claimed = {}
     for dist, text in records.items():
+        rows = csv.reader(io.StringIO(text))        # streamed, never materialised whole
         try:
-            rows = list(csv.reader(io.StringIO(text)))
+            for n, row in enumerate(rows):
+                if n >= MAX_RECORD_ROWS or len(claimed) >= MAX_RECORD_CLAIMS:
+                    return f"{dist}/RECORD has more rows than the inventory keeps ({MAX_RECORD_ROWS} per RECORD, " \
+                           f"{MAX_RECORD_CLAIMS} in total)"
+                problem = _claim(claimed, dist, row)
+                if problem:
+                    return problem
         except csv.Error:
             return f"{dist}/RECORD is not CSV"
-        for row in rows:
-            if len(row) != 3 or not row[0]:
-                return f"{dist}/RECORD has a malformed row"
-            path = posixpath.normpath(row[0])
-            if path.startswith(("../", "/")) or path == "..":
-                continue                           # outside site-packages (console scripts): not measured here
-            if path in claimed:
-                return f"{path[:80]} is claimed twice"
-            claimed[path] = None if path == f"{dist}/RECORD" else (row[1], row[2])
+    return _unclaimed(files, claimed)
+
+
+def _claim(claimed: dict, dist: str, row: list) -> str | None:
+    """Record one RECORD row in `claimed`; a problem string for a malformed row or a path claimed twice."""
+    if len(row) != 3 or not row[0]:
+        return f"{dist}/RECORD has a malformed row"
+    path = posixpath.normpath(row[0])
+    if path.startswith(("../", "/")) or path == "..":
+        return None                                # outside site-packages (console scripts): not measured here
+    if path in claimed:
+        return f"{path[:80]} is claimed twice"
+    claimed[path] = None if path == f"{dist}/RECORD" else (row[1], row[2])
+    return None
+
+
+def _unclaimed(files: dict, claimed: dict) -> str | None:
     for path, (digest, size) in sorted(files.items()):
         if path in claimed:
             want = claimed.pop(path)

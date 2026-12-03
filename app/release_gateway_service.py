@@ -26,8 +26,9 @@ import secrets
 import stat
 import subprocess
 import sys
+import contextvars
 import time
-import urllib.parse
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -59,6 +60,7 @@ MAX_PROVENANCE_PINS = 512            # PyPI requests per release; a bigger lock 
 # tick holds the gateway lock, so a slow but responsive service may not hold it for hours. Exceeded: an infrastructure
 # failure (counted), never a pass. Each request still has its own timeout, so the overshoot is at most one timeout.
 PROVENANCE_BUDGET_S, OSV_BUDGET_S = 600, 300
+INVENTORY_EXHAUSTED = "inventory exhausted: "   # dependency_facts' marker for FOUNDER_ACTION_REQUIRED
 
 
 class Config:
@@ -187,7 +189,12 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
     installed = record.get("installed")
     if not rg.inventory_ok(installed) or not rg.images_ok(record.get("images")) \
             or installed["image"] != record["images"]["api"]:
-        return None, "the build record has no api image inventory yet: the host re-measures it (bounded)"
+        tries = record.get("inventory_attempts", 0)
+        if not rg._int(tries) or tries >= rg.INVENTORY_ATTEMPTS:
+            return None, (f"{INVENTORY_EXHAUSTED}the api image inventory failed {tries} times; the host no longer "
+                          "re-measures it: the founder runs prepare --retry")
+        return None, (f"the build record has no api image inventory yet: the host re-measures it "
+                      f"({tries}/{rg.INVENTORY_ATTEMPTS} attempts used)")
     problem = rg.inventory_problem(installed["packages"], pins)
     if problem:
         raise rg.Refused(f"the built api image is not exactly the lock: {problem}")
@@ -196,15 +203,52 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
             "installed": installed, "pins": pins, "pins_changed": rg.pins_changed(old, pins)}, None
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Every outbound evidence request goes to exactly the URL asked for: a redirect is refused before it is followed
+    (an error, never a pass), so no answer can come from another origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+# The deadline of the evidence check in progress (provenance_evidence, osv_evidence): every read of every answer is
+# bounded by it, and an answer that completes after it is rejected.
+_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("evidence_deadline", default=None)
+
+
+def _fetch(request, timeout_s: float, cap: int, what: str) -> bytes:
+    """One answer, read in chunks under the current deadline (each socket wait is at most what is left of it, and at
+    most `timeout_s`); the final URL must be the requested one; at most `cap` bytes."""
+    deadline = _DEADLINE.get()
+
+    def left() -> float:
+        if deadline is None:
+            return timeout_s
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"the {what} queries ran out of time")
+        return min(timeout_s, remaining)
+    url = request.full_url if isinstance(request, urllib.request.Request) else request
+    with _OPENER.open(request, timeout=left()) as response:
+        if response.status != 200 or response.geturl() != url:
+            raise RuntimeError(f"{what} answered HTTP {response.status} from another URL or with an error")
+        chunks, size = [], 0
+        while True:
+            left()
+            chunk = response.read(1 << 16)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > cap:
+                raise RuntimeError(f"{what} answered more than {cap} bytes")
+            chunks.append(chunk)
+    left()                                       # an answer that completed after the deadline is not used
+    return b"".join(chunks)
+
+
 def _pypi_fetch(name: str, version: str) -> bytes:
-    with urllib.request.urlopen(f"{PYPI_URL}/{name}/{version}/json", timeout=PYPI_TIMEOUT_S) as response:
-        raw = response.read(MAX_PYPI_RESPONSE + 1)
-        final = urllib.parse.urlsplit(response.geturl())
-        if response.status != 200 or len(raw) > MAX_PYPI_RESPONSE:
-            raise RuntimeError(f"PyPI answered HTTP {response.status} with {len(raw)} bytes")
-        if (final.scheme, final.netloc) != ("https", "pypi.org") or not final.path.startswith("/pypi/"):
-            raise RuntimeError("PyPI redirected the request away from https://pypi.org/pypi/")   # never followed
-    return raw
+    return _fetch(f"{PYPI_URL}/{name}/{version}/json", PYPI_TIMEOUT_S, MAX_PYPI_RESPONSE, "PyPI")
 
 
 def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch, monotonic=time.monotonic) -> dict:
@@ -216,12 +260,22 @@ def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch, monoto
     locked = rg.parse_lock(lock_text, hashed=True)
     if len(locked) > MAX_PROVENANCE_PINS:
         raise rg.Refused(f"the lock has {len(locked)} pins, more than {MAX_PROVENANCE_PINS}")
-    seen = []                                  # each answer's sha256 only: raw bytes are never kept (memory bound)
     deadline = monotonic() + PROVENANCE_BUDGET_S
+    token = _DEADLINE.set(time.monotonic() + PROVENANCE_BUDGET_S)       # bounds every read of the default fetcher
+    try:
+        return _provenance(locked, now, fetch, monotonic, deadline)
+    finally:
+        _DEADLINE.reset(token)
+
+
+def _provenance(locked, now, fetch, monotonic, deadline) -> dict:
+    seen = []                                  # each answer's sha256 only: raw bytes are never kept (memory bound)
     for (name, version, _), hashes in locked:
         if monotonic() > deadline:
             raise TimeoutError(f"the PyPI provenance check exceeded {PROVENANCE_BUDGET_S} s")
         raw = fetch(name, version)
+        if monotonic() > deadline:             # an answer that completed late is not used
+            raise TimeoutError(f"the PyPI provenance check exceeded {PROVENANCE_BUDGET_S} s")
         seen.append(hashlib.sha256(raw).hexdigest())
         answer = json.loads(raw)
         del raw
@@ -247,11 +301,7 @@ def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch, monoto
 def _osv_fetch(path: str, body: dict | None = None) -> bytes:
     request = urllib.request.Request(f"{OSV_URL}/{path}", data=None if body is None else json.dumps(body).encode(),
                                      headers={"content-type": "application/json"})
-    with urllib.request.urlopen(request, timeout=OSV_TIMEOUT_S) as response:
-        raw = response.read(MAX_OSV_RESPONSE + 1)
-        if response.status != 200 or len(raw) > MAX_OSV_RESPONSE:
-            raise RuntimeError(f"OSV answered HTTP {response.status} with {len(raw)} bytes")
-    return raw
+    return _fetch(request, OSV_TIMEOUT_S, MAX_OSV_RESPONSE, "OSV")
 
 
 def _osv_result_ok(r) -> bool:
@@ -307,12 +357,23 @@ def _osv_fixed(a, vid: str) -> dict | None:
 def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch, monotonic=time.monotonic) -> dict:
     """The gateway's own OSV answer for every installed and pinned version and each changed pin's old version:
     which advisories affect which name==version, and each advisory's fixed versions. Any error raises (the caller
-    counts it as infrastructure and never asks the reviewer). response_sha256 covers every raw answer in order."""
+    counts it as infrastructure and never asks the reviewer). response_sha256 covers every raw answer in order.
+    All requests together run within OSV_BUDGET_S, every read included (_DEADLINE)."""
+    token = _DEADLINE.set(time.monotonic() + OSV_BUDGET_S)
+    try:
+        return _osv(facts, now, fetch, monotonic)
+    finally:
+        _DEADLINE.reset(token)
+
+
+def _osv(facts: dict, now: datetime, fetch, monotonic) -> dict:
     queries = sorted({(n, v) for n, v in facts["installed"]["packages"]} | {(n, v) for n, v, _ in facts["pins"]}
                      | {(n, o.split(" ; ")[0]) for n, o, _ in facts["pins_changed"] if o})
     deadline = monotonic() + OSV_BUDGET_S
     raw = fetch("querybatch", {"queries": [{"package": {"name": n, "ecosystem": "PyPI"}, "version": v}
                                            for n, v in queries]})
+    if monotonic() > deadline:                 # an answer that completed late is not used
+        raise TimeoutError(f"the OSV queries exceeded {OSV_BUDGET_S} s")
     seen = [hashlib.sha256(raw).hexdigest()]   # each answer's sha256 only: raw bytes are never kept (memory bound)
     answer = json.loads(raw)
     del raw
@@ -331,6 +392,8 @@ def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch, monotonic=time.mo
         if monotonic() > deadline:
             raise TimeoutError(f"the OSV queries exceeded {OSV_BUDGET_S} s")
         raw = fetch(f"vulns/{vid}")
+        if monotonic() > deadline:
+            raise TimeoutError(f"the OSV queries exceeded {OSV_BUDGET_S} s")
         seen.append(hashlib.sha256(raw).hexdigest())
         by_name = _osv_fixed(json.loads(raw), vid)
         del raw
@@ -550,8 +613,9 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
             return _decide(cfg, state, sha, "REFUSED", str(refused), now)
         except subprocess.CalledProcessError:
             return _infra(cfg, state, sha, attempts, "could not read the recipe files", now)
-        if facts is None:
-            return record("WAITING", sha=sha, reason=wait)
+        if facts is None:      # an exhausted inventory is the founder's (explicit status, never a silent wait)
+            return record("FOUNDER_ACTION_REQUIRED" if wait.startswith(INVENTORY_EXHAUSTED) else "WAITING",
+                          sha=sha, reason=wait.removeprefix(INVENTORY_EXHAUSTED))
 
     # The attempt is recorded durably BEFORE the checks and the reviewer run: whatever fails afterwards (the
     # founder-queue or outbox write, signing, a crash) has already been counted, so the model is asked at most
@@ -584,12 +648,13 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         # The model was not asked: refund the attempt and wait for the signer on its own bound (SIGNER_WAIT_WINDOW).
         prior = state.get("signer_wait", {}).get(sha) or {}
         detail = f"reviewer not asked: {error}"
-        wait = {"first": prior.get("first", now.isoformat()), "last": now.isoformat(),
+        declined_at = clock().isoformat()       # the decline itself, after checks and queries: spacing and window
+        wait = {"first": prior.get("first", declined_at), "last": declined_at,
                 "declines": prior.get("declines", 0) + 1, "detail": detail[:300]}
         state = {**state, "attempts": {**state.get("attempts", {}), sha: attempts},
                  "signer_wait": {**state.get("signer_wait", {}), sha: wait}}
         entry = {"outcome": "WAITING_FOR_SIGNER", "sha": sha, "detail": wait["detail"], "declines": wait["declines"],
-                 "since": wait["first"], "at": now.isoformat()}
+                 "since": wait["first"], "at": declined_at}
         _write_json(cfg.state, {**state, "last": entry})
         return entry
     except ReviewNotAsked as error:   # a malformed or refused request: counted, bounded by MAX_ATTEMPTS
