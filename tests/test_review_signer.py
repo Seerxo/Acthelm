@@ -431,3 +431,11 @@ def test_concurrent_records_never_cut_each_other(k, tmp_path, monkeypatch):
     assert results == {"a": 502, "b": 200}
     lines = log.read_text().splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["nonce"] == "cd" * 16   # whole, and not cut by the failure
+
+
+def test_a_refused_request_states_the_packet_formats_this_signer_accepts(k):
+    """The gateway reads a 400 WITHOUT packet_formats (the older signer's exact refusal) as a lagging signer and any
+    400 with it as a malformed request (release_gateway_service.SignerLagging)."""
+    request = {"packet": {"kind": "release"}, "issued_at": "x", "request_signature": "y"}
+    status, body = signer(k, Reasoner()).handle(request)
+    assert status == 400 and body["packet_formats"] == ["release", "release+dependencies"]

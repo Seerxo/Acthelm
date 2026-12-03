@@ -10,7 +10,10 @@ Each tick, at most one candidate (origin/main):
 
 Never trusted: GitHub workflow results, merge identities, PostgreSQL rows. Every refusal is recorded with its
 reason. Attempts per commit are bounded (MAX_ATTEMPTS); a commit that was checked, reviewed and failed is not
-retried, so a model call is never repeated for the same content. The host verifier re-checks everything.
+retried, so a model call is never repeated for the same content. A review signer that declines before asking the
+model (unreachable, rebuilding, or an older signer refusing the packet shape) does not spend those attempts: the
+commit waits for it on its own bound (SIGNER_RETRY_INTERVAL, SIGNER_WAIT_WINDOW). The host verifier re-checks
+everything.
 """
 import fcntl
 import hashlib
@@ -30,6 +33,14 @@ from pathlib import Path
 from app import release_gateway as rg
 
 MAX_ATTEMPTS = 3                     # per candidate commit, for infrastructure failures only
+# The review signer is unavailable (SignerUnavailable: unreachable, 503) or predates the packet (SignerLagging: an
+# explicit, checkable signal, see the class). The model was not asked, so the attempt is refunded and the commit
+# waits for the signer: asked again at most every SIGNER_RETRY_INTERVAL (each try re-runs the checks), for at most
+# SIGNER_WAIT_WINDOW from the first decline, then GIVEN_UP for the founder. A signer rebuilt within the window lets
+# the same commit proceed. Every other decline (a 400 from a signer stating its packet_formats, 403, 409) is a
+# malformed or refused request: counted toward MAX_ATTEMPTS as before.
+SIGNER_RETRY_INTERVAL = timedelta(hours=1)
+SIGNER_WAIT_WINDOW = timedelta(hours=72)
 IDENTITY_MAX_AGE = timedelta(minutes=15)
 MANIFEST_LIFETIME = timedelta(hours=2)
 REVIEW_TIMEOUT_S = 900
@@ -94,7 +105,7 @@ def _read_state(path: Path) -> dict:
     except (OSError, ValueError):
         raise rg.Refused("gateway state is unreadable; the founder must restore it") from None
     if not isinstance(state, dict) or not all(isinstance(state.get(k, {}), dict)
-                                              for k in ("attempts", "done", "rejected_on")):
+                                              for k in ("attempts", "done", "rejected_on", "signer_wait")):
         raise rg.Refused("gateway state is malformed; the founder must restore it")
     return state
 
@@ -335,7 +346,25 @@ def default_checks(cfg: Config, sha: str) -> dict:
 
 class ReviewNotAsked(RuntimeError):
     """The signer certainly did not ask the reviewer model (no socket, refused connection, or it declined the request
-    before review: 400/403/409/503). Only this is retried as infrastructure; any other failure is an unknown outcome."""
+    before review: 400/403/409/503). Only this is retried as infrastructure; any other failure is an unknown outcome.
+    Counted toward MAX_ATTEMPTS, except its two subclasses below."""
+
+
+class SignerUnavailable(ReviewNotAsked):
+    """No signer to ask: the socket is missing or refuses the connection, or the signer answers 503 (its key is not
+    ready). Typical while the signer is rebuilt; an uncounted wait (SIGNER_WAIT_WINDOW)."""
+
+
+class SignerLagging(ReviewNotAsked):
+    """The signer predates this packet's shape: it answered 400 with exactly the older signer's refusal
+    (OLD_SIGNER_REFUSAL, no `packet_formats`), the packet carries dependency evidence, and this gateway's own
+    rg.valid_packet accepts the packet. An uncounted wait until the signer is rebuilt (SIGNER_WAIT_WINDOW). A 400
+    from a signer that states its `packet_formats`, or for a packet rg.valid_packet refuses, is a malformed request:
+    counted."""
+
+
+# What the signer before packet_formats (b90b008) answers to any packet its rg.valid_packet refuses, byte for byte.
+OLD_SIGNER_REFUSAL = {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed"}
 
 
 NOT_ASKED_STATUSES = {400, 403, 409, 503}
@@ -352,6 +381,13 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.socket_path)
 
 
+def _json_or_none(data: bytes):
+    try:
+        return json.loads(data)
+    except (ValueError, UnicodeError):
+        return None
+
+
 def default_review(cfg: Config, packet: dict) -> dict:
     """POST /review to company-review-signer over its Unix socket, signed with the gateway key so no one else can
     obtain a signed verdict. The signer asks the reviewer itself. Any transport or HTTP error is an infrastructure
@@ -364,12 +400,18 @@ def default_review(cfg: Config, packet: dict) -> dict:
         try:
             conn.connect()
         except OSError as error:                       # nothing was sent: the model was not asked
-            raise ReviewNotAsked(f"review signer unreachable: {type(error).__name__}") from None
+            raise SignerUnavailable(f"review signer unreachable: {type(error).__name__}") from None
         conn.request("POST", "/review", body=body, headers={"content-type": "application/json"})
         resp = conn.getresponse()
         data = resp.read()
     finally:
         conn.close()
+    if resp.status == 503:
+        raise SignerUnavailable("review signer declined before review: HTTP 503 (not ready)")
+    if (resp.status == 400 and "dependencies" in packet and rg.valid_packet(packet)
+            and _json_or_none(data) == OLD_SIGNER_REFUSAL):
+        raise SignerLagging("review signer declined before review: HTTP 400 from a signer that predates dependency "
+                            "evidence (rebuild the signer)")
     if resp.status in NOT_ASKED_STATUSES:
         raise ReviewNotAsked(f"review signer declined before review: HTTP {resp.status}")
     if resp.status != 200:
@@ -429,6 +471,18 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
     attempts = state.get("attempts", {}).get(sha, 0)
     if attempts >= MAX_ATTEMPTS:
         return record("GIVEN_UP", sha=sha, reason=f"{attempts} infrastructure failures; the founder decides")
+    waiting = state.get("signer_wait", {}).get(sha)
+    if waiting is not None:
+        try:
+            first, last = datetime.fromisoformat(waiting["first"]), datetime.fromisoformat(waiting["last"])
+        except (KeyError, TypeError, ValueError):
+            raise rg.Refused("gateway state is malformed; the founder must restore it") from None
+        if now - first > SIGNER_WAIT_WINDOW:
+            return record("GIVEN_UP", sha=sha, reason=f"the review signer declined for {SIGNER_WAIT_WINDOW} "
+                          f"({waiting.get('declines')} times, last: {waiting.get('detail')}); the founder decides")
+        if now - last < SIGNER_RETRY_INTERVAL:
+            return record("WAITING_FOR_SIGNER", sha=sha, reason=waiting.get("detail"),
+                          declines=waiting.get("declines"), since=waiting["first"])
     try:
         subprocess.run(["git", "-C", str(cfg.clone), "merge-base", "--is-ancestor", parent, sha], check=True,
                        capture_output=True)
@@ -510,13 +564,27 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
     packet = rg.review_packet(cfg.repository, running, sha, diff, nonce, dependencies)   # base: what runs
     try:
         answer = review(packet)
-    except ReviewNotAsked as error:
+    except (SignerUnavailable, SignerLagging) as error:
+        # The model was not asked: refund the attempt and wait for the signer on its own bound (SIGNER_WAIT_WINDOW).
+        prior = state.get("signer_wait", {}).get(sha) or {}
+        detail = f"reviewer not asked: {error}"
+        wait = {"first": prior.get("first", now.isoformat()), "last": now.isoformat(),
+                "declines": prior.get("declines", 0) + 1, "detail": detail[:300]}
+        state = {**state, "attempts": {**state.get("attempts", {}), sha: attempts},
+                 "signer_wait": {**state.get("signer_wait", {}), sha: wait}}
+        entry = {"outcome": "WAITING_FOR_SIGNER", "sha": sha, "detail": wait["detail"], "declines": wait["declines"],
+                 "since": wait["first"], "at": now.isoformat()}
+        _write_json(cfg.state, {**state, "last": entry})
+        return entry
+    except ReviewNotAsked as error:   # a malformed or refused request: counted, bounded by MAX_ATTEMPTS
         return _infra(cfg, state, sha, attempts, f"reviewer not asked: {error}", now)
     except Exception as error:   # the model may have answered: never buy a fresh roll, count it as a rejection
         answer = None
         unknown = f"review outcome unknown: {type(error).__name__}"
     else:
         unknown = None if isinstance(answer, dict) and "attestation" in answer else "reviewer gave no signed verdict"
+    # The signer took the request: any wait for it is over (every outcome below is written with this state).
+    state = {**state, "signer_wait": {k: v for k, v in state.get("signer_wait", {}).items() if k != sha}}
     if unknown:
         state = {**state, "rejected_on": {**state.get("rejected_on", {}), parent: state.get("rejected_on", {}).get(parent, 0) + 1}}
         return _decide(cfg, state, sha, "REVIEW_UNKNOWN", unknown, now)

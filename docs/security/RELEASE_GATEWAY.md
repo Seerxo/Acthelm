@@ -122,9 +122,18 @@ path or a migration, because the host re-classifies the change from its own diff
    `dependencies` key) and the running instructions (`RELEASE_REVIEW_PROMPT_V1`, sha256 `ce99da18…`). So this
    transition release (reviewed by the running gateway and signer) and every release that does not change the
    recipe pass any mix of old and new gateway, signer and host verifier. A recipe-changing release carries evidence:
-   the new packet shape and the full prompt. An old signer answers 400 to it (retried as infrastructure), and the
-   verifier derives the expected prompt from the packet it rebuilds, so a downgraded attestation is refused. Upgrading
-   the lagging component recovers; nothing passes silently.
+   the new packet shape and the full prompt, and the verifier derives the expected prompt from the packet it
+   rebuilds, so a downgraded attestation is refused. A signer that predates that shape refuses it before asking the
+   model, and the gateway recognises this from an explicit signal, not from the status code: HTTP 400 with exactly
+   the older signer's refusal (`OLD_SIGNER_REFUSAL`, no `packet_formats`), for a packet with dependency evidence that
+   the gateway's own `rg.valid_packet` accepts (`SignerLagging`). A missing or not-ready signer (`SignerUnavailable`:
+   no socket, connect error, 503) is treated the same way. Then the commit waits for the signer
+   (`WAITING_FOR_SIGNER`, with the number of declines and since when): the attempt is refunded (MAX_ATTEMPTS is not
+   spent), the signer is asked again at most every `SIGNER_RETRY_INTERVAL` (1 h, each try re-runs the checks), and
+   after `SIGNER_WAIT_WINDOW` (72 h) from the first decline the commit is GIVEN_UP for the founder. Rebuilding the
+   signer within that window lets the same commit proceed. Any other decline (a 400 from a signer that states its
+   `packet_formats`, i.e. a malformed request; 403; 409) is counted as before: MAX_ATTEMPTS retries, then GIVEN_UP.
+   Nothing passes silently.
    Install order for the release that introduces this. It changes no recipe file: its Dockerfile, requirements.txt
    and requirements.in are byte-identical to production 6f6bd9a, so it carries no dependency evidence, is reviewed in
    the running packet format, and both the old and the new verifier accept it (also when it is re-verified later).
@@ -132,7 +141,13 @@ path or a migration, because the host re-classifies the change from its own diff
    `scripts/install-release-bundle.py` installs the new host and gateway bundles, and it refuses any SHA that is not
    already applied, so the new verifier is never in place first; (3) the founder rebuilds the signer at any time (it
    accepts both formats). The new verifier never accepts a recipe change without evidence. A new gateway facing an
-   old signer gets 400, counted as infrastructure: MAX_ATTEMPTS retries, then GIVEN_UP.
+   old signer waits for it (`WAITING_FOR_SIGNER`, above), bounded by `SIGNER_WAIT_WINDOW`.
+   Prerequisite for the first recipe-changing release: production's signer (image built from b90b008) predates
+   dependency evidence, and the release deploy never rebuilds the signer. Before that release, the founder rebuilds
+   the signer from a commit that has the enrolled identity (`REVIEWER_ID = "codex"`, redaction) and per-packet prompt
+   selection (`rg.review_prompt(packet)`), by the founder-GO manual procedure
+   (`artifacts/e2e-2026-11-19/observability/DEPLOY_PROCEDURE.md`; `SIGNER_REBUILD_FOR_113.md`). Main's signer still
+   names `claude-reviewer` and must not be built as is.
    Rolling back a recipe-changing release (for example the hashed lock) follows the existing rule: a new reviewed
    commit that descends from the applied release. Because it changes Dockerfile or requirements.txt it is itself a
    recipe change and must carry full evidence: a lock hashed on every pin with PyPI-published hashes (older versions
@@ -382,7 +397,9 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   After the reviewer rejects a candidate, every later candidate on the same release base goes to the founder (a
   trivial new commit does not buy a new review). A review whose outcome is unknown (a transport error or a 502/500 after the signer may have
   asked the model) counts the same as a rejection on that base and decides the commit (REVIEW_UNKNOWN); only a review
-  that was certainly not asked (no socket, connect error, signer 400/403/409/503) is retried, bounded. The state file
+  that was certainly not asked (no socket, connect error, signer 400/403/409/503) is retried, bounded: a missing,
+  not-ready or lagging signer waits uncounted within SIGNER_WAIT_WINDOW, anything else counts toward MAX_ATTEMPTS.
+  The state file
   is fsynced with its directory, and the attempt is counted before checks and review run. Ticks hold an exclusive lock; a malformed state file refuses;
   freshness of the review and the manifest's lifetime start after the review, not at the start of the tick; git
   runs without hooks or textconv. The systemd timer, the gateway user, its clone credential (the
