@@ -126,6 +126,9 @@ public source → CI runner → artifact → release gateway → production host
         and needs-founder ("observed after the authority ended"). False positives are possible and fail-safe: a merge
         made in time but observed only after the end is flagged, and a founder look clears it. Detection latency is the
         reconcile interval.
+      - A UI merge inside a short lease lapse that a renewal covers before the next reconcile is not flagged. The
+        preventive gates still refuse any Stage C or merge-pr merge during a lapse. A merge in GitHub's UI by the
+        founder is outside Acthelm's authority control by nature, so the flag is informational.
       - The flag:
         - It gets an `improvement.merge_after_authority` audit.
         - Stage C's Desk shows MERGE_AFTER_AUTHORITY and needs-founder. Both derive from the durable record (the MERGED

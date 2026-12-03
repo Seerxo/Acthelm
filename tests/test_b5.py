@@ -2496,10 +2496,12 @@ def test_first_desk_chain(w, tmp_path, case):
             _hv(w, hid, last_open_at=(datetime.now(timezone.utc) - h.OPEN_WINDOW - timedelta(seconds=1)).isoformat())
             s.expire_all()
         if case == "merged_withdrawn":   # merge-pr's retry of its completion after the close only re-confirms it
-            assert complete()["completed"]
+            again = complete()
+            assert again["completed"] and again["observed_with_authority_standing"] is True
         if case == "late_rerun":   # UNKNOWN, then merged; merge-pr's re-run after the close records what it observes
             assert stage_c_merge_gate.authorize(s, task, 999, commit, merged) == receipt
             assert complete()["observed_with_authority_standing"] is False
+            assert complete()["observed_with_authority_standing"] is False   # a retry still reports the flag
         if case == "blocked_withdrawn":   # a task an earlier build left BLOCKED (MERGE_NOT_RECORDED) for that merge
             now = datetime.now(timezone.utc)
             merged = {**merged, "ci_completed_at": (now - timedelta(minutes=5)).isoformat(),

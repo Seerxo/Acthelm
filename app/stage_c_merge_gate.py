@@ -139,8 +139,12 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
                 raise ValueError("completion audit record identity mismatch")
             if event.after != after:
                 raise ValueError("conflicting completion already recorded for this authorization")
+            from app import stage_c_handoff   # the same observation the first completion made (written once)
+            observation = stage_c_handoff.merge_observation(db, task, head)
             db.commit()
-            return {"completed": True, "audit_id": event.id, **after}
+            return {"completed": True, "audit_id": event.id, **after,
+                    **({"observed_with_authority_standing": observation["observed_with_authority_standing"]}
+                       if observation else {})}
 
     # B5: Stage C's observation of this import's merge (the same record the reconcile makes): facts, and whether the
     # handoff's authority stood when Stage C observed it. A merge observed after it ended is flagged for the founder.
