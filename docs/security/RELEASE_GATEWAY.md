@@ -85,7 +85,8 @@ path or a migration, because the host re-classifies the change from its own diff
      every pin (`parse_pins(hashed=True)`, gateway and host).
    - `installed`: the name and version each `*.dist-info/METADATA` states in the bound api image's
      `/usr/local/lib/python3.12/site-packages`, read by root in `prepare` or the timer
-     (`release_host.api_inventory`: `docker create`, a streamed and size-bounded
+     (`release_host.api_inventory`: `docker create`, a streamed, size-bounded (also in entries kept,
+     `MAX_SITE_MEMBERS`, and RECORD text, `MAX_RECORD_TOTAL`)
      `docker cp`, `docker rm`; never started). Every file streamed is hashed: each must match the sha256 and size
      of one row of a pip `RECORD` in the same image (the RECORD itself and the base's `README.txt`, pinned by
      hash, excepted). Any `.pyc`, link, unrecorded file, member outside site-packages or named twice, egg or
@@ -105,7 +106,9 @@ path or a migration, because the host re-classifies the change from its own diff
    - `provenance`: `release_gateway_service.provenance_evidence`, after the checks pass, fetches
      `https://pypi.org/pypi/<name>/<version>/json` for every pin (stdlib, `PYPI_TIMEOUT_S`, `MAX_PYPI_RESPONSE`,
      at most `MAX_PROVENANCE_PINS`) and requires every lock hash to be one of that release's published sha256
-     digests. A hash PyPI does not publish is REFUSED (never reviewed); a network, HTTP, size or format failure is a
+     digests, from an answer about that project (`info.name`) and version served by `https://pypi.org/pypi/` (a
+     redirect elsewhere is refused), within `PROVENANCE_BUDGET_S` for all requests together (OSV: `OSV_BUDGET_S`).
+     A hash PyPI does not publish is REFUSED (never reviewed); a network, HTTP, size, budget or format failure is a
      counted infrastructure retry, never a pass. The evidence states `pins`, `hashes`, `queried_at` and a digest of
      the answers; the host recounts pins and hashes from its own clone. `scripts/verify-lock-hashes.py` runs the
      same function by hand after the lock is regenerated.
@@ -146,8 +149,9 @@ path or a migration, because the host re-classifies the change from its own diff
    dependency evidence, and the release deploy never rebuilds the signer. Before that release, the founder rebuilds
    the signer from a commit that has the enrolled identity (`REVIEWER_ID = "codex"`, redaction) and per-packet prompt
    selection (`rg.review_prompt(packet)`), by the founder-GO manual procedure
-   (`artifacts/e2e-2026-11-19/observability/DEPLOY_PROCEDURE.md`; `SIGNER_REBUILD_FOR_113.md`). Main's signer still
-   names `claude-reviewer` and must not be built as is.
+   (`artifacts/e2e-2026-11-19/observability/DEPLOY_PROCEDURE.md`; `SIGNER_REBUILD_FOR_113.md`). This repository's
+   signer has both (`REVIEWER_ID = "codex"`, as production's b90b008 signer and policy v6) and states
+   `packet_formats` in every 400.
    Rolling back a recipe-changing release (for example the hashed lock) follows the existing rule: a new reviewed
    commit that descends from the applied release. Because it changes Dockerfile or requirements.txt it is itself a
    recipe change and must carry full evidence: a lock hashed on every pin with PyPI-published hashes (older versions

@@ -149,9 +149,9 @@ class World:
         self.provenance_calls.append(lock_text)
         if self.provenance_error:
             raise self.provenance_error
+        hashes = [{"digests": {"sha256": h}} for _, hs in rg.parse_lock(lock_text) for h in hs]
         return svc.provenance_evidence(lock_text, now, lambda name, version: json.dumps({
-            "info": {"version": version}, "urls": [{"digests": {"sha256": h}} for _, hs in rg.parse_lock(lock_text)
-                                                   for h in hs]}).encode())
+            "info": {"name": name, "version": version}, "urls": hashes}).encode())
 
     def review(self, packet):
         self.review_calls.append(packet["nonce"])

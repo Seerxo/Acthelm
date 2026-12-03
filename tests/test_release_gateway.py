@@ -1640,6 +1640,12 @@ def test_a_false_marker_never_drops_a_base_package():
     assert rg.inventory_problem([["a", "1.0"], ["pip", "26.0"]], [["a", "1.0", ""], ["pip", "26.0", ""]]) is None
 
 
+def test_a_marker_nested_too_deep_is_refused_not_raised():
+    """r112fix rehearsal: a deeply nested marker raised RecursionError out of dependency_facts (no decision, no
+    attempt recorded). It is refused like any marker the parser does not support."""
+    refused("unsupported environment marker", rg.marker_holds, "(" * 5000 + "os_name == 'posix'" + ")" * 5000)
+
+
 def test_deps_packet():
     for d in [deps(sha=OTHER), deps() | {"extra": 1}, {k: v for k, v in deps().items() if k != "osv"},
               deps(pins="a==1"), deps(pins=[]), deps(pins_changed=[["a", 1, "2"]]),

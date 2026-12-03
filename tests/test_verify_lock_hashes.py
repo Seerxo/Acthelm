@@ -20,7 +20,7 @@ LOCK = f"# header\nx==1.0 ; python_version >= '3' \\\n    --hash=sha256:{A} \\\n
 
 
 def pypi(version="1.0", digests=(A, B)):
-    return lambda name, v: json.dumps({"info": {"version": version}, "urls": [
+    return lambda name, v: json.dumps({"info": {"name": name, "version": version}, "urls": [
         {"filename": f"f{i}", "digests": {"sha256": d}} for i, d in enumerate(digests)]}).encode()
 
 
@@ -103,3 +103,53 @@ def test_answers_are_hashed_as_they_arrive_never_kept():
     assert peak == [0, 0] and _Live.alive == 0 and out["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
     assert out["response_sha256"] == hashlib.sha256(rg.canonical([hashlib.sha256(r).hexdigest() for r in osv_raws])
                                                     ).hexdigest()
+
+
+def test_the_dependency_queries_have_a_total_time_budget():
+    """r112fix rehearsal: up to 512 PyPI and 65 OSV requests of 30 s each could hold the gateway's tick lock for hours.
+    Each check stops before the next request once its wall-clock budget is spent: an error (infrastructure), not a
+    pass and not a refusal."""
+    lock = "".join(f"p{i}==1.0 --hash=sha256:{A}\n" for i in range(5))
+    t = iter(range(0, 10_000, svc.PROVENANCE_BUDGET_S // 2))
+    with pytest.raises(TimeoutError):
+        svc.provenance_evidence(lock, NOW, pypi(), monotonic=lambda: next(t))
+    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+             "pins_changed": [["a", "0.9", "1.0"]]}
+    clock = iter([0, svc.OSV_BUDGET_S + 1])
+    batch = json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]}).encode()
+    with pytest.raises(TimeoutError):
+        svc.osv_evidence(facts, NOW, lambda path, body=None: batch, monotonic=lambda: next(clock))
+
+
+def test_provenance_is_about_the_requested_project_from_pypi_only(monkeypatch):
+    """r112fix rehearsal: an answer for another project at the same version, or a fetch redirected away from
+    https://pypi.org/pypi/, is never provenance."""
+    other = lambda name, v: json.dumps({"info": {"name": "evil", "version": v},
+                                        "urls": [{"digests": {"sha256": A}}]}).encode()
+    with pytest.raises(ValueError, match="another project"):
+        svc.provenance_evidence(f"x==1.0 --hash=sha256:{A}\n", NOW, other)
+
+    class Resp:
+        status = 200
+
+        def __init__(self, url):
+            self.url = url
+
+        def read(self, n):
+            return b"{}"
+
+        def geturl(self):
+            return self.url
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    for final in ("https://evil.example/pypi/x/1.0/json", "http://pypi.org/pypi/x/1.0/json",
+                  "https://pypi.org/simple/x"):
+        monkeypatch.setattr(svc.urllib.request, "urlopen", lambda url, timeout, f=final: Resp(f))
+        with pytest.raises(RuntimeError, match="redirected"):
+            svc._pypi_fetch("x", "1.0")
+    monkeypatch.setattr(svc.urllib.request, "urlopen", lambda url, timeout: Resp("https://pypi.org/pypi/X/1.0/json"))
+    assert svc._pypi_fetch("x", "1.0") == b"{}"
