@@ -2,6 +2,10 @@
 
 For the founder. Nothing here runs a coder by itself; every subtask needs your release.
 
+Policy (founder, 2026-12-03, relayed): only the founder releases planned subtasks, through the Desk, with a per-task
+grant, dependencies DONE and scoped paths; operator and admin credential are refused. API-side planning (`REASONER_URL`)
+is OFF by default: a deployment choice.
+
 ## Plan an objective
 1. Open the founder task that holds the objective (its `objective` text is what gets split). It must be a normal task, not
    one an agent proposed.

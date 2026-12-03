@@ -336,7 +336,10 @@ The tick lives in the worker because only the worker holds providers (the API re
 
 ### Subtask release (FOUNDER POLICY APPROVAL REQUIRED BEFORE IT SHIPS)
 
-The founder policy decisions below were relayed as approved on 2026-12-03; confirm them in writing before this ships.
+Founder approval (2026-12-03, relayed by the coordinator from the founder's written message; the verbatim text is in
+that message, not reproduced here): planned subtasks are released by the founder only, through the Desk; release needs a
+per-task Stage C grant, all dependencies DONE, and repo/task-scoped write paths; the operator and the admin credential
+are refused. API-side planning (`REASONER_URL` on the API process) stays OFF by default and is a deployment choice.
 
 - A planned subtask (`context.planner`) can be made READY by the verified founder only. A host operator or the admin
   credential gets 403 on the status route, the run-report requeue refuses it, and the dependency-wait release skips it.
