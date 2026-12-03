@@ -27,6 +27,7 @@ import { taskPipeline, type StepState } from "@/lib/pipeline"
 import { deliverableItems } from "@/lib/deliverable"
 import { useReturnFocus } from "@/lib/return-focus"
 import { PlanPanel } from "@/pages/plan"
+import { MergePanel } from "@/pages/merge"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 
 export function Confirm({ title, description, action, destructive, onConfirm, children }: {
@@ -212,6 +213,7 @@ function TaskBody({ t }: { t: TaskDetail }) {
       </Section>
       {t.dependencies.length > 0 && <Section title="Depends on"><Chips items={t.dependencies.map(d => `${d.key} · ${d.status}`)} /></Section>}
       {!t.origin?.automatic && <PlanPanel taskKey={t.key} />}
+      <MergePanel taskKey={t.key} context={t.context} />
       <Section title="Runs"><Runs runs={t.runs} /></Section>
       <Advanced>
         <Section title="Context">{t.context ? <Pre>{JSON.stringify(t.context, null, 2)}</Pre> : <Muted>None</Muted>}</Section>

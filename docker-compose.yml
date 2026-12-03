@@ -143,6 +143,11 @@ services:
       # An approved Stage C result is pushed and opened as a PR only when the Stage C host .env says "true";
       # anything else holds it for the founder (WAITING_APPROVAL, HELD_BEFORE_PUBLISH) with nothing pushed.
       STAGE_C_PUBLISH_ENABLED: ${STAGE_C_PUBLISH_ENABLED:-false}
+      # C6 merge executor (app/stage_c_merge_executor.py): OFF unless all three are set on the Stage C host. The token needs
+      # merge rights on the base repository, which today's Stage C tokens do not have (founder decision).
+      ENABLE_STAGE_C_MERGE_EXECUTOR: ${ENABLE_STAGE_C_MERGE_EXECUTOR:-false}
+      STAGE_C_MERGE_GH_TOKEN: ${STAGE_C_MERGE_GH_TOKEN:-}
+      STAGE_C_MERGE_GH_LOGIN: ${STAGE_C_MERGE_GH_LOGIN:-}
       # Control-plane only: one-repository fine-grained GitHub credential. Never passed
       # to either provider CLI or the host coder/checks launcher. Absent = no Stage C writes.
       GH_TOKEN: ${COMPANY_STAGE_C_GITHUB_TOKEN:-}

@@ -366,3 +366,26 @@ There is no separate release route. In the real two-host topology production nev
 
 New fields may be added; existing ones keep their meaning. `releasable` = BACKLOG and `blocked_by` empty. Desk code:
 `desk/src/lib/plan.ts` (parser, offers), `desk/src/pages/plan.tsx` (`<PlanPanel taskKey=... />`).
+
+
+## Merge executor (C6)
+
+`app/stage_c_merge_executor.py` merges a READY_TO_MERGE Stage C PR only under a per-task **founder merge grant**:
+`POST /tasks/{key}/merge {head_sha, typed_head}` (verified founder; the head typed twice, equal to the head the task is
+READY_TO_MERGE for; at most 30 minutes; audited; spent once; revocable with `POST /tasks/{key}/merge/revoke`). The grant
+is its own row (`stage-c-merge-grant:<task>`), never the coding/publication grant, so it can never start a coder. The default
+stays the founder's own merge (`scripts/merge-pr`); nothing changes the founder approval policy.
+
+The Stage C worker tick (`worker.run_once`) then runs the executor: it re-reads GitHub, calls the existing gate
+(`stage_c_merge_gate.authorize`: independent reviewer APPROVE for the exact head, reviewer is not the coder, exact-head CI,
+delivery evidence commit == PR head, handoff not withdrawn/revoked, lease margin) BEFORE spending the grant, authorizes again
+right before the call, runs `timeout -k 2 30 gh pr merge --merge --match-head-commit <head>`, re-reads the PR (a timeout is
+never "not merged"; unresolved = UNKNOWN, nothing recorded), then records through `stage_c_merge_gate.complete` (merger = the
+executor's own login) and the task's MERGED stage. A merge GitHub completed after an UNKNOWN is verified and recorded
+without a live grant, never merged twice.
+
+**Founder decision required before it can run:** today's Stage C tokens are upstream read-only (`GH_TOKEN` pushes to the
+fork, `GH_PR_TOKEN` opens PRs; `seerxo-agent` is `pull` on Seerxo/Acthelm, so no existing token can merge). The executor
+reads `STAGE_C_MERGE_GH_TOKEN` (Pull requests: write plus the Write role on Seerxo/Acthelm, subject to main's protection)
+and `STAGE_C_MERGE_GH_LOGIN` (that credential's GitHub login, accepted as merger), only for the merge call, and runs only
+with `ENABLE_STAGE_C_MERGE_EXECUTOR=true`. All three default off (docker-compose.yml); unset = disabled.

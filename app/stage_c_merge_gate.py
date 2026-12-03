@@ -108,7 +108,9 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict) -> dic
 
 
 def complete(db, task: models.Task, number: int, head: str, authorization_id: int,
-             facts: dict) -> dict:
+             facts: dict, merged_by_ok: tuple = (FOUNDER,)) -> dict:
+    """`merged_by_ok`: who may have merged. The founder by default; the C6 executor (stage_c_merge_executor) also passes its
+    own merge login, and only after a live founder merge grant for this head was spent."""
     authorization = db.scalar(select(models.AuditLog).where(
         models.AuditLog.id == authorization_id).with_for_update())
     if (not authorization or authorization.action != "improvement.merge_authorized"
@@ -123,7 +125,7 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
             or evidence.get("review_audit_id") != approval.get("audit_id")
             or evidence.get("head_sha") != head or facts.get("head_sha") != head
             or facts.get("head_repo") != head_repository() or facts.get("base_ref") != "main"
-            or not facts.get("merged") or facts.get("merged_by") != FOUNDER
+            or not facts.get("merged") or facts.get("merged_by") not in merged_by_ok
             or facts.get("draft") or not SHA.fullmatch(facts.get("merge_commit") or "")):
         raise ValueError("GitHub does not prove the authorized founder merge")
 
