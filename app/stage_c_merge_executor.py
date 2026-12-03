@@ -202,8 +202,9 @@ def execute(db: Session, task: models.Task, *, facts_fn=None, merge_fn=None, sle
     except ValueError as exc:
         db.rollback()
         return {"outcome": "REFUSED", "reason": str(exc)[:300]}
+    token = None
     if facts.get("merged"):
-        merged_already = True
+        merged_already = True        # an earlier UNKNOWN that completed: no same-run token exists, so a #105 gate leaves it to the reconcile (flagged)
     else:
         merged_already = False
         if (denial := _spend(db, task, head, now)) is not None:            # exactly once, before the call
@@ -220,6 +221,9 @@ def execute(db: Session, task: models.Task, *, facts_fn=None, merge_fn=None, sle
             return {"outcome": "REFUSED", "reason": str(exc)[:300], "grant_spent": True}
         if again["authorization_id"] != receipt["authorization_id"]:
             return {"outcome": "REFUSED", "reason": "authorization changed", "grant_spent": True}
+        # #105 (eaebfd9+): the re-check returns a single-use token that complete() requires for an import, from this same run.
+        # An older gate returns none and complete() takes no such argument.
+        token = again.get("recheck_token")
         rc, _ = merge_fn(number, head)
         facts = facts_fn(number)                                            # the PR state decides, on success and error
         tries = 0
@@ -236,7 +240,8 @@ def execute(db: Session, task: models.Task, *, facts_fn=None, merge_fn=None, sle
             return {"outcome": "NOT_MERGED", "rc": rc}
     try:
         task = gate.task_for_pr(db, number, facts)
-        done = gate.complete(db, task, number, head, receipt["authorization_id"], facts, merged_by_ok=(gate.FOUNDER, login))
+        done = gate.complete(db, task, number, head, receipt["authorization_id"], facts, merged_by_ok=(gate.FOUNDER, login),
+                             **({"recheck_token": token} if token else {}))
     except ValueError as exc:
         db.rollback()
         return {"outcome": "UNRECORDED", "reason": str(exc)[:300]}          # the reconcile records it, flagged
