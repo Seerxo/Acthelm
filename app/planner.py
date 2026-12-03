@@ -8,7 +8,8 @@ module decides. Nothing a model returns is trusted:
   subtasks, no duplicates, bounded text, write paths inside the allowed scope, never a secret path, an infra path only
   when the scope lists that exact file, no absolute/parent/glob/backslash path. Any violation refuses the WHOLE plan
   with a visible reason on the parent (`context.planning`); nothing is repaired or dropped silently;
-- a valid plan creates every subtask in one transaction as BACKLOG, approval_required, autonomous False, LOW risk,
+- a valid plan creates every subtask in one transaction as BACKLOG, autonomous False, LOW risk, approval_required False (the founder's release is the gate;
+  a handoff-eligible task, stage_c_handoff._eligible_text refuses approval_required),
   depth 1, owned by the developer, linked with task_dependencies. Planning never creates a grant, a run, a PR, a
   release or a merge. The founder releases each subtask (POST /tasks/{key}/status READY); worker.ready_refusal refuses
   a planner subtask while an earlier one is not DONE, and Stage C admission still applies;
@@ -324,7 +325,7 @@ def _create(db: Session, parent: models.Task, subs: list[Subtask], scope: list[s
                 title=" ".join(s.title.split()), description=f"Planned from {parent.key} ({i}/{len(subs)}); BACKLOG until the founder releases it.",
                 objective=s.objective.strip(), success_criteria=s.success_criteria.strip(),
                 status=enums.TaskStatus.BACKLOG, priority=parent.priority, risk_level=enums.RiskLevel.LOW,
-                approval_required=True, assigned_agent_id=developer.id if developer else None,
+                approval_required=False, assigned_agent_id=developer.id if developer else None,
                 goal_id=parent.goal_id, project_id=parent.project_id, business_unit_id=parent.business_unit_id,
                 created_by=ACTOR, dedupe_key=f"plan:{parent.key}:{s.ref}"[:200],
                 context={"parent": parent.key, "depth": 1, "kind": "code_change", "policy": "PLANNER",
@@ -337,7 +338,7 @@ def _create(db: Session, parent: models.Task, subs: list[Subtask], scope: list[s
             for dep in s.depends_on:
                 db.add(models.TaskDependency(task_id=task.id, depends_on_id=made[dep].id))
             audit.record(db, actor=ACTOR, action="task.create", entity_type="task", entity_key=task.key, task_id=task.id,
-                         reason=f"planned subtask {i}/{len(subs)} of {parent.key}: BACKLOG, approval required")
+                         reason=f"planned subtask {i}/{len(subs)} of {parent.key}: BACKLOG, founder release required")
         _set_state(parent, {"state": "PLANNED", "failures": int(_state(parent).get("failures", 0)),
                             "tasks": [t.key for t in made.values()], "planned_at": now.isoformat()})
         audit.record(db, actor=ACTOR, action="planner.planned", entity_type="task", entity_key=parent.key,

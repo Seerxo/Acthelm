@@ -262,14 +262,14 @@ def test_release_is_founder_only(engine, monkeypatch, kind):
     v, _ = plan(engine, monkeypatch)
     c, h = other(kind)
     assert release(key_of(v, 0), c, h).status_code in (401, 403)
-    assert snapshot(engine, key_of(v, 0)) == (T.BACKLOG, False, True, None) and grants(engine) == 0
+    assert snapshot(engine, key_of(v, 0)) == (T.BACKLOG, False, False, None) and grants(engine) == 0
 
 
 def test_release_refused_while_dependencies_are_not_done(engine, monkeypatch):
     v, _ = plan(engine, monkeypatch)
     r = release(key_of(v, 1))
     assert r.status_code == 409 and key_of(v, 0) in r.json()["detail"]
-    assert snapshot(engine, key_of(v, 1)) == (T.BACKLOG, False, True, None) and grants(engine) == 0
+    assert snapshot(engine, key_of(v, 1)) == (T.BACKLOG, False, False, None) and grants(engine) == 0
 
 
 def test_release_refuses_a_task_that_is_not_a_planned_subtask(engine):
@@ -286,7 +286,7 @@ def test_release_paths_outside_the_founder_scope_are_refused_without_a_grant(eng
         db.commit()
     r = release(key_of(v, 0))
     assert r.status_code == 422 and "outside the allowed scope" in r.json()["detail"]
-    assert snapshot(engine, key_of(v, 0)) == (T.BACKLOG, False, True, None) and grants(engine) == 0
+    assert snapshot(engine, key_of(v, 0)) == (T.BACKLOG, False, False, None) and grants(engine) == 0
 
 
 def test_release_refuses_an_edited_secret_path(engine, monkeypatch):
@@ -304,7 +304,7 @@ def test_a_refused_ready_rolls_back_the_grant_and_the_flip(engine, monkeypatch):
     monkeypatch.setattr(stage_c_worker, "host_ready", lambda db: "stage_c_host_not_accepted")
     r = release(key_of(v, 0))
     assert r.status_code == 409 and "stage_c_host_not_accepted" in r.json()["detail"]
-    assert snapshot(engine, key_of(v, 0)) == (T.BACKLOG, False, True, None)
+    assert snapshot(engine, key_of(v, 0)) == (T.BACKLOG, False, False, None)
     assert grants(engine) == 1 and count(engine, models.AuditLog, models.AuditLog.action == "stage-c.authorization.revoke") == 1
 
 

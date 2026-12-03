@@ -311,7 +311,7 @@ repository for the control plane only, golden tasks, then wiring into the worker
 task carries `context.plan_request = {"paths": [...]}` (exact files, or directories ending in `/`). A reasoner proposes;
 deterministic validation decides, and any violation (cycle, forward dependency, duplicate, oversize, path escape,
 secret path, infra path not listed exactly in the scope) refuses the whole plan with a visible reason in
-`context.planning`. A valid plan creates BACKLOG, approval-required, non-autonomous subtasks linked through
+`context.planning`. A valid plan creates BACKLOG, non-autonomous subtasks (`approval_required` false so the production-to-Stage-C handoff accepts them; the founder's release is the gate) linked through
 `task_dependencies`; planning never starts a run, grants authority, publishes or merges. Failures are counted with
 backoff (15 min, 1 h) and end in FAILED after 3; model calls are capped at 10 per day; the pause fence is honored.
 

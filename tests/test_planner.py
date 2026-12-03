@@ -163,7 +163,7 @@ def test_objective_becomes_ordered_backlog_subtasks_with_dependencies(db):
     assert out["state"] == "PLANNED" and len(out["created"]) == 3
     a, b, c = subtasks(db)
     for t in (a, b, c):
-        assert t.status == enums.TaskStatus.BACKLOG and t.approval_required and t.risk_level == enums.RiskLevel.LOW
+        assert t.status == enums.TaskStatus.BACKLOG and not t.approval_required and t.risk_level == enums.RiskLevel.LOW
         assert t.context["autonomous"] is False and t.context["depth"] == 1 and t.context["parent"] == parent.key
     assert a.context["stage_c"]["paths"] == ["app/a.py"] and c.context["planner"] == {
         "parent": parent.key, "ref": "c", "index": 3, "of": 3, "depends_on": ["a", "b"]}
