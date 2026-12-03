@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
-                 event_router, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, registry,
+                 event_router, metric_sources, metrics_store, models, notebook, packaging, planner, polar_metrics, registry,
                  runreport, schemas, stage_c_ci, stage_c_handoff, stage_c_worker, worker)
 from app.config import settings
 from app.db import get_db
@@ -49,6 +49,8 @@ app = FastAPI(
     version="0.1.0",
 )
 app.middleware("http")(api_auth.middleware)
+from app import planner_api  # noqa: E402 - C3 plan routes live in their own module
+app.include_router(planner_api.router)
 
 _DESK = Path(__file__).resolve().parent / "static" / "desk.html"
 
@@ -758,6 +760,8 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
            else approval_identity.principal_of(request))
     if body.status == enums.TaskStatus.READY and not _may_requeue(who):
         raise HTTPException(403, "only the founder or a host operator may make a task READY")
+    if body.status == enums.TaskStatus.READY and (why := planner.founder_only_refusal(task, who)):
+        raise HTTPException(403, why)   # planned subtasks: founder only, never operator or admin credential
     # Same row lock as worker.recover_stale's claim recovery: a person's takeover (even a same-status
     # one, which changes no column) and the worker's requeue serialize, and each sees the other's result.
     db.refresh(task, with_for_update=True)
@@ -971,6 +975,7 @@ def report_run(key: str, body: schemas.RunReport, db: Session = Depends(get_db),
     requeue_refusal = None
     if outcome.task_status == enums.TaskStatus.READY:
         requeue_refusal = (None if _may_requeue(who) else "only the founder or a host operator may re-queue a task") \
+            or planner.founder_only_refusal(task, who) \
             or (None if who.is_founder or not stage_c_worker.blocked_repair(db, task)
                 else "re-coding a stopped CI repair is the founder's decision") \
             or worker.ready_refusal(db, task)

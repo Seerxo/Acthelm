@@ -27,7 +27,7 @@ from sqlalchemy import func, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, registry, stage_c,
+from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, planner, registry, stage_c,
                  stage_c_ci, stage_c_handoff, stage_c_runner, stage_c_worker, task_materializer)
 from app.notify import fingerprint, notifier
 from app.providers import (FALLBACK_HEALTH, RUNNABLE_HEALTH, Health, Provider,
@@ -470,8 +470,8 @@ def release_dependency_waits(db: Session) -> list[str]:
             .execution_options(populate_existing=True)).all()
         for task in parked:
             ctx = task.context if isinstance(task.context, dict) else {}
-            if ctx.get("release_on_dependencies") is not True or stage_c_handoff.released(db, task):
-                continue
+            if ctx.get("release_on_dependencies") is not True or stage_c_handoff.released(db, task) or isinstance(ctx.get("planner"), dict):
+                continue   # a planned subtask is released by the founder only (app/planner.py)
             project = db.get(models.Project, task.project_id) if task.project_id else None
             if project and project.status != enums.ProjectStatus.ACTIVE:
                 continue
@@ -589,6 +589,12 @@ def ready_refusal(db: Session, task: models.Task) -> str | None:
                                                   models.AgentRun.status == enums.AgentRunStatus.STARTED).limit(1)):
         return "an agent run for it is still open; making it READY would start a second run"
     ctx = task.context if isinstance(task.context, dict) else {}
+    # A planner subtask (app/planner.py) is ordered: releasing it before its predecessors are DONE is refused.
+    if isinstance(ctx.get("planner"), dict) and (open_deps := db.scalars(
+            select(models.Task.key).join(models.TaskDependency, models.Task.id == models.TaskDependency.depends_on_id)
+            .where(models.TaskDependency.task_id == task.id, models.Task.status != enums.TaskStatus.DONE)
+            .order_by(models.Task.key)).all()):
+        return f"earlier planned subtasks are not DONE: {', '.join(open_deps)}"
     if ctx.get("write") is True:
         if control.agents_paused(db):
             return "agents are paused"
@@ -1306,6 +1312,8 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
         return {"paused": True, "model_calls": 0}
     release_external_waits(db, specs)
     release_dependency_waits(db)
+    if (planned := planner.tick(db, providers)) is not None:   # RECONCILER_AUTONOMOUS_PLANNING only; BACKLOG output
+        _heartbeat(db, planner=planned)
     tracked = stage_c_worker.reconcile(db)
     recovered = recover_stale(db, specs)
     # A finite snapshot: unavailable work cannot monopolize a tick or admit an endless stream of new tasks.

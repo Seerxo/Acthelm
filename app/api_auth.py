@@ -37,6 +37,7 @@ PUBLIC = [("GET", r"/health"), ("GET", r"/"), ("GET", r"/ui"),
           ("GET", r"/icons/(sez-192|sez-512|apple-touch-icon)\.png")]  # no operational data
 DESK = [  # the only Desk policy; tests/test_api_auth.py pins it
     ("GET", r"/desk/state"), ("GET", r"/agents/[A-Za-z0-9_-]+"), ("GET", r"/tasks/[A-Za-z0-9_-]+"),
+    ("GET", r"/tasks/[A-Za-z0-9_-]+/plan"),   # C3 read-only plan view (app/planner_api.py)
     ("GET", r"/company/brief"), ("GET", r"/desk/memory"), ("POST", r"/desk/command"),
     # Read-only trend history for the Desk charts (main.py desk_metric_series); without it every chart was 403.
     ("GET", r"/desk/metrics/series"),
@@ -52,7 +53,8 @@ YOUTUBE = [("POST", r"/webhooks/youtube-auto"), ("POST", r"/metrics/observations
            ("POST", r"/webhooks/youtube-packaging"), ("GET", r"/youtube/packaging/[^/]+")]
 # Reachable only by a verified founder principal (Access assertion), on top of its scope: closing work is the
 # founder's. The handlers re-check the principal, so log mode cannot widen these.
-FOUNDER_SCOPE = [("POST", r"/control/agents"), ("POST", r"/tasks/[A-Za-z0-9_-]+/status"),
+FOUNDER_SCOPE = [("POST", r"/tasks/[A-Za-z0-9_-]+/plan"),  # C3
+                 ("POST", r"/control/agents"), ("POST", r"/tasks/[A-Za-z0-9_-]+/status"),
                  ("POST", r"/tasks/[A-Za-z0-9_-]+/run-report"), ("POST", r"/phases/[0-9]+"),
                  ("POST", r"/learnings/[0-9]+/approve"), ("POST", r"/stage-c/authorization"),
                  ("POST", r"/stage-c/authorization/revoke"), ("POST", r"/stage-c/tasks"),
@@ -114,7 +116,8 @@ TRUSTED = ("local", "host", "admin")
 # anonymous or out-of-scope caller reach them): approval decisions and every experiment mutation. Their
 # handlers additionally require a verified founder principal where the action is the founder's
 # (app/approval_identity.py).
-ENFORCE_ALWAYS = [("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/[0-9]+/approve"),
+ENFORCE_ALWAYS = [("POST", r"/tasks/[A-Za-z0-9_-]+/plan"),  # C3
+                  ("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/[0-9]+/approve"),
                   # Task status and run reports change what the worker runs (READY re-queues work): never relaxed.
                   ("POST", r"/tasks/[A-Za-z0-9_-]+/status"), ("POST", r"/tasks/[A-Za-z0-9_-]+/run-report"),
                   # Creating READY work and the agent kill switch are privileged writes too (Codex review of #388).

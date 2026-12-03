@@ -304,3 +304,65 @@ repository for the control plane only, golden tasks, then wiring into the worker
   recovered once → backoff respected → single successful re-run.
 - **Image:** builds on `<production-host>`, runs as non-root, CLIs at pinned versions;
   `ANTHROPIC_API_KEY` in the environment makes every provider `METERED_BLOCKED`.
+
+## Objective planner (C3)
+
+`app/planner.py` splits one founder objective for a code change into at most 8 ordered Stage C subtasks. The founder
+task carries `context.plan_request = {"paths": [...]}` (exact files, or directories ending in `/`). A reasoner proposes;
+deterministic validation decides, and any violation (cycle, forward dependency, duplicate, oversize, path escape,
+secret path, infra path not listed exactly in the scope) refuses the whole plan with a visible reason in
+`context.planning`. A valid plan creates BACKLOG, non-autonomous subtasks (`approval_required` false so the production-to-Stage-C handoff accepts them; the founder's release is the gate) linked through
+`task_dependencies`; planning never starts a run, grants authority, publishes or merges. Failures are counted with
+backoff (15 min, 1 h) and end in FAILED after 3; model calls are capped at 10 per day; the pause fence is honored.
+
+### Surface (`app/planner_api.py`, included from `app/main.py` with one line)
+
+| Route | Who | Effect |
+| --- | --- | --- |
+| `POST /tasks/{key}/plan` `{"paths": [...]}` | verified founder | Validates the scope (422 on a bad one), records `plan_request`, runs `planner.plan` once when a reasoner is reachable from the API (`REASONER_URL`), otherwise leaves it REQUESTED for the worker tick. Re-posting the same scope never calls the model again; a different scope is 409. |
+| `GET /tasks/{key}/plan` | any authenticated caller (Desk scope) | The plan view below. Read-only. |
+
+The Desk token may read the plan (`api_auth.DESK`); both POSTs are founder-scope and `ENFORCE_ALWAYS`, and the handlers
+re-check the verified founder principal, so `API_AUTH_MODE=log` cannot widen them.
+
+### Worker tick
+
+`worker.run_once` calls `planner.tick` after the dependency-wait release. It does nothing (no provider health probe, no
+model call, no heartbeat key) unless `RECONCILER_AUTONOMOUS_PLANNING=true`; it needs the `claude` provider runnable;
+`planner.run_pending` plans at most 1 parent per tick and skips PLANNED/FAILED ones. A paused worker returns before the
+tick. The result is recorded in the worker heartbeat as `planner: {"ran": bool, "plans": [{"task", "state"}], "why"?}`.
+The tick lives in the worker because only the worker holds providers (the API reaches a model only via `REASONER_URL`).
+
+### Subtask release = the production handoff (FOUNDER POLICY, approved 2026-12-03)
+
+Founder approval (2026-12-03, relayed by the coordinator from the founder's written message; the verbatim text is in
+that message, not reproduced here): planned subtasks are released by the founder only, through the Desk; release needs a
+per-task Stage C grant, all dependencies DONE, and repo/task-scoped write paths; the operator and the admin credential
+are refused. API-side planning (`REASONER_URL` on the API process) stays OFF by default and is a deployment choice.
+
+There is no separate release route. In the real two-host topology production never writes code
+(`ENABLE_AUTONOMOUS_CODE_WRITE=false`), so a planned subtask is released with the existing founder-only
+`POST /tasks/{key}/handoff` (the Desk's Release button on the plan panel calls it with the digest of the task as shown):
+- it refuses `DEPENDENCIES_OPEN` while an earlier subtask is not DONE (DONE is the founder's close after the merge);
+- the subtask's `context.stage_c.paths` become the packet's write paths; production refuses `SCOPE_REFUSED` outside the
+  Stage C allow-list (`stage_c_worker.SAFE_FILES`, to become the repo/task-scoped scope) and Stage C's import validates
+  them again (scope, project profile);
+- `approval_required` is false on planned subtasks because the handoff refuses approval-gated tasks; the gates are the
+  founder-only handoff and then the Stage C per-task founder grant (nothing runs without it);
+- a host operator or the admin credential gets 403 on the handoff, and 403 on the status route (`READY`), where the
+  founder-only refusal for planned subtasks and the ordering gate (`worker.ready_refusal`) still apply.
+
+### Plan view, schema `plan.v1` (stable)
+
+```json
+{"schema": "plan.v1", "task": "TASK-0500",
+ "state": "NONE | REQUESTED | RETRY | PLANNED | FAILED", "outcome": "string|null (this call: PLANNED, no_reasoner, paused, backoff, ...)",
+ "scope": ["app/"], "failures": 0, "reason": "string|null", "next_attempt_at": "ISO|null",
+ "autonomous_planning": false, "max_subtasks": 8,
+ "subtasks": [{"key": "TASK-0501", "ref": "a", "index": 1, "title": "", "objective": "", "success_criteria": "",
+               "status": "BACKLOG", "paths": ["app/a.py"], "depends_on": [], "blocked_by": [],
+               "releasable": true, "released": false}]}
+```
+
+New fields may be added; existing ones keep their meaning. `releasable` = BACKLOG and `blocked_by` empty. Desk code:
+`desk/src/lib/plan.ts` (parser, offers), `desk/src/pages/plan.tsx` (`<PlanPanel taskKey=... />`).
