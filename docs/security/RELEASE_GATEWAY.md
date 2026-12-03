@@ -118,13 +118,16 @@ path or a migration, because the host re-classifies the change from its own diff
      (`docker rm -v`). Lock lines are capped (`MAX_LOCK_LINE`) and split by a linear token scan (no backtracking).
    - Recipe change: one rule, `rg.recipe_paths_changed` / `rg.recipe_changed`, decides it for the gateway, the
      verifier and the host's prepare and inventory alike: any git change (content, exec bit, add, delete) to
-     `Dockerfile`, `requirements.txt` or `requirements.in`, with the same diff scope everywhere.
+     `Dockerfile`, `requirements.txt`, `requirements.in` or `.dockerignore` (it decides what COPY sees), with the same diff
+     scope everywhere.
    - Capacity: the gateway measures the exact request the signer sends to company-reasoner
      (`rg.reasoner_request_bytes`, the reasoner's `MAX_BODY` = `rg.REASONER_MAX_BODY`) before asking. Too large: a
      final PACKET_TOO_LARGE for the founder, not sent; a 413 from the signer or reasoner before any model is asked is
      the same outcome. Neither counts as a reviewer rejection on the base. A #113-shaped packet measured 125,456
      bytes.
-   - Each `*.dist-info` directory must name the distribution and version its METADATA states.
+   - Each `*.dist-info` directory must name the distribution and version its METADATA states, once: a METADATA with a
+     duplicate `Name` or `Version` header refuses the inventory. OSV and PyPI answers with a duplicate JSON key are not
+     understood (infrastructure retry), and every OSV batch entry is exactly `{id, modified}` strings.
    - OSV: one fail-closed batch query; the evidence is the advisory IDs per name==version (see the OSV paragraph
      below). No advisory detail is fetched and no fixed version or affected range is stated or parsed.
    - The connect, the header wait, the chunk framing and every body receive of an evidence fetch each wait at most
@@ -223,7 +226,8 @@ path or a migration, because the host re-classifies the change from its own diff
    Invariants of the dependency evidence (each backed by a fail-closed check and a test): (I1) every claim in the
    review prompt and here is enforced by the gateway or host, or stated as not measured; (I2) no OSV answer the
    gateway does not fully understand yields "no vulnerability"; (I3) every file in the api image's
-   site-packages matches a RECORD in the same image (consistency only, not authenticity), or the inventory is
+   site-packages matches a RECORD row in the same image, except the RECORD files themselves and the pinned base-image
+   README.txt (exempt from the hash comparison) (consistency only, not authenticity), or the inventory is
    refused; (I4) the installed set is exactly
    the lock (markers for CPython 3.12.15 Linux) plus the base image's pip, or the release is refused.
    Inventory: `prepare --founder` is the single place that measures it, synchronously and only for a recipe-changing

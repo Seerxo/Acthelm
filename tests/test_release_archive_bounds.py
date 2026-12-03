@@ -117,3 +117,31 @@ def test_payload_listing_requires_the_blob_reader_to_exit_cleanly_and_frame_ever
     monkeypatch.setenv("PATH", f"{shim}:{os.environ['PATH']}")
     with pytest.raises(subprocess.CalledProcessError):
         rg.payload_listing(repo, sha)
+
+
+def test_git_blob_text_is_bounded_and_the_hung_git_is_reaped(repo, tmp_path, monkeypatch):
+    sha = commit(repo)
+    assert rg.git_blob_text(repo, sha, "Dockerfile", 1000) == "Dockerfile\n"
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    real = subprocess.run(["which", "git"], capture_output=True, text=True).stdout.strip()
+    pid = tmp_path / "pid"
+    (shim / "git").write_text(f'#!/bin/sh\ncase " $* " in *" cat-file "*) echo $$ > {pid}; exec sleep 60;; esac\nexec {real} "$@"\n')
+    (shim / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim}:{os.environ['PATH']}")
+    monkeypatch.setattr(rg, "GIT_READ_TIMEOUT_S", 1)
+    begun = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        rg.git_blob_text(repo, sha, "Dockerfile", 1000)
+    assert time.monotonic() - begun < 10
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)                  # killed and reaped, not left behind
+
+
+def test_a_dockerignore_only_change_is_a_recipe_change(repo):
+    base = commit(repo)
+    (repo / ".dockerignore").write_text("node_modules\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "ignore")
+    sha = git(repo, "rev-parse", "HEAD")
+    assert rg.git_changed_paths(repo, base, sha) == [".dockerignore"] and rg.recipe_changed(repo, base, sha)

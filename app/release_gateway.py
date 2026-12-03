@@ -342,12 +342,13 @@ def git_blob_text(git_dir: Path, sha: str, path: str, cap: int) -> str | None:
     Refused when it is larger than `cap` (nothing of it is read). The object is content-addressed, so the read that
     follows is exactly that size; it is checked again."""
     size = subprocess.run(["git", "-C", str(git_dir), "cat-file", "-s", f"{sha}:{path}"], capture_output=True,
-                          text=True)
+                          text=True, timeout=GIT_READ_TIMEOUT_S)    # a hung git is killed and reaped by run()
     if size.returncode != 0:
         return None
     if not size.stdout.strip().isdigit() or int(size.stdout) > cap:
         raise Refused(f"{path} at {sha[:12]} is larger than {cap} bytes")
-    out = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{sha}:{path}"], capture_output=True)
+    out = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{sha}:{path}"], capture_output=True,
+                         timeout=GIT_READ_TIMEOUT_S)
     if out.returncode != 0 or len(out.stdout) > cap:
         raise Refused(f"{path} at {sha[:12]} could not be read within {cap} bytes")
     return out.stdout.decode("utf-8", "surrogateescape")
@@ -653,8 +654,8 @@ alone). "installed" is the name and version each *.dist-info/METADATA states in 
 of the api image built from this commit's inputs (its image ID is the one the manifest binds), read by the host
 without running the image.
 MEASURED by the gateway and host for this release, each refused when it fails: (1) the lock carries a sha256 --hash
-on every pin; (2) every file in that site-packages matches the sha256 and size of one row of a pip RECORD in the same
-image, with no bytecode (.pyc), link, unrecorded file, egg or top-level .pth (bytecode a RECORD lists may only be
+on every pin; (2) every file in that site-packages, except the RECORD files themselves and the base image's own README.txt
+(pinned by content), matches the sha256 and size of one row of a pip RECORD in the same image, with no bytecode (.pyc), link, unrecorded file, egg or top-level .pth (bytecode a RECORD lists may only be
 absent); this is consistency inside the image only, because RECORDs and METADATA come from the same image and a
 build step can change a package's files together with them; (3) "installed" is exactly the pins whose markers hold
 on CPython 3.12.15 Linux plus pip 25.0.1; (4) "provenance": the gateway fetched PyPI's JSON for every pinned
@@ -721,7 +722,7 @@ def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str,
 # the bound api image) must be exactly the pins whose markers hold on MARKER_TARGETS plus BASE_PACKAGES. The
 # Dockerfile is not analysed: it is diff text for the reviewer.
 # Cutover: see RELEASE_REVIEW_PROMPT_V1 (an evidence-free packet keeps the old shape and the old instructions).
-RECIPE_PATHS = ("Dockerfile", "requirements.txt", "requirements.in")
+RECIPE_PATHS = ("Dockerfile", "requirements.txt", "requirements.in", ".dockerignore")   # .dockerignore: what COPY sees
 
 
 def recipe_paths_changed(changed_paths) -> bool:
@@ -738,6 +739,7 @@ def recipe_changed(git_dir: Path, parent: str, sha: str, scope: tuple[str, ...] 
 # hold one dist-info, pip-25.0.1. A base digest change must update this, or every inventory is refused.
 BASE_PACKAGES = {"pip": "25.0.1"}
 OSV_SOURCE = "api.osv.dev"
+GIT_READ_TIMEOUT_S = 60                 # one small git read (cat-file) of the lock or a recipe file
 MAX_PAYLOAD_BYTES = 256 << 20           # transferred bytes per git stream, counted while reading (payload ~6 MB)
 MAX_PAYLOAD_ENTRIES = 20_000            # entries in the payload (it has ~700 on 2026-12-03)
 ARCHIVE_BUDGET_S = 120                  # one hard wall-clock budget for every git read of one release

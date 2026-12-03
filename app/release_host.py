@@ -440,6 +440,8 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
                         "sha256=" + base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode(), size)
                     if kind == "METADATA":
                         head = HeaderParser().parsestr(b"".join(kept).decode("utf-8"))
+                        if len(head.get_all("Name") or []) > 1 or len(head.get_all("Version") or []) > 1:
+                            raise rg.Refused(f"{parts[1]} METADATA has a duplicate Name or Version header")
                         found[parts[1]] = [str(head.get("Name") or "").strip(),
                                            str(head.get("Version") or "").strip()]
                     elif kind == "RECORD":

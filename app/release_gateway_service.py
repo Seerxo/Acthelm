@@ -58,7 +58,9 @@ MAX_OSV_VULNS = 64                   # advisory IDs one release may report; more
 PYPI_URL = "https://pypi.org/pypi"
 PYPI_TIMEOUT_S = 30
 MAX_PYPI_RESPONSE = 8 << 20
-EXPORT_TIMEOUT_S = 120               # git archive | tar of one commit (a few MB)
+EXPORT_TIMEOUT_S = 120               # wall clock of the whole git archive export of one commit
+MAX_EXPORT_BYTES = rg.MAX_PAYLOAD_BYTES   # tar bytes read from git (what lands on disk)
+MAX_EXPORT_ENTRIES = 100_000         # tar entries (the whole tree, not only the shipped paths)
 MAX_PROVENANCE_PINS = 512            # PyPI requests per release; a bigger lock is refused
 # Wall-clock budget for all of one release's PyPI (resp. OSV) requests together, checked before each request: the
 # tick holds the gateway lock, so a slow but responsive service may not hold it for hours. Exceeded: an infrastructure
@@ -395,7 +397,7 @@ def _provenance(locked, now, fetch, monotonic, deadline) -> dict:
         if monotonic() > deadline:             # an answer that completed late is not used
             raise TimeoutError(f"the PyPI provenance check exceeded {PROVENANCE_BUDGET_S} s")
         seen.append(hashlib.sha256(raw).hexdigest())
-        answer = json.loads(raw)
+        answer = json.loads(raw, object_pairs_hook=_unique_keys)
         del raw
         files = answer.get("urls") if isinstance(answer, dict) else None
         if not isinstance(answer.get("info"), dict) or answer["info"].get("version") != version \
@@ -424,13 +426,14 @@ def _osv_fetch(path: str, body: dict | None = None) -> bytes:
 
 def _osv_result_ok(r) -> bool:
     """One querybatch result, exactly as api.osv.dev documents it: `{}` when nothing affects the version (the API
-    omits an empty list), or `{"vulns": [...]}` of `{"id", "modified"}` entries. Anything else (an error, another
+    omits an empty list), or `{"vulns": [...]}` of `{"id", "modified"}` entries (both strings). Anything else (an error, another
     field, a page token, a non-list or an entry without a string id) is not a clean answer."""
     if not isinstance(r, dict) or set(r) - {"vulns"}:
         return False
     vulns = r.get("vulns", [])
-    return isinstance(vulns, list) and all(isinstance(v, dict) and set(v) <= {"id", "modified"}
-                                           and isinstance(v.get("id"), str) for v in vulns)
+    return isinstance(vulns, list) and all(isinstance(v, dict) and set(v) == {"id", "modified"}
+                                           and isinstance(v["id"], str) and isinstance(v["modified"], str)
+                                           for v in vulns)
 
 
 def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch, monotonic=time.monotonic) -> dict:
@@ -455,7 +458,7 @@ def _osv(facts: dict, now: datetime, fetch, monotonic) -> dict:
     if monotonic() > deadline:                 # an answer that completed late is not used
         raise TimeoutError(f"the OSV queries exceeded {OSV_BUDGET_S} s")
     digest = hashlib.sha256(raw).hexdigest()   # the answer's sha256 only: raw bytes are never kept
-    answer = json.loads(raw)
+    answer = json.loads(raw, object_pairs_hook=_unique_keys)
     del raw
     results = answer.get("results") if isinstance(answer, dict) and set(answer) == {"results"} else None
     if not isinstance(results, list) or len(results) != len(queries) or not all(map(_osv_result_ok, results)):
@@ -473,22 +476,23 @@ def _osv(facts: dict, now: datetime, fetch, monotonic) -> dict:
 
 def default_checks(cfg: Config, sha: str) -> dict:
     """The gateway's own checks: the commit's tree exported by git, run by the founder-approved checks command
-    (an offline, read-only container, H5). Exit 0 is the only pass. Output is summarised, never stored raw."""
+    (an offline, read-only container, H5). Exit 0 is the only pass. Output is summarised, never stored raw.
+    The export is bounded three ways (bytes, entries, wall clock) and git is always killed and reaped."""
+    import tarfile
     import tempfile
     with tempfile.TemporaryDirectory(prefix="gateway-checks-") as d:
-        git = subprocess.Popen(["git", "-C", str(cfg.clone), "archive", "--format=tar", sha],   # piped, not held
-                               stdout=subprocess.PIPE)
-        try:
-            subprocess.run(["tar", "-x", "-C", d], stdin=git.stdout, check=True, capture_output=True,
-                           timeout=EXPORT_TIMEOUT_S)
-            rc = git.wait(timeout=EXPORT_TIMEOUT_S)
-        finally:                                     # a failing or hung tar must not leave git or the pipe behind
-            git.stdout.close()
-            if git.poll() is None:
-                git.kill()
-                git.wait()
-        if rc != 0:
-            raise subprocess.CalledProcessError(rc, "git archive")
+        with rg._GitStream(cfg.clone, ["archive", "--format=tar", sha], time.monotonic() + EXPORT_TIMEOUT_S,
+                           MAX_EXPORT_BYTES) as git:
+            try:
+                with tarfile.open(fileobj=git, mode="r|") as tar:
+                    for n, member in enumerate(tar, 1):
+                        if n > MAX_EXPORT_ENTRIES:
+                            raise rg.Refused(f"the commit has more than {MAX_EXPORT_ENTRIES} entries")
+                        tar.extract(member, d, filter="data")
+            except tarfile.TarError:
+                git.finish()                         # a failing git is the error, not its truncated tar
+                raise
+            git.finish()
         try:
             r = subprocess.run([*cfg.checks_command, d], capture_output=True, text=True, timeout=1800)
         except subprocess.TimeoutExpired:
@@ -537,6 +541,15 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout)
         self.sock.connect(self.socket_path)
+
+
+def _unique_keys(pairs):
+    """json object_pairs_hook: a duplicate key silently keeps the last value, so an OSV or PyPI answer with one is
+    not understood (ValueError: counted infrastructure), never read."""
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("a duplicate key in an external answer")
+    return dict(pairs)
 
 
 def _json_or_none(data: bytes):

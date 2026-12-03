@@ -711,14 +711,17 @@ def test_deps_osv():
     def fetch(path, body=None):
         calls.append(path)
         assert [q["version"] for q in body["queries"]] == ["0.9", "1.0", "25.0.1"]
-        return json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]}).encode()
+        return json.dumps({"results": [{"vulns": [{"id": "GHSA-x", "modified": "2026-01-01T00:00:00Z"}]}, {}, {}]}).encode()
     out = svc.osv_evidence(facts, NOW, fetch)
     assert out == {"source": rg.OSV_SOURCE, "queried_at": NOW.isoformat(), "response_sha256": out["response_sha256"],
                    "vulnerable": {"a==0.9": ["GHSA-x"]}}              # advisory IDs per pin; no detail, no fixed versions
     assert calls == ["querybatch"] and rg.digest_ok(out["response_sha256"])
-    many = {"results": [{"vulns": [{"id": f"GHSA-{i}"} for i in range(svc.MAX_OSV_VULNS + 1)]}, {}, {}]}
-    for answer in (many, {"results": []}, {"results": [{"next_page_token": "t"}] * 3},   # too many, short, paginated
-                   {"results": [{"vulns": [{"id": "../x"}]}] * 3}):
+    many = {"results": [{"vulns": [{"id": f"GHSA-{i}", "modified": "m"} for i in range(svc.MAX_OSV_VULNS + 1)]}, {}, {}]}
+    for answer in ({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]},                  # `modified` is part of the format
+                   {"results": [{"vulns": [{"id": "GHSA-x", "modified": 1}]}, {}, {}]},
+                   {"results": [{"vulns": [{"id": "GHSA-x", "modified": "m", "x": 1}]}, {}, {}]},
+                   many, {"results": []}, {"results": [{"next_page_token": "t"}] * 3},   # too many, short, paginated
+                   {"results": [{"vulns": [{"id": "../x", "modified": "m"}]}] * 3}):
         with pytest.raises(ValueError):
             svc.osv_evidence(facts, NOW, lambda path, body=None, a=answer: json.dumps(a).encode())
 
@@ -854,3 +857,32 @@ def test_osv_fails_closed_on_anything_but_a_clean_well_formed_answer(bad):
     clean = svc.osv_evidence(facts, NOW, lambda path, body=None: json.dumps(
         {"results": [{}, {"vulns": []}, {}]}).encode())
     assert clean["vulnerable"] == {}
+
+
+def test_external_answers_with_a_duplicate_json_key_are_not_understood():
+    """json.loads keeps the last duplicate silently: `{"vulns": [..], "vulns": []}` would read as clean. OSV and PyPI
+    answers with a duplicate key anywhere raise (counted infrastructure), never evidence."""
+    facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
+             "pins_changed": [["a", "0.9", "1.0"]]}
+    vuln = '{"id": "GHSA-x", "modified": "m"}'
+    for raw in (f'{{"results": [{{"vulns": [{vuln}], "vulns": []}}, {{}}, {{}}]}}',
+                '{"results": [{}, {}, {}], "results": [{}, {}, {}]}',
+                '{"results": [{"vulns": [{"id": "GHSA-x", "id": "GHSA-y", "modified": "m"}]}, {}, {}]}'):
+        with pytest.raises(ValueError, match="duplicate key"):
+            svc.osv_evidence(facts, NOW, lambda path, body=None, r=raw: r.encode())
+    lock = "x==1.0 --hash=sha256:" + "ab" * 32 + "\n"
+    with pytest.raises(ValueError, match="duplicate key"):
+        svc.provenance_evidence(lock, NOW, lambda name, version: b'{"info": {"name": "x"}, "urls": [], "urls": []}')
+
+
+def test_a_dockerignore_only_change_is_a_recipe_change_end_to_end(w):
+    """.dockerignore decides what a Dockerfile COPY sees: one rule (rg.recipe_paths_changed) makes it a recipe change
+    for the gateway (dependency evidence is required, so the unhashed lock is refused) and for rg.recipe_changed."""
+    parent = running_lock(w)
+    sha = w.commit("ignore", **{".dockerignore": "node_modules\n"})
+    w.push()
+    assert rg.recipe_changed(w.work, parent, sha) and rg.recipe_paths_changed([".dockerignore"])
+    out = w.tick()
+    # the dependency path was entered: the running lock here is unhashed, which a recipe change refuses
+    assert out["outcome"] == "REFUSED" and "without --hash" in out["detail"], out
+    assert w.check_calls == [] and w.review_calls == []
