@@ -91,7 +91,7 @@ public source → CI runner → artifact → release gateway → production host
     a SIGALRM wall-clock deadline that interrupts a blocked read (counted retry); redirects are refused; answers,
     RECORD text, RECORD rows, site-packages entries and `requirements.txt` (size from Git before reading) are
     capped; lock lines are capped and parsed linearly; the review request is measured against the reasoner's limit
-    before it is sent; OSV values must be well-formed or the advisory gives no evidence. Not bounded here: the
+    before it is sent; the OSV batch answer must be exactly well-formed (advisory IDs per pin only: no advisory detail or fixed version is fetched) or there is no evidence. Not bounded here: the
     release diff, which the gateway and host read whole before checking `MAX_REVIEW_DIFF` (pre-existing review
     path).
   - *R1 In-image consistency, not wheel authenticity.* A build step after the install could change a package's

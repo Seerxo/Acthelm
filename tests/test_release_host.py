@@ -1954,10 +1954,9 @@ def test_a_copy_is_trusted_only_after_docker_cp_exits_zero(monkeypatch):
     assert host.api_inventory(API, docker, lambda argv, **kw: Copy(good))["packages"] == [["pip", "25.0.1"]]
 
 
-def test_a_docker_cp_that_cannot_start_is_counted_infrastructure(tmp_path, monkeypatch):
-    """rev13 finding: an OSError starting `docker cp` escaped api_inventory, so _complete_inventory never counted it
-    and the timer retried forever. It is RetryLater (the container is still removed), counted up to
-    INVENTORY_ATTEMPTS, then the founder."""
+def test_a_docker_cp_that_cannot_start_is_infrastructure():
+    """rev13 finding: an OSError starting `docker cp` escaped api_inventory. It is RetryLater (the container is still
+    removed); prepare turns it into a failed build record (test_prepare_inventory_is_measured_synchronously...)."""
     calls = []
 
     def docker(argv, **kw):
@@ -1969,15 +1968,6 @@ def test_a_docker_cp_that_cannot_start_is_counted_infrastructure(tmp_path, monke
     with pytest.raises(host.RetryLater, match="docker cp failed to start"):
         host.api_inventory(API, docker, popen)
     assert calls == ["create", "rm"]
-    real = host.api_inventory
-    monkeypatch.setattr(host, "api_inventory", lambda image, d: real(image, docker, popen))
-    path, record = _ready_record(tmp_path)
-    for n in range(1, host.INVENTORY_ATTEMPTS + 1):
-        with pytest.raises(host.RetryLater, match=f"{n}/{host.INVENTORY_ATTEMPTS}"):
-            host._complete_inventory(path, json.loads(path.read_text()), docker)
-    with pytest.raises(rg.Refused, match="founder may run prepare --retry"):
-        host._complete_inventory(path, json.loads(path.read_text()), docker)
-
 
 
 def test_inventory_keeps_bounded_state_while_streaming(monkeypatch):
@@ -2032,42 +2022,22 @@ def test_a_dist_info_must_name_the_distribution_its_metadata_states():
     assert inventory(ok)["packages"] == [["python-dateutil", "2.9.0.post0"], ["typing-extensions", "4.16.0"]]
 
 
-def test_a_refused_inventory_records_why(tmp_path, monkeypatch):
-    """r112fix4 rehearsal: a content refusal stored only status failed; the reason is kept for the founder."""
-    path, record = _ready_record(tmp_path)
-    monkeypatch.setattr(host, "api_inventory", lambda image, docker: (_ for _ in ()).throw(rg.Refused(".pth found")))
-    with pytest.raises(rg.Refused, match=".pth found"):
-        host._complete_inventory(path, record, None)
-    saved = json.loads(path.read_text())
-    assert saved["status"] == "failed" and ".pth found" in saved["problem"]
-
-
-def test_an_idle_timer_tick_reads_no_candidate_archive(tmp_path, monkeypatch):
-    """r112fix5 rehearsal: the timer archived and hashed a recipe-changing candidate on every idle tick. It now only
-    looks for a record the founder's prepare wrote for that commit (built_from_sha) and reads no archive."""
-    monkeypatch.setattr(host, "BUILDS", tmp_path / "builds")
-    (tmp_path / "builds").mkdir(mode=0o755)
-    monkeypatch.setattr(host, "untrusted_path", lambda p: None)
+def test_the_timer_never_builds_or_measures_a_recipe_change(tmp_path, monkeypatch):
+    """Only `prepare --founder` measures. A recipe-changing candidate on the timer reads no archive, builds nothing and
+    measures nothing, whether or not a record exists for it."""
+    monkeypatch.setattr(host, "BUILDS", tmp_path)
     monkeypatch.setattr(rg, "verified_release", lambda *a, **k: pytest.fail("no archive on an idle tick"))
     monkeypatch.setattr(rg, "read_ledger", lambda path: {"last_sha": "1" * 40})
     monkeypatch.setattr(rg, "chain_parent", lambda state: "1" * 40)
     monkeypatch.setattr(host, "_git", lambda cfg, *a: "2" * 40)
     monkeypatch.setattr(host, "_recipe_changed", lambda cfg, state, sha: True)
-    measured = []
-    monkeypatch.setattr(host, "_complete_inventory", lambda path, record, docker: measured.append(record))
+    monkeypatch.setattr(host, "api_inventory", lambda *a, **k: pytest.fail("the timer never measures"))
+    monkeypatch.setattr(host, "_prepare_locked", lambda *a, **k: pytest.fail("the timer never builds a recipe change"))
+    digest = "ab" * 32
+    (tmp_path / f"{digest}.json").write_text(json.dumps(
+        {"inputs_digest": digest, "built_from_sha": "2" * 40, "status": "ready", "attempt": 1}))
     cfg = type("C", (), {"ledger": None, "fetch_url": "x", "branch": "main", "clone": tmp_path})()
     host._auto_prepare(cfg, now=NOW, run=None, docker=None)
-    assert measured == []                                   # nobody prepared it: nothing read, nothing measured
-    digest = "ab" * 32
-    (tmp_path / "builds" / f"{digest}.json").write_text(json.dumps(
-        {"inputs_digest": digest, "built_from_sha": "2" * 40, "status": "ready", "attempt": 1}))
-    host._auto_prepare(cfg, now=NOW, run=None, docker=None)
-    assert measured == []                                   # a record without an index entry is not found
-    host._write_index("2" * 40, digest)
-    monkeypatch.setattr(host, "read_build_record", lambda d: (json.loads((tmp_path / "builds" / f"{d}.json")
-                                                                          .read_text()), None))
-    host._auto_prepare(cfg, now=NOW, run=None, docker=None)
-    assert [r["built_from_sha"] for r in measured] == ["2" * 40]
 
 
 def test_inventory_bounded(monkeypatch):
@@ -2121,38 +2091,6 @@ def test_inventory_docker_commands_and_transient_failures(monkeypatch):
         host.api_inventory(API, docker, lambda argv, **kw: Slow())
 
 
-def _ready_record(tmp_path, **over):
-    path = tmp_path / ("ab" * 32 + ".json")
-    record = {"inputs_digest": "ab" * 32, "status": "ready", "attempt": 1,
-              "images": {n: "sha256:" + str(i) * 64 for i, n in enumerate(rg.BOUND, 1)}} | over
-    path.write_text(json.dumps(record))
-    return path, record
-
-
-def test_a_transient_inventory_failure_is_retried_without_a_rebuild_and_bounded(tmp_path, monkeypatch):
-    """rev4 finding: a Docker hiccup used to fail the build record for good (founder --retry, a rebuild). Now the
-    record stays ready-without-inventory (the gateway waits, uncounted), the next prepare or timer tick re-measures
-    the same images, at most INVENTORY_ATTEMPTS times; a content refusal still fails the record."""
-    path, record = _ready_record(tmp_path)
-    monkeypatch.setattr(host, "api_inventory", lambda image, docker: (_ for _ in ()).throw(host.RetryLater("x")))
-    for n in range(1, host.INVENTORY_ATTEMPTS + 1):
-        with pytest.raises(host.RetryLater, match=f"{n}/{host.INVENTORY_ATTEMPTS}"):
-            host._complete_inventory(path, json.loads(path.read_text()), None)
-        assert json.loads(path.read_text())["status"] == "ready" and "installed" not in json.loads(path.read_text())
-    with pytest.raises(rg.Refused, match="prepare --retry"):
-        host._complete_inventory(path, json.loads(path.read_text()), None)
-    path, record = _ready_record(tmp_path)
-    monkeypatch.setattr(host, "api_inventory", lambda image, docker: {"image": image, "packages": [["pip", "25.0.1"]]})
-    assert host._complete_inventory(path, record, None)["outcome"] == "PREPARED"
-    assert json.loads(path.read_text())["installed"]["image"] == record["images"]["api"]
-    assert host._complete_inventory(path, json.loads(path.read_text()), None) is None      # nothing left to do
-    path, record = _ready_record(tmp_path)
-    monkeypatch.setattr(host, "api_inventory", lambda image, docker: (_ for _ in ()).throw(rg.Refused(".pth")))
-    with pytest.raises(rg.Refused, match="inventory failed"):
-        host._complete_inventory(path, record, None)
-    assert json.loads(path.read_text())["status"] == "failed"
-
-
 def test_an_exec_bit_only_recipe_change_is_a_recipe_change_everywhere(tmp_path, monkeypatch):
     """r112fix4 rehearsal: the host's prepare compared recipe file contents while the gateway and verifier used git's
     changed paths, so an exec-bit-only change to Dockerfile needed evidence but got no inventory (stuck). One shared
@@ -2203,10 +2141,13 @@ def test_an_exec_bit_only_recipe_change_is_a_recipe_change_everywhere(tmp_path, 
     assert json.loads((tmp_path / f"{digest}.json").read_text())["installed"]["image"] == images["api"]
 
 
-@pytest.mark.parametrize("recipe", [False, True], ids=["same", "changed"])
-def test_prepare_measures_the_inventory_only_for_a_recipe_change(tmp_path, monkeypatch, recipe):
-    """Only a recipe-changing release carries dependency evidence, so only it needs the inventory: an
-    unchanged-recipe build (all the timer builds) is ready without one and never waits on Docker reads."""
+@pytest.mark.parametrize("recipe, inventory", [
+    (False, "unused"), (True, "ok"), (True, "transient"), (True, "refused")])
+def test_prepare_inventory_is_measured_synchronously_and_only_for_a_recipe_change(tmp_path, monkeypatch, recipe,
+                                                                                  inventory):
+    """prepare is the one place that measures the api inventory (the timer never does), and only for a recipe change:
+    the record says `ready` only with it. A transient Docker failure or a refusal exits non-zero (Refused), records
+    status failed with the reason and never an `installed` inventory: nothing is recorded as success."""
     digest = "ab" * 32
     images = {n: "sha256:" + str(i) * 64 for i, n in enumerate(rg.BOUND, 1)}
     monkeypatch.setattr(host, "bundle_problem", lambda **k: None)
@@ -2222,73 +2163,30 @@ def test_prepare_measures_the_inventory_only_for_a_recipe_change(tmp_path, monke
     monkeypatch.setattr(host, "build_release", lambda cfg, sha, d: None)
     monkeypatch.setattr(host, "_bounds_line", lambda out: {"inputs": digest, **images})
     monkeypatch.setattr(host, "images_present", lambda ids, docker: True)
-    monkeypatch.setattr(host, "api_inventory", lambda image, docker: (_ for _ in ()).throw(host.RetryLater("x")))
+
+    def measure(image, docker):
+        if inventory == "transient":
+            raise host.RetryLater("docker is down")
+        if inventory == "refused":
+            raise rg.Refused(".pth found")
+        return {"image": image, "packages": [["pip", "25.0.1"]]}
+    measured = []
+    monkeypatch.setattr(host, "api_inventory", lambda image, docker: measured.append(image) or measure(image, docker))
     cfg = type("C", (), {"run_root": tmp_path / "run", "clone": tmp_path, "fetch_url": "x", "branch": "main",
                          "ledger": None, "repository": "seerxo/os"})()
     call = lambda: host._prepare_locked(cfg, "2" * 40, founder=True, retry=False, bootstrap=False, now=NOW,  # noqa: E731
                                         run=lambda env, script: (0, ""), docker=None)
-    if recipe:
-        with pytest.raises(host.RetryLater, match="1/"):
-            call()
-    else:
+    record = lambda: json.loads((tmp_path / f"{digest}.json").read_text())  # noqa: E731
+    if inventory in ("unused", "ok"):
         assert call()["outcome"] == "PREPARED"
-    record = json.loads((tmp_path / f"{digest}.json").read_text())
-    assert record["status"] == "ready" and record["images"] == images and "installed" not in record
-    assert host._indexed_record("2" * 40)[0]["inputs_digest"] == digest        # prepare indexed it by commit
-
-
-def test_the_pending_record_is_found_directly_among_thousands(tmp_path, monkeypatch):
-    """r112p7 finding: a 1000-record scan cap skipped a valid pending record forever. builds/by-sha/<sha> names the
-    record: one bounded read, no directory listing, whatever the number of records."""
-    builds = tmp_path / "builds"
-    builds.mkdir()
-    monkeypatch.setattr(host, "BUILDS", builds)
-    monkeypatch.setattr(host, "untrusted_path", lambda p: None)
-    for i in range(3000):
-        d = f"{i:064x}"
-        (builds / f"{d}.json").write_text(json.dumps({"inputs_digest": d, "built_from_sha": f"{i:040x}",
-                                                      "status": "ready", "attempt": 1}))
-    target = "f" * 64
-    sha = "e" * 40
-    (builds / f"{target}.json").write_text(json.dumps({"inputs_digest": target, "built_from_sha": sha,
-                                                       "status": "ready", "attempt": 1}))
-    assert host._pending_inventory_record(sha) is None                 # no index entry: bounded refusal, no scan
-    host._write_index(sha, target)
-    monkeypatch.setattr(Path, "glob", lambda *a, **k: pytest.fail("no directory scan"))
-    monkeypatch.setattr(Path, "iterdir", lambda *a, **k: pytest.fail("no directory scan"))
-    assert host._pending_inventory_record(sha)["inputs_digest"] == target
-    # a record that already has its inventory, a different commit, or a damaged index entry is not pending
-    (builds / f"{target}.json").write_text(json.dumps({"inputs_digest": target, "built_from_sha": sha,
-                                                       "status": "ready", "attempt": 1, "installed": {}}))
-    assert host._pending_inventory_record(sha) is None
-    (builds / "by-sha" / sha).write_text("not json")
-    assert host._pending_inventory_record(sha) is None
-    assert host._pending_inventory_record("nothex") is None
-
-
-def test_prepare_backfills_the_index_for_a_record_that_predates_it(tmp_path, monkeypatch):
-    digest, sha = "ab" * 32, "2" * 40
-    images = {n: "sha256:" + str(i) * 64 for i, n in enumerate(rg.BOUND, 1)}
-    builds = tmp_path / "builds"
-    builds.mkdir()
-    (builds / f"{digest}.json").write_text(json.dumps({"inputs_digest": digest, "built_from_sha": sha, "attempt": 1,
-                                                       "status": "ready", "images": images}))
-    monkeypatch.setattr(host, "BUILDS", builds)
-    monkeypatch.setattr(host, "untrusted_path", lambda p: None)
-    monkeypatch.setattr(host, "bundle_problem", lambda **k: None)
-    monkeypatch.setattr(rg, "read_ledger", lambda path: {"last_sha": "1" * 40})
-    monkeypatch.setattr(rg, "chain_parent", lambda state: None)
-    monkeypatch.setattr(host, "_recipe_changed", lambda cfg, a, b: True)
-    monkeypatch.setattr(host, "_git", lambda *a: "")
-    monkeypatch.setattr(host.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
-    monkeypatch.setattr(rg, "verified_release", lambda clone, s, sink=None: digest)
-    monkeypatch.setattr(host, "api_inventory", lambda image, docker: {"image": image, "packages": [["pip", "25.0.1"]]})
-    cfg = type("C", (), {"run_root": tmp_path / "run", "clone": tmp_path, "fetch_url": "x", "branch": "main",
-                         "ledger": None, "repository": "seerxo/os"})()
-    out = host._prepare_locked(cfg, sha, founder=True, retry=False, bootstrap=False, now=NOW,
-                               run=lambda env, script: (0, ""), docker=None)
-    assert out["outcome"] == "PREPARED"
-    assert (builds / "by-sha" / sha).exists()
+        assert record()["status"] == "ready" and record()["images"] == images
+        assert (record()["installed"]["image"] == images["api"]) if recipe else "installed" not in record()
+        assert measured == ([images["api"]] if recipe else [])
+    else:
+        with pytest.raises(rg.Refused, match="inventory failed"):
+            call()
+        assert record()["status"] == "failed" and "inventory failed" in record()["problem"]
+        assert "installed" not in record()
 
 
 def test_record_rows_with_absolute_paths_are_verified_or_refused():

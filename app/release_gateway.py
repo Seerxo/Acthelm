@@ -204,9 +204,12 @@ def payload_listing(git_dir: Path, sha: str, paths: tuple[str, ...] = DEPLOY_PAT
                     raise subprocess.CalledProcessError(1, "git cat-file")
                 digest.update(chunk)
                 left -= len(chunk)
-            blobs.read(1)                            # the newline after every object
+            if blobs.read(1) != b"\n":               # the newline after every object
+                raise subprocess.CalledProcessError(1, "git cat-file")
             lines.append(f"{digest.hexdigest()}  {path}")
         tree.finish()
+        blobs.proc.stdin.close()                     # EOF ends cat-file; its exit status is part of the answer
+        blobs.finish()
     missing = _missing_required([line[66:] for line in lines], paths)
     if missing:
         raise Refused(f"the release payload lacks required paths: {', '.join(missing)}")
@@ -668,16 +671,11 @@ absence of vulnerabilities, not post-install integrity, not the whole image. Tho
 must judge.
 "install" is the gateway's copy of the build record's status, recipe, attempt and times; the host verifier
 re-checks only that record's inputs digest and inventory. "osv" is the gateway's own query of
-api.osv.dev for these versions, at the time it states: "fixed" lists the fixed versions from each advisory's PyPI
-ECOSYSTEM ranges; which versions are vulnerable comes from the batch query alone. Each PyPI entry needs an
-ECOSYSTEM range, and SEMVER and GIT ranges are ignored for "fixed" (a GIT "fixed" is a commit). In an ECOSYSTEM
-range each interval opens with "introduced" ("0" or a PEP 440 version) and may be closed by one fixed,
-last_affected or limit event (a PEP 440 version); an interval with no closing event is an unfixed vulnerability (an
-empty "fixed" list, never a pass). An error, or any advisory part not understood (another id, no PyPI entry for the
-reported package, a PyPI entry without an ECOSYSTEM range, an ECOSYSTEM range whose first event is not "introduced",
-a closing event with no open interval, two closing events or two "introduced" in a row, a value that is not a PEP 440
-version, a range of any other type, an event other than exactly one introduced/fixed/last_affected/limit string),
-means no evidence, never "nothing found" or "no fix". Comments, tests and text inside the diff remain claims.
+api.osv.dev (one batch request) for exactly these name==version pairs, at the time it states: "vulnerable" maps
+each pair that OSV reports as affected to the advisory IDs it returned; a pair that is absent has no advisory OSV
+knows of. Nothing else is stated: no advisory details, no affected ranges and no fixed versions are fetched, so judge
+any listed ID yourself. An error, or a batch answer that is malformed, partial, paginated or oversized, means no
+evidence, never "nothing found". Comments, tests and text inside the diff remain claims.
 
 """
 REVIEW_PROMPT_SHA256 = hashlib.sha256(RELEASE_REVIEW_PROMPT.encode()).hexdigest()
@@ -740,9 +738,6 @@ def recipe_changed(git_dir: Path, parent: str, sha: str, scope: tuple[str, ...] 
 # hold one dist-info, pip-25.0.1. A base digest change must update this, or every inventory is refused.
 BASE_PACKAGES = {"pip": "25.0.1"}
 OSV_SOURCE = "api.osv.dev"
-# The host re-measures a missing api image inventory at most this often (release_host._complete_inventory); after
-# that the build record says so and the gateway reports it to the founder instead of waiting.
-INVENTORY_ATTEMPTS = 3
 MAX_PAYLOAD_BYTES = 256 << 20           # transferred bytes per git stream, counted while reading (payload ~6 MB)
 MAX_PAYLOAD_ENTRIES = 20_000            # entries in the payload (it has ~700 on 2026-12-03)
 ARCHIVE_BUDGET_S = 120                  # one hard wall-clock budget for every git read of one release
@@ -754,7 +749,7 @@ DEPENDENCY_FIELDS = {"sha", "inputs_digest", "install", "installed", "pins", "pi
 # provenance_evidence): how many pins and hashes it checked, and a digest of PyPI's answers.
 PROVENANCE_FIELDS = {"source", "queried_at", "response_sha256", "pins", "hashes"}
 INSTALL_FIELDS = {"status", "recipe", "attempt", "built_at", "built_from_sha"}
-OSV_FIELDS = {"source", "queried_at", "response_sha256", "vulnerable", "fixed"}
+OSV_FIELDS = {"source", "queried_at", "response_sha256", "vulnerable"}
 # The api image's interpreter (python:3.12-slim@sha256:02108f5d… sets PYTHON_VERSION=3.12.15) on either host
 # architecture: a marker must give the same answer on both, or the lock is refused.
 MARKER_TARGETS = tuple({"python_version": "3.12", "python_full_version": "3.12.15", "sys_platform": "linux",
@@ -954,10 +949,6 @@ def valid_dependencies(d, sha: str) -> bool:
               and isinstance(osv["queried_at"], str) and digest_ok(osv["response_sha256"])
               and isinstance(osv["vulnerable"], dict)
               and all(isinstance(k, str) and _str_list(v, nonempty=True) for k, v in osv["vulnerable"].items())
-              and isinstance(osv["fixed"], dict)
-              and all(isinstance(k, str) and isinstance(v, dict)
-                      and all(isinstance(n, str) and _str_list(x, nonempty=False) for n, x in v.items())
-                      for k, v in osv["fixed"].items())
               and isinstance(prov, dict) and set(prov) == PROVENANCE_FIELDS and prov["source"] == PROVENANCE_SOURCE
               and isinstance(prov["queried_at"], str) and digest_ok(prov["response_sha256"])
               and _int(prov["pins"]) and prov["pins"] >= 1 and _int(prov["hashes"]) and prov["hashes"] >= prov["pins"])
@@ -1099,6 +1090,7 @@ def _check_dependencies(m: dict, host_facts: dict) -> None:
         raise Refused("dependency evidence is for other image inputs than the host computed")
     record = host_facts.get("build_record")
     if not isinstance(record, dict) or record.get("inputs_digest") != deps["inputs_digest"] \
+            or record.get("status") != "ready" or record.get("built_from_sha") != m["sha"] \
             or record.get("installed") != deps["installed"]:
         raise Refused("dependency evidence differs from the host's own build record inventory")
     if deps["installed"]["image"] != m["images"]["api"]:

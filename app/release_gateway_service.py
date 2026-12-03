@@ -54,10 +54,11 @@ MAX_BUILD_RECORD = 1 << 20           # a build record is a few KiB; the gateway 
 OSV_URL = "https://api.osv.dev/v1"
 OSV_TIMEOUT_S = 30
 MAX_OSV_RESPONSE = 4 << 20
-MAX_OSV_VULNS = 64                   # advisories looked up per release; more is an infrastructure failure
+MAX_OSV_VULNS = 64                   # advisory IDs one release may report; more is an infrastructure failure
 PYPI_URL = "https://pypi.org/pypi"
 PYPI_TIMEOUT_S = 30
 MAX_PYPI_RESPONSE = 8 << 20
+EXPORT_TIMEOUT_S = 120               # git archive | tar of one commit (a few MB)
 MAX_PROVENANCE_PINS = 512            # PyPI requests per release; a bigger lock is refused
 # Wall-clock budget for all of one release's PyPI (resp. OSV) requests together, checked before each request: the
 # tick holds the gateway lock, so a slow but responsive service may not hold it for hours. Exceeded: an infrastructure
@@ -67,21 +68,6 @@ FOUNDER_ACTION = "founder action: "   # dependency_facts' marker for FOUNDER_ACT
 # A hard wall-clock bound on the whole evidence phase (PyPI provenance + OSV): a SIGALRM timer in the gateway's main
 # thread interrupts even a blocking socket read, so the tick lock is never held longer than this by outbound queries.
 EVIDENCE_HARD_DEADLINE_S = PROVENANCE_BUDGET_S + OSV_BUDGET_S + 60
-# A PEP 440 version (Appendix B of the PEP, case-insensitive), checked against the fixed length cap first. The
-# gateway is stdlib-only (it runs on the host, which has no `packaging`), so this is a regex: every part is a fixed
-# alternative or a digit run, there is no nested quantifier, and the input is at most 64 characters.
-_PEP440 = re.compile(r"""v?(?:(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*
-    (?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?
-    (?:-[0-9]+|[-_.]?(?:post|rev|r)[-_.]?[0-9]*)?
-    (?:[-_.]?dev[-_.]?[0-9]*)?)(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?""", re.VERBOSE | re.IGNORECASE)
-
-
-def _is_pep440(value: str) -> bool:
-    return len(value) <= 64 and _PEP440.fullmatch(value) is not None
-_PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
-_EVENT_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!:-]{0,127}")   # any OSV event value (SEMVER/GIT included)
-
-
 class EvidenceTimeout(Exception):
     """The evidence phase ran past EVIDENCE_HARD_DEADLINE_S (interrupted by the alarm): infrastructure, counted."""
 
@@ -244,17 +230,15 @@ def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[
         # A failed build or a refused inventory is the founder's (prepare --retry after fixing it): never "preparing".
         return None, (f"{FOUNDER_ACTION}the build record failed: "
                       f"{str(record.get('problem') or 'no reason recorded')[:300]}; the founder runs prepare --retry")
-    if problem or not isinstance(record, dict) or record.get("status") != "ready":
-        return None, f"no ready build record for the dependency evidence: {problem or 'the founder must run prepare'}"
+    run = f"the founder runs `prepare --founder {sha}` (or `--retry`)"
+    if problem or not isinstance(record, dict) or record.get("status") != "ready" \
+            or record.get("built_from_sha") != sha:
+        return None, (f"{FOUNDER_ACTION}no ready build record written by prepare for exactly this commit and image "
+                      f"inputs ({problem or 'missing, not ready or built from another commit'}); {run}")
     installed = record.get("installed")
     if not rg.inventory_ok(installed) or not rg.images_ok(record.get("images")) \
             or installed["image"] != record["images"]["api"]:
-        tries = record.get("inventory_attempts", 0)
-        if not rg._int(tries) or tries >= rg.INVENTORY_ATTEMPTS:
-            return None, (f"{FOUNDER_ACTION}the api image inventory failed {tries} times; the host no longer "
-                          "re-measures it: the founder runs prepare --retry")
-        return None, (f"the build record has no api image inventory yet: the host re-measures it "
-                      f"({tries}/{rg.INVENTORY_ATTEMPTS} attempts used)")
+        return None, f"{FOUNDER_ACTION}the build record has no successful api image inventory; {run}"
     problem = rg.inventory_problem(installed["packages"], pins)
     if problem:
         raise rg.Refused(f"the built api image is not exactly the lock: {problem}")
@@ -372,6 +356,11 @@ def _fetch(request, timeout_s: float, cap: int, what: str) -> bytes:
             if size > cap:
                 raise RuntimeError(f"{what} answered more than {cap} bytes")
             chunks.append(chunk)
+        # read1 ends a body closed short of its Content-Length like a complete one (a chunked body cut before its
+        # terminating chunk raises IncompleteRead by itself): what was received must be what was declared.
+        declared = response.getheader("Content-Length")
+        if declared is not None and (not declared.isdigit() or int(declared) != size):
+            raise RuntimeError(f"{what} answered a truncated or malformed body")
     _budget(timeout_s, what)                         # an answer that completed after the deadline is not used
     return b"".join(chunks)
 
@@ -444,64 +433,12 @@ def _osv_result_ok(r) -> bool:
                                            and isinstance(v.get("id"), str) for v in vulns)
 
 
-OSV_EVENT_KINDS = {"introduced", "fixed", "last_affected", "limit"}
-
-
-def _osv_fixed(a, vid: str) -> dict | None:
-    """One vulns/{id} answer as {PyPI name: fixed versions}, or None when any part of it is not understood: not the
-    advisory with that id, an error, no `affected`, a PyPI entry without a name or without an ECOSYSTEM range, a
-    range of another type, an event that is not exactly one known kind with a string, or ECOSYSTEM events that are
-    not valid intervals (see below: `introduced` "0"/PEP 440 opens, one PEP 440 closing event ends it). Fixed
-    versions come only from ECOSYSTEM ranges (a GIT range's `fixed` is a commit). Entries without a package (a
-    repository) or of another ecosystem are about other things and skipped."""
-    if not (isinstance(a, dict) and a.get("id") == vid and not {"error", "code", "message"} & set(a)
-            and isinstance(a.get("affected"), list) and a["affected"]):
-        return None
-    fixed = {}
-    for entry in a["affected"]:
-        pkg = entry.get("package") if isinstance(entry, dict) else None
-        if not isinstance(entry, dict) or not isinstance(pkg, dict | None) \
-                or pkg is not None and not isinstance(pkg.get("ecosystem"), str):
-            return None
-        if pkg is None or pkg["ecosystem"] != "PyPI":
-            continue
-        ranges, versions = entry.get("ranges"), None
-        if not isinstance(pkg.get("name"), str) or not _PACKAGE_NAME.fullmatch(pkg["name"]) \
-                or not isinstance(ranges, list):
-            return None
-        for r in ranges:
-            events = r.get("events") if isinstance(r, dict) else None
-            # Every event: exactly one known kind, a non-empty value without whitespace (a version, "0" or a commit).
-            if not isinstance(events, list) or not events or not all(
-                    isinstance(e, dict) and len(e) == 1 and set(e) <= OSV_EVENT_KINDS
-                    and isinstance(next(iter(e.values())), str) and _EVENT_VALUE.fullmatch(next(iter(e.values())))
-                    for e in events):
-                return None
-            if r.get("type") == "ECOSYSTEM":
-                # Per range, in order: `introduced` ("0" or a PEP 440 version) opens an interval; fixed,
-                # last_affected or limit (a PEP 440 version) closes the open one; nothing may follow a closing event
-                # except a new `introduced`. An interval with no closing event is valid: that vulnerability is
-                # unfixed (it adds no fixed version and is never read as safe). Anything else is not understood.
-                is_open = False
-                for e in events:
-                    kind, value = next(iter(e.items()))
-                    if not _is_pep440(value) or (kind == "introduced") == is_open:
-                        return None            # bad version; introduced while open; a closing event with none open
-                    is_open = kind == "introduced"
-                versions = (versions or []) + [e["fixed"] for e in events if "fixed" in e]
-            elif r.get("type") not in ("SEMVER", "GIT"):
-                return None
-        if versions is None:                      # no ECOSYSTEM range: what is fixed is not stated
-            return None
-        fixed.setdefault(rg.pep503(pkg["name"]), []).extend(versions)
-    return {n: sorted(set(v)) for n, v in fixed.items()}
-
-
 def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch, monotonic=time.monotonic) -> dict:
     """The gateway's own OSV answer for every installed and pinned version and each changed pin's old version:
-    which advisories affect which name==version, and each advisory's fixed versions. Any error raises (the caller
-    counts it as infrastructure and never asks the reviewer). response_sha256 covers every raw answer in order.
-    All requests together run within OSV_BUDGET_S, every read included (_DEADLINE)."""
+    which advisory IDs affect which name==version (one batch request; no advisory detail, no fixed versions are
+    fetched or stated). Any error raises (the caller
+    counts it as infrastructure and never asks the reviewer). response_sha256 is the batch answer's digest.
+    The request runs within OSV_BUDGET_S, every read included (_DEADLINE)."""
     token = _DEADLINE.set(time.monotonic() + OSV_BUDGET_S)
     try:
         return _osv(facts, now, fetch, monotonic)
@@ -517,7 +454,7 @@ def _osv(facts: dict, now: datetime, fetch, monotonic) -> dict:
                                            for n, v in queries]})
     if monotonic() > deadline:                 # an answer that completed late is not used
         raise TimeoutError(f"the OSV queries exceeded {OSV_BUDGET_S} s")
-    seen = [hashlib.sha256(raw).hexdigest()]   # each answer's sha256 only: raw bytes are never kept (memory bound)
+    digest = hashlib.sha256(raw).hexdigest()   # the answer's sha256 only: raw bytes are never kept
     answer = json.loads(raw)
     del raw
     results = answer.get("results") if isinstance(answer, dict) and set(answer) == {"results"} else None
@@ -530,25 +467,8 @@ def _osv(facts: dict, now: datetime, fetch, monotonic) -> dict:
     ids = sorted({i for found in vulnerable.values() for i in found})
     if len(ids) > MAX_OSV_VULNS or not all(re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", i) for i in ids):
         raise ValueError("OSV named too many or malformed advisories")
-    fixed = {}
-    for vid in ids:
-        if monotonic() > deadline:
-            raise TimeoutError(f"the OSV queries exceeded {OSV_BUDGET_S} s")
-        raw = fetch(f"vulns/{vid}")
-        if monotonic() > deadline:
-            raise TimeoutError(f"the OSV queries exceeded {OSV_BUDGET_S} s")
-        seen.append(hashlib.sha256(raw).hexdigest())
-        by_name = _osv_fixed(json.loads(raw), vid)
-        del raw
-        reported = {n.split("==")[0] for n, found in vulnerable.items() if vid in found}
-        if by_name is None or not reported <= set(by_name):
-            # Fail closed like querybatch: an advisory not understood, or not about the package it was reported
-            # for, is missing evidence (counted infrastructure), never "no fixed versions".
-            raise ValueError(f"OSV answered an advisory for {vid} that is not understood")
-        fixed[vid] = by_name
-    digest = hashlib.sha256(rg.canonical(seen)).hexdigest()
     return {"source": rg.OSV_SOURCE, "queried_at": now.isoformat(), "response_sha256": digest,
-            "vulnerable": vulnerable, "fixed": fixed}
+            "vulnerable": vulnerable}
 
 
 def default_checks(cfg: Config, sha: str) -> dict:
@@ -558,10 +478,17 @@ def default_checks(cfg: Config, sha: str) -> dict:
     with tempfile.TemporaryDirectory(prefix="gateway-checks-") as d:
         git = subprocess.Popen(["git", "-C", str(cfg.clone), "archive", "--format=tar", sha],   # piped, not held
                                stdout=subprocess.PIPE)
-        subprocess.run(["tar", "-x", "-C", d], stdin=git.stdout, check=True, capture_output=True)
-        git.stdout.close()
-        if git.wait() != 0:
-            raise subprocess.CalledProcessError(git.returncode, "git archive")
+        try:
+            subprocess.run(["tar", "-x", "-C", d], stdin=git.stdout, check=True, capture_output=True,
+                           timeout=EXPORT_TIMEOUT_S)
+            rc = git.wait(timeout=EXPORT_TIMEOUT_S)
+        finally:                                     # a failing or hung tar must not leave git or the pipe behind
+            git.stdout.close()
+            if git.poll() is None:
+                git.kill()
+                git.wait()
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, "git archive")
         try:
             r = subprocess.run([*cfg.checks_command, d], capture_output=True, text=True, timeout=1800)
         except subprocess.TimeoutExpired:

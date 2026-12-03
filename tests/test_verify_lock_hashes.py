@@ -2,6 +2,9 @@
 is a fixture."""
 import importlib.util
 import json
+import os
+import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -90,19 +93,15 @@ def test_answers_are_hashed_as_they_arrive_never_kept():
                                                     ).hexdigest()
     facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
              "pins_changed": [["a", "0.9", "1.0"]]}
-    advisory = {"id": "GHSA-x", "affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [
-        {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]}]}]}
     osv_raws = []
 
     def osv_fetch(path, body=None):
-        osv_raws.append(json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]} if path == "querybatch"
-                                   else advisory).encode())
+        osv_raws.append(json.dumps({"results": [{"vulns": [{"id": "GHSA-x"}]}, {}, {}]}).encode())
         return osv_raws[-1]
     wrapped, peak = _counted(osv_fetch)
     out = svc.osv_evidence(facts, NOW, wrapped)
-    assert peak == [0, 0] and _Live.alive == 0 and out["fixed"] == {"GHSA-x": {"a": ["1.0"]}}
-    assert out["response_sha256"] == hashlib.sha256(rg.canonical([hashlib.sha256(r).hexdigest() for r in osv_raws])
-                                                    ).hexdigest()
+    assert peak == [0] and _Live.alive == 0 and out["vulnerable"] == {"a==0.9": ["GHSA-x"]}
+    assert out["response_sha256"] == hashlib.sha256(osv_raws[0]).hexdigest()
 
 
 def test_the_dependency_queries_have_a_total_time_budget():
@@ -130,7 +129,10 @@ def test_provenance_is_about_the_requested_project_from_pypi_only(monkeypatch):
         svc.provenance_evidence(f"x==1.0 --hash=sha256:{A}\n", NOW, other)
 
     class Resp:
-        status = 200
+        status, chunked = 200, False
+
+        def getheader(self, name):
+            return None
 
         def __init__(self, url, body=b"{}", clock=None):
             self.url, self.body, self.clock = url, body, clock
@@ -282,40 +284,6 @@ def test_an_evidence_phase_past_the_hard_deadline_is_counted_infrastructure(monk
     assert w.tick()["outcome"] == "RETRY_LATER"           # a later tick took the lock again
 
 
-@pytest.mark.parametrize("fixed", ["", " 1.0", "1.0 ", "1.0\n", "1\x00", "x" * 65, "-1.0", "1 .0"])
-def test_a_fixed_version_must_be_a_well_formed_version_string(fixed):
-    """r112fix3 rehearsal: an empty "fixed" was published as evidence. Any fixed value that is not a printable,
-    bounded version string without whitespace makes the advisory not understood: no evidence (retry later)."""
-    facts = {"installed": {"packages": [["a", "1.0"]]}, "pins": [["a", "1.0", ""]], "pins_changed": []}
-    advisory = {"id": "GHSA-x", "affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [
-        {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": fixed}]}]}]}
-    fetch = lambda path, body=None: json.dumps(
-        {"results": [{"vulns": [{"id": "GHSA-x"}]}]} if path == "querybatch" else advisory).encode()
-    with pytest.raises(ValueError):
-        svc.osv_evidence(facts, NOW, fetch)
-    advisory["affected"][0]["ranges"][0]["events"][1]["fixed"] = "1.0.post1"
-    assert svc.osv_evidence(facts, NOW, fetch)["fixed"] == {"GHSA-x": {"a": ["1.0.post1"]}}
-
-
-@pytest.mark.parametrize("events", [
-    [{"introduced": ""}, {"fixed": "1.0"}],                    # empty introduced
-    [{"fixed": "1.0"}, {"introduced": "0"}],                   # a fix before any introduced
-    [{"last_affected": "0.9"}, {"introduced": "0"}],
-    [{"introduced": "0"}, {"fixed": ""}], [{"introduced": "0"}, {"limit": " "}],
-], ids=["empty-introduced", "fixed-first", "last-affected-first", "empty-fixed", "blank-limit"])
-def test_malformed_osv_ranges_give_no_evidence(events):
-    """r112fix5 rehearsal: an empty introduced produced an empty fix list and a fix before any introduced was reported
-    as a fix. An ECOSYSTEM range must open with introduced and every value be a well-formed version: else no
-    evidence (retry later)."""
-    facts = {"installed": {"packages": [["a", "1.0"]]}, "pins": [["a", "1.0", ""]], "pins_changed": []}
-    advisory = {"id": "GHSA-x", "affected": [{"package": {"name": "a", "ecosystem": "PyPI"},
-                                             "ranges": [{"type": "ECOSYSTEM", "events": events}]}]}
-    fetch = lambda path, body=None: json.dumps(
-        {"results": [{"vulns": [{"id": "GHSA-x"}]}]} if path == "querybatch" else advisory).encode()
-    with pytest.raises(ValueError):
-        svc.osv_evidence(facts, NOW, fetch)
-
-
 def test_the_cli_is_bounded_by_its_budget_against_a_slow_drip_server(monkeypatch, capsys, tmp_path):
     """r112fix5 rehearsal: a peer sending small chunks forever kept a read alive past the budget, and the CLI has no
     outer alarm. Every receive now waits at most what is left of the deadline: the CLI returns (unverified, exit 2)
@@ -356,20 +324,6 @@ def test_the_cli_is_bounded_by_its_budget_against_a_slow_drip_server(monkeypatch
         server.close()
     # Without a per-receive timeout the receive started at ~2 s would wait for the next byte at ~4 s.
     assert time.monotonic() - started < 3.4
-
-
-def test_an_ignored_range_with_a_malformed_value_also_gives_no_evidence():
-    """Sweep: every OSV event value is validated (non-empty, no whitespace), in SEMVER and GIT ranges too, even though
-    their values are not published as fixes."""
-    facts = {"installed": {"packages": [["a", "1.0"]]}, "pins": [["a", "1.0", ""]], "pins_changed": []}
-    for bad in ("", "abc def", "x" * 200):
-        advisory = {"id": "GHSA-x", "affected": [{"package": {"name": "a", "ecosystem": "PyPI"}, "ranges": [
-            {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0"}]},
-            {"type": "GIT", "repo": "r", "events": [{"introduced": "0"}, {"fixed": bad}]}]}]}
-        fetch = lambda path, body=None, a=advisory: json.dumps(
-            {"results": [{"vulns": [{"id": "GHSA-x"}]}]} if path == "querybatch" else a).encode()
-        with pytest.raises(ValueError):
-            svc.osv_evidence(facts, NOW, fetch)
 
 
 def test_the_reviewer_prompt_loses_nothing_in_compact_json():
@@ -469,3 +423,71 @@ def test_the_cli_main_runs_under_the_hard_deadline(monkeypatch, tmp_path):
     lock.write_text(f"x==1.0 --hash=sha256:{A}\n")
     vlh.main(["x", str(lock)], fetch=pypi())
     assert seen == [svc.PROVENANCE_BUDGET_S + 60]
+
+
+def _serve_once(raw: bytes):
+    """A one-shot local HTTP peer that sends `raw` and closes; returns its URL."""
+    import socket
+    import threading
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+
+    def serve():
+        conn, _ = server.accept()
+        conn.recv(65536)
+        conn.sendall(raw)
+        conn.close()
+        server.close()
+    threading.Thread(target=serve, daemon=True).start()
+    return f"http://127.0.0.1:{server.getsockname()[1]}/x"
+
+
+@pytest.mark.parametrize("raw", [
+    b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + b"x" * 10,                      # closed short of Content-Length
+    b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n",                                  # nothing at all
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",           # no terminating chunk
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel",                   # cut inside a chunk
+], ids=["short", "empty", "unterminated", "cut"])
+def test_a_truncated_answer_is_an_error_never_evidence(raw):
+    """A truncated body ends like a complete one for read1: Content-Length must match and a chunked body must reach
+    its terminating chunk, or the answer is refused (the caller counts it as infrastructure)."""
+    with pytest.raises(Exception):
+        svc._fetch(_serve_once(raw), 5, 1 << 20, "test")
+
+
+@pytest.mark.parametrize("raw", [
+    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef",
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcdef",                       # no length at all: until close
+], ids=["length", "chunked", "close"])
+def test_a_complete_answer_is_returned_whole(raw):
+    assert svc._fetch(_serve_once(raw), 5, 1 << 20, "test") == b"abcdef"
+
+
+def test_default_checks_never_leaves_git_or_its_pipe_behind(tmp_path, monkeypatch):
+    """A tar that fails or hangs must neither hang the gateway (bounded) nor leave `git archive` running or its pipe
+    open; and a failing git is an error even when tar is satisfied."""
+    import types
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    real_git = subprocess.run(["which", "git"], capture_output=True, text=True).stdout.strip()
+    (shim / "git").write_text(f'#!/bin/sh\ncase " $* " in *" archive "*) exec sleep 60;; esac\nexec {real_git} "$@"\n')
+    (shim / "tar").write_text("#!/bin/sh\nexec sleep 60\n")
+    for name in ("git", "tar"):
+        (shim / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim}:{os.environ['PATH']}")
+    monkeypatch.setattr(svc, "EXPORT_TIMEOUT_S", 1)
+    started, real = [], subprocess.Popen
+    monkeypatch.setattr(svc.subprocess, "Popen", lambda *a, **k: (started.append(real(*a, **k)), started[-1])[1])
+    cfg = types.SimpleNamespace(clone=tmp_path, checks_command=["false"])
+    begun = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        svc.default_checks(cfg, "0" * 40)
+    assert time.monotonic() - begun < 10
+    assert started[0].args[0] == "git" and started[0].poll() is not None and started[0].stdout.closed
+    # tar succeeds on an empty stream but git exits non-zero: the export is an error, never a passing check
+    (shim / "tar").write_text("#!/bin/sh\ncat >/dev/null\n")
+    (shim / "git").write_text("#!/bin/sh\nexit 3\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        svc.default_checks(cfg, "0" * 40)

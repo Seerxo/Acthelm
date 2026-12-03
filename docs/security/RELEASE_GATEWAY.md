@@ -112,7 +112,7 @@ path or a migration, because the host re-classifies the change from its own diff
      (OSV: `OSV_BUDGET_S`); every read waits at most what is left of that budget and an answer that completes after
      it is not used. Hard bound: the whole evidence phase (OSV + PyPI) runs under a SIGALRM timer in the gateway's
      main thread (`EVIDENCE_HARD_DEADLINE_S`) that interrupts even a blocked socket read; it ends as the counted
-     infrastructure retry and releases the tick lock. A fixed version must be a PEP 440 version, or the advisory is not understood (no evidence). `requirements.txt` is read only after Git
+     infrastructure retry and releases the tick lock. `requirements.txt` is read only after Git
      reports its size (`cat-file -s`, at most `MAX_LOCK_BYTES`), by the gateway and the host, and the host reads the
      lock blobs only for a recipe-changing release. The inventory container is removed with its volumes
      (`docker rm -v`). Lock lines are capped (`MAX_LOCK_LINE`) and split by a linear token scan (no backtracking).
@@ -125,13 +125,13 @@ path or a migration, because the host re-classifies the change from its own diff
      the same outcome. Neither counts as a reviewer rejection on the base. A #113-shaped packet measured 125,456
      bytes.
    - Each `*.dist-info` directory must name the distribution and version its METADATA states.
-   - OSV: every event value is non-empty without whitespace (any range type); ECOSYSTEM events must form valid
-     intervals of PEP 440 versions (see the OSV paragraph below), else the advisory gives no evidence.
+   - OSV: one fail-closed batch query; the evidence is the advisory IDs per name==version (see the OSV paragraph
+     below). No advisory detail is fetched and no fixed version or affected range is stated or parsed.
    - The connect, the header wait, the chunk framing and every body receive of an evidence fetch each wait at most
      what is left of the check's deadline (the socket timeout is set from it before every blocking call), and
      `scripts/verify-lock-hashes.py` runs under the same hard deadline as the gateway.
-   - The host's timer never archives a candidate: it only completes the inventory of a record that `prepare` wrote
-     for exactly that commit (`built_from_sha`). Every release read from git (`git archive`, `ls-tree`, `cat-file`)
+   - The host's timer never archives, builds or measures a recipe-changing candidate: `prepare --founder` is the
+     only place that builds and measures. Every release read from git (`git archive`, `ls-tree`, `cat-file`)
      is streamed through a bounded loop: the bytes actually transferred are counted (`MAX_PAYLOAD_BYTES`, git is
      killed past it), one wall-clock budget (`ARCHIVE_BUDGET_S`) kills a stalled git, and the entry count is capped
      (`MAX_PAYLOAD_ENTRIES`); neither the tree listing nor the tar is held, so memory does not grow with the input.
@@ -216,29 +216,24 @@ path or a migration, because the host re-classifies the change from its own diff
    ledger); they do not undo an applied release.
    OSV fails closed: only `{}` (the API's empty answer) or `{"vulns": [...]}` of `{id, modified}` entries count;
    an error, unexpected field, page token or missing entry is counted infrastructure, never "no vulnerabilities".
-   Each advisory detail (`vulns/{id}`) must be that id and name the PyPI package it was reported for; every PyPI
-   entry needs an ECOSYSTEM range, other ranges may only be SEMVER or GIT (ignored for fixed versions: a GIT `fixed`
-   is a commit), and every event in any range is exactly one `introduced`/`fixed`/`last_affected`/`limit` string.
-   In an ECOSYSTEM range each interval opens with `introduced` (`0` or a PEP 440 version) and is closed by at most
-   one `fixed`/`last_affected`/`limit` (a PEP 440 version, checked by a strict linear regex: the gateway is
-   stdlib-only); a closing event with nothing open, two closings or two `introduced` in a row, an empty or
-   non-version value (`banana`) refuses the whole advisory (infrastructure, retried). An interval with no closing
-   event is valid: an open-ended, unfixed vulnerability stays VULNERABLE with an empty fixed list. Fixed versions come only from ECOSYSTEM ranges; which
-   versions are vulnerable comes from the fail-closed batch query alone. Anything else is infrastructure, never
-   "no fixed versions".
+   The OSV evidence is the advisory IDs per pinned or installed name==version from that one batch query (at most
+   `MAX_OSV_VULNS` IDs, each a plain identifier); the reviewer judges any listed ID itself. Advisory details, affected
+   ranges and fixed versions are not fetched, so none is stated or implied: an unlisted pair means "OSV knows of no
+   advisory", nothing about fixes.
    Invariants of the dependency evidence (each backed by a fail-closed check and a test): (I1) every claim in the
    review prompt and here is enforced by the gateway or host, or stated as not measured; (I2) no OSV answer the
-   gateway does not fully understand yields "no vulnerability" or "no fix"; (I3) every file in the api image's
+   gateway does not fully understand yields "no vulnerability"; (I3) every file in the api image's
    site-packages matches a RECORD in the same image (consistency only, not authenticity), or the inventory is
    refused; (I4) the installed set is exactly
    the lock (markers for CPython 3.12.15 Linux) plus the base image's pip, or the release is refused.
-   Inventory: measured only for recipe-changing releases (only they carry dependency evidence). A Docker failure
-   (create/cp/rm exit, cp timeout, transport) is RetryLater: the built record stays ready without an inventory,
-   the gateway waits uncounted, and the next prepare or timer tick re-measures it without a rebuild (the timer finds
-   the record by `builds/by-sha/<sha>`, written by prepare: one read, no directory scan, no record-count cap; a record
-   from before the index is measured, and indexed, by the founder's own `prepare` for that commit), at most
-   INVENTORY_ATTEMPTS (3) times; a content refusal (.pth, egg, bad METADATA) still fails the record.
-   After that the gateway reports FOUNDER_ACTION_REQUIRED (prepare --retry), not a silent wait.
+   Inventory: `prepare --founder` is the single place that measures it, synchronously and only for a recipe-changing
+   release (only they carry dependency evidence), before the build record says `ready`. A Docker failure (create/cp/rm
+   exit, cp timeout, transport) or a content refusal (.pth, egg, bad METADATA) exits non-zero and fails the record with
+   its reason; nothing is recorded as success, and nothing re-measures later (no timer path, no attempt counter, no
+   index). The founder reruns `prepare --founder <sha> --retry`. A recipe-changing release proceeds only with a
+   `ready` record, written by prepare for exactly this commit (`built_from_sha`) and image inputs, that carries a
+   successful inventory equal to the lock; the gateway (FOUNDER_ACTION_REQUIRED naming `prepare --founder`, uncounted)
+   and the host verifier (refusal) both require it.
 5. `release_transaction` on the host, under one exclusive lock: refuse unless bootstrapped and production runs
    exactly the ledger's release (BLOCKED, nothing written); load the founder-signed policy (no older than the
    newest applied), `verify_release` against the host's own fetch (`git_changed_paths`: `--no-renames -z`, so a
