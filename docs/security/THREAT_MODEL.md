@@ -204,6 +204,32 @@ public source → CI runner → artifact → release gateway → production host
   - *Compensating control:* the close queues a signed withdrawal, which Stage C applies to the import (it is never run
     without a fresh grant and a current "open"), and production never sends "open" for a closed task.
   - *Evidence:* `test_deliver_expiry_race`, `test_deliver_close_race`.
+- **R4a-2b automatic publication (off by default).** It is enabled only by `ENABLE_STAGE_C_AUTO_PUBLISH=true` on
+  both sides, and only for a coding grant the founder armed (`auto_publish`, part of the audited issue record).
+  - *Bound:*
+    - Every GitHub write of an import (push, PR creation) needs a single-use permit that production committed. The
+      permit is bound to task, run, grant, lease, commit and kind of write, and arrives in a signed "open".
+    - The run waits at most PERMIT_WAIT (about 3 min) for it. An outage or a close means no permit and nothing
+      published.
+    - The same per-write timing residual as B1 applies after each permit.
+  - *Why it stays:* the permit and the GitHub write cannot be one transaction.
+  - *Compensating control:*
+    - Production signs no permit after a close.
+    - A close after any permit stays CLEANUP_PENDING until both hold: Stage C closed the PRs this service opened
+      (only PRs whose head is a commit it was permitted to publish; every page is read), and production's own
+      GitHub read shows no open PR of the branch.
+    - The founder cannot short-cut that.
+    - After a withdrawal, the cleanup also covers the delivery-evidence commits. A push or PR creation that GitHub
+      completed after its local timeout, or a founder-granted publication, is found and closed even when no permit
+      outcome recorded it. With the feature off, that discovery does not run: it stays the #105 residual.
+  - *Detection:* Desk `close_state` CLEANUP_PENDING; `handoff.publish_permit`, `handoff.publish_permit_used`,
+    `handoff.cleanup` and `handoff.cleanup_verified` audits.
+  - *Evidence:* `tests/test_r4a2b.py`.
+- **R4a-2b: a PR creation whose outcome is unknown stays CLEANUP_PENDING.**
+  - *Bound:* a state, not a time window. "No PR found", an unreadable answer or elapsed time never resolve it. It is
+    resolved only when GitHub lists a PR of that commit, now closed, or by the founder.
+  - *Why it stays:* a crashed run cannot prove whether GitHub created the PR.
+  - *Evidence:* `test_cleanup_unresolved`.
 - **B5 handoff: a CI repair of an imported task is not published.**
   - *Bound:* a state, not a time window. The task ends BLOCKED (PR_FAILED, recovery mismatch) or waits in REVIEW, and
     nothing is pushed.

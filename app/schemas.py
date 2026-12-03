@@ -311,6 +311,8 @@ class StageCAuthorize(BaseModel):
     expected_source_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     # Imports only: the founder authorizes publishing exactly this delivery commit (its PR), not coding.
     publish_commit: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    # R4a-2b, imports only: arm this coding grant to publish its delivery automatically (production permits each write).
+    auto_publish: bool = False
 
 
 class HandoffRelease(BaseModel):
