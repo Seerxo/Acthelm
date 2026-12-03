@@ -201,6 +201,10 @@ def run(db: Session, task: models.Task, job: Job, coder: Coder, checks: Checks, 
                                                job.allowed_new)
             if changed_context := sorted(set(change["modified"]) - set(job.paths)):
                 raise coder_diff.RejectedChange(f"read-only context changed: {', '.join(changed_context)}")
+            # The write scope is the task's granted paths and nothing else, and never a hard-denied file (stage_c_scope).
+            from app import stage_c_scope   # late: the scope module reads the project profile
+            if outside := stage_c_scope.outside([*change["modified"], *change["added"]], [*job.paths, *job.allowed_new]):
+                raise coder_diff.RejectedChange(f"change outside the granted write scope: {', '.join(outside)}")
             worktree = stage_c.prepare_worktree(job.mirror, root / "worktrees", job.task_key, job.base)
             coder_diff.apply_to_worktree(worktree, change["diff"], change["fingerprint"])
         except coder_diff.RejectedChange as e:

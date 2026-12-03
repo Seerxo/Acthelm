@@ -53,7 +53,7 @@ YOUTUBE = [("POST", r"/webhooks/youtube-auto"), ("POST", r"/metrics/observations
            ("POST", r"/webhooks/youtube-packaging"), ("GET", r"/youtube/packaging/[^/]+")]
 # Reachable only by a verified founder principal (Access assertion), on top of its scope: closing work is the
 # founder's. The handlers re-check the principal, so log mode cannot widen these.
-FOUNDER_SCOPE = [("POST", r"/tasks/[A-Za-z0-9_-]+/plan"),  # C3
+FOUNDER_SCOPE = [("POST", r"/tasks/[A-Za-z0-9_-]+/plan"), ("POST", r"/tasks/[A-Za-z0-9_-]+/dispatch"),  # C3, C9
                  ("POST", r"/control/agents"), ("POST", r"/tasks/[A-Za-z0-9_-]+/status"),
                  ("POST", r"/tasks/[A-Za-z0-9_-]+/run-report"), ("POST", r"/phases/[0-9]+"),
                  ("POST", r"/learnings/[0-9]+/approve"), ("POST", r"/stage-c/authorization"),
@@ -118,7 +118,7 @@ TRUSTED = ("local", "host", "admin")
 # handlers additionally require a verified founder principal where the action is the founder's
 # (app/approval_identity.py).
 ENFORCE_ALWAYS = [("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke"),  # C6
-                  ("POST", r"/tasks/[A-Za-z0-9_-]+/plan"),  # C3
+                  ("POST", r"/tasks/[A-Za-z0-9_-]+/plan"), ("POST", r"/tasks/[A-Za-z0-9_-]+/dispatch"),  # C3, C9
                   ("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/[0-9]+/approve"),
                   # Task status and run reports change what the worker runs (READY re-queues work): never relaxed.
                   ("POST", r"/tasks/[A-Za-z0-9_-]+/status"), ("POST", r"/tasks/[A-Za-z0-9_-]+/run-report"),

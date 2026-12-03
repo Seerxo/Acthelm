@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
-from app import approval_identity, control, enums, models, stage_c, stage_c_ci, stage_c_merge_executor, stage_c_worker, worker
+from app import approval_identity, control, enums, models, stage_c, stage_c_ci, stage_c_merge_executor, stage_c_scope, stage_c_worker, worker
 
 VERSION = 1
 MAX_TASKS = 20
@@ -213,7 +213,7 @@ def _standing(db, api_sha, now):
     today = used.get("day") == now.date().isoformat()
     used_today = (used.get("count") if type(used.get("count")) is int and used["count"] >= 0 else None) if today else 0
     return {"source_sha": _sha(value.get("source_sha")),
-            "paths": sorted({p for p in paths[:20] if isinstance(p, str) and p in stage_c_worker.SAFE_FILES}),
+            "paths": sorted({p for p in paths[:20] if stage_c_scope.path_allowed(p, stage_c_scope.allow_patterns())}),
             "expires_at": _ts(value.get("expires_at")), "max_per_day": cap, "used_today": used_today,
             "remaining_today": 0 if status != "ACTIVE"
             else max(cap - used_today, 0) if cap is not None and used_today is not None else None,

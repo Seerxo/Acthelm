@@ -24,7 +24,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from app import control, enums, models, project_profiles, providers, repo_guardian_github, stage_c_credential_boundary, stage_c_worker
+from app import control, enums, models, project_profiles, providers, repo_guardian_github, stage_c_credential_boundary, stage_c_scope, stage_c_worker
 
 ACCEPTANCE_CHECKS = stage_c_worker.ACCEPTANCE_CHECKS
 WORKER_UID = 10001  # scripts/company-coder-launch: the only uid that owns the jobs tree
@@ -176,7 +176,7 @@ def evaluate(db, *, host: dict | None, health: dict | None, jobs: Path, flag: bo
         profile_policy = project_profiles.load(profiles)
         executor = project_profiles.current_executor(profile_policy, stage_c_worker.REPOSITORY, "sez-company")
         supported = (executor is not None
-                     and set(executor["allowed_paths"]) <= stage_c_worker.SAFE_FILES
+                     and not stage_c_scope.profile_refused(executor["allowed_paths"])
                      and loaded is not None
                      and loaded["branches"].get(stage_c_worker.REPOSITORY) == executor["target_branch"])
         add("project_profiles", "PASS" if supported else "FAIL",

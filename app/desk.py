@@ -84,12 +84,13 @@ def _context_view(context) -> dict | None:
     view = {k: _scalar(context[k]) for k in ("write", "autonomous", "source") if k in context}
     scope = context.get("stage_c")
     # Only the write paths of a stored Stage C scope that passes the release's own check, and only as members of
-    # the server's fixed allowlist (stage_c_worker.SAFE_FILES). Read-only context entries are user-supplied strings
+    # the repository profile and not hard-denied (app/stage_c_scope.py). Read-only context entries are user-supplied strings
     # whose shape check cannot prove they are real files, so they are never returned.
     if isinstance(scope, dict):
-        from app import stage_c_worker   # late: stage_c_worker imports modules that import this one
-        if not stage_c_worker.scope_refused(scope, set(stage_c_worker.SAFE_FILES)):
-            view["stage_c"] = {"paths": [p for p in scope["paths"] if p in stage_c_worker.SAFE_FILES]}
+        from app import stage_c_scope, stage_c_worker   # late: stage_c_worker imports modules that import this one
+        allow = set(stage_c_worker.task_paths())
+        if not stage_c_worker.scope_refused(scope, allow):
+            view["stage_c"] = {"paths": [p for p in scope["paths"] if stage_c_scope.path_allowed(p, allow)]}
     imp = context.get("improvement")
     if isinstance(imp, dict):
         history = imp.get("history") if isinstance(imp.get("history"), list) else []
