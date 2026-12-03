@@ -306,7 +306,7 @@ def test_an_answer_from_another_provider_is_never_signed(k):
     assert status == 502 and "attestation" not in answer
 
 
-def test_the_attestation_is_refused_unless_the_policy_enrolls_the_codex_reviewer(k):
+def test_attestation_refused(k):
     status, answer = signer(k, Reasoner()).handle(request(k))
     assert status == 200
     with pytest.raises(rg.Refused, match="enrolled"):
@@ -434,7 +434,7 @@ def test_concurrent_records_never_cut_each_other(k, tmp_path, monkeypatch):
     assert len(lines) == 1 and json.loads(lines[0])["nonce"] == "cd" * 16   # whole, and not cut by the failure
 
 
-def test_reviewer_is_the_policy_enrolled_one():
+def test_reviewer_policy():
     """The identity the signer signs is the reviewer the repository's release policy enrolls, and never a coder."""
     import json
     from pathlib import Path
@@ -442,7 +442,7 @@ def test_reviewer_is_the_policy_enrolled_one():
     assert list(policy["reviewer_keys"]) == [rs.REVIEWER_ID] and rs.REVIEWER_ID not in policy["coders"]
 
 
-def test_a_refused_request_states_the_packet_formats_this_signer_accepts(k):
+def test_refused_request_states(k):
     """The gateway reads a 400 WITHOUT packet_formats (the older signer's exact refusal) as a lagging signer and any
     400 with it as a malformed request (release_gateway_service.SignerLagging)."""
     request = {"packet": {"kind": "release"}, "issued_at": "x", "request_signature": "y"}
@@ -450,7 +450,7 @@ def test_a_refused_request_states_the_packet_formats_this_signer_accepts(k):
     assert status == 400 and body["packet_formats"] == ["release", "release+dependencies"]
 
 
-def test_a_reasoner_413_is_answered_as_packet_too_large(k):
+def test_reasoner_413_answered(k):
     """The reasoner refuses an oversized body before any model is asked; the signer says so (413), never a 502 the
     gateway would read as an unknown review outcome."""
     import urllib.error

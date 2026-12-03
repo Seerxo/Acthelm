@@ -39,14 +39,14 @@ def commit(repo):
     return git(repo, "rev-parse", "HEAD")
 
 
-def test_the_streamed_digest_equals_the_digest_of_the_tar_it_streamed(repo):
+def test_streamed_digest_equals(repo):
     sha = commit(repo)
     sink = io.BytesIO()
     digest = rg.verified_release(repo, sha, sink)
     assert digest == rg.inputs_digest(sink.getvalue()) == rg.inputs_digest(rg.release_archive(repo, sha))
 
 
-def test_many_tiny_and_empty_files_hit_the_entry_cap_not_memory(repo, monkeypatch):
+def test_many_tiny_empty_files(repo, monkeypatch):
     for i in range(300):
         (repo / "app" / f"e{i}.py").write_text("" if i % 2 else "x\n")
     sha = commit(repo)
@@ -58,7 +58,7 @@ def test_many_tiny_and_empty_files_hit_the_entry_cap_not_memory(repo, monkeypatc
         rg.payload_listing(repo, sha)
 
 
-def test_the_cap_counts_transferred_bytes_and_kills_git(repo, monkeypatch):
+def test_cap_counts_transferred(repo, monkeypatch):
     (repo / "app" / "big.bin").write_bytes(os.urandom(200_000))
     sha = commit(repo)
     started = []
@@ -70,7 +70,7 @@ def test_the_cap_counts_transferred_bytes_and_kills_git(repo, monkeypatch):
     assert started and all(p.poll() is not None for p in started)       # nothing left running
 
 
-def test_a_stalled_git_is_killed_within_the_budget(repo, tmp_path, monkeypatch):
+def test_stalled_git_killed(repo, tmp_path, monkeypatch):
     sha = commit(repo)
     shim = tmp_path / "bin"
     shim.mkdir()
@@ -85,12 +85,12 @@ def test_a_stalled_git_is_killed_within_the_budget(repo, tmp_path, monkeypatch):
     assert time.monotonic() - begun < 10
 
 
-def test_a_failing_git_is_an_infrastructure_error_not_a_verdict(repo):
+def test_failing_git(repo):
     with pytest.raises(subprocess.CalledProcessError):
         rg.verified_release(repo, "0" * 40)
 
 
-def test_a_submodule_entry_is_an_infrastructure_error_not_a_hash(repo):
+def test_submodule_entry(repo):
     git(repo, "add", "-A")
     git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'a' * 40},app/sub")
     git(repo, "commit", "-q", "-m", "c")
@@ -99,7 +99,7 @@ def test_a_submodule_entry_is_an_infrastructure_error_not_a_hash(repo):
         rg.payload_listing(repo, sha)
 
 
-def test_payload_listing_requires_the_blob_reader_to_exit_cleanly_and_frame_every_object(repo, tmp_path, monkeypatch):
+def test_payload_listing(repo, tmp_path, monkeypatch):
     """A `git cat-file --batch` that exits non-zero, or that does not end an object with a newline, is an
     infrastructure error, never a listing the gateway would sign over."""
     sha = commit(repo)
@@ -119,7 +119,7 @@ def test_payload_listing_requires_the_blob_reader_to_exit_cleanly_and_frame_ever
         rg.payload_listing(repo, sha)
 
 
-def test_git_blob_text_is_bounded_and_the_hung_git_is_reaped(repo, tmp_path, monkeypatch):
+def test_git_blob_text_bounded(repo, tmp_path, monkeypatch):
     sha = commit(repo)
     assert rg.git_blob_text(repo, sha, "Dockerfile", 1000) == "Dockerfile\n"
     shim = tmp_path / "bin"
@@ -138,7 +138,7 @@ def test_git_blob_text_is_bounded_and_the_hung_git_is_reaped(repo, tmp_path, mon
         os.kill(int(pid.read_text()), 0)                  # killed and reaped, not left behind
 
 
-def test_a_dockerignore_only_change_is_a_recipe_change(repo):
+def test_dockerignore_change(repo):
     base = commit(repo)
     (repo / ".dockerignore").write_text("node_modules\n")
     git(repo, "add", "-A")

@@ -7,7 +7,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).parents[1] / "scripts" / "check-signer-identity.sh"
 
 
-def test_the_check_prints_the_enrolled_identities_and_the_running_signer_without_any_key(tmp_path):
+def test_check_prints_enrolled(tmp_path):
     policy = tmp_path / "policy.json"
     policy.write_text(json.dumps({"version": 6, "reviewer_keys": {"codex": "ssh-ed25519 SECRETKEYMATERIAL"},
                                   "coders": ["claude"]}))

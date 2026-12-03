@@ -541,7 +541,7 @@ def test_deps_tick_ok(w):
     assert w.host_verify("x")["sha"] == sha and running != sha
 
 
-def test_deps_a_missing_or_foreign_inventory_is_the_founders_never_a_wait(w):
+def test_deps_missing_foreign(w):
     """prepare is the only place that measures: a record with no inventory, or one built from another commit, is a
     FOUNDER_ACTION_REQUIRED naming `prepare --founder` (not counted, not final: after prepare the same commit goes on)."""
     running_lock(w)
@@ -560,7 +560,7 @@ def test_deps_a_missing_or_foreign_inventory_is_the_founders_never_a_wait(w):
     assert w.tick()["outcome"] == "FOUNDER_REQUIRED"                  # the record prepare wrote proceeds
 
 
-def test_deps_a_failed_build_record_is_the_founders_with_its_reason(w):
+def test_deps_failed_build(w):
     """r112fix4 rehearsal: a refused inventory stored only status failed and the gateway kept saying the host was
     preparing. A failed record is FOUNDER_ACTION_REQUIRED with its recorded reason (not counted, not final)."""
     running_lock(w)
@@ -574,7 +574,7 @@ def test_deps_a_failed_build_record_is_the_founders_with_its_reason(w):
     assert w.check_calls == [] and sha not in json.loads(w.cfg.state.read_text()).get("done", {})
 
 
-def test_a_realistic_113_packet_fits_the_reasoner_with_margin():
+def test_realistic_113_packet():
     """r112fix4 rehearsal: evidence can push a packet past company-reasoner's request limit. A #113-shaped packet
     (51 pins x 22 hashes as a lock diff, the measured evidence) is measured the way the signer sends it and fits with a
     wide margin (the real b644714..47b8461 request measured 125,456 bytes on 2026-12-03)."""
@@ -602,7 +602,7 @@ def test_a_realistic_113_packet_fits_the_reasoner_with_margin():
     assert 100_000 < size < (rg.REASONER_MAX_BODY - rg.REASONER_BODY_MARGIN) // 8, size
 
 
-def test_a_packet_too_large_for_the_reasoner_is_never_sent_and_never_poisons_the_base(w, monkeypatch):
+def test_packet_too_large(w, monkeypatch):
     """r112fix4 rehearsal: a 413 before the model was asked became a final REVIEW_UNKNOWN that also sent later
     candidates on the same base to the founder. The gateway measures the request first (PACKET_TOO_LARGE, not sent),
     and a 413 from the signer/reasoner is the same explicit outcome; neither counts as a rejection."""
@@ -765,7 +765,7 @@ DEPS = {"sha": "", "inputs_digest": "ab" * 32}      # only its presence matters 
     (OLD_400, True, False, False),                                 # a packet this gateway itself calls malformed
     (b'{"error": "something else"}', True, True, False), (b"not json", True, True, False),
 ], ids=["old-signer", "states-formats", "no-evidence", "invalid-packet", "other-error", "not-json"])
-def test_only_an_explicit_old_signer_refusal_reads_as_a_lagging_signer(monkeypatch, w, body, deps, valid, lagging):
+def test_explicit_old_signer(monkeypatch, w, body, deps, valid, lagging):
     """Founder addendum: a 400 is not version skew by its status alone. Lagging needs the older signer's exact refusal
     (no packet_formats), a packet with dependency evidence, and rg.valid_packet accepting the packet."""
     _signer_answer(monkeypatch, 400, body)
@@ -776,7 +776,7 @@ def test_only_an_explicit_old_signer_refusal_reads_as_a_lagging_signer(monkeypat
     assert isinstance(raised.value, svc.SignerLagging) == lagging
 
 
-def test_deps_lagging_signer_waits_uncounted_and_the_same_commit_proceeds_after_the_rebuild(w):
+def test_deps_lagging_signer(w):
     """#112 production review finding: a new gateway paired with the older signer spent its attempts on 400s and
     GAVE UP, so rebuilding the signer did not let the same commit proceed. Now: WAITING_FOR_SIGNER, attempts refunded,
     asked again at most every SIGNER_RETRY_INTERVAL; after the rebuild the same commit is reviewed and queued."""
@@ -804,7 +804,7 @@ def test_deps_lagging_signer_waits_uncounted_and_the_same_commit_proceeds_after_
     assert sha not in json.loads(w.cfg.state.read_text()).get("signer_wait", {})
 
 
-def test_a_signer_decline_is_timed_at_the_decline_not_the_tick_start(w):
+def test_signer_decline_timed(w):
     """r112fix2 rehearsal: the decline was stamped with the tick's start, before checks and queries ran, so retries
     could be less than SIGNER_RETRY_INTERVAL apart and the window began early. It is stamped with clock() at the
     decline."""
@@ -817,7 +817,7 @@ def test_a_signer_decline_is_timed_at_the_decline_not_the_tick_start(w):
     assert wait["first"] == wait["last"] == decline.isoformat()
 
 
-def test_deps_a_signer_that_never_catches_up_ends_bounded(w):
+def test_deps_signer_catches_up(w):
     """A signer that keeps refusing (lagging forever, or a packet it can never accept) is not an unbounded wait: after
     SIGNER_WAIT_WINDOW from the first decline the commit is GIVEN_UP for the founder."""
     running = running_lock(w)
@@ -830,7 +830,7 @@ def test_deps_a_signer_that_never_catches_up_ends_bounded(w):
     assert out["outcome"] == "GIVEN_UP" and "declined" in out["reason"] and len(w.review_calls) == 1
 
 
-def test_a_malformed_request_is_counted_and_bounded_as_before(w):
+def test_malformed_request(w):
     """A 400 from a signer that states its packet_formats (or 403/409) is a malformed or refused request: counted toward
     MAX_ATTEMPTS, then GIVEN_UP; never a wait."""
     running_lock(w)
@@ -859,7 +859,7 @@ def test_osv_fails_closed_on_anything_but_a_clean_well_formed_answer(bad):
     assert clean["vulnerable"] == {}
 
 
-def test_external_answers_with_a_duplicate_json_key_are_not_understood():
+def test_external_answers():
     """json.loads keeps the last duplicate silently: `{"vulns": [..], "vulns": []}` would read as clean. OSV and PyPI
     answers with a duplicate key anywhere raise (counted infrastructure), never evidence."""
     facts = {"installed": {"packages": [["a", "1.0"], ["pip", "25.0.1"]]}, "pins": [["a", "1.0", ""]],
@@ -875,7 +875,7 @@ def test_external_answers_with_a_duplicate_json_key_are_not_understood():
         svc.provenance_evidence(lock, NOW, lambda name, version: b'{"info": {"name": "x"}, "urls": [], "urls": []}')
 
 
-def test_a_dockerignore_only_change_is_a_recipe_change_end_to_end(w):
+def test_dockerignore_change(w):
     """.dockerignore decides what a Dockerfile COPY sees: one rule (rg.recipe_paths_changed) makes it a recipe change
     for the gateway (dependency evidence is required, so the unhashed lock is refused) and for rg.recipe_changed."""
     parent = running_lock(w)

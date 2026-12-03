@@ -807,7 +807,7 @@ def test_a_symlinked_report_or_ledger_directory_blocks_before_anything_is_writte
     assert not (victim / "identity.json").exists() and not (victim / "ledger.json.lock").exists()
 
 
-def test_lock_blobs_are_size_checked_before_reading_and_only_for_a_recipe_change(hw, monkeypatch):
+def test_lock_blobs_size(hw, monkeypatch):
     """r112fix3 rehearsal: requirements.txt was read whole before its size was checked, also for releases that change
     no recipe. Git reports the size first and an oversized blob is never read; a non-recipe release reads no lock."""
     sha = hw.commit("docs", **{"docs/x.md": "x\n"})
@@ -831,7 +831,7 @@ def test_lock_blobs_are_size_checked_before_reading_and_only_for_a_recipe_change
     monkeypatch.setattr(rg.subprocess, "run", real_run)
 
 
-def test_the_host_lock_reader_refuses_an_oversized_blob(hw, monkeypatch):
+def test_host_lock_reader(hw, monkeypatch):
     big = hw.commit("big lock", **{"requirements.txt": "a==1\n" + "#" * 100})
     hw.push()
     sh(hw.hcfg.clone, "git", "fetch", "-q", "origin", "main")
@@ -1954,7 +1954,7 @@ def test_a_copy_is_trusted_only_after_docker_cp_exits_zero(monkeypatch):
     assert host.api_inventory(API, docker, lambda argv, **kw: Copy(good))["packages"] == [["pip", "25.0.1"]]
 
 
-def test_a_docker_cp_that_cannot_start_is_infrastructure():
+def test_docker_cp_cannot_start():
     """rev13 finding: an OSError starting `docker cp` escaped api_inventory. It is RetryLater (the container is still
     removed); prepare turns it into a failed build record (test_prepare_inventory_is_measured_synchronously...)."""
     calls = []
@@ -1970,7 +1970,7 @@ def test_a_docker_cp_that_cannot_start_is_infrastructure():
     assert calls == ["create", "rm"]
 
 
-def test_inventory_keeps_bounded_state_while_streaming(monkeypatch):
+def test_inventory_keeps(monkeypatch):
     """r112fix rehearsal: within the 1 GiB copy cap, a tree of very many small files or very large RECORDs could still
     exhaust memory (paths, digests and RECORD text are kept until the copy ends). Both are capped: a content refusal."""
     dist = {"a-1.dist-info": "Name: a\nVersion: 1\n"}
@@ -1984,7 +1984,7 @@ def test_inventory_keeps_bounded_state_while_streaming(monkeypatch):
         inventory(site_tar(dist, extra=[("a/x.py", b"x")]))
 
 
-def test_record_claims_are_capped_per_record_and_in_total(monkeypatch):
+def test_record_claims_capped(monkeypatch):
     """r112fix2 rehearsal: every RECORD row (absent files included) was kept as a claim until the end. Rows are read
     one at a time and capped per RECORD and in total: a content refusal, never unbounded memory."""
     dist = {"a-1.dist-info": "Name: a\nVersion: 1\n"}
@@ -1998,7 +1998,7 @@ def test_record_claims_are_capped_per_record_and_in_total(monkeypatch):
         inventory(site_tar(dist, rows=rows))
 
 
-def test_the_inventory_container_is_removed_with_its_volumes():
+def test_inventory_container():
     """r112fix3 rehearsal: `docker rm` left an image VOLUME's anonymous volume behind on every inventory."""
     calls = []
 
@@ -2010,7 +2010,7 @@ def test_the_inventory_container_is_removed_with_its_volumes():
     assert calls[-1] == ["docker", "rm", "-v", CTR]
 
 
-def test_a_dist_info_must_name_the_distribution_its_metadata_states():
+def test_dist_info_must_name():
     """r112fix4 rehearsal: Name/Version were taken from METADATA without checking the directory, which Python's
     metadata lookup indexes. The directory's normalised name and its version must match METADATA (fail closed)."""
     for dist, meta in [("a-1.dist-info", "Name: b\nVersion: 1\n"), ("a-1.dist-info", "Name: a\nVersion: 2\n"),
@@ -2022,7 +2022,7 @@ def test_a_dist_info_must_name_the_distribution_its_metadata_states():
     assert inventory(ok)["packages"] == [["python-dateutil", "2.9.0.post0"], ["typing-extensions", "4.16.0"]]
 
 
-def test_duplicate_name_or_version_headers_in_metadata_refuse_the_inventory():
+def test_duplicate_name_version():
     """The first header was used silently: conflicting identity headers could pass the directory-name and RECORD checks.
     Any duplicate Name or Version is refused (fail closed)."""
     for meta in ("Name: a\nName: b\nVersion: 1\n", "Name: a\nVersion: 1\nVersion: 2\n"):
@@ -2031,7 +2031,7 @@ def test_duplicate_name_or_version_headers_in_metadata_refuse_the_inventory():
     assert inventory(site_tar({"a-1.dist-info": "Name: a\nVersion: 1\nSummary: x\n"}))["packages"] == [["a", "1"]]
 
 
-def test_a_dockerignore_only_change_is_a_recipe_change_for_the_hosts_prepare(tmp_path):
+def test_dockerignore_change(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -2052,7 +2052,7 @@ def test_a_dockerignore_only_change_is_a_recipe_change_for_the_hosts_prepare(tmp
     assert host._recipe_changed(cfg, {"last_sha": base}, sha)
 
 
-def test_the_timer_never_builds_or_measures_a_recipe_change(tmp_path, monkeypatch):
+def test_timer_builds_measures(tmp_path, monkeypatch):
     """Only `prepare --founder` measures. A recipe-changing candidate on the timer reads no archive, builds nothing and
     measures nothing, whether or not a record exists for it."""
     monkeypatch.setattr(host, "BUILDS", tmp_path)
@@ -2121,7 +2121,7 @@ def test_inventory_docker_commands_and_transient_failures(monkeypatch):
         host.api_inventory(API, docker, lambda argv, **kw: Slow())
 
 
-def test_an_exec_bit_only_recipe_change_is_a_recipe_change_everywhere(tmp_path, monkeypatch):
+def test_exec_bit_recipe_change(tmp_path, monkeypatch):
     """r112fix4 rehearsal: the host's prepare compared recipe file contents while the gateway and verifier used git's
     changed paths, so an exec-bit-only change to Dockerfile needed evidence but got no inventory (stuck). One shared
     rule (rg.recipe_changed) now decides everywhere; the host's prepare measures the inventory for it."""
@@ -2173,7 +2173,7 @@ def test_an_exec_bit_only_recipe_change_is_a_recipe_change_everywhere(tmp_path, 
 
 @pytest.mark.parametrize("recipe, inventory", [
     (False, "unused"), (True, "ok"), (True, "transient"), (True, "refused")])
-def test_prepare_inventory_is_measured_synchronously_and_only_for_a_recipe_change(tmp_path, monkeypatch, recipe,
+def test_prepare_inventory(tmp_path, monkeypatch, recipe,
                                                                                   inventory):
     """prepare is the one place that measures the api inventory (the timer never does), and only for a recipe change:
     the record says `ready` only with it. A transient Docker failure or a refusal exits non-zero (Refused), records
@@ -2219,7 +2219,7 @@ def test_prepare_inventory_is_measured_synchronously_and_only_for_a_recipe_chang
         assert "installed" not in record()
 
 
-def test_record_rows_with_absolute_paths_are_verified_or_refused():
+def test_record_rows_absolute():
     """r112p7 finding: absolute RECORD paths were skipped unmeasured. Inside the measured site-packages they are
     verified like any other row; outside it they are refused."""
     dist = {"a-1.dist-info": "Name: a\nVersion: 1\n"}

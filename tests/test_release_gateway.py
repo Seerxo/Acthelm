@@ -1641,7 +1641,7 @@ def test_a_false_marker_never_drops_a_base_package():
     assert rg.inventory_problem([["a", "1.0"], ["pip", "26.0"]], [["a", "1.0", ""], ["pip", "26.0", ""]]) is None
 
 
-def test_a_pathological_lock_line_is_parsed_in_linear_time():
+def test_pathological_lock_line():
     """r112fix4 rehearsal: a malformed line with a long whitespace run made the hash-splitting regex backtrack
     quadratically while the gateway holds its tick lock. Lines are capped (MAX_LOCK_LINE) and split by a linear token
     scan: a 60 KiB whitespace line is refused in milliseconds, a longer one before any parsing."""
@@ -1655,12 +1655,12 @@ def test_a_pathological_lock_line_is_parsed_in_linear_time():
     refused("longer than", rg.parse_pins, "a==1" + " " * (rg.MAX_LOCK_LINE + 1) + "\n")
 
 
-def test_a_lock_larger_than_the_cap_is_not_read():
+def test_lock_larger_cap_read():
     """Sibling sweep: requirements.txt is read whole from git; one larger than MAX_LOCK_BYTES is refused."""
     refused("larger than", rg.parse_pins, "a==1\n" + "#" * rg.MAX_LOCK_BYTES)
 
 
-def test_a_marker_nested_too_deep_is_refused_not_raised():
+def test_marker_nested_too_deep():
     """r112fix rehearsal: a deeply nested marker raised RecursionError out of dependency_facts (no decision, no
     attempt recorded). It is refused like any marker the parser does not support."""
     refused("unsupported environment marker", rg.marker_holds, "(" * 5000 + "os_name == 'posix'" + ")" * 5000)
@@ -1777,7 +1777,7 @@ def test_deps_cutover_old_to_new_transition(keys, policy):
                    "reviewer": "codex"}                                            # the identity is the only difference
 
 
-def test_signer_identity_is_checked_in_both_directions(keys):
+def test_signer_identity(keys):
     """r112p7 finding: the identity switch claude-reviewer -> codex was only documented. Same key, two identities:
     a policy enrolling only `codex` accepts the new signer's attestation and refuses `claude-reviewer`; a policy
     enrolling only `claude-reviewer` refuses the new signer's. A host must be re-signed to the new identity first."""
@@ -1903,7 +1903,7 @@ def _old_verifier():
 
 
 @pytest.mark.parametrize("shape", ["key_null", "key_absent"])
-def test_an_evidence_free_manifest_verifies_under_the_old_and_the_new_verifier(keys, policy, shape):
+def test_evidence_free_manifest(keys, policy, shape):
     """Mixed versions: the new gateway writes `dependencies: null` for a release without recipe change, a running
     gateway writes no such key. Both shapes, signed as is, are accepted by the new verifier and by 6f6bd9a's, and the
     packet the review was bound to is byte-identical (no dependency evidence: the pre-dependency packet)."""
@@ -1926,7 +1926,7 @@ def test_an_evidence_free_manifest_verifies_under_the_old_and_the_new_verifier(k
         "seerxo/os", PARENT, SHA, DIFF, NONCE, m["evidence"].get("dependencies"))
 
 
-def test_a_manifest_with_dependency_evidence_is_refused_by_the_old_verifier(keys, policy):
+def test_manifest_dependency(keys, policy):
     """The other direction stays closed: evidence changes the packet, so the running verifier cannot be fooled into
     accepting a recipe-changing release (it recomputes the old packet and the attestation no longer matches)."""
     old = _old_verifier()

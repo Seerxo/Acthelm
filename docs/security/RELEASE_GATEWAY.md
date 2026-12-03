@@ -190,7 +190,7 @@ path or a migration, because the host re-classifies the change from its own diff
    signer files (`app/review_signer.py`, `app/redact.py`, the Dockerfile `review-signer` stage) must equal
    `signer-build`'s.
    Signer identity (what is proven and what the founder re-verifies). The identity switch is tested in both
-   directions (`tests/test_release_gateway.py::test_signer_identity_is_checked_in_both_directions`, and the
+   directions (`tests/test_release_gateway.py::test_signer_identity`, and the
    cutover tests whose old-signer fixture signs `claude-reviewer`): a policy enrolling only `codex` accepts the new
    signer's attestation and refuses `claude-reviewer`; a policy enrolling only `claude-reviewer` refuses the new
    signer's. `docs/security/evidence/signer-identity-2026-12-03.txt` holds the read-only production facts the

@@ -104,7 +104,7 @@ def test_answers_are_hashed_as_they_arrive_never_kept():
     assert out["response_sha256"] == hashlib.sha256(osv_raws[0]).hexdigest()
 
 
-def test_the_dependency_queries_have_a_total_time_budget():
+def test_dependency_queries():
     """r112fix rehearsal: up to 512 PyPI and 65 OSV requests of 30 s each could hold the gateway's tick lock for hours.
     Each check stops before the next request once its wall-clock budget is spent: an error (infrastructure), not a
     pass and not a refusal."""
@@ -120,7 +120,7 @@ def test_the_dependency_queries_have_a_total_time_budget():
         svc.osv_evidence(facts, NOW, lambda path, body=None: batch, monotonic=lambda: next(clock))
 
 
-def test_provenance_is_about_the_requested_project_from_pypi_only(monkeypatch):
+def test_provenance_about(monkeypatch):
     """r112fix rehearsal: an answer for another project at the same version, or a fetch redirected away from
     https://pypi.org/pypi/, is never provenance."""
     other = lambda name, v: json.dumps({"info": {"name": "evil", "version": v},
@@ -167,7 +167,7 @@ def test_provenance_is_about_the_requested_project_from_pypi_only(monkeypatch):
         svc._pypi_fetch("x", "1.0")
 
 
-def test_outbound_fetches_refuse_redirects_and_stay_within_the_deadline(monkeypatch):
+def test_outbound_fetches(monkeypatch):
     """r112fix2 rehearsal: redirects were followed before the origin was checked (OSV not checked at all), and the
     budget was only checked between requests. Every evidence fetch (PyPI and OSV) goes through one opener that refuses
     any redirect before following it, every read waits at most what is left of the check's deadline, and an answer
@@ -225,7 +225,7 @@ def test_outbound_fetches_refuse_redirects_and_stay_within_the_deadline(monkeypa
     assert slow.left > 0                                  # it stopped reading at the deadline, not after the answer
 
 
-def test_an_answer_that_completes_after_the_budget_is_not_used():
+def test_answer_completes_after():
     """r112fix2 rehearsal: an answer finishing after the budget was still accepted."""
     clock = iter([0, 10, svc.PROVENANCE_BUDGET_S + 1])      # start, before the request, after it (late)
     with pytest.raises(TimeoutError):
@@ -236,7 +236,7 @@ def test_an_answer_that_completes_after_the_budget_is_not_used():
         svc.osv_evidence(facts, NOW, lambda path, body=None: b'{"results": [{}]}', monotonic=lambda: next(clock))
 
 
-def test_the_hard_deadline_interrupts_a_read_stalled_mid_body(monkeypatch):
+def test_hard_deadline(monkeypatch):
     """r112fix3 rehearsal: the budget was not applied to a blocking socket read. A real local HTTP server sends the
     headers and part of the body, then stalls; the hard deadline (SIGALRM) interrupts the blocked read within its
     budget plus a small slack, long before the 5 s socket timeout."""
@@ -267,7 +267,7 @@ def test_the_hard_deadline_interrupts_a_read_stalled_mid_body(monkeypatch):
     assert time.monotonic() - started < 2.5               # 1 s budget + slack; the socket timeout alone is 5 s
 
 
-def test_an_evidence_phase_past_the_hard_deadline_is_counted_infrastructure(monkeypatch, tmp_path):
+def test_evidence_phase_past(monkeypatch, tmp_path):
     """The tick converts the alarm into the existing counted retry; the lock is released (the next tick runs)."""
     from tests.test_release_gateway_service import World, bump, running_lock
     import time
@@ -284,7 +284,7 @@ def test_an_evidence_phase_past_the_hard_deadline_is_counted_infrastructure(monk
     assert w.tick()["outcome"] == "RETRY_LATER"           # a later tick took the lock again
 
 
-def test_the_cli_is_bounded_by_its_budget_against_a_slow_drip_server(monkeypatch, capsys, tmp_path):
+def test_cli_bounded_budget(monkeypatch, capsys, tmp_path):
     """r112fix5 rehearsal: a peer sending small chunks forever kept a read alive past the budget, and the CLI has no
     outer alarm. Every receive now waits at most what is left of the deadline: the CLI returns (unverified, exit 2)
     within its budget plus a small slack."""
@@ -326,7 +326,7 @@ def test_the_cli_is_bounded_by_its_budget_against_a_slow_drip_server(monkeypatch
     assert time.monotonic() - started < 3.4
 
 
-def test_the_reviewer_prompt_loses_nothing_in_compact_json():
+def test_reviewer_prompt_loses():
     """The model reads review_model_prompt: the constant instructions, unchanged, then the packet as compact JSON. The
     JSON parses back to exactly the packet the attestation digest covers; the V1 instructions and their pinned digest
     are unchanged."""
@@ -376,7 +376,7 @@ def _drip_server(payload_for):
 
 
 @pytest.mark.parametrize("phase", ["headers", "chunk-framing", "body"])
-def test_every_phase_of_a_fetch_is_bounded_by_the_deadline_not_only_the_body(phase):
+def test_phase_fetch_bounded(phase):
     """r112p7 finding: only body reads recomputed the remaining time. A peer dripping the header block or the chunked
     framing, one byte per 0.5 s (each receive inside the 30 s socket timeout), outlasted the budget. Without any
     SIGALRM: the fetch ends at the 1.5 s deadline plus slack."""
@@ -398,7 +398,7 @@ def test_every_phase_of_a_fetch_is_bounded_by_the_deadline_not_only_the_body(pha
     assert time.monotonic() - started < 3.0
 
 
-def test_a_normal_chunked_answer_is_still_read_whole():
+def test_normal_chunked_answer():
     import time
     server, stop, url = _drip_server(lambda: (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
                                               b"3\r\nabc\r\n", b"3\r\ndef\r\n", b"0\r\n\r\n"))
@@ -411,7 +411,7 @@ def test_a_normal_chunked_answer_is_still_read_whole():
         server.close()
 
 
-def test_the_cli_main_runs_under_the_hard_deadline(monkeypatch, tmp_path):
+def test_cli_main_runs_hard(monkeypatch, tmp_path):
     seen = []
 
     class Recorder(svc._hard_deadline):
@@ -449,7 +449,7 @@ def _serve_once(raw: bytes):
     b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",           # no terminating chunk
     b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel",                   # cut inside a chunk
 ], ids=["short", "empty", "unterminated", "cut"])
-def test_a_truncated_answer_is_an_error_never_evidence(raw):
+def test_truncated_answer_error(raw):
     """A truncated body ends like a complete one for read1: Content-Length must match and a chunked body must reach
     its terminating chunk, or the answer is refused (the caller counts it as infrastructure)."""
     with pytest.raises(Exception):
@@ -461,7 +461,7 @@ def test_a_truncated_answer_is_an_error_never_evidence(raw):
     b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
     b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcdef",                       # no length at all: until close
 ], ids=["length", "chunked", "close"])
-def test_a_complete_answer_is_returned_whole(raw):
+def test_complete_answer(raw):
     assert svc._fetch(_serve_once(raw), 5, 1 << 20, "test") == b"abcdef"
 
 
@@ -479,7 +479,7 @@ def _repo_with_files(tmp_path, n=3):
                                 text=True).stdout.strip()
 
 
-def test_default_checks_exports_the_tree_and_is_bounded_three_ways(tmp_path, monkeypatch):
+def test_default_checks_exports(tmp_path, monkeypatch):
     """The export is capped in bytes, entries and wall clock; each cap refuses (never a pass) and git is reaped."""
     import types
     root, sha = _repo_with_files(tmp_path)
