@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
                  event_router, metric_sources, metrics_store, models, notebook, packaging, planner, polar_metrics, registry,
-                 runreport, schemas, stage_c_ci, stage_c_merge_executor, stage_c_handoff, stage_c_worker, worker)
+                 runreport, schemas, stage_c_ci, stage_c_close, stage_c_merge_executor, stage_c_handoff, stage_c_worker, worker)
 from app.config import settings
 from app.db import get_db
 from app.notify import NotificationService, fingerprint, notifier
@@ -1044,6 +1044,13 @@ def dispatch_plan(key: str, db: Session = Depends(get_db)) -> dict:
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return plan.as_dict()
+
+
+@app.post("/tasks/{key}/close-retry")
+def close_retry(key: str, request: Request, db: Session = Depends(get_db)) -> dict:
+    """G3: the verified founder re-opens a CLOSE_BLOCKED close of a withdrawn Stage C import for another bounded series."""
+    who = approval_identity.require_founder(request)
+    return {"retried": stage_c_close.retry(db, _by_key(db, models.Task, key), actor=who.id)}
 
 
 @app.post("/tasks/{key}/dispatch")

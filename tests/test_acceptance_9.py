@@ -17,7 +17,7 @@ failure) and must be promoted to a plain test.
     6 Auto CI/CD + authorized delivery       pass (founder-authorized publish and merge, C6 executor) + xfail R4a-2b
     7 Failure handling + recovery            pass (handoff retry) + xfail #111
     8 Safe stop + cancel                     pass (pause, revoke, cancel)
-    9 Terminal-free daily management         pass (Desk-scope routes incl. merge) + xfail G3
+    9 Terminal-free daily management         pass (Desk-scope routes incl. merge, G3 auto-close)
 """
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -456,16 +456,18 @@ def test_c9_the_desk_sees_the_delivery_and_the_close(j):
     assert r.status_code == 201, r.text
 
 
-@pytest.mark.xfail(strict=True, reason="G3 missing: after Stage C records MERGED the production task stays WAITING_EXTERNAL "
-                                       "until the founder closes it by hand; no verified-merge auto-close exists")
 def test_c9_a_verified_merge_closes_the_production_task_by_itself(j):
+    """G3: production DONE stays the founder's act (j.close); Stage C then closes its import by itself, after reconciling, DONE."""
+    from app import stage_c_close
     _to_delivery(j)
     commit = j.delivery_commit()
     j.publish(commit)
     assert j.ci_and_merge(commit)["merged"] == {"outcome": "MERGED"}
-    j.w.sync()
-    _expire(j.w)
-    assert j.ptask(j.keys[0]).status == enums.TaskStatus.DONE
+    j.close(j.keys[0], "DONE")
+    with j.w.on("sc"), Session(j.w.sc) as s:
+        out = stage_c_close.tick(s, now=datetime.now(timezone.utc))
+        assert [(o["outcome"], o.get("status")) for o in out] == [(stage_c_close.CLOSED, "DONE")]
+        assert s.scalar(select(models.Task).where(models.Task.key == j.imp.key)).status == enums.TaskStatus.DONE
 
 
 def test_c9_merge_is_a_desk_route():

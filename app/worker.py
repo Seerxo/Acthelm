@@ -28,7 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, planner, registry, stage_c,
-                 stage_c_ci, stage_c_handoff, stage_c_merge_executor, stage_c_runner, stage_c_worker, task_materializer)
+                 stage_c_ci, stage_c_close, stage_c_handoff, stage_c_merge_executor, stage_c_runner, stage_c_worker, task_materializer)
 from app.notify import fingerprint, notifier
 from app.providers import (FALLBACK_HEALTH, RUNNABLE_HEALTH, Health, Provider,
                           ProviderResult, default_providers)
@@ -1307,6 +1307,12 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
     except Exception:  # noqa: BLE001
         db.rollback()
         log.exception("stage c handoff sync failed")
+    try:   # G3 (app/stage_c_close.py): production reads Stage C's report once more after a close; Stage C closes withdrawn imports
+        stage_c_close.final_fetch(db)
+        stage_c_close.tick(db, facts_fn=stage_c_merge_gate._github_facts)
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        log.exception("stage c close tick failed")
     if paused or control.agents_paused(db):   # re-read: a pause committed during the handoff's network work counts
         _heartbeat(db, last="paused")
         return {"paused": True, "model_calls": 0}

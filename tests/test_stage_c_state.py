@@ -130,7 +130,7 @@ def test_the_contract_has_exactly_these_keys(env, monkeypatch):
         task(s, history=hist, approval=approval)
     out = get(env)
     assert set(out) == {"version", "generated_at", "state", "blockers", "next_action", "last_ready_pr", "runtime",
-                        "authorizations", "tasks", "metrics", "code_task_paths", "merge_warnings"}
+                        "authorizations", "tasks", "metrics", "code_task_paths", "merge_warnings", "closures"}
     assert out["version"] == 1
     assert set(out["runtime"]) == {"api_sha", "worker_sha", "sha_agree", "worker_heartbeat", "write_enabled",
                                    "worker_ready", "agents_paused", "acceptance", "preflight", "reasoner_sha",
