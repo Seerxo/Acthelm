@@ -27,6 +27,9 @@ async def verify_service(token: str, common_name: str | None, *, client=None) ->
     for the handoff machine routes' own path-scoped Access application (STAGE_C_HANDOFF_ACCESS_AUD), never the Desk's:
     the service token reaches only those paths at the edge, and a Desk assertion is never accepted there. Unset: no
     assertion verifies (the machine routes stay off)."""
+    handoff, desk = os.environ.get("STAGE_C_HANDOFF_ACCESS_AUD", ""), os.environ.get("CF_ACCESS_DESK_AUD", "")
+    if not handoff or handoff == desk:   # a misconfiguration (the same application) keeps the machine routes closed
+        return False
     claims = await _claims(token, "STAGE_C_HANDOFF_ACCESS_AUD", client=client) if common_name else None
     return bool(claims is not None and claims.get("common_name") == common_name and not claims.get("email"))
 

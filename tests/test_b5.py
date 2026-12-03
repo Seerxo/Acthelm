@@ -2624,3 +2624,129 @@ def test_publish_lease_margin(w):
             s.flush()
             denial = h.merge_denial(s, task, head="d" * 40, margin=h.PUBLISH_LEASE_MARGIN[kind])
             assert (denial != "stage_c_handoff_lease_short") == ok, (kind, left, denial)
+
+
+def _revoke_task(w, key, headers=ASSERT, **body):
+    with w.on("sc"):
+        return w.client().post(f"/stage-c/tasks/{key}/revoke-authority", headers=headers,
+                               json={"reason": "founder stop", **body})
+
+
+def test_task_revocation(w):
+    """A founder's per-task revocation is persistent and task-scoped: it refuses that task's merge and publication of
+    a delivery made before it, also after another task's authorization replaced the singleton grant; only a NEW audited
+    issuance or delivery after it is unaffected; a head-scoped one blocks only that head. Non-founders are refused."""
+    from app import stage_c_ci
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None
+    assert _reviewed(w, imp, commit=HEAD) is None
+    _end_runs(w)
+    with w.on("sc"):   # non-founders: the API-host admin token, the Desk token, an operator
+        api = w.client(host="api.example.invalid")
+        for headers in ({"authorization": f"Bearer {ADMIN}"}, {"authorization": f"Bearer {DESK}"}):
+            r = api.post(f"/stage-c/tasks/{imp.key}/revoke-authority", headers=headers, json={"reason": "x"})
+            assert r.status_code in (401, 403), r.text
+    assert _revoke_task(w, imp.key, delivery_head="d" * 40).status_code == 201   # another head only
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        assert h.merge_denial(s, task, head=HEAD, margin=timedelta(0)) is None
+        assert h.task_revoked(s, task, 0, "d" * 40) and not h.task_revoked(s, task, 0, HEAD)
+    from app import audit
+    with w.on("sc"), Session(w.sc) as s:   # a revocation row written by anyone but the founder counts for nothing
+        task = s.get(models.Task, imp.id)
+        audit.record(s, actor="operator:host-root", action=h.TASK_REVOKE, entity_type="task", entity_key=task.key,
+                     task_id=task.id, after={"task_key": task.key, "delivery_head": None})
+        s.commit()
+        assert not h.task_revoked(s, task, 0, HEAD)
+        with pytest.raises(PermissionError):   # the function itself, whatever route calls it: the founder only
+            h.revoke_task_authority(s, task, founder="operator:host-root", reason="x")
+        s.rollback()
+    r = _revoke_task(w, imp.key)
+    assert r.status_code == 201 and r.json()["task_key"] == imp.key
+    with w.on("sc"), Session(w.sc) as s:   # this task's own grant no longer claims or runs
+        task = s.get(models.Task, imp.id)
+        gv = s.get(models.ControlState, control.PILOT_AUTHORIZATION).value
+        assert h.task_revoked(s, task, h._grant_issue_id(s, gv))
+        assert h.run_denial(s, task, _rid(w, imp)) == h.TASK_REVOKED
+    with w.on("sc"), Session(w.sc) as s:   # another task's authorization replaces the singleton grant
+        s.add(models.Task(key="TASK-0900", title="other", objective="other", success_criteria="another task",
+                          status=enums.TaskStatus.READY))
+        s.commit()
+        control.authorize_pilot(s, "TASK-0900", SHA, founder=FID)
+    with w.on("sc"), Session(w.sc) as s:   # a fresh session: persisted (a restart reads the same rows)
+        task = s.get(models.Task, imp.id)
+        assert h.merge_denial(s, task, head=HEAD, margin=timedelta(0)) == h.TASK_REVOKED
+        decision = stage_c_ci._eligibility(s, task, task.context or {}, {"head_sha": HEAD}, "seerxo/acthelm", "main", ())
+        assert any(h.TASK_REVOKED in r for r in decision.reasons)
+    # Only a new founder issuance after the revocation lets the task run again (its old delivery stays refused).
+    with w.on("sc"), Session(w.sc) as s:
+        assert control.revoke_pilot_authorization(s, actor=FID)            # the other task's grant, out of the way
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        gv = s.get(models.ControlState, control.PILOT_AUTHORIZATION).value
+        assert h.grant_denial(s, task, gv) != h.TASK_REVOKED
+        assert h.merge_denial(s, task, head=HEAD, margin=timedelta(0)) == h.TASK_REVOKED
+
+
+def test_task_revocation_in_flight(w):
+    """A revocation while an external operation is in flight never restarts it: the run is recorded pending-unknown
+    and the reconcile reads GitHub for the delivery commit's PRs and records the facts once."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _claim(w, imp.key) is None
+    assert _reviewed(w, imp, commit=HEAD) is None
+    run = _rid(w, imp)                                                      # still STARTED: a push may be in flight
+    r = _revoke_task(w, imp.key)
+    assert r.status_code == 201 and r.json()["pending_unknown_runs"] == [run]
+    with w.on("sc"), Session(w.sc) as s:
+        assert s.get(models.AgentRun, run).status == enums.AgentRunStatus.STARTED   # not restarted, not touched
+        task = s.get(models.Task, imp.id)
+        assert h.run_denial(s, task, run) == h.TASK_REVOKED                # its next step stops
+        assert h.investigate_revoked(s, lambda b: None) == []              # GitHub unreadable: retried
+        found = h.investigate_revoked(s, lambda b: [{"number": 5, "state": "open", "head_sha": HEAD},
+                                                    {"number": 6, "state": "open", "head_sha": "a" * 40}])
+        assert found == [{"task": imp.key, "prs": [{"number": 5, "state": "open", "head_sha": HEAD}]}]
+        assert h.investigate_revoked(s, lambda b: pytest.fail("recorded once")) == []
+
+
+def test_publish_commit_audited(w):
+    """The commit a publication grant names comes from the founder's audited issue record: a live grant row edited
+    after the claim never moves publication to another commit; publication is refused while they disagree."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"],
+                      publish_commit=HEAD).status_code == 201
+    assert _claim(w, imp.key) is None
+    run = _rid(w, imp)
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        assert h.publish_grant(s, task, run) == HEAD
+        grant = s.get(models.ControlState, control.PILOT_AUTHORIZATION)
+        grant.value = {**grant.value, "publish_commit": "d" * 40}           # edited after the claim
+        s.commit()
+        assert h.publish_grant(s, task, run) == HEAD                         # still the founder's audited commit
+        assert h.publication_denial(s, task, run, HEAD) == "stage_c_handoff_publish_commit_mismatch"
+        assert h.publication_denial(s, task, run, "d" * 40) == "stage_c_handoff_publish_commit_mismatch"
+
+
+def test_unknown_standing_never_standing(w):
+    """A merge observation whose standing is missing or unknown is never treated as standing or authorized."""
+    from app import audit, stage_c_merge_gate
+    old, imp = _live(w)
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        audit.record(s, actor="company-worker", action=h.MERGE_OBSERVED, entity_type="task", entity_key=task.key,
+                     task_id=task.id, after={"head_sha": HEAD, "authorization_issued": None})   # no standing recorded
+        s.commit()
+        assert h.merge_after_authority(s, task, HEAD) == "observed_after_authority_ended"
+        assert stage_c_merge_gate._observed(h.merge_observation(s, task, HEAD)) == {
+            "handoff": True, "observed_with_authority_standing": False}
+
+
+def test_task_revocation_blocks_claim(w):
+    """A grant issued before the founder's per-task revocation can no longer be claimed."""
+    old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
+    assert _revoke_task(w, imp.key).status_code == 201
+    assert _try_claim(w, imp.key) == h.TASK_REVOKED

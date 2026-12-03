@@ -170,6 +170,8 @@ def test_handoff_service_and_founder_use_separate_access_applications(monkeypatc
     assert service_ok(service("desk-aud")) is False                       # a Desk assertion on the machine paths
     assert run(cloudflare_access.verify_founder, founder("desk-aud")) is True
     assert run(cloudflare_access.verify_founder, founder("handoff-aud")) is False   # handoff AUD on founder routes
+    monkeypatch.setenv("STAGE_C_HANDOFF_ACCESS_AUD", "desk-aud")              # the same application as the Desk
+    assert service_ok(service("desk-aud")) is False                       # misconfigured: machine routes closed
     monkeypatch.delenv("STAGE_C_HANDOFF_ACCESS_AUD")
     assert service_ok(service("handoff-aud")) is False                    # no handoff AUD: machine paths off
     assert service_ok(service("desk-aud")) is False                       # never a fallback to the Desk's AUD

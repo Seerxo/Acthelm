@@ -1714,6 +1714,8 @@ def merge_denial(db: Session, task, head: str | None = None, margin: timedelta =
         return "stage_c_handoff_merge_commit_mismatch"
     if recording:
         return None
+    if task_revoked(db, task, entry.id, head):   # the founder's per-task revocation after this delivery: forever
+        return TASK_REVOKED
     revoked = db.scalars(select(models.AuditLog).where(
         models.AuditLog.action == "stage-c.authorization.revoke", models.AuditLog.id > entry.id)).all()
     if any((r.before or {}).get("claim_nonce") == ev["grant_nonce"] or (r.before or {}).get("task_key") == task.key
@@ -1760,8 +1762,11 @@ def merge_after_authority(db: Session, task, head: str | None) -> str | None:
     """The detective flag of an import's merge, from its observation (merge_observation): the reason the authority did
     not stand when Stage C first observed the merge, else None (and None for a native task)."""
     obs = merge_observation(db, task, head)
-    return None if obs is None or obs["observed_with_authority_standing"] else (obs["authority_denial"]
-                                                                                 or "observed_after_authority_ended")
+    if obs is None:
+        return None   # a native task
+    # Standing only when the record says exactly True: missing, None or anything else is never treated as standing.
+    return None if obs.get("observed_with_authority_standing") is True else (
+        obs.get("authority_denial") or "observed_after_authority_ended")
 
 
 def publish_grant(db: Session, task, run_id: int) -> str | None:
@@ -1769,11 +1774,13 @@ def publish_grant(db: Session, task, run_id: int) -> str | None:
     `run_id` consumed it for this import; else None (a coding grant, or a native task). Read once after the claim."""
     grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
     gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
-    commit = gv.get("publish_commit")
     if (import_record(db, task) is None or gv.get("task_key") != task.key or type(run_id) is not int
-            or gv.get("consumed_by_run_id") != run_id or not isinstance(commit, str) or not re.fullmatch(_SHA40, commit)):
+            or gv.get("consumed_by_run_id") != run_id or not gv.get("publish_commit")):
         return None
-    return commit
+    # The founder's AUDITED issue record names the commit, never the mutable live row (publication_denial also
+    # refuses while the live row disagrees with it).
+    commit = _audited_issue(db, gv).get("publish_commit")
+    return commit if isinstance(commit, str) and re.fullmatch(_SHA40, commit) else "0" * 40   # unaudited: no match
 
 
 def publication_denial(db: Session, task, run_id: int, commit: str, kind: str | None = None) -> str | None:
@@ -1786,8 +1793,103 @@ def publication_denial(db: Session, task, run_id: int, commit: str, kind: str | 
     (the task goes back to READY and is retried under a fresh lease). None: it may be published."""
     if import_record(db, task) is None:
         return "stage_c_handoff_not_imported"
+    grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
+    gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
+    if gv.get("publish_commit") != commit or _audited_issue(db, gv).get("publish_commit") != commit:
+        return "stage_c_handoff_publish_commit_mismatch"   # the live grant no longer says what the founder issued
     return run_denial(db, task, run_id) or merge_denial(
         db, task, head=commit, margin=PUBLISH_LEASE_MARGIN.get(kind, timedelta(0)))
+
+
+TASK_REVOKE = "stage-c.task.revoke"           # audit action: the founder's per-task revocation (append-only)
+TASK_REVOKE_INVESTIGATED = "stage-c.task.revoke_investigated"
+TASK_REVOKED = "stage_c_task_authority_revoked"
+
+
+def _audited_issue(db: Session, gv: dict) -> dict:
+    """The founder's audited issue record of grant `gv` (the newest stage-c.authorization.issue row by its issuer for
+    the same task and issue time), or {}."""
+    entry = db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == "stage-c.authorization.issue",
+        models.AuditLog.entity_key == control.PILOT_AUTHORIZATION,
+        models.AuditLog.actor == gv.get("issued_by")).order_by(models.AuditLog.id.desc())).first()
+    after = entry.after if entry is not None and isinstance(entry.after, dict) else {}
+    return after if (after.get("task_key") == gv.get("task_key") and after.get("issued_at") == gv.get("issued_at")
+                     and gv.get("task_key")) else {}
+
+
+def _grant_issue_id(db: Session, gv: dict) -> int:
+    """The audit id of grant `gv`'s issue (0 when unknown: then every revocation of its task is newer)."""
+    entry = db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == "stage-c.authorization.issue",
+        models.AuditLog.entity_key == control.PILOT_AUTHORIZATION,
+        models.AuditLog.actor == gv.get("issued_by")).order_by(models.AuditLog.id.desc())).first()
+    after = entry.after if entry is not None and isinstance(entry.after, dict) else {}
+    return entry.id if (entry is not None and after.get("task_key") == gv.get("task_key")
+                        and after.get("issued_at") == gv.get("issued_at")) else 0
+
+
+def task_revoked(db: Session, task, after_id: int, head: str | None = None) -> bool:
+    """The founder revoked this task's Stage C authority after audit row `after_id` (the delivery evidence, or the
+    grant's issue): a persistent, founder-only, task-scoped record (revoke_task_authority). A head-scoped revocation
+    blocks only that delivery head. Another task's authorization never clears or shadows it: it is keyed by this
+    task, never by the singleton grant row. Only a newer issuance or delivery after it is unaffected."""
+    for r in db.scalars(select(models.AuditLog).where(
+            models.AuditLog.action == TASK_REVOKE, models.AuditLog.entity_type == "task",
+            models.AuditLog.entity_key == task.key, models.AuditLog.task_id == task.id,
+            models.AuditLog.id > (after_id or 0))):
+        scoped = (r.after or {}).get("delivery_head")
+        if approval_identity.is_founder_id(r.actor) and (scoped is None or (head is not None and scoped == head)):
+            return True
+    return False
+
+
+def revoke_task_authority(db: Session, task, *, founder: str, reason: str, delivery_head: str | None = None) -> dict:
+    """The founder's per-task revocation (POST /stage-c/tasks/{key}/revoke-authority): an append-only audit row that
+    merge_denial, run_denial, grant_denial and publication_denial honour for this task from now on (a NEW audited
+    issuance or delivery after it is unaffected). External operations still in flight (a STARTED run's push, PR
+    creation or merge) are never restarted: they are recorded as pending-unknown, and the reconcile investigates their
+    outcome (investigate_revoked) and records the facts. Caller commits."""
+    if not approval_identity.is_founder_id(founder):
+        raise PermissionError("only a verified founder identity may revoke a task's Stage C authority")
+    if delivery_head is not None and not re.fullmatch(_SHA40, delivery_head):
+        raise ValueError("delivery head must be a 40-hex commit")
+    pending = [r.id for r in db.scalars(select(models.AgentRun).where(
+        models.AgentRun.task_id == task.id, models.AgentRun.status == enums.AgentRunStatus.STARTED))]
+    after = {"task_key": task.key, "delivery_head": delivery_head, "reason": reason, "pending_unknown_runs": pending}
+    entry = audit.record(db, actor=founder, action=TASK_REVOKE, entity_type="task", entity_key=task.key,
+                         task_id=task.id, reason=reason, after=after)
+    db.flush()
+    return {"revocation_id": entry.id, **after}
+
+
+def investigate_revoked(db: Session, list_prs: Callable[[str], list | None]) -> list[dict]:
+    """Reconcile: for each per-task revocation that left external operations pending-unknown, read GitHub (every PR of
+    the task branch, any state) and record the facts once: the PRs whose head is one of the task's delivery-evidence
+    commits, with their state. Nothing is restarted or closed here. An unreadable answer is retried next pass."""
+    done = {(r.after or {}).get("revocation_id") for r in db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == TASK_REVOKE_INVESTIGATED))}
+    out = []
+    for r in db.scalars(select(models.AuditLog).where(models.AuditLog.action == TASK_REVOKE)).all():
+        after = r.after if isinstance(r.after, dict) else {}
+        if r.id in done or not after.get("pending_unknown_runs"):
+            continue
+        commits = {(e.after or {}).get("commit") for e in db.scalars(select(models.AuditLog).where(
+            models.AuditLog.action == DELIVERY_EVIDENCE, models.AuditLog.entity_key == r.entity_key))}
+        try:
+            pulls = list_prs(f"task/{r.entity_key}")
+        except Exception:  # noqa: BLE001 - unreadable: retried next pass
+            pulls = None
+        if not isinstance(pulls, list):
+            continue
+        found = [{"number": p.get("number"), "state": p.get("state"), "head_sha": p.get("head_sha")}
+                 for p in pulls if isinstance(p, dict) and p.get("head_sha") in commits]
+        audit.record(db, actor="company-worker", action=TASK_REVOKE_INVESTIGATED, entity_type="task",
+                     entity_key=r.entity_key, task_id=r.task_id,
+                     after={"revocation_id": r.id, "prs": found, "pending_unknown_runs": after["pending_unknown_runs"]})
+        db.commit()
+        out.append({"task": r.entity_key, "prs": found})
+    return out
 
 
 def record_consumption(db: Session, task, run_id: int) -> None:
@@ -1846,6 +1948,8 @@ def run_denial(db: Session, task, run_id: int | None) -> str | None:
         return "stage_c_handoff_run_grant_mismatch"
     if gv.get("lease_since") != rec[1].get("lease_since"):
         return "stage_c_handoff_lease_lapsed"
+    if task_revoked(db, task, _grant_issue_id(db, gv)):
+        return TASK_REVOKED
     return None
 
 
@@ -1875,6 +1979,8 @@ def grant_denial(db: Session, task, value: dict, now: datetime | None = None, lo
     if (not value.get("claim_nonce") or value.get("claim_nonce") != hv.get("claim_nonce")
             or hv.get("open_nonce") != value.get("claim_nonce")):
         return "stage_c_handoff_awaiting_production"   # production has not confirmed this grant while open
+    if task_revoked(db, task, _grant_issue_id(db, value)):
+        return TASK_REVOKED
     return None
 
 

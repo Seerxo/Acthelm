@@ -1191,6 +1191,25 @@ def stage_c_revoke(body: schemas.StageCRevoke, request: Request, db: Session = D
     return {"revoked": control.revoke_pilot_authorization(db, actor=who.id, reason=body.reason)}
 
 
+@app.post("/stage-c/tasks/{key}/revoke-authority", status_code=201)
+def stage_c_revoke_task(key: str, body: schemas.StageCTaskRevoke, request: Request,
+                        db: Session = Depends(get_db)) -> dict:
+    """The founder's persistent, task-scoped revocation of a Stage C task's authority (optionally one delivery head):
+    honoured by every grant, claim, run step, publication and merge check of that task from now on; another task's
+    authorization never clears it. Founder only, from the verified principal (no operator, admin or Desk token)."""
+    who = approval_identity.require_founder(request)
+    task = _by_key(db, models.Task, key)
+    db.refresh(task, with_for_update=True)
+    try:
+        out = stage_c_handoff.revoke_task_authority(db, task, founder=who.id, reason=body.reason,
+                                                    delivery_head=body.delivery_head)
+    except (PermissionError, ValueError) as e:
+        db.rollback()
+        raise HTTPException(422, str(e))
+    db.commit()
+    return out
+
+
 # --------------------------------------------------------------------------- B5 Desk -> Stage C handoff
 # app/stage_c_handoff.py; artifacts/handoff-design-2026-11-09/HANDOFF_DESIGN.md. Off by default on both sides.
 @app.post("/tasks/{key}/handoff", status_code=201)

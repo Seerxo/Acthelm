@@ -1283,6 +1283,12 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
     release_external_waits(db, specs)
     release_dependency_waits(db)
     tracked = stage_c_worker.reconcile(db)
+    if stage_c_handoff.receiver_enabled():   # B5: the outcome of external operations a per-task revocation left unknown
+        try:
+            stage_c_handoff.investigate_revoked(db, stage_c_worker.pr_lister())
+        except Exception:  # noqa: BLE001 - retried next tick; never fails it
+            db.rollback()
+            log.exception("stage c revocation investigation failed")
     recovered = recover_stale(db, specs)
     # A finite snapshot: unavailable work cannot monopolize a tick or admit an endless stream of new tasks.
     pending = set(db.scalars(select(models.Task.id).where(models.Task.status == enums.TaskStatus.READY)))

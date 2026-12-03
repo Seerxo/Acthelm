@@ -107,6 +107,13 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict) -> dic
     return receipt
 
 
+def _observed(observation: dict | None) -> dict:
+    """An import's receipt facts: standing is True only when the record says exactly True (never inferred)."""
+    if observation is None:
+        return {}
+    return {"handoff": True, "observed_with_authority_standing": observation.get("observed_with_authority_standing") is True}
+
+
 def complete(db, task: models.Task, number: int, head: str, authorization_id: int,
              facts: dict) -> dict:
     authorization = db.scalar(select(models.AuditLog).where(
@@ -142,9 +149,7 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
             from app import stage_c_handoff   # the same observation the first completion made (written once)
             observation = stage_c_handoff.merge_observation(db, task, head)
             db.commit()
-            return {"completed": True, "audit_id": event.id, **after,
-                    **({"observed_with_authority_standing": observation["observed_with_authority_standing"]}
-                       if observation else {})}
+            return {"completed": True, "audit_id": event.id, **after, **_observed(observation)}
 
     # B5: Stage C's observation of this import's merge (the same record the reconcile makes): facts, and whether the
     # handoff's authority stood when Stage C observed it. A merge observed after it ended is flagged for the founder.
@@ -165,9 +170,7 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
                          entity_key=task.key, reason="GitHub merge commit and actor verified",
                          before={"authorization_id": authorization_id}, after=after, task_id=task.id)
     db.flush()
-    receipt = {"completed": True, "audit_id": event.id, **after,
-               **({"observed_with_authority_standing": observation["observed_with_authority_standing"]}
-                  if observation else {})}
+    receipt = {"completed": True, "audit_id": event.id, **after, **_observed(observation)}
     db.commit()
     return receipt
 

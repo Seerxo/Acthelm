@@ -170,6 +170,12 @@ def delivery_commit(task, job, diff: bytes, worktree: Path) -> str:
     return head
 
 
+def pr_lister():
+    """Every PR of a task branch, any state (stage_c_handoff.investigate_revoked, R4a-2b verify_cleanup)."""
+    head = repo_guardian_github.publish_repository(repo_guardian_github.load_policy(POLICY), REPOSITORY)
+    return stage_c_runner.gh_pr_lister(REPOSITORY, "main", head)
+
+
 def publication_role() -> tuple[str, str]:
     """GitHub's answer, right now, for the worker token's role on the upstream repository (PASS = read-only).
     With a separate PR token (GH_PR_TOKEN), it must be read-only upstream too: it may open PRs, never push or merge."""

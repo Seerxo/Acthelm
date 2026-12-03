@@ -173,6 +173,17 @@ public source → CI runner → artifact → release gateway → production host
       `test_a_slow_authority_recheck_refuses_the_merge`).
     - `test_first_desk_chain[merged_withdrawn, blocked_withdrawn]`: a merge is recorded after the founder's close;
       `[merge]` checks the call order (check, then push; check, then PR creation).
+- **B5 handoff: per-task revocation.** The founder (only; POST `/stage-c/tasks/{key}/revoke-authority`, never an
+  operator, admin or Desk token) records an append-only, task-scoped revocation, optionally for one delivery head.
+  - *Effect:* `merge_denial`, `run_denial`, `grant_denial` and `publication_denial` refuse that task whenever the
+    revocation is newer than its delivery evidence or grant issue. Only a NEW audited issuance or delivery after it
+    is unaffected.
+  - It is keyed by the task, never by the singleton grant row: another task's authorization never clears or shadows
+    it, and it survives restarts.
+  - *In-flight operations:* a push, PR creation or merge already in flight is never restarted. Its run is recorded
+    pending-unknown, and the reconcile reads GitHub for the delivery commit's PRs and records the facts once
+    (`investigate_revoked`).
+  - *Evidence:* `tests/test_b5.py::test_task_revocation`, `test_task_revocation_in_flight`.
 - **B5 handoff: a green import PR waits while production's lease is stale or short.**
   - *Bound:* after a renewal outage, until the next successful renewal. Failed renewals back off up to MAX_BACKOFF
     (15 min), so a green PR can wait about that long after the outage ends, plus one reconcile tick. While production

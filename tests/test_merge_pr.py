@@ -168,8 +168,9 @@ if "merge-authorize" in args:
 elif "merge-complete" in args:
     print(json.dumps({"completed": True, "authorization_id": 71, "head_sha": os.environ["FAKE_HEAD"],
                       "merge_commit": "d" * 40, "merged_by": "semihbugrasezer",
-                      **({"observed_with_authority_standing": False} if os.environ.get("FAKE_SSH_COMPLETE_LATE")
-                         else {})}))
+                      **({"handoff": True, "observed_with_authority_standing": False}
+                         if os.environ.get("FAKE_SSH_COMPLETE_LATE") else
+                         {"handoff": True} if os.environ.get("FAKE_SSH_COMPLETE_UNKNOWN") else {})}))
 else:
     sys.exit(2)
 '''
@@ -629,10 +630,22 @@ def test_pr_state_reads_are_bounded(env):
     from app import stage_c_handoff as h
     text = SCRIPT.read_text()
     assert "STATE_READ_TIMEOUT=%d\n" % h.MERGE_STATE_READ_TIMEOUT.total_seconds() in text
-    assert 'pr_state() { timeout -k "$KILL_GRACE" "$STATE_READ_TIMEOUT" gh pr view' in text
+    assert 's=$(timeout -k "$KILL_GRACE" "$STATE_READ_TIMEOUT" gh pr view "$pr" --json state' in text
     res = run(env, {**STAGE_C, "MERGE_PR_DELETE_BRANCH": "0", "FAKE_MERGE_SLEEP": "0", "FAKE_STATE_SLEEP": "30",
                     "MERGE_PR_STATE_READ_TIMEOUT": "1"})
     assert res.returncode == 1 and "cannot be read; refusing merge" in res.stderr, res.stderr
+
+
+def test_an_unknown_standing_is_reported_as_not_standing(env):
+    """An import's receipt whose standing is missing or unknown is never treated as standing: merge-pr warns."""
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_SSH_COMPLETE_UNKNOWN": "1"})
+    assert res.returncode == 0 and "observed after the Stage C handoff's authority ended" in res.stderr, res.stderr
+
+
+def test_an_unexpected_pr_state_is_unreadable(env):
+    """Only exactly OPEN or MERGED is a readable PR state: anything else refuses before the merge call."""
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_PR_STATE": "OPE"})
+    assert res.returncode == 1 and "cannot be read; refusing merge" in res.stderr and not merged(env), res.stderr
 
 
 def test_a_merge_observed_after_authority_ended_is_reported(env):

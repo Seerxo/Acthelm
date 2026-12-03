@@ -1081,6 +1081,38 @@ def gh_pr_absent(repository: str, base_branch: str, head_repository: str | None 
     return absent
 
 
+def _branch_pulls(repository: str, base_branch: str, head_repository: str, branch: str) -> list:
+    """Every PR (any state) of `branch` from `head_repository` into `base_branch`, all pages; raises when unreadable."""
+    _validate_pr_identity(branch, "0" * 40)
+    head = quote(f"{head_repository.split('/')[0]}:{branch}", safe="")
+    out = subprocess.run(["gh", "api", "--paginate", "--method", "GET",
+                          f"repos/{repository}/pulls?state=all&head={head}&base={quote(base_branch, safe='')}"
+                          "&per_page=100", "--jq", ".[] | {number, state, merged_at, head_sha: .head.sha}"],
+                         capture_output=True, text=True, timeout=60)
+    if out.returncode or len(out.stdout) > 2_000_000:
+        raise RuntimeError("GitHub read failed")
+    pulls = [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
+    if any(not isinstance(p, dict) or type(p.get("number")) is not int or p["number"] <= 0 for p in pulls):
+        raise RuntimeError("unreadable PR list")
+    return [{**p, "state": "merged" if p.get("merged_at") else p.get("state")} for p in pulls]
+
+
+def gh_pr_lister(repository: str, base_branch: str, head_repository: str | None = None) -> Callable[[str], list | None]:
+    """R4a-2b, production's own cleanup check (stage_c_handoff.verify_cleanup): every PR of a task branch, all pages,
+    any state; None when GitHub could not be read."""
+    repository = repo_guardian.repository_name(repository)
+    head_repository = repo_guardian.repository_name(head_repository or repository)
+    if not repository or not head_repository or not repo_guardian_github.BRANCH.fullmatch(base_branch):
+        raise ValueError("PR listing requires a repository and tracked base branch")
+
+    def pulls(branch: str) -> list | None:
+        try:
+            return _branch_pulls(repository, base_branch, head_repository, branch)
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, json.JSONDecodeError):
+            return None
+    return pulls
+
+
 def _validate_pr_identity(branch: str, commit: str) -> None:
     if (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit)
             or not isinstance(branch, str) or not branch.startswith("task/")

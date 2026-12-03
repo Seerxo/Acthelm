@@ -294,6 +294,12 @@ class ExperimentAction(BaseModel):
     reason: str | None = None
 
 
+class StageCTaskRevoke(BaseModel):
+    """POST /stage-c/tasks/{key}/revoke-authority: why, and optionally the one delivery head revoked."""
+    reason: str = Field(min_length=1, max_length=500)
+    delivery_head: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+
+
 class StageCAuthorize(BaseModel):
     """The SHA is never client-supplied: the server binds the authorization to the deployed source."""
     task_key: str = Field(pattern=r"^[A-Z]+-\d{1,6}$")
