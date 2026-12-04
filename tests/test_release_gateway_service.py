@@ -693,7 +693,7 @@ def tick_at(w, when):
     return w.tick(now=when)
 
 
-def test_deps_pypi_unreachable_waits_never_gives_up(w):
+def test_deps_pypi_waits(w):
     """A PyPI outage is transient: the commit waits (never GIVEN_UP), the attempt is refunded, the reviewer is never
     asked, and it is retried at most hourly. Once PyPI answers, the commit proceeds to review as normal."""
     running_lock(w)
@@ -710,7 +710,7 @@ def test_deps_pypi_unreachable_waits_never_gives_up(w):
     assert recovered["outcome"] != "GIVEN_UP" and len(w.review_calls) == 1
 
 
-def test_deps_osv_waits_never_gives_up(w):
+def test_deps_osv_waits(w):
     """An OSV outage waits like a PyPI outage: never GIVEN_UP, reviewer never asked, retried hourly; recovery proceeds."""
     running_lock(w)
     bump(w)
@@ -908,7 +908,7 @@ def test_dockerignore_change(w):
     assert w.check_calls == [] and w.review_calls == []
 
 
-def test_deps_malformed_answer_is_counted_not_exempt(w):
+def test_deps_malformed_counts(w):
     """Only transient access errors wait; a malformed or unverifiable answer is a verification failure and still spends
     the attempt budget, so it ends in GIVEN_UP like any other infrastructure failure."""
     running_lock(w)
@@ -918,7 +918,7 @@ def test_deps_malformed_answer_is_counted_not_exempt(w):
     assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] and w.review_calls == []
 
 
-def test_deps_evidence_deadline_is_an_outage_never_counted(w):
+def test_deps_deadline_waits(w):
     """The evidence hard deadline (EvidenceTimeout) is a transient access timeout: it waits like any outage and never
     spends an attempt, so a slow PyPI or OSV cannot make a rollback commit GIVEN_UP."""
     running_lock(w)
