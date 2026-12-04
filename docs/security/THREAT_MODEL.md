@@ -114,9 +114,10 @@ public source → CI runner → artifact → release gateway → production host
   - *R4 A malicious artifact on PyPI with no published advisory.* Bound: exact versions and hashes; OSV reports
     only known advisories. Not removable by a lock. Control: one reviewed pin bump per release.
   - *R6 Rolling back an applied recipe-changing release needs full evidence* (founder decision 2026-12-03). It is a
-    new reviewed forward commit that re-pins in hashed form; restoring an earlier unhashed recipe is refused. Each failed
-    PyPI or OSV query counts toward 3 attempts per commit; after the third that commit is `GIVEN_UP` and is never
-    retried, so recovery of the services does not revive it: only a NEW commit (new SHA) gets a fresh budget. There is
+    new reviewed forward commit that re-pins in hashed form; restoring an earlier unhashed recipe is refused. A transient
+    PyPI or OSV access failure (including the evidence deadline) never counts toward the 3 attempts: the commit waits
+    (`WAITING_FOR_EVIDENCE`, retried hourly, founder attention after 72 h). A malformed or unverifiable answer still counts;
+    after the third that commit is `GIVEN_UP` and is never retried. Only a NEW commit (new SHA) gets a fresh budget.
     no emergency bypass. Control: a ready, pre-verified hashed "last known good"
     lock commit. Recovery of an interrupted or failed apply is separate (anchored images restore the previous images;
     they never undo an applied release).

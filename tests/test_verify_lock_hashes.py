@@ -271,7 +271,7 @@ def test_hard_deadline(monkeypatch):
 @pytest.mark.skipif(not (shutil.which("ssh-keygen") and shutil.which("git")), reason="needs git, ssh-keygen")
 def test_evidence_phase_past(monkeypatch, tmp_path):
     """The tick converts the alarm into the existing counted retry; the lock is released (the next tick runs)."""
-    from tests.test_release_gateway_service import World, bump, running_lock
+    from tests.test_release_gateway_service import NOW, World, bump, running_lock, tick_at
     import time
     w = World(tmp_path)
     running_lock(w)
@@ -280,10 +280,12 @@ def test_evidence_phase_past(monkeypatch, tmp_path):
     w.osv = lambda facts, now: (time.sleep(5), None)[1]
     started = time.monotonic()
     out = w.tick()
-    assert out["outcome"] == "RETRY_LATER" and "EvidenceTimeout" in out["detail"]
+    # The deadline is a transient outage: it waits (WAITING_FOR_EVIDENCE) and spends no attempt.
+    assert out["outcome"] == "WAITING_FOR_EVIDENCE" and "EvidenceTimeout" in out["reason"]
     assert time.monotonic() - started < 3 and w.review_calls == []
     w.osv_error = OSError("still down")
-    assert w.tick()["outcome"] == "RETRY_LATER"           # a later tick took the lock again
+    later = tick_at(w, NOW + svc.EVIDENCE_RETRY_INTERVAL)   # a later tick took the lock again, once the interval passed
+    assert later["outcome"] == "WAITING_FOR_EVIDENCE" and w.review_calls == []
 
 
 def test_cli_bounded_budget(monkeypatch, capsys, tmp_path):

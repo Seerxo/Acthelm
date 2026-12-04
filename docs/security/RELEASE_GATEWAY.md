@@ -208,12 +208,14 @@ path or a migration, because the host re-classifies the change from its own diff
    is refused), installed == lock and OSV. Restoring the pre-hash recipe byte for byte is therefore refused (founder
    decision 2026-12-03: a previously applied recipe proves neither image content nor dependency safety). A PyPI or
    OSV outage does not delay a rollback gracefully, it can end it for that commit: each failed evidence query counts
-   toward `MAX_ATTEMPTS` (3) for that commit, and after the third the commit is `GIVEN_UP` (founder decides); the
-   gateway never retries that same SHA, so a recovery of the services does not revive it. After the services recover,
-   a NEW commit (a new SHA) gets a fresh budget of 3. There is no emergency bypass. Operational practice: keep a
-   ready, pre-verified hashed "last known good" lock commit (`scripts/verify-lock-hashes.py` passing), and when an
-   outage is suspected, check both services before pushing the rollback commit, so its 3 attempts are not spent
-   during the outage.
+   and an outage never counts toward `MAX_ATTEMPTS`: a transient access failure (an OSError or TimeoutError from OSV or PyPI,
+   including the evidence deadline `EvidenceTimeout`) refunds the attempt and the commit waits, `WAITING_FOR_EVIDENCE`,
+   retried at most hourly (`EVIDENCE_RETRY_INTERVAL`); after 72 h (`EVIDENCE_ESCALATE_AFTER`) the state carries
+   `founder_attention` for the founder. A malformed or unverifiable answer is a verification failure and still counts
+   toward `MAX_ATTEMPTS` (3), after which that commit is `GIVEN_UP`. Nothing is reviewed or released without the evidence,
+   and a REJECT is never overridden. There is no emergency bypass. Operational practice: keep a ready, pre-verified hashed
+   "last known good" lock commit (`scripts/verify-lock-hashes.py` passing), and when an outage is suspected, check both
+   services before pushing the rollback commit.
    Distinct from rollback: recovery of an interrupted or failed apply. The anchored rollback images only restore the
    previous release's images when an apply is interrupted or fails (journalled phases, founder recovery of the
    ledger); they do not undo an applied release.
