@@ -117,6 +117,17 @@ def test_an_invalid_or_missing_reviewer_answer_is_never_signed(k, reasoner):
     assert status == 502 and "signature" not in body
 
 
+def test_a_refused_review_says_why_in_the_answer_and_the_log_but_never_shows_the_packet(k, capsys):
+    """Diagnostics only: a 502 names the reviewer's health (e.g. quota), and neither the body nor the log carries the diff."""
+    reasoner = Reasoner(ok=False)                      # company-reasoner answers 200 with health QUOTA_EXHAUSTED
+    status, body = signer(k, reasoner).handle(request(k))
+    assert status == 502 and "signature" not in body
+    assert body["reason"]["health"] == "QUOTA_EXHAUSTED" and body["reason"]["has_output"] is False
+    err = capsys.readouterr().err
+    assert "QUOTA_EXHAUSTED" in err and "review refused" in err
+    assert "+++ b/" not in err and "+++ b/" not in json.dumps(body)
+
+
 # --------------------------------------------------------------------------- who may ask
 
 def test_only_a_fresh_single_use_gateway_request_is_served(k):
