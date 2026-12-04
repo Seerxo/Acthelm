@@ -128,6 +128,20 @@ def test_a_refused_review_says_why_in_the_answer_and_the_log_but_never_shows_the
     assert "+++ b/" not in err and "+++ b/" not in json.dumps(body)
 
 
+def test_diagnostics_never_echo_reviewer_or_exception_text(k, capsys):
+    """Codex's REJECT on 5a5aaf6: diagnostics must not carry the exception message or reviewer-chosen keys."""
+    secret = "SECRET-PACKET-TEXT-1234"
+    reasoner = Reasoner(output={"verdict": "APPROVE", "fingerprint": "x", "findings": [], secret: 1})
+    status, body = signer(k, reasoner).handle(request(k))
+    assert status == 502
+    text = json.dumps(body) + capsys.readouterr().err
+    assert secret not in text and body["reason"]["schema_fields_ok"] is False
+    failing = Reasoner(fail=RuntimeError(secret))
+    status, body = signer(k, failing).handle(request(k))
+    text = json.dumps(body) + capsys.readouterr().err
+    assert status == 502 and secret not in text and body["reason"] == {"exception": "RuntimeError"}
+
+
 # --------------------------------------------------------------------------- who may ask
 
 def test_only_a_fresh_single_use_gateway_request_is_served(k):
