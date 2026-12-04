@@ -47,6 +47,12 @@ MAX_ATTEMPTS = 3                     # per candidate commit, for infrastructure 
 # malformed or refused request: counted toward MAX_ATTEMPTS as before.
 SIGNER_RETRY_INTERVAL = timedelta(hours=1)
 SIGNER_WAIT_WINDOW = timedelta(hours=72)
+# An OSV or PyPI outage is a transient infrastructure failure: it does not spend an attempt (so it can never make a
+# commit GIVEN_UP, which would block a rollback during an incident), is retried at most every EVIDENCE_RETRY_INTERVAL,
+# and after EVIDENCE_ESCALATE_AFTER the state carries founder_attention so the founder can intervene. The evidence is
+# still mandatory: nothing is reviewed or released without it, and a real refusal (_decide) is unchanged.
+EVIDENCE_RETRY_INTERVAL = timedelta(hours=1)
+EVIDENCE_ESCALATE_AFTER = timedelta(hours=72)
 IDENTITY_MAX_AGE = timedelta(minutes=15)
 MANIFEST_LIFETIME = timedelta(hours=2)
 REVIEW_TIMEOUT_S = 900
@@ -641,6 +647,15 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         return record("IDLE", sha=sha)
     if sha in state.get("done", {}):
         return record("ALREADY_DECIDED", sha=sha, decision=state["done"][sha])
+    waiting_evidence = state.get("evidence_wait", {}).get(sha)
+    if waiting_evidence is not None:
+        try:
+            since, last = datetime.fromisoformat(waiting_evidence["first"]), datetime.fromisoformat(waiting_evidence["last"])
+        except (KeyError, TypeError, ValueError):
+            raise rg.Refused("gateway state is malformed; the founder must restore it") from None
+        if now - last < EVIDENCE_RETRY_INTERVAL:
+            return record("WAITING_FOR_EVIDENCE", sha=sha, reason=waiting_evidence.get("detail"),
+                          since=waiting_evidence["first"], founder_attention=now - since > EVIDENCE_ESCALATE_AFTER)
     attempts = state.get("attempts", {}).get(sha, 0)
     if attempts >= MAX_ATTEMPTS:
         return record("GIVEN_UP", sha=sha, reason=f"{attempts} infrastructure failures; the founder decides")
@@ -728,7 +743,9 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
                                 "provenance": provenance(_blob(cfg, sha, "requirements.txt"), clock())}
         except rg.Refused as refused:   # a lock hash PyPI does not publish: never reviewed
             return _decide(cfg, state, sha, "REFUSED", str(refused), now)
-        except Exception as error:   # OSV or PyPI unreachable or malformed: infrastructure; the reviewer is never asked
+        except (OSError, TimeoutError) as error:   # OSV or PyPI unreachable: transient, exempt from the attempt budget
+            return _evidence_wait(cfg, state, sha, attempts, f"dependency query failed: {type(error).__name__}", now)
+        except Exception as error:   # a malformed or unverifiable answer is a verification failure: counted as before
             return _infra(cfg, state, sha, attempts, f"dependency query failed: {type(error).__name__}", now)
         if not rg.valid_dependencies(dependencies, sha):
             return _decide(cfg, state, sha, "REFUSED", "the dependency evidence is malformed or too large", now)
@@ -827,6 +844,18 @@ def _decide(cfg, state, sha, outcome, detail, now, **extra) -> dict:
     """A final decision for this commit: recorded, never re-run (no repeated checks or model calls)."""
     entry = {"outcome": outcome, "sha": sha, "detail": detail, "at": now.isoformat(), **extra}
     _write_json(cfg.state, {**state, "last": entry, "done": {**state.get("done", {}), sha: outcome}})
+    return entry
+
+
+def _evidence_wait(cfg, state, sha, attempts, detail, now) -> dict:
+    """A dependency-evidence outage: the attempt is refunded (attempts back to the value before this tick), and the
+    commit waits, retried at most every EVIDENCE_RETRY_INTERVAL, never GIVEN_UP for an outage."""
+    since = (state.get("evidence_wait", {}).get(sha) or {}).get("first") or now.isoformat()
+    entry = {"outcome": "WAITING_FOR_EVIDENCE", "sha": sha, "reason": detail, "since": since, "at": now.isoformat(),
+             "founder_attention": now - datetime.fromisoformat(since) > EVIDENCE_ESCALATE_AFTER}
+    waits = {**state.get("evidence_wait", {}), sha: {"first": since, "last": now.isoformat(), "detail": detail}}
+    _write_json(cfg.state, {**state, "last": entry, "attempts": {**state.get("attempts", {}), sha: attempts},
+                            "evidence_wait": waits})
     return entry
 
 
