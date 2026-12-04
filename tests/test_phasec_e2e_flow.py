@@ -277,9 +277,9 @@ def test_e2e(w, monkeypatch, tmp_path):  # noqa: F811
     tick()
     assert _stage(w.sc, key) == "MERGED"
     assert _task(w.sc, key).artifacts[h.MAIN_CI_KEY] == {"sha": MERGE, "state": "SUCCESS"}
-    revision = _task(w.sc, key).revision
+    state = (_task(w.sc, key).status, dict(_task(w.sc, key).artifacts or {}))   # no task.revision column (7cac384)
     tick()
-    assert _stage(w.sc, key) == "MERGED" and _task(w.sc, key).revision == revision
+    assert _stage(w.sc, key) == "MERGED" and (_task(w.sc, key).status, dict(_task(w.sc, key).artifacts or {})) == state
 
     # ---- T11 signed snapshot back to production: MERGED + main CI green, never VERIFIED from Stage C (G1)
     assert _poll(w, pkey)[0]["outcome"] == "OBSERVED"

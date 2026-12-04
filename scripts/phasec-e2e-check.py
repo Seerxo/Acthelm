@@ -134,14 +134,21 @@ def check(ev: dict, *, founder_login: str, path: str = "tests/test_metrics.py",
         need(grant in ("ACTIVE", "CONSUMED"), f"grant {grant or 'NONE'} (Start Pilot not done yet)")
         if sa is not None:
             issues = _audit(sa, "stage-c.authorization.issue")
-            stop_if(len(issues) > 1, f"{len(issues)} Stage C authorizations issued (expected one)")
+            # One coding grant, plus at most one publication grant (the founder's, naming the delivery commit).
+            publishing = [i for i in issues if " publish " in str(i.get("reason") or "")]
+            coding = [i for i in issues if i not in publishing]
+            stop_if(len(coding) > 1 or len(publishing) > 1,
+                    f"{len(issues)} Stage C authorizations issued (expected one coding and one publication grant)")
         return f"grant {grant}"
 
     def coder():
         need(isinstance(st, dict), "sc-task.json not captured")
         stop_if(st.get("key") != S, f"sc-task.json is {st.get('key')}, not {S}")
         runs = st.get("runs") or []
-        stop_if(len(runs) > 1, f"{len(runs)} agent runs (expected one)")
+        # A publication grant adds one run that publishes the existing delivery and never codes (the coder run is first).
+        publish_runs = 1 if any(" publish " in str(i.get("reason") or "")
+                                for i in _audit(sa, "stage-c.authorization.issue")) else 0
+        stop_if(len(runs) > 1 + publish_runs, f"{len(runs)} agent runs (expected {1 + publish_runs})")
         stop_if(rtask.get("status") in ("BLOCKED", "FAILED", "CANCELLED"),
                 f"Stage C task {rtask.get('status')}: {rtask.get('failure_category') or st.get('error') or '-'}")
         need(runs and runs[0].get("status") == "SUCCEEDED", f"run {runs[0].get('status') if runs else 'not started'}")

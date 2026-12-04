@@ -206,6 +206,12 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
                      .execution_options(populate_existing=True))
     if task is None:
         raise ValueError(f"{task_key} does not exist")
+    if publish_commit is not None:
+        # Publication dispatch: a reviewed, tested delivery waits in REVIEW. The founder's grant for exactly that commit
+        # makes it READY, so the worker's publication leg picks it up (it verifies the durable bundle before pushing).
+        if task.status != enums.TaskStatus.REVIEW or (task.artifacts or {}).get("commit") != publish_commit:
+            raise ValueError("a publication grant needs a task in REVIEW whose delivery is that exact commit")
+        task.status = enums.TaskStatus.READY
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
     before = dict(row.value) if row and isinstance(row.value, dict) else None
@@ -244,7 +250,9 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
     else:
         row.value, row.updated_by = value, founder
     audit.record(db, actor=founder, action="stage-c.authorization.issue", entity_type="control_state",
-                 entity_key=PILOT_AUTHORIZATION, reason=f"{task_key} @ {sha[:7]}", before=before, after=value)
+                 entity_key=PILOT_AUTHORIZATION,
+                 reason=f"{task_key} @ {sha[:7]}" + (f" publish {publish_commit[:7]}" if publish_commit else ""),
+                 before=before, after=value)
     db.commit()
     return value
 

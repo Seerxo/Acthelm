@@ -73,10 +73,10 @@ def test_same_status_audit_row_does_not_reset_the_clock():
 def test_no_audit_created_at():
     db = _db()
     task = _task(db, enums.TaskStatus.IN_PROGRESS, timedelta(hours=4))
-    revision = task.revision
+    before = (task.status, dict(task.artifacts or {}))   # no task.revision column since 7cac384: compare the state
     assert "stale:IN_PROGRESS" in _labels(db)
     db.refresh(task)
-    assert task.status == enums.TaskStatus.IN_PROGRESS and task.revision == revision
+    assert task.status == enums.TaskStatus.IN_PROGRESS and (task.status, dict(task.artifacts or {})) == before
 
 
 def test_in_progress_inside_the_recovery_window_is_quiet():
