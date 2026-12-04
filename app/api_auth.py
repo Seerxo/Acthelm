@@ -70,6 +70,8 @@ _HANDOFF_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{
 HANDOFF = [("PUT", rf"/stage-c/handoff-api/{_HANDOFF_ID}"), ("GET", rf"/stage-c/handoff-api/{_HANDOFF_ID}")]
 FOUNDER_SCOPE += [("POST", r"/tasks/[A-Za-z0-9_-]+/handoff"), ("GET", r"/desk/handoffs"),
                   ("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke")]   # C6
+# Read-only open-task reconciliation (app/reconciliation.py); the handler requires the verified founder.
+FOUNDER_SCOPE += [("GET", r"/desk/reconciliation")]
 SCOPES = {"desk": DESK, "youtube": YOUTUBE, "handoff": HANDOFF}
 TOKENS = {"admin": "COMPANY_API_TOKEN_ADMIN", "desk": "COMPANY_API_TOKEN_DESK",
           "youtube": "COMPANY_API_TOKEN_YOUTUBE", "handoff": "COMPANY_API_TOKEN_HANDOFF"}
@@ -137,7 +139,8 @@ ENFORCE_ALWAYS = [("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-
                   ("POST", r"/experiments/[A-Za-z0-9_-]+/[a-z-]+"),
                   ("POST", r"/notifications/[0-9]+/retry"),
                   # B5 handoff: production's release and Desk read, Stage C's machine routes.
-                  ("POST", r"/tasks/[A-Za-z0-9_-]+/handoff"), ("GET", r"/desk/handoffs"), *HANDOFF]
+                  ("POST", r"/tasks/[A-Za-z0-9_-]+/handoff"), ("GET", r"/desk/handoffs"), *HANDOFF,
+                  ("GET", r"/desk/reconciliation")]
 
 
 def _match(routes, method: str, path: str) -> bool:
