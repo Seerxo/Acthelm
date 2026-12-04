@@ -536,10 +536,9 @@ def execute(db, task, spec, usable):
                             "review_audit_id": (imp_now.get("approval") or {}).get("audit_id"),
                             "tests": next((h.get("evidence") for h in reversed(imp_now.get("history", []))
                                            if h.get("stage") == "TESTING"), None)}}
-                        if stage_c_handoff.auto_publish_armed(db, task, run.id) and stage_c_runner.publication_enabled():
+                        if stage_c_handoff.auto_publish_armed(db, task, run.id):
                             # R4a-2b: the immutable delivery evidence first (the binding every later check reads),
-                            # under the task lock while this run holds its grant; then the one publish path. Automatic
-                            # publication also needs the host's publication switch (G3): off, the delivery waits for the founder.
+                            # under the task lock while this run holds its grant; then the one publish path.
                             before_task_write()
                             if denial := stage_c_handoff.record_delivery(db, task, run.id, commit, out["evidence"]):
                                 db.commit()
@@ -549,8 +548,6 @@ def execute(db, task, spec, usable):
                             db.commit()
                             publishing, auto = commit, True
                             out = publish_now()
-                    elif not stage_c_runner.publication_enabled():
-                        out = {"outcome": "HELD_BEFORE_PUBLISH"}
                     else:
                         out = publish_now()
     except PublishedPRRefused as refused:

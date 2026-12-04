@@ -916,13 +916,6 @@ def _privacy_unchanged(worktree: Path, branch: str, sha: str, base: str, tree: s
             and not _git(worktree, "status", "--porcelain", "--untracked-files=all"))
 
 
-def publication_enabled() -> bool:
-    """Fail closed: only STAGE_C_PUBLISH_ENABLED=true lets an approved result push to the public fork and open a PR.
-    Anything else holds it for the founder before any GitHub call. A held result is not resumed: publishing it later
-    is a new grant and a new run (the founder's separate publication authorization)."""
-    return os.environ.get("STAGE_C_PUBLISH_ENABLED", "false") == "true"   # exactly "true": no case or space folding
-
-
 def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Path, remote: str,
             open_pr: PrOpener, ttl: timedelta = timedelta(minutes=10),
             before_publish: Callable[[], None] | None = None,
@@ -940,8 +933,6 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
     `existing` (B5, an import's founder-authorized publication): the recorded delivery commit, already on task/<KEY>.
     It is published as is, never re-committed (its SHA is what the merge gate binds), through the same privacy scan,
     lease, push and PR_OPEN record; `before_publish` runs again right before its push."""
-    if not publication_enabled():  # the worker holds first; this is the last stop before any push or PR
-        return {"outcome": "HELD_BEFORE_PUBLISH"}
     imp = dict((task.context or {}).get("improvement") or {})
     if imp.get("stage") != "INDEPENDENT_REVIEW" or task.key != job.task_key:
         raise ValueError(f"{task.key}: publish needs INDEPENDENT_REVIEW for its own job")

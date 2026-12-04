@@ -526,9 +526,6 @@ def test_scope_a_out_of_scope_stays_refused_today(j):
     assert j.handoff(view["subtasks"][0]["key"]).json()["detail"] == "SCOPE_REFUSED"   # the fixed list still protects
 
 
-@pytest.mark.xfail(strict=True, reason="Cloudflare isolation missing on this stack: the handoff machine routes verify the "
-                                       "host-wide CF_ACCESS_DESK_AUD; the dedicated STAGE_C_HANDOFF_ACCESS_AUD "
-                                       "(#105 bcad296/bbda2ca) is not in the #109/#110 stack yet")
 def test_scope_c_machine_routes_use_their_own_access_aud():
     import inspect
     from app import api_auth as a, cloudflare_access as c

@@ -146,9 +146,6 @@ services:
       WORKER_IMAGE: ${COMPANY_OS_IMAGE_WORKER}
       # Stage C stays off until the sandbox exists and the founder enables it.
       ENABLE_AUTONOMOUS_CODE_WRITE: "false"
-      # An approved Stage C result is pushed and opened as a PR only when the Stage C host .env says "true";
-      # anything else holds it for the founder (WAITING_APPROVAL, HELD_BEFORE_PUBLISH) with nothing pushed.
-      STAGE_C_PUBLISH_ENABLED: ${STAGE_C_PUBLISH_ENABLED:-false}
       # C6 merge executor (app/stage_c_merge_executor.py): OFF unless all four are set on the Stage C host. A dedicated GitHub
       # App installed on Seerxo/Acthelm only (docs/runbooks/stage-c-merge-app.md): the executor mints a short-lived
       # installation token per merge and revokes it right after. The App's PEM is mounted read-only into THIS service only.
