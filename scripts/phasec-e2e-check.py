@@ -226,10 +226,12 @@ def check(ev: dict, *, founder_login: str, path: str = "tests/test_metrics.py",
 
 
 def _done_after_verified(rows, key) -> bool:
-    """The founder's DONE (a task.status row) comes after a production VERIFIED row for this task."""
+    """The founder's DONE comes after a production VERIFIED row for this task. A handed-off task's DONE is applied by
+    the close (handoff.closed) once the lease ends, so that row is DONE evidence too; the route writes no task.status."""
     verified = [r for r in _audit(rows, "handoff.production_verification", key)
                 if str(r.get("reason") or "").startswith("VERIFIED ")]
-    status = _audit(rows, "task.status", key)
+    status = sorted(_audit(rows, "task.status", key) + _audit(rows, "handoff.closed", key),
+                    key=lambda r: r.get("id") or 0)
     return bool(verified and status and status[-1].get("id", 0) > verified[0].get("id", 0))
 
 

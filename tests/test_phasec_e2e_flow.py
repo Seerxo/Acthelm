@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app import control, enums, models, stage_c_ci, stage_c_merge_gate, stage_c_verify, stage_c_worker, watchdog, worker
 from app import stage_c_handoff as h
-from tests.test_b5 import ADMIN, ASSERT, SHA, World, _authorize, w  # noqa: F401  (w is the two-app fixture)
+from tests.test_b5 import ADMIN, ASSERT, SHA, World, _authorize, _expire, w  # noqa: F401  (w is the two-app fixture)
 from tests.test_stage_c_worker import Reviewer, accept_host, pipeline, runtime_report
 from tests.test_worker import SPECS
 
@@ -315,19 +315,25 @@ def test_e2e(w, monkeypatch, tmp_path):  # noqa: F811
             "status": "DONE", "actor": "founder", "evidence": "x"}).status_code in (401, 403)
     r = done(pkey)
     assert r.status_code == 200, r.text
-    assert _task(w.prod, pkey).status == enums.TaskStatus.DONE
+    # The founder's DONE starts a close; production applies it only once Stage C's authority has ended (no DONE before).
+    assert _task(w.prod, pkey).status == enums.TaskStatus.WAITING_EXTERNAL
+    w.sync()        # the signed withdrawal reaches Stage C
+    _expire(w)      # production's clock passes the lease: the pending close is applied (finalize_closing)
+    assert _task(w.prod, pkey).status == enums.TaskStatus.DONE, _task(w.prod, pkey).status
+    assert _audits(w.prod, "handoff.closed") == 1                          # the close is recorded as evidence
     calls = len(w.calls)
     assert w.sync()["requests"] == [] and len(w.calls) == calls             # closed: nothing more is sent
     with Session(w.prod) as s:
         actions = [a for (a,) in s.execute(select(models.AuditLog.action).where(
             models.AuditLog.entity_key == pkey).order_by(models.AuditLog.id))]
-    assert actions[0] == "task.create" and actions[-1] == "task.status"
+    assert actions[0] == "task.create" and actions[-1] == "handoff.closed"   # the close carries the DONE transition
     assert actions.count("handoff.release") == 1 and actions.count("handoff.delivery") == 1
-    assert actions.count("handoff.activation") == 1 and "handoff.observed" in actions
+    # No activation step since 58f4ef0: the per-task founder grant is the execution gate, evidenced by handoff.observed.
+    assert "handoff.observed" in actions and "handoff.closed" in actions
     assert actions.count("handoff.production_verification") == 1
     assert set(_steps(w, pkey, key, pr_json).values()) == {"PASS"}          # every transition evidenced
     # Stage C: one task, one coding run's grant, the coded file reached the fork branch only
-    assert len(w.sc_tasks()) == 2 and _audits(w.sc, "stage-c.authorization.issue") == 1
+    assert len(w.sc_tasks()) == 2 and _audits(w.sc, "stage-c.authorization.issue") == 2   # coding + publication grant
     import subprocess
     head = subprocess.run(["git", "--git-dir", str(remote), "show", f"task/{key}:{PATH}"],
                           capture_output=True, check=True).stdout

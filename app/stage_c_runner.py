@@ -367,10 +367,34 @@ def verify_delivery_bundle(mirror: Path, evidence: dict, key: str) -> None:
             raise DeliveryBundleRefused("bundle_commit_mismatch", "the bundle carries another commit")
         if not isinstance(commit, str) or not re.fullmatch(_FULL_SHA, commit):
             raise DeliveryBundleRefused("bundle_commit_mismatch", "recorded commit is not a full SHA")
-        if _git(mirror, "rev-parse", "--verify", f"{commit}^") != base:
-            raise DeliveryBundleRefused("bundle_base_mismatch", "the commit's parent is not the recorded base")
+        if _present(mirror, commit):   # else ensure_delivery_commit checks the parent once the commit is fetched
+            _check_parent(mirror, commit, base)
     except subprocess.CalledProcessError as e:
         raise DeliveryBundleRefused("bundle_invalid", (e.stderr or b"").decode(errors="replace")[:200]) from e
+
+
+def ensure_delivery_commit(mirror: Path, evidence: dict, key: str) -> None:
+    """After verify_delivery_bundle: put the recorded commit back into the mirror when discard() removed it. Its
+    objects come only from the verified bundle file; the caller has already checked the bundle against the evidence."""
+    commit, base = evidence.get("commit"), evidence.get("base")
+    if not _present(mirror, commit):
+        try:
+            _git(mirror, "bundle", "unbundle", evidence["bundle"]["path"])   # imports objects only; writes no ref
+        except subprocess.CalledProcessError as e:
+            raise DeliveryBundleRefused("bundle_invalid", (e.stderr or b"").decode(errors="replace")[:200]) from e
+        if _git(mirror, "cat-file", "-t", commit).strip() != "commit":
+            raise DeliveryBundleRefused("bundle_missing", "the recorded commit is not in the bundle")
+    _check_parent(mirror, commit, base)
+
+
+def _present(mirror: Path, commit: str) -> bool:
+    return subprocess.run(["git", "-C", str(mirror), "cat-file", "-e", f"{commit}^{{commit}}"],
+                          capture_output=True).returncode == 0
+
+
+def _check_parent(mirror: Path, commit: str, base: str) -> None:
+    if _git(mirror, "rev-parse", "--verify", f"{commit}^") != base:
+        raise DeliveryBundleRefused("bundle_base_mismatch", "the commit's parent is not the recorded base")
 
 
 # --------------------------------------------------------------------------- independent review

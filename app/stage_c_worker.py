@@ -606,6 +606,14 @@ def execute(db, task, spec, usable):
                                 else "stage_c_import_never_published")):
                             db.commit()
                             raise PublishedPRRefused(denial)
+                        if publishing:   # B5: the durable bundle must be the approved delivery before anything is pushed
+                            delivery = (task.artifacts or {}).get("delivery") or {}
+                            try:
+                                stage_c_runner.verify_delivery_bundle(mirror_path(), delivery, task.key)
+                                stage_c_runner.ensure_delivery_commit(mirror_path(), delivery, task.key)
+                            except stage_c_runner.DeliveryBundleRefused as error:
+                                db.commit()
+                                raise PublishedPRRefused(f"delivery_{error.code}") from error
                         # R4a-2b: an automatic publication also needs production's committed permit for exactly this
                         # write (it waits without holding locks); the authority is re-checked after the wait.
                         if auto and kind is not None:
