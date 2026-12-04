@@ -140,14 +140,23 @@ class Signer:
                 return 413, {"error": "review request too large for the reasoner", "reason": "packet_too_large"}
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
-            return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
+            # diagnostics only: the exception class and a short message, never the packet or the diff
+            detail = {"exception": type(error).__name__, "message": str(error)[:200]}
+            print(f"review refused: reviewer unreachable {detail}", file=sys.stderr, flush=True)
+            return 502, {"error": f"reviewer unreachable: {type(error).__name__}", "reason": detail}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
         # derive it exactly as ProviderResult.ok does (app/providers.py, keep in step): AVAILABLE and output present.
         ok = (isinstance(result, dict) and result.get("health") == "AVAILABLE" and result.get("output") is not None
               and result.get("provider") == self.provider)        # the answer comes from the reviewer's own CLI
         output = result.get("output") if ok else None
         if not rg.valid_review_output(output, packet):
-            return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"}
+            # diagnostics only: which field of the reviewer's answer was not as expected, never its contents
+            detail = {"health": result.get("health") if isinstance(result, dict) else None,
+                      "provider": result.get("provider") if isinstance(result, dict) else None,
+                      "has_output": output is not None, "output_type": type(output).__name__,
+                      "keys": sorted(output) if isinstance(output, dict) else None}
+            print(f"review refused: reviewer gave no valid verdict {detail}", file=sys.stderr, flush=True)
+            return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed", "reason": detail}
         att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())
         if not self.record(packet, att, output, result.get("model")):
             return 502, {"error": "the review record could not be written; nothing signed"}
