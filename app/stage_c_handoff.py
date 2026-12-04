@@ -2327,7 +2327,8 @@ def record_delivery(db: Session, task, run_id: int, commit: str, evidence: dict)
                  task_id=task.id, after={"run_id": run_id, "handoff_id": hid, "payload_sha256": hv.get("payload_sha256"),
                                          "grant_nonce": gv.get("claim_nonce"), "grant_issued_at": gv.get("issued_at"),
                                          "repository": control.AUTH_REPOSITORY, "commit": commit,
-                                         "base": evidence.get("base"), "fingerprint": evidence.get("fingerprint")})
+                                         "base": evidence.get("base"), "fingerprint": evidence.get("fingerprint"),
+                                         "bundle": evidence.get("bundle")})
     return None
 
 

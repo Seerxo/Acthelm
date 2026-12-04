@@ -70,6 +70,11 @@ def mirror_path():
     return jobs_root() / ".control/sez-company.git"
 
 
+def delivery_root():
+    """Durable delivery bundles: outside the job tree that discard() removes (STAGE_C_DELIVERY_ROOT overrides)."""
+    return Path(os.environ.get("STAGE_C_DELIVERY_ROOT", str(jobs_root().parent / "delivery")))
+
+
 def admission(db, task, read_only=False):
     ctx = task.context if isinstance(task.context, dict) else {}
     # B5: an import is stored without `autonomous` (its content digest excludes it, and a previous worker must never
@@ -636,8 +641,17 @@ def execute(db, task, spec, usable):
                         before_task_write()   # this run still holds the grant it consumed (run_denial)
                         imp_now = (task.context or {}).get("improvement") or {}
                         commit = delivery_commit(task, job, diff, worktree)
+                        # The durable copy comes first: no delivery without a bundle that survives discard().
+                        try:
+                            bundle = stage_c_runner.write_delivery_bundle(job.mirror, base, commit, delivery_root(),
+                                                                          task.key)
+                        except (stage_c_runner.DeliveryBundleRefused, subprocess.CalledProcessError, OSError,
+                                ValueError) as e:
+                            db.commit()
+                            raise PublishedPRRefused(f"delivery_bundle_failed: {type(e).__name__}") from e
                         out = {"outcome": "DELIVERY_READY", "commit": commit, "evidence": {
                             "branch": f"task/{task.key}", "base": base, "commit": commit, "worktree": str(worktree),
+                            "bundle": bundle,
                             "fingerprint": (imp_now.get("approval") or {}).get("fingerprint"),
                             "review_audit_id": (imp_now.get("approval") or {}).get("audit_id"),
                             "tests": next((h.get("evidence") for h in reversed(imp_now.get("history", []))
