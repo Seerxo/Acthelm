@@ -3,6 +3,7 @@ is a fixture."""
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -267,6 +268,7 @@ def test_hard_deadline(monkeypatch):
     assert time.monotonic() - started < 2.5               # 1 s budget + slack; the socket timeout alone is 5 s
 
 
+@pytest.mark.skipif(not (shutil.which("ssh-keygen") and shutil.which("git")), reason="needs git, ssh-keygen")
 def test_evidence_phase_past(monkeypatch, tmp_path):
     """The tick converts the alarm into the existing counted retry; the lock is released (the next tick runs)."""
     from tests.test_release_gateway_service import World, bump, running_lock
