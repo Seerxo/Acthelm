@@ -1,0 +1,182 @@
+"""The merge App's installation token: one repository, two permissions, short-lived, never logged; every failure closed."""
+import json
+import logging
+import os
+import stat
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from app import stage_c_merge_app as app
+
+NOW = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+PEM = KEY.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
+SECRET = "ghs_installation_secret_value"
+
+
+@pytest.fixture
+def key_file(tmp_path, monkeypatch):
+    path = tmp_path / "app.pem"
+    path.write_text(PEM)
+    path.chmod(0o400)
+    for k, v in {app.APP_ID_ENV: "12345", app.INSTALLATION_ENV: "678", app.KEY_FILE_ENV: str(path)}.items():
+        monkeypatch.setenv(k, v)
+    return path
+
+
+class Fake:
+    """GitHub's two endpoints; records every request."""
+    def __init__(self, **over):
+        self.over, self.requests = over, []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if request.url.path == "/app":
+            return httpx.Response(self.over.get("app_status", 200), json={"slug": self.over.get("slug", "acthelm-stagec-merge")})
+        body = {"token": SECRET, "expires_at": (NOW + self.over.get("ttl", timedelta(hours=1))).isoformat(),
+                "permissions": self.over.get("permissions", {"contents": "write", "pull_requests": "write", "metadata": "read"}),
+                "repositories": self.over.get("repositories", [{"name": "Acthelm"}])}
+        return httpx.Response(self.over.get("status", 201), json=body)
+
+    def client(self):
+        return httpx.Client(transport=httpx.MockTransport(self))
+
+
+def mint(fake, **kw):
+    return app.installation_token(client=fake.client(), now=NOW, **kw)
+
+
+def test_the_token_request_is_limited_to_one_repository_and_two_permissions(key_file):
+    fake = Fake()
+    token, expires, login = mint(fake)
+    assert (token, login) == (SECRET, "acthelm-stagec-merge[bot]") and expires == NOW + timedelta(hours=1)
+    post = next(r for r in fake.requests if r.method == "POST")
+    assert post.url.path == "/app/installations/678/access_tokens"
+    assert json.loads(post.content) == {"repositories": ["Acthelm"], "permissions": {"contents": "write", "pull_requests": "write"}}
+    assert post.headers["authorization"].startswith("Bearer ey") and "installation" not in post.headers["authorization"]
+
+
+@pytest.mark.parametrize("over", [
+    {"permissions": {"contents": "write", "pull_requests": "write", "workflows": "write"}},
+    {"permissions": {"contents": "write", "administration": "write"}},
+    {"permissions": {"contents": "read", "pull_requests": "write"}},
+    {"repositories": [{"name": "Acthelm"}, {"name": "other"}]}, {"repositories": []}, {"repositories": None},
+    {"ttl": timedelta(hours=3)}, {"ttl": timedelta(seconds=30)}, {"ttl": timedelta(seconds=-5)},
+    {"status": 401}, {"status": 403}, {"app_status": 401}, {"slug": "Bad Slug"}])
+def test_anything_unexpected_from_github_fails_closed(key_file, over):
+    with pytest.raises(app.AppAuthError):
+        mint(Fake(**over))
+
+
+def test_a_transport_error_fails_closed_without_detail(key_file):
+    def boom(request):
+        raise httpx.ConnectError("connect failed with " + SECRET)
+    with pytest.raises(app.AppAuthError) as e:
+        app.installation_token(client=httpx.Client(transport=httpx.MockTransport(boom)), now=NOW)
+    assert SECRET not in str(e.value) and "ConnectError" in str(e.value)
+
+
+def test_the_token_and_the_key_are_never_logged_or_in_errors(key_file, caplog):
+    caplog.set_level(logging.DEBUG)
+    mint(Fake())
+    with pytest.raises(app.AppAuthError) as e:
+        mint(Fake(status=401))
+    assert SECRET not in caplog.text and "PRIVATE KEY" not in caplog.text and SECRET not in str(e.value)
+
+
+@pytest.mark.parametrize("mode", [0o440, 0o404, 0o644, 0o640, 0o660, 0o666, 0o470, 0o407])
+def test_a_shared_group_or_world_accessible_key_is_refused(key_file, mode, monkeypatch):
+    gid = os.lstat(key_file).st_gid
+    monkeypatch.setattr(os, "getegid", lambda: gid)                                    # the file's group is our primary group
+    monkeypatch.setattr(os, "getgroups", lambda: [gid])
+    key_file.chmod(mode)
+    with pytest.raises(app.AppAuthError, match="private regular file"):
+        mint(Fake())
+
+
+def test_the_key_file_must_be_a_real_pem_file(key_file, tmp_path):
+    link = tmp_path / "link.pem"
+    link.symlink_to(key_file)
+    with pytest.raises(app.AppAuthError):
+        app.read_key(str(link))                                        # a symlink is refused
+    key_file.chmod(0o600)
+    key_file.write_text("not a key")
+    with pytest.raises(app.AppAuthError):
+        app.read_key(str(key_file))
+    with pytest.raises(app.AppAuthError):
+        app.read_key(str(tmp_path / "missing.pem"))
+    big = tmp_path / "big.pem"
+    big.write_text("PRIVATE KEY" + "x" * app.MAX_KEY_BYTES)
+    big.chmod(0o400)
+    with pytest.raises(app.AppAuthError):
+        app.read_key(str(big))
+
+
+def test_unconfigured_or_malformed_ids_never_authenticate(key_file, monkeypatch):
+    monkeypatch.setenv(app.APP_ID_ENV, "12x")
+    with pytest.raises(app.AppAuthError, match="numbers"):
+        mint(Fake())
+    for k in (app.APP_ID_ENV, app.INSTALLATION_ENV, app.KEY_FILE_ENV):
+        monkeypatch.delenv(k)
+        assert app.configured() is False
+        with pytest.raises(app.AppAuthError, match="not configured"):
+            app.installation_token(client=Fake().client(), now=NOW)
+        monkeypatch.setenv(k, "1")
+
+
+def test_the_jwt_is_short_lived_rs256_for_the_app(key_file):
+    import jwt
+    claims = jwt.decode(app.app_jwt("12345", PEM, NOW), KEY.public_key(), algorithms=["RS256"], options={"verify_exp": False, "verify_iat": False})
+    assert claims["iss"] == "12345" and claims["exp"] - int(NOW.timestamp()) <= 600
+    with pytest.raises(app.AppAuthError):
+        app.app_jwt("12345", "garbage", NOW)
+
+
+def test_there_is_no_fallback_to_another_credential(key_file, monkeypatch):
+    for k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_PR_TOKEN"):
+        monkeypatch.setenv(k, "other-token")
+    with pytest.raises(app.AppAuthError):
+        mint(Fake(status=401))
+    assert all("other-token" not in r.headers.get("authorization", "") for r in Fake().requests)
+
+
+@pytest.mark.parametrize("status,expected", [(204, None), (500, "HTTP_500"), (401, "HTTP_401"), (200, "HTTP_200")])
+def test_revocation_calls_delete_installation_token_and_reports_the_class(status, expected):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(status)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert app.revoke_installation_token(SECRET, client=client) == expected
+    assert seen[0].method == "DELETE" and seen[0].url.path == "/installation/token"
+    assert seen[0].headers["authorization"] == f"Bearer {SECRET}"
+
+
+@pytest.mark.parametrize("exc,expected", [(httpx.ReadTimeout("t"), "Timeout"), (httpx.ConnectError("c " + SECRET), "ConnectError")])
+def test_revocation_never_raises_and_never_echoes_the_token(exc, expected):
+    def boom(request):
+        raise exc
+    assert app.revoke_installation_token(SECRET, client=httpx.Client(transport=httpx.MockTransport(boom))) == expected
+
+
+def test_a_dedicated_group_may_read_a_0440_key_but_the_primary_group_may_not(key_file, monkeypatch):
+    key_file.chmod(0o440)
+    gid = os.lstat(key_file).st_gid
+    monkeypatch.setattr(os, "getegid", lambda: gid)
+    monkeypatch.setattr(os, "getgroups", lambda: [gid])
+    with pytest.raises(app.AppAuthError, match="private regular file"):               # the file's group is our primary group
+        app.read_key(str(key_file))
+    monkeypatch.setattr(os, "getegid", lambda: gid + 1)                                # now it is a dedicated extra group
+    monkeypatch.setattr(os, "getgroups", lambda: [gid])
+    assert "PRIVATE KEY" in app.read_key(str(key_file))
+    key_file.chmod(0o460)                                                              # group-writable: never
+    with pytest.raises(app.AppAuthError):
+        app.read_key(str(key_file))
+    key_file.chmod(0o444)                                                              # world-readable: never
+    with pytest.raises(app.AppAuthError):
+        app.read_key(str(key_file))

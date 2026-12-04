@@ -408,6 +408,16 @@ class _PublishRequest(_Strict):
     nonce: str = Field(pattern=_NONCE)
     change: str = Field(pattern=_SHA40)
 
+class _Closure(_Strict):
+    """G3 (app/stage_c_close.py): where Stage C's close of this withdrawn import stands, with the facts it recorded."""
+    state: Literal["CLOSE_WAITING_RECONCILE", "CLOSE_BLOCKED", "CLOSED"]
+    reason: str | None = Field(default=None, pattern=r"^[a-z_]{1,40}$")
+    outcome: Literal["DONE", "CANCELLED"] | None = None
+    merged: bool | None = None
+    merge_commit: str | None = Field(default=None, pattern=_SHA40)
+    merge_after_authority: bool = False
+    pr_open_at_close: bool | None = None
+
 
 class Snapshot(_Strict):
     """Stage C's report for the Desk: display and evidence only. Production never finalizes, grants or closes anything
@@ -429,6 +439,7 @@ class Snapshot(_Strict):
     # After a withdrawal: whether Stage C has withdrawn the PRs it opened (closed) or cannot verify that yet. Display
     # and one input of production's own check (verify_cleanup); never sufficient alone.
     cleanup: Literal["NONE", "DONE", "PENDING"] = "NONE"
+    closure: _Closure | None = None
 
 
 # =========================================================================== production (sender)
@@ -505,7 +516,7 @@ def _eligible_text(db: Session, task: models.Task) -> dict:
     if db.scalar(select(func.count()).select_from(models.AgentRun).where(
             models.AgentRun.task_id == task.id, models.AgentRun.status == enums.AgentRunStatus.STARTED)):
         raise HandoffError(409, "RUN_IN_PROGRESS")
-    if stage_c_worker.scope_refused({"paths": scope.get("paths")}, set(stage_c_worker.SAFE_FILES)):
+    if stage_c_worker.scope_refused({"paths": scope.get("paths")}, set(stage_c_worker.task_paths())):
         raise HandoffError(422, "SCOPE_REFUSED")
     if _open_dependencies(db, task):
         raise HandoffError(409, "DEPENDENCIES_OPEN")
@@ -1353,6 +1364,9 @@ def desk_view(db: Session, task: models.Task, now: datetime | None = None) -> di
             else "NONE",
             # OPEN (None) -> CLOSING (withdrawal PENDING or CONFIRMED, lease not yet expired) -> CLOSED.
             "close_state": remote.get("close_state") or ("CLOSING" if _closing(remote) else None),
+            # G3: the one final read of Stage C's report after the close (READING, DONE, or STAGE_C_CLOSE_PENDING).
+            "final_fetch": ({"state": f.get("state"), "attempts": f.get("attempts")}
+                            if isinstance(f := remote.get("final_fetch"), dict) else None),
             "observed_at": stored.get("observed_at"), "snapshot": stored.get("snapshot")}
 
 
@@ -1633,6 +1647,7 @@ def snapshot(db: Session, hid: str, now: datetime | None = None) -> dict:
         projection = {k: p[k] for k in ("status", "stage", "test_verdict", "reviewer_verdict", "tested_fingerprint",
                                         "reviewed_fingerprint", "fingerprint_match", "pr", "ci", "failure_category",
                                         "needs_founder", "history")}
+    from app import stage_c_close   # late: stage_c_close imports this module
     grant = _grant_view(db, task, hid, now)
     expires = _utc(value.get("expires_at"))
     if grant["status"] == "NONE" and not value.get("first_authorized_at") and (expires is None or now >= expires):
@@ -1644,6 +1659,7 @@ def snapshot(db: Session, hid: str, now: datetime | None = None) -> dict:
             "authorization": grant, "task": projection,
             "production_open": "CURRENT" if not value.get("withdrawn_at") and open_current(value, now) else "STALE",
             "claim_nonce": None if value.get("withdrawn_at") else value.get("claim_nonce"),
+            "closure": stage_c_close.closure_view(db, hid),
             # R4a-2b fields only while the feature is on: off, the report is byte-for-byte #105's (mixed versions).
             **({"publish_request": None if value.get("withdrawn_at") else _request_view(value.get("publish_request")),
                 "cleanup": value.get("cleanup") if value.get("cleanup") in ("DONE", "PENDING") else "NONE"}

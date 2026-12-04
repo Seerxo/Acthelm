@@ -14,7 +14,8 @@ import {
 import { cn } from "@/lib/utils"
 import { useDesk, useNow } from "@/state"
 import { EmptyState, Facts, FigureStrip, Muted, PageHeader, Panel, PanelEmpty, Section, Status, TaskKey } from "@/components/desk"
-import { RevokeStanding } from "@/components/controls"
+import { AcceptHost, IssueStanding, RevokeStanding } from "@/components/controls"
+import { canOfferAcceptance, canOfferStanding } from "@/lib/founder-actions"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 
@@ -97,14 +98,14 @@ export function StageCPage() {
     {header}
     {failure && <p role="alert" className="text-[13px] text-warning">Refresh failed ({failure.message}); showing the last read, marked stale.</p>}
     {!state.version_ok && <Note>This API reports a contract version this Desk does not know. Fields it could not read show as unknown.</Note>}
-    <Overview s={state} />
+    <Overview s={state} onChanged={() => void read()} />
     <StandingPanel s={state} onRevoked={() => void read()} />
     <Pipeline tasks={state.tasks} />
     <MetricsPanel s={state} />
   </>
 }
 
-function Overview({ s }: { s: StageCState }) {
+function Overview({ s, onChanged }: { s: StageCState; onChanged: () => void }) {
   const rt = s.runtime
   const running = s.tasks?.filter(t => t.status === "IN_PROGRESS") ?? null
   const last = lastReadyPr(s)
@@ -138,7 +139,8 @@ function Overview({ s }: { s: StageCState }) {
           ["Worker commit", <Sha key="w" s={rt.worker_sha} />],
           ["Reasoner commit", <Sha key="rs" s={rt.reasoner_sha} />],
           ["Drift", <Badge key="d" v={driftView(rt)} />],
-          ["Host acceptance", <span key="ac" className="flex flex-wrap items-center gap-2"><Badge v={acceptanceView(rt.acceptance.valid)} /><Sha s={rt.acceptance.source_sha} /></span>],
+          ["Host acceptance", <span key="ac" className="flex flex-wrap items-center gap-2"><Badge v={acceptanceView(rt.acceptance.valid)} /><Sha s={rt.acceptance.source_sha} />
+            {canOfferAcceptance(rt.acceptance.valid) && <AcceptHost onDone={onChanged} />}</span>],
           ["Preflight", <span key="p" className="flex flex-wrap items-center gap-2"><Badge v={preflightView(rt.preflight)} />
             {rt.preflight.checked_at && <Muted>checked {ago(rt.preflight.checked_at)} ago</Muted>}<Sha s={rt.preflight.source_sha} /></span>],
           ["Host facts", <Badge key="hf" v={{ badge: "NOT_VERIFIED", label: "Not verified by the API" }} />],
@@ -159,8 +161,9 @@ function StandingPanel({ s, onRevoked }: { s: StageCState; onRevoked: () => void
   const g = s.authorizations.standing
   const revoked = isRevoked(g)
   return (
-    <Section title="Standing authorization" description="Issued and renewed on the host by the founder; the Desk can only withdraw it."
-      action={canRevokeStanding(g) ? <RevokeStanding onDone={onRevoked} /> : undefined}>
+    <Section title="Standing authorization" description="Issued by the founder (here or on the host); revoke withdraws it at once."
+      action={canRevokeStanding(g) || canOfferStanding(g) ? <span className="flex flex-wrap gap-2">
+        {canOfferStanding(g) && <IssueStanding onDone={onRevoked} />}{canRevokeStanding(g) && <RevokeStanding onDone={onRevoked} />}</span> : undefined}>
       {g === null ? <PanelEmpty title="No standing grant">The API explicitly reports no standing authorization.</PanelEmpty>
         : g === undefined ? <PanelEmpty title="UNKNOWN">The API did not report a readable standing grant. Its existence is unknown; Revoke remains available.</PanelEmpty>
         : <Facts items={[

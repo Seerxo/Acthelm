@@ -146,6 +146,16 @@ services:
       WORKER_IMAGE: ${COMPANY_OS_IMAGE_WORKER}
       # Stage C stays off until the sandbox exists and the founder enables it.
       ENABLE_AUTONOMOUS_CODE_WRITE: "false"
+      # An approved Stage C result is pushed and opened as a PR only when the Stage C host .env says "true";
+      # anything else holds it for the founder (WAITING_APPROVAL, HELD_BEFORE_PUBLISH) with nothing pushed.
+      STAGE_C_PUBLISH_ENABLED: ${STAGE_C_PUBLISH_ENABLED:-false}
+      # C6 merge executor (app/stage_c_merge_executor.py): OFF unless all four are set on the Stage C host. A dedicated GitHub
+      # App installed on Seerxo/Acthelm only (docs/runbooks/stage-c-merge-app.md): the executor mints a short-lived
+      # installation token per merge and revokes it right after. The App's PEM is mounted read-only into THIS service only.
+      ENABLE_STAGE_C_MERGE_EXECUTOR: ${ENABLE_STAGE_C_MERGE_EXECUTOR:-false}
+      STAGE_C_MERGE_APP_ID: ${STAGE_C_MERGE_APP_ID:-}
+      STAGE_C_MERGE_APP_INSTALLATION_ID: ${STAGE_C_MERGE_APP_INSTALLATION_ID:-}
+      STAGE_C_MERGE_APP_KEY_FILE: ${STAGE_C_MERGE_APP_KEY_FILE:-}
       # Control-plane only: one-repository fine-grained GitHub credential. Never passed
       # to either provider CLI or the host coder/checks launcher. Absent = no Stage C writes.
       GH_TOKEN: ${COMPANY_STAGE_C_GITHUB_TOKEN:-}
@@ -177,6 +187,13 @@ services:
       # if step 3 has not run yet, and the worker still starts. Step 3 chowns it to 10001.
       # Unused until Stage C is wired; ENABLE_AUTONOMOUS_CODE_WRITE stays false.
       - /srv/company-coder/jobs:/srv/company-coder/jobs
+      # C6 merge App private key: a host file owned by uid 10001 (this service's user), mode 0400, OUTSIDE /srv/company-coder,
+      # mounted read-only into this service only. /dev/null (the default) is refused as "not a private regular file".
+      - ${STAGE_C_MERGE_APP_KEY_HOST:-/dev/null}:/run/secrets/stage-c-merge-app.pem:ro
+    # C6 merge App key: read through a DEDICATED host group (root:<gid> 0440), never the worker uid's own group, so processes that
+    # only share uid 10001 (the coder container, the launcher's host-side helpers) cannot read it.
+    group_add:
+      - "${STAGE_C_MERGE_APP_KEY_GID:-10003}"
     # Blast radius (§5): no capabilities, immutable image filesystem, writes only to
     # tmpfs, the two login volumes and the coder jobs directory. Verified on
     # production host, 2026-10-01 (before the jobs directory was added).
