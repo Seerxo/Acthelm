@@ -842,14 +842,14 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
         raise rg.Refused("a release is pending: the founder must reconcile it before prepare")
     if not state.get("last_sha"):
         raise rg.Refused("host is not bootstrapped: the founder must sign the production baseline first")
-    if not founder and _recipe_changed(cfg, state, sha):
-        raise rg.Refused("this commit changes the image recipe (rg.RECIPE_PATHS): only the founder may build it "
-                         "(`python3 -m app.release_host prepare --founder <sha>`)")
-    try:
+    try:   # fetch first: the recipe check diffs against the candidate, which must be in the clone to be compared
         _git(cfg, "fetch", "--no-tags", "--quiet", cfg.fetch_url,
              f"+refs/heads/{cfg.branch}:refs/remotes/origin/{cfg.branch}")
     except (OSError, subprocess.CalledProcessError) as error:
         raise RetryLater(f"fetch failed: {type(error).__name__}") from None
+    if not founder and _recipe_changed(cfg, state, sha):
+        raise rg.Refused("this commit changes the image recipe (rg.RECIPE_PATHS): only the founder may build it "
+                         "(`python3 -m app.release_host prepare --founder <sha>`)")
     if subprocess.run(["git", "-C", str(cfg.clone), "merge-base", "--is-ancestor", sha,
                        f"refs/remotes/origin/{cfg.branch}"], capture_output=True).returncode != 0:
         raise rg.Refused(f"commit {sha} is not on {cfg.branch}: nothing is built")

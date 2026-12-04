@@ -2232,3 +2232,20 @@ def test_record_rows_absolute():
     for outside in ("/usr/bin/a", host.SITE_PACKAGES, "/etc/passwd"):
         with pytest.raises(rg.Refused, match="absolute path outside site-packages"):
             inventory(tar(f"{outside},sha256=abc,9"))
+
+
+def test_the_timer_fetches_the_candidate_before_it_classifies_its_recipe(hw, monkeypatch):
+    """Codex's REJECT on d94a9e1: the recipe check diffed a candidate that the clone might not have yet. The timer's
+    refusal must come after the fetch, and be the explicit founder refusal, never a diff error swallowed by the timer."""
+    import datetime as dt
+    calls = []
+    g = host._prepare_locked.__globals__          # the namespace _prepare_locked actually reads, whatever module copy
+    monkeypatch.setitem(g, "bundle_problem", lambda **k: None)
+    monkeypatch.setitem(g, "_git", lambda cfg, *args: calls.append(("git", args[0])) or "")
+    monkeypatch.setitem(g, "_recipe_changed", lambda cfg, state, sha: calls.append(("recipe", sha)) or True)
+    monkeypatch.setattr(g["rg"], "read_ledger", lambda path: {"last_sha": "b" * 40, "last_sequence": 1})
+    with pytest.raises(g["rg"].Refused, match="only the founder may build it"):
+        g["_prepare_locked"](hw.hcfg, "a" * 40, founder=False, retry=False, bootstrap=False,
+                             now=dt.datetime(2026, 12, 4, tzinfo=dt.timezone.utc))
+    print("DBG", calls, g["_git"], flush=True)
+    assert calls[0] == ("git", "fetch") and calls[1] == ("recipe", "a" * 40), calls
