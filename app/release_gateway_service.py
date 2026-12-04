@@ -76,8 +76,9 @@ FOUNDER_ACTION = "founder action: "   # dependency_facts' marker for FOUNDER_ACT
 # A hard wall-clock bound on the whole evidence phase (PyPI provenance + OSV): a SIGALRM timer in the gateway's main
 # thread interrupts even a blocking socket read, so the tick lock is never held longer than this by outbound queries.
 EVIDENCE_HARD_DEADLINE_S = PROVENANCE_BUDGET_S + OSV_BUDGET_S + 60
-class EvidenceTimeout(Exception):
-    """The evidence phase ran past EVIDENCE_HARD_DEADLINE_S (interrupted by the alarm): infrastructure, counted."""
+class EvidenceTimeout(TimeoutError):
+    """The evidence phase ran past EVIDENCE_HARD_DEADLINE_S (interrupted by the alarm): a transient access timeout, so it
+    is an outage like any other (_evidence_wait), never a counted attempt."""
 
 
 class _hard_deadline:

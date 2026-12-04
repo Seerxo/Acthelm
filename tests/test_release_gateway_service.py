@@ -916,3 +916,15 @@ def test_deps_malformed_answer_is_counted_not_exempt(w):
     w.osv_error = ValueError("malformed advisory answer")
     outcomes = [tick_at(w, NOW + i * svc.EVIDENCE_RETRY_INTERVAL)["outcome"] for i in range(svc.MAX_ATTEMPTS + 1)]
     assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] and w.review_calls == []
+
+
+def test_deps_evidence_deadline_is_an_outage_never_counted(w):
+    """The evidence hard deadline (EvidenceTimeout) is a transient access timeout: it waits like any outage and never
+    spends an attempt, so a slow PyPI or OSV cannot make a rollback commit GIVEN_UP."""
+    running_lock(w)
+    bump(w)
+    assert issubclass(svc.EvidenceTimeout, TimeoutError)
+    w.osv_error = svc.EvidenceTimeout("the dependency evidence took longer than 240 s")
+    outcomes = [tick_at(w, NOW + i * svc.EVIDENCE_RETRY_INTERVAL)["outcome"] for i in range(svc.MAX_ATTEMPTS + 2)]
+    assert outcomes == ["WAITING_FOR_EVIDENCE"] * (svc.MAX_ATTEMPTS + 2), outcomes
+    assert w.review_calls == [] and set(svc._read_state(w.cfg.state).get("attempts", {}).values()) <= {0}
