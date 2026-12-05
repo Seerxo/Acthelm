@@ -201,21 +201,22 @@ path or a migration, because the host re-classifies the change from its own diff
    REVIEWER_ID/PROVIDER; no key material is printed). The rebuilt signer image is built from the branch
    `signer-build`, outside this diff; its identity is the same `codex` as the running one, so enrolled policy v6
    keeps accepting it. A host whose policy enrolled `claude-reviewer` would refuse it (fail closed).
-   Rolling back a recipe-changing release (for example the hashed lock) follows the existing rule: a new reviewed
-   commit that descends from the applied release. Because it changes Dockerfile or requirements.txt it is itself a
-   recipe change and must carry full evidence: a lock hashed on every pin with PyPI-published hashes (older versions
-   are re-pinned in hashed form, not restored as the old unhashed lock), an install that writes no bytecode (a .pyc
-   is refused), installed == lock and OSV. Restoring the pre-hash recipe byte for byte is therefore refused (founder
-   decision 2026-12-03: a previously applied recipe proves neither image content nor dependency safety). A PyPI or
-   OSV outage does not delay a rollback gracefully, it can end it for that commit: each failed evidence query counts
-   and an outage never counts toward `MAX_ATTEMPTS`: a transient access failure (an OSError or TimeoutError from OSV or PyPI,
-   including the evidence deadline `EvidenceTimeout`) refunds the attempt and the commit waits, `WAITING_FOR_EVIDENCE`,
-   retried at most hourly (`EVIDENCE_RETRY_INTERVAL`); after 72 h (`EVIDENCE_ESCALATE_AFTER`) the state carries
-   `founder_attention` for the founder. A malformed or unverifiable answer is a verification failure and still counts
-   toward `MAX_ATTEMPTS` (3), after which that commit is `GIVEN_UP`. Nothing is reviewed or released without the evidence,
-   and a REJECT is never overridden. There is no emergency bypass. Operational practice: keep a ready, pre-verified hashed
-   "last known good" lock commit (`scripts/verify-lock-hashes.py` passing), and when an outage is suspected, check both
-   services before pushing the rollback commit.
+   A recipe-changing rollback remains a new forward commit requiring trusted checks,
+   independent review, founder approval and host verification. Previously applied,
+   fully hashed recipes may reuse verified archived evidence only with identical
+   build inputs and bound image IDs. Legacy unhashed recipes are not eligible.
+   During genuine PyPI or OSV transport outages, historical evidence retains
+   its original timestamps and scope. It does not prove current vulnerability absence.
+   Signed gateway observations are accumulated in a host-protected monotonic
+   record. Older observations cannot remove recorded advisories.
+   Historical rollback requires this record and refuses known vulnerable targets.
+   The gateway waits for host acknowledgement before review.
+   Malformed historical evidence responses count toward MAX_ATTEMPTS.
+   Ordinary evidence outages retain hourly retries and escalation after 72 h.
+   A REJECT is never overridden. There is no emergency bypass.
+   Limitations: historical evidence cannot detect new vulnerabilities during an
+   outage or observations never reported by the gateway. The initial transition
+   from an unhashed recipe has no eligible historical hashed rollback target.
    Distinct from rollback: recovery of an interrupted or failed apply. The anchored rollback images only restore the
    previous release's images when an apply is interrupted or fails (journalled phases, founder recovery of the
    ledger); they do not undo an applied release.

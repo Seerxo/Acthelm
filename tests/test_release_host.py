@@ -2249,3 +2249,43 @@ def test_the_timer_fetches_the_candidate_before_it_classifies_its_recipe(hw, mon
                              now=dt.datetime(2026, 12, 4, tzinfo=dt.timezone.utc))
     print("DBG", calls, g["_git"], flush=True)
     assert calls[0] == ("git", "fetch") and calls[1] == ("recipe", "a" * 40), calls
+
+
+def test_host_timer_persists_signed_dependency_observations(hw):
+    from app import release_gateway_service as svc
+
+    svc.publish_dependency_observations(
+        hw.cfg, {"a==1.0": ["GHSA-test"]}
+    )
+
+    assert step(hw)["outcome"] == "IDLE"
+    assert rg.read_dependency_observations(hw.cfg.ledger) == {
+        "a==1.0": ["GHSA-test"]
+    }
+
+    svc.publish_dependency_observations(hw.cfg, {})
+    assert step(hw)["outcome"] == "IDLE"
+
+    assert rg.read_dependency_observations(hw.cfg.ledger) == {
+        "a==1.0": ["GHSA-test"]
+    }
+    assert not hw.runs
+
+
+def test_host_timer_refuses_tampered_dependency_observations(hw):
+    from app import release_gateway_service as svc
+
+    svc.publish_dependency_observations(
+        hw.cfg, {"a==1.0": ["GHSA-test"]}
+    )
+
+    path = hw.cfg.outbox / rg.DEPENDENCY_OBSERVATION_INBOX
+    doc = json.loads(path.read_text())
+    doc["observations"] = {}
+    path.write_text(json.dumps(doc))
+
+    result = step(hw)
+
+    assert result["outcome"] == "BLOCKED"
+    assert "signature" in result["reason"]
+    assert not hw.runs

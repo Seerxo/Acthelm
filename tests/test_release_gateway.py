@@ -1947,3 +1947,392 @@ def test_manifest_dependency(keys, policy):
     with pytest.raises(old.Refused):
         old.verify_release(raw, sig, policy=old_policy, founder_key=keys["founder"][1],
                            host_facts=facts(changed_paths=RECIPE), state=STATE, now=NOW)
+
+
+def test_applied_dependency_archive(keys, policy):
+    import hashlib
+    m = dep_release(keys, policy, deps())
+    raw = rg.canonical(m)
+    event = {
+        "event": "applied",
+        "digest": hashlib.sha256(raw).hexdigest(),
+        "sha": m["sha"],
+        "policy_version": m["policy_version"],
+        "sequence": m["sequence"],
+        "payload_digest": m["payload_digest"],
+        "bound_images": m["images"],
+        "inputs_digest": deps()["inputs_digest"],
+    }
+
+    signature = rg.sign(raw, keys["founder"][0], rg.NS_RELEASE)
+
+    def read(data, record, sig=signature, pol=policy):
+        return rg.applied_dependency_evidence(
+            data, record, signature=sig,
+            policy=pol, founder_key=keys["founder"][1],
+        )
+
+    assert read(raw, event) == deps()
+
+    for key in ("gateway", "agent"):
+        wrong = rg.sign(raw, keys[key][0], rg.NS_RELEASE)
+        with pytest.raises(rg.Refused, match="signature mismatch"):
+            read(raw, event, sig=wrong)
+
+    with pytest.raises(rg.Refused, match="signature mismatch"):
+        read(raw, event, sig="invalid")
+
+    with pytest.raises(rg.Refused, match="policy mismatch"):
+        read(raw, event, pol=policy | {"repository": "other/repo"})
+
+
+    for changed in (
+        {"event": "failed"},
+        {"digest": "0" * 64},
+        {"sha": OTHER},
+        {"sequence": -1},
+        {"inputs_digest": "0" * 64},
+        {"bound_images": {}},
+    ):
+        with pytest.raises(rg.Refused):
+            read(raw, event | changed)
+
+    with pytest.raises(rg.Refused):
+        read(raw + b" ", event)
+
+    # Legacy releases without dependency evidence remain refused.
+    m["evidence"].pop("dependencies")
+    legacy = rg.canonical(m)
+    with pytest.raises(rg.Refused):
+        read(
+            legacy,
+            event | {"digest": hashlib.sha256(legacy).hexdigest()},
+            sig=rg.sign(legacy, keys["founder"][0], rg.NS_RELEASE),
+        )
+
+
+def test_dependency_archive_written_after_apply(keys, policy, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+
+    d = deps()
+    m = dep_release(keys, policy, d)
+
+    host = facts(
+        changed_paths=RECIPE,
+        build_record={
+            "inputs_digest": INPUTS,
+            "status": "ready",
+            "built_from_sha": m["sha"],
+            "installed": d["installed"],
+        },
+        requirements={"running": RUNNING_LOCK, "release": LOCK},
+    )
+
+    transact(keys, ledger, m, "founder", host=host)
+    event = rg.read_history(ledger)[-1]
+
+    def read():
+        return rg.read_applied_dependency_evidence(
+            ledger, event,
+            policy=policy, founder_key=keys["founder"][1],
+        )
+
+    assert read() == d
+
+    path = rg.dependency_archive_path(ledger, event["digest"])
+    assert path.is_file()
+    assert not path.stat().st_mode & 0o022
+
+    original = path.read_bytes()
+    path.write_bytes(b"{}")
+
+    with pytest.raises(rg.Refused):
+        read()
+
+    path.write_bytes(original)
+    path.chmod(0o666)
+
+    with pytest.raises(rg.Refused, match="untrusted"):
+        read()
+
+    path.chmod(0o640)
+    assert read() == d
+
+    path.unlink()
+    with pytest.raises(rg.Refused):
+        read()
+
+
+def test_rollback_archive_selection(keys, policy, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+    d = deps()
+    m = dep_release(keys, policy, d)
+
+    host = facts(
+        changed_paths=RECIPE,
+        build_record={
+            "inputs_digest": INPUTS,
+            "status": "ready",
+            "built_from_sha": m["sha"],
+            "installed": d["installed"],
+        },
+        requirements={"running": RUNNING_LOCK, "release": LOCK},
+    )
+
+    transact(keys, ledger, m, "founder", host=host)
+
+    state = rg.read_ledger(ledger)
+    event = rg.read_history(ledger)[-1]
+
+    def select(**over):
+        args = {
+            "inputs": INPUTS,
+            "images": m["images"],
+            "policy": policy,
+            "founder_key": keys["founder"][1],
+        }
+        return rg.find_applied_dependency_evidence(
+            ledger, state, **(args | over)
+        )
+
+    assert select() == (event, d)
+
+    # A different image or different build inputs cannot reuse evidence.
+    assert select(inputs="ab" * 32) is None
+    assert select(images=bound(OTHER)) is None
+
+    # A policy change requires new evidence.
+    assert select(policy=policy | {"version": 2}) is None
+
+    # Corrupted archives must never be treated as valid evidence.
+    path = rg.dependency_archive_path(ledger, event["digest"])
+    original = path.read_bytes()
+    path.write_bytes(b"{}")
+
+    with pytest.raises(rg.Refused):
+        select()
+
+    path.write_bytes(original)
+    assert select() == (event, d)
+
+    # An inconsistent ledger must fail closed.
+    state["last_sequence"] += 1
+    with pytest.raises(rg.Refused, match="BLOCKED"):
+        select()
+
+    state["last_sequence"] -= 1
+    path.unlink()
+
+    # Missing evidence cannot authorize offline rollback.
+    assert select() is None
+
+
+def test_rebind_historical_dependency_evidence():
+    source = deps()
+
+    event = {
+        "sha": SHA,
+        "digest": "ab" * 32,
+    }
+
+    d = rg.rebind_applied_dependencies(
+        event,
+        source,
+        sha=OTHER,
+        lock_text=LOCK,
+        running_lock=RUNNING_LOCK,
+    )
+
+    assert rg.valid_dependencies(d, OTHER)
+    assert d["sha"] == OTHER
+    assert d["osv"] == source["osv"]
+    assert d["provenance"] == source["provenance"]
+    assert d["historical_source"] == {
+        "sha": SHA,
+        "digest": event["digest"],
+        "osv_reused": True,
+    }
+
+    packet = rg.review_packet(
+        "seerxo/os", PARENT, OTHER, DIFF, NONCE, d
+    )
+
+    assert rg.valid_packet(packet)
+    assert "Historical dependency evidence" in rg.review_prompt(packet)
+    assert "not a current vulnerability scan" in rg.review_prompt(packet)
+
+    live = source["osv"] | {
+        "queried_at": (NOW + timedelta(hours=1)).isoformat()
+    }
+
+    fresh = rg.rebind_applied_dependencies(
+        event,
+        source,
+        sha=OTHER,
+        lock_text=LOCK,
+        running_lock=RUNNING_LOCK,
+        osv=live,
+    )
+
+    assert fresh["osv"] == live
+    assert fresh["historical_source"]["osv_reused"] is False
+
+    with pytest.raises(rg.Refused):
+        rg.rebind_applied_dependencies(
+            event, source,
+            sha=OTHER,
+            lock_text=LOCK.replace("a==1.0", "a==9.0"),
+            running_lock=RUNNING_LOCK,
+        )
+
+
+def test_host_independently_checks_historical_evidence():
+    source = deps()
+    m = manifest(sha=OTHER, approver="founder")
+
+    event = {
+        "sha": SHA,
+        "digest": "ab" * 32,
+        "bound_images": m["images"],
+        "inputs_digest": INPUTS,
+    }
+
+    d = rg.rebind_applied_dependencies(
+        event,
+        source,
+        sha=OTHER,
+        lock_text=LOCK,
+        running_lock=RUNNING_LOCK,
+    )
+
+    m["evidence"]["dependencies"] = d
+
+    host = facts(
+        sha=OTHER,
+        changed_paths=RECIPE,
+        historical_dependency_evidence=(event, source),
+        requirements={
+            "running": RUNNING_LOCK,
+            "release": LOCK,
+        },
+        build_record={
+            "inputs_digest": INPUTS,
+            "status": "ready",
+            "built_from_sha": SHA,
+            "installed": source["installed"],
+        },
+    )
+
+    rg._check_dependencies(m, host)
+
+    # The host must obtain evidence independently.
+    with pytest.raises(rg.Refused, match="no verified historical"):
+        rg._check_dependencies(
+            m, host | {"historical_dependency_evidence": None}
+        )
+
+    # A different archive cannot authorize this candidate.
+    with pytest.raises(rg.Refused, match="source mismatch"):
+        rg._check_dependencies(
+            m,
+            host | {
+                "historical_dependency_evidence": (
+                    event | {"digest": "ff" * 32}, source
+                )
+            },
+        )
+
+    # Historical evidence cannot enable gateway-only release.
+    with pytest.raises(rg.Refused, match="founder approval"):
+        rg._check_dependencies(
+            m | {"approver": "gateway"}, host
+        )
+
+    # Altered vulnerability evidence must be refused.
+    original = d["osv"]
+    d["osv"] = original | {"vulnerable": {}}
+
+    with pytest.raises(rg.Refused, match="differs from host archive"):
+        rg._check_dependencies(m, host)
+
+    d["osv"] = original
+    rg._check_dependencies(m, host)
+
+
+@pytest.mark.parametrize("outcome", ["applied", "failed"])
+def test_dependency_archive_survives_interrupted_apply(
+    keys, policy, tmp_path, outcome
+):
+    import hashlib
+
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+
+    d = deps()
+    m = dep_release(keys, policy, d)
+    prod = Production.from_state(STATE)
+
+    host = facts(
+        changed_paths=RECIPE,
+        build_record={
+            "inputs_digest": INPUTS,
+            "status": "ready",
+            "built_from_sha": m["sha"],
+            "installed": d["installed"],
+        },
+        requirements={
+            "running": RUNNING_LOCK,
+            "release": LOCK,
+        },
+    )
+
+    def interrupt(manifest):
+        if outcome == "applied":
+            prod.deploy(manifest["sha"], manifest["images"])
+        raise RuntimeError("interrupted deployment")
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        transact(
+            keys, ledger, m, "founder",
+            host=host, prod=prod, apply=interrupt,
+        )
+
+    digest = hashlib.sha256(rg.canonical(m)).hexdigest()
+    path = rg.dependency_archive_path(ledger, digest)
+
+    assert path.is_file()
+    assert rg.read_ledger(ledger)["pending"] == digest
+
+    def select():
+        return rg.find_applied_dependency_evidence(
+            ledger, rg.read_ledger(ledger),
+            inputs=INPUTS, images=m["images"],
+            policy=policy, founder_key=keys["founder"][1],
+        )
+
+    with pytest.raises(rg.Refused, match="pending"):
+        select()
+
+    release_sha = SHA if outcome == "applied" else PARENT
+
+    statement = reconcile_statement(
+        keys, digest,
+        outcome=outcome,
+        release_sha=release_sha,
+        images={
+            c: prod.observe()[c]["image"]
+            for c in rg.COMPONENTS
+        },
+    )
+
+    state = do_reconcile(keys, ledger, statement, prod)
+
+    assert not state.get("pending")
+    assert path.is_file()
+    assert state["last_sha"] == release_sha
+
+    # Reconciliation does not promote an archive into
+    # an independently applied rollback authorization.
+    assert select() is None
