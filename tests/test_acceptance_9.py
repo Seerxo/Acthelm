@@ -182,6 +182,11 @@ class Journey:
                 mock.patch.dict(os.environ, {"COMPANY_OS_GIT_SHA": merge}):
             with Session(self.w.prod) as s:
                 watchdog.record_host_metrics(s, {"cpu_used_pct": 1, "runtime": {"api_sha": merge, "worker_sha": merge}})
+            # Stage C reads main CI on the merge commit (its reconcile records it for the snapshot); production polls it.
+            from app import stage_c_worker
+            with self.w.on("sc"), Session(self.w.sc) as s:
+                stage_c_worker.reconcile(s)
+                s.commit()
             with Session(self.w.prod) as s:
                 task = s.scalar(select(models.Task).where(models.Task.key == key))
                 task.context = {**(task.context or {}), "remote_stage_c": {
@@ -190,9 +195,11 @@ class Journey:
             self.w.sync()
 
     def close(self, key, status="DONE", **body):
+        extra = {}
         if status == "DONE":
             self.verify_production(key, MERGE)
-        with self.w.on("prod"):
+            extra = {"COMPANY_OS_GIT_SHA": MERGE}   # the production API serving this request runs the merge commit
+        with self.w.on("prod", **extra):
             r = self.w.client().post(f"/tasks/{key}/status", headers=ASSERT, json={
                 "status": status, "actor": "founder", "result": f"merged as PR {PR}", "evidence": "CI green, PR merged", **body})
         assert r.status_code == 200, r.text

@@ -1155,6 +1155,15 @@ def _recover_publication(db, task):
         if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
             raise ValueError("missing base")
         worktree = jobs_root() / task.key / "worktrees" / task.key
+        if not worktree.is_dir():
+            # The job directory is lost: the mirror carries the delivery; an import also has a durable bundle, verified
+            # and restored exactly as publish does. A commit the mirror does not hold fails the checks below (WAITING).
+            delivery = (task.artifacts or {}).get("delivery") or {}
+            # An import's durable bundle is mandatory: missing or invalid evidence refuses here (WAITING), never mirror.
+            if delivery or stage_c_handoff.imported(db, task):
+                stage_c_runner.verify_delivery_bundle(mirror_path(), delivery, task.key)
+                stage_c_runner.ensure_delivery_commit(mirror_path(), delivery, task.key)
+            worktree = mirror_path()
         commit, branch = receipt["commit"], receipt["branch"]
         if stage_c_runner._git(worktree, "rev-list", "--parents", "-n", "1", commit).split() != [commit, base]:
             raise ValueError("commit ancestry mismatch")
