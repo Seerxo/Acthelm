@@ -194,7 +194,7 @@ def untrusted_layout(cfg: Config) -> str | None:
 def sync_dependency_observations(cfg, gateway_key):
     """Import signed observations without trusting writable gateway state."""
     for box in cfg.inboxes:
-        path = box / rg.DEPENDENCY_OBSERVATION_INBOX
+        path = box / rg.dependency_observation_inbox(gateway_key)
 
         try:
             raw = _bounded_read(path, 4 * rg.MAX_OBSERVATION_BYTES)

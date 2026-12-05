@@ -205,8 +205,11 @@ path or a migration, because the host re-classifies the change from its own diff
    independent review, founder approval and host verification. Previously applied,
    fully hashed recipes may reuse verified archived evidence only with identical
    build inputs and bound image IDs. Legacy unhashed recipes are not eligible.
-   During genuine PyPI or OSV transport outages, historical evidence retains
-   its original timestamps and scope. It does not prove current vulnerability absence.
+   A fresh OSV query is mandatory for every historical rollback candidate.
+   The host refuses OSV evidence older than two hours at application.
+   An OSV outage waits without spending an attempt and cannot authorize release.
+   Only genuine PyPI transport failures permit reuse of verified archived
+   provenance for identical build inputs and bound image IDs.
    Signed gateway observations are accumulated in a host-protected monotonic
    record. Older observations cannot remove recorded advisories.
    Historical rollback requires this record and refuses known vulnerable targets.
@@ -214,9 +217,14 @@ path or a migration, because the host re-classifies the change from its own diff
    Malformed historical evidence responses count toward MAX_ATTEMPTS.
    Ordinary evidence outages retain hourly retries and escalation after 72 h.
    A REJECT is never overridden. There is no emergency bypass.
-   Limitations: historical evidence cannot detect new vulnerabilities during an
-   outage or observations never reported by the gateway. The initial transition
-   from an unhashed recipe has no eligible historical hashed rollback target.
+   Observation envelopes are scoped to the active gateway public key.
+   Previously accepted observations remain in the root-protected record.
+   Before key rotation, the founder must drain unacknowledged observations
+   and preserve gateway state. Old envelopes cannot authorize new observations.
+   An archive that cannot be verified under the current policy fails closed.
+   Limitations: rollback is unavailable during an OSV outage. The initial
+   transition from an unhashed recipe has no eligible historical hashed
+   rollback target.
    Distinct from rollback: recovery of an interrupted or failed apply. The anchored rollback images only restore the
    previous release's images when an apply is interrupted or fails (journalled phases, founder recovery of the
    ledger); they do not undo an applied release.
