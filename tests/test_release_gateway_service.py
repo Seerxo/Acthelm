@@ -685,22 +685,42 @@ def test_deps_a_lock_hash_pypi_does_not_publish_is_refused_and_never_reviewed(w)
     assert out["outcome"] == "REFUSED" and "not published by PyPI" in out["detail"] and w.review_calls == []
 
 
-def test_deps_pypi_unreachable_is_counted_infrastructure(w):
+def tick_at(w, when):
+    """A tick at `when`, with the host's identity verdict refreshed the way the host timer does (the gateway only
+    reads it, and a stale verdict is WAITING, not an evidence outcome)."""
+    from app import release_gateway as rg
+    w.report(rg.read_ledger(w.cfg.ledger)["last_sha"], at=when)
+    return w.tick(now=when)
+
+
+def test_deps_pypi_waits(w):
+    """A PyPI outage is transient: the commit waits (never GIVEN_UP), the attempt is refunded, the reviewer is never
+    asked, and it is retried at most hourly. Once PyPI answers, the commit proceeds to review as normal."""
     running_lock(w)
     bump(w)
     w.provenance_error = OSError("pypi down")
-    outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 1)]
-    assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] and w.review_calls == []
+    outcomes = [tick_at(w, NOW + i * svc.EVIDENCE_RETRY_INTERVAL).get("outcome") for i in range(svc.MAX_ATTEMPTS + 3)]
+    assert outcomes == ["WAITING_FOR_EVIDENCE"] * (svc.MAX_ATTEMPTS + 3), outcomes
+    assert w.review_calls == [] and set(svc._read_state(w.cfg.state).get("attempts", {}).values()) <= {0}   # refunded
+    assert tick_at(w, NOW + svc.EVIDENCE_RETRY_INTERVAL / 2)["outcome"] == "WAITING_FOR_EVIDENCE"   # rate-limited
+    late = tick_at(w, NOW + svc.EVIDENCE_ESCALATE_AFTER + svc.EVIDENCE_RETRY_INTERVAL)
+    assert late["outcome"] == "WAITING_FOR_EVIDENCE" and late["founder_attention"] is True
+    w.provenance_error = None
+    recovered = tick_at(w, NOW + svc.EVIDENCE_ESCALATE_AFTER + 2 * svc.EVIDENCE_RETRY_INTERVAL)
+    assert recovered["outcome"] != "GIVEN_UP" and len(w.review_calls) == 1
 
 
-def test_deps_osv_infra(w):
-    """An OSV failure is counted, bounded infrastructure, and the reviewer is never asked."""
+def test_deps_osv_waits(w):
+    """An OSV outage waits like a PyPI outage: never GIVEN_UP, reviewer never asked, retried hourly; recovery proceeds."""
     running_lock(w)
     bump(w)
     w.osv_error = OSError("osv down")
-    outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 1)]
-    assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"]
-    assert w.review_calls == [] and len(w.osv_calls) == svc.MAX_ATTEMPTS
+    outcomes = [tick_at(w, NOW + i * svc.EVIDENCE_RETRY_INTERVAL)["outcome"] for i in range(svc.MAX_ATTEMPTS + 3)]
+    assert outcomes == ["WAITING_FOR_EVIDENCE"] * (svc.MAX_ATTEMPTS + 3), outcomes
+    assert w.review_calls == [] and len(w.osv_calls) == svc.MAX_ATTEMPTS + 3
+    w.osv_error = None
+    assert tick_at(w, NOW + (svc.MAX_ATTEMPTS + 4) * svc.EVIDENCE_RETRY_INTERVAL)["outcome"] != "GIVEN_UP"
+    assert len(w.review_calls) == 1
 
 
 def test_deps_osv():
@@ -886,3 +906,25 @@ def test_dockerignore_change(w):
     # the dependency path was entered: the running lock here is unhashed, which a recipe change refuses
     assert out["outcome"] == "REFUSED" and "without --hash" in out["detail"], out
     assert w.check_calls == [] and w.review_calls == []
+
+
+def test_deps_malformed_counts(w):
+    """Only transient access errors wait; a malformed or unverifiable answer is a verification failure and still spends
+    the attempt budget, so it ends in GIVEN_UP like any other infrastructure failure."""
+    running_lock(w)
+    bump(w)
+    w.osv_error = ValueError("malformed advisory answer")
+    outcomes = [tick_at(w, NOW + i * svc.EVIDENCE_RETRY_INTERVAL)["outcome"] for i in range(svc.MAX_ATTEMPTS + 1)]
+    assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] and w.review_calls == []
+
+
+def test_deps_deadline_waits(w):
+    """The evidence hard deadline (EvidenceTimeout) is a transient access timeout: it waits like any outage and never
+    spends an attempt, so a slow PyPI or OSV cannot make a rollback commit GIVEN_UP."""
+    running_lock(w)
+    bump(w)
+    assert issubclass(svc.EvidenceTimeout, TimeoutError)
+    w.osv_error = svc.EvidenceTimeout("the dependency evidence took longer than 240 s")
+    outcomes = [tick_at(w, NOW + i * svc.EVIDENCE_RETRY_INTERVAL)["outcome"] for i in range(svc.MAX_ATTEMPTS + 2)]
+    assert outcomes == ["WAITING_FOR_EVIDENCE"] * (svc.MAX_ATTEMPTS + 2), outcomes
+    assert w.review_calls == [] and set(svc._read_state(w.cfg.state).get("attempts", {}).values()) <= {0}
