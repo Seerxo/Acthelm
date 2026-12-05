@@ -88,7 +88,7 @@ public source → CI runner → artifact → release gateway → production host
 - **Dependency evidence limits** (recipe-changing releases; `docs/security/RELEASE_GATEWAY.md`, evidence
   `dependencies`). Each item is stated to the reviewer as not measured.
   - *Hard bounds on external input* (gateway tick lock and host memory): the evidence phase (OSV + PyPI) is cut by
-    a SIGALRM wall-clock deadline that interrupts a blocked read (counted retry); redirects are refused; answers,
+    a SIGALRM wall-clock deadline that interrupts a blocked read (transient transport timeouts refund the attempt; verification failures count); redirects are refused; answers,
     RECORD text, RECORD rows, site-packages entries and `requirements.txt` (size from Git before reading) are
     capped; lock lines are capped and parsed linearly; the review request is measured against the reasoner's limit
     before it is sent; the OSV batch answer must be exactly well-formed (advisory IDs per pin only: no advisory detail or fixed version is fetched) or there is no evidence. Not bounded here: the
@@ -118,8 +118,10 @@ public source → CI runner → artifact → release gateway → production host
     PyPI or OSV access failure (including the evidence deadline) never counts toward the 3 attempts: the commit waits
     (`WAITING_FOR_EVIDENCE`, retried hourly, founder attention after 72 h). A malformed or unverifiable answer still counts;
     after the third that commit is `GIVEN_UP` and is never retried. Only a NEW commit (new SHA) gets a fresh budget.
-    no emergency bypass. Control: a ready, pre-verified hashed "last known good"
-    lock commit. Recovery of an interrupted or failed apply is separate (anchored images restore the previous images;
+    No emergency bypass. A previously applied hashed recipe may reuse
+    verified build identity and inventory, but never archived OSV or PyPI query
+    results. Both queries must be current. Permanent HTTP and TLS failures
+    consume the attempt budget. Recipe-changing rollback waits during outages. Recovery of an interrupted or failed apply is separate (anchored images restore the previous images;
     they never undo an applied release).
   - *R5 The release that introduces dependency evidence carries none.* It changes no recipe file (Dockerfile,
     requirements.txt and requirements.in are production's), so it takes the unchanged path under the old and the new

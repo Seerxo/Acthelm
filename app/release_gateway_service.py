@@ -370,7 +370,7 @@ _DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("eviden
 
 
 def transient_evidence_error(error: Exception) -> bool:
-    """Only genuine transient transport failures allow archived evidence."""
+    """Only genuine transient transport failures refund evidence attempts."""
     import ssl
 
     if isinstance(error, urllib.error.HTTPError):
@@ -388,7 +388,20 @@ def transient_evidence_error(error: Exception) -> bool:
     if isinstance(error, PermissionError):
         return False
 
-    return isinstance(error, (OSError, TimeoutError))
+    import errno
+
+    if isinstance(error, socket.gaierror):
+        return error.errno == socket.EAI_AGAIN
+
+    if isinstance(error, (ConnectionError, TimeoutError)):
+        return True
+
+    return isinstance(error, OSError) and error.errno in (
+        errno.ENETUNREACH,
+        errno.EHOSTUNREACH,
+        errno.ENETDOWN,
+        errno.ETIMEDOUT,
+    )
 
 
 def _fetch(request, timeout_s: float, cap: int, what: str) -> bytes:
@@ -881,74 +894,62 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         return _decide(cfg, state, sha, "CHECKS_FAILED", str((result or {}).get("summary", ""))[:200], now)
     dependencies = None
 
+    if facts is not None:
+        querying = False
+
+        try:
+            lock_text = _blob(cfg, sha, "requirements.txt")
+
+            with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):
+                querying = True
+                observation = osv(facts, clock())
+
+                querying = False
+                remember_osv(observation)
+
+                querying = True
+                live_provenance = provenance(lock_text, clock())
+
+                querying = False
+
+            dependencies = {
+                **facts,
+                "osv": observation,
+                "provenance": live_provenance,
+            }
+
+        except rg.Refused as error:
+            return _decide(cfg, state, sha, "REFUSED", str(error), now)
+
+        except Exception as error:
+            detail = f"dependency verification failed: {type(error).__name__}"
+
+            if querying and transient_evidence_error(error):
+                return _evidence_wait(
+                    cfg, state, sha, attempts, detail, now
+                )
+
+            return _infra(
+                cfg, state, sha, attempts, detail, now
+            )
+
+        if not rg.valid_dependencies(dependencies, sha):
+            return _decide(
+                cfg, state, sha, "REFUSED",
+                "the dependency evidence is malformed or too large", now,
+            )
+
     if historical is not None:
         event, source = historical
-
-        try:
-            with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):
-                live_osv = osv(facts, clock())
-
-            if not rg.valid_dependencies(
-                facts | {"osv": live_osv}, sha
-            ):
-                raise ValueError("invalid OSV response")
-
-        except rg.Refused as error:
-            return _decide(cfg, state, sha, "REFUSED", str(error), now)
-
-        except (OSError, TimeoutError) as error:
-            if transient_evidence_error(error):
-                return _evidence_wait(
-                    cfg, state, sha, attempts,
-                    "fresh OSV query unavailable", now,
-                )
-
-            return _infra(
-                cfg, state, sha, attempts,
-                "OSV verification failed", now,
-            )
-
-        except Exception as error:
-            return _infra(
-                cfg, state, sha, attempts,
-                f"OSV verification failed: {type(error).__name__}", now,
-            )
-
-        remember_osv(live_osv)
-
-        try:
-            with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):
-                live_provenance = provenance(
-                    _blob(cfg, sha, "requirements.txt"), clock()
-                )
-                if not rg.valid_dependencies(
-                    facts | {"osv": live_osv, "provenance": live_provenance}, sha
-                ):
-                    raise ValueError("invalid provenance response")
-
-        except rg.Refused as error:
-            return _decide(cfg, state, sha, "REFUSED", str(error), now)
-        except (OSError, TimeoutError) as error:
-            if not transient_evidence_error(error):
-                return _infra(
-                    cfg, state, sha, attempts,
-                    f"historical evidence verification failed: {type(error).__name__}",
-                    now,
-                )
-        except Exception as error:
-            return _infra(
-                cfg, state, sha, attempts,
-                f"historical provenance verification failed: {type(error).__name__}",
-                now,
-            )
 
         try:
             dependencies = rg.rebind_applied_dependencies(
                 event, source,
                 sha=sha,
-                lock_text=_blob(cfg, sha, "requirements.txt"),
+                lock_text=lock_text,
                 running_lock=_blob(cfg, running, "requirements.txt"),
-                osv=live_osv,
+                osv=observation,
+                provenance=live_provenance,
             )
 
             targets = {
@@ -980,26 +981,6 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         except rg.Refused as error:
             return _decide(cfg, state, sha, "REFUSED", str(error), now)
 
-    elif facts is not None:
-        try:
-            with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):   # a hard bound: interrupts even a blocking read
-                observation = osv(facts, clock())
-                remember_osv(observation)
-                dependencies = {
-                    **facts,
-                    "osv": observation,
-                    "provenance": provenance(
-                        _blob(cfg, sha, "requirements.txt"), clock()
-                    ),
-                }
-        except rg.Refused as refused:   # a lock hash PyPI does not publish: never reviewed
-            return _decide(cfg, state, sha, "REFUSED", str(refused), now)
-        except (OSError, TimeoutError) as error:   # OSV or PyPI unreachable: transient, exempt from the attempt budget
-            return _evidence_wait(cfg, state, sha, attempts, f"dependency query failed: {type(error).__name__}", now)
-        except Exception as error:   # a malformed or unverifiable answer is a verification failure: counted as before
-            return _infra(cfg, state, sha, attempts, f"dependency query failed: {type(error).__name__}", now)
-        if not rg.valid_dependencies(dependencies, sha):
-            return _decide(cfg, state, sha, "REFUSED", "the dependency evidence is malformed or too large", now)
     if not observations_ready(require=historical is not None):
         state = {
             **state,

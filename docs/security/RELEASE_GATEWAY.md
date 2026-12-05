@@ -99,9 +99,9 @@ path or a migration, because the host re-classifies the change from its own diff
      pins whose markers hold on the target
      (CPython 3.12.15 Linux, x86_64 and aarch64 alike; an unknown marker is refused) plus `BASE_PACKAGES` (pip
      25.0.1, taken from the pinned `python:3.12-slim` digest). A record without it waits (the next prepare or
-     timer tick measures it, bounded); a mismatch is refused before any attempt is counted.
+     founder preparation measures it, never a timer tick); a mismatch is refused before any attempt is counted.
    - `install`: the gateway's copy of the build record's status (must be `ready`), recipe, attempt and times; the
-     host verifier re-checks only that record's `inputs_digest` and `installed`, not these fields.
+     host verifier independently checks `inputs_digest`, `installed` and every install field against the build record.
    - MEASURED per release (gateway and host, each refused on failure): every pin hashed; site-packages RECORD
      consistency (above); installed == lock + base pip; `provenance`; `osv` (below).
    - `provenance`: `release_gateway_service.provenance_evidence`, after the checks pass, fetches
@@ -111,8 +111,8 @@ path or a migration, because the host re-classifies the change from its own diff
      redirect is refused before it is followed, for OSV too), within `PROVENANCE_BUDGET_S` for all requests together
      (OSV: `OSV_BUDGET_S`); every read waits at most what is left of that budget and an answer that completes after
      it is not used. Hard bound: the whole evidence phase (OSV + PyPI) runs under a SIGALRM timer in the gateway's
-     main thread (`EVIDENCE_HARD_DEADLINE_S`) that interrupts even a blocked socket read; it ends as the counted
-     infrastructure retry and releases the tick lock. `requirements.txt` is read only after Git
+     main thread (`EVIDENCE_HARD_DEADLINE_S`) that interrupts even a blocked socket read. A genuine transport timeout
+     refunds the attempt; a local persistence timeout or verification failure consumes it. `requirements.txt` is read only after Git
      reports its size (`cat-file -s`, at most `MAX_LOCK_BYTES`), by the gateway and the host, and the host reads the
      lock blobs only for a recipe-changing release. The inventory container is removed with its volumes
      (`docker rm -v`). Lock lines are capped (`MAX_LOCK_LINE`) and split by a linear token scan (no backtracking).
@@ -140,8 +140,8 @@ path or a migration, because the host re-classifies the change from its own diff
      (`MAX_PAYLOAD_ENTRIES`); neither the tree listing nor the tar is held, so memory does not grow with the input.
    - A failed build record carries its reason (`problem`); the gateway shows it as FOUNDER_ACTION_REQUIRED, never
      as "still preparing".
-     A hash PyPI does not publish is REFUSED (never reviewed); a network, HTTP, size, budget or format failure is a
-     counted infrastructure retry, never a pass. The evidence states `pins`, `hashes`, `queried_at` and a digest of
+     A hash PyPI does not publish is REFUSED (never reviewed). Genuine transient network failures wait without
+     spending an attempt; permanent HTTP, TLS, size or format failures consume the attempt budget. The evidence states `pins`, `hashes`, `queried_at` and a digest of
      the answers; the host recounts pins and hashes from its own clone. `scripts/verify-lock-hashes.py` runs the
      same function by hand after the lock is regenerated.
    - NOT MEASURED, no guarantee (diff text for the reviewer): that PyPI's published artifacts are benign; the
@@ -152,7 +152,7 @@ path or a migration, because the host re-classifies the change from its own diff
      byte-identical to the locked ones: not the absence of vulnerabilities, not post-install integrity, not
      whole-image evidence.
    - `osv`: the gateway's own query of `api.osv.dev` (stdlib, bounded) at `queried_at`, after the checks pass; an
-     error is a counted infrastructure retry and the reviewer is not asked.
+     error blocks review; transient transport failures wait, other verification failures consume attempts.
    Cutover without a deadlock: a packet with no dependency evidence keeps the running format byte for byte (no
    `dependencies` key) and the running instructions (`RELEASE_REVIEW_PROMPT_V1`, sha256 `ce99da18…`). So this
    transition release (reviewed by the running gateway and signer) and every release that does not change the
@@ -205,11 +205,12 @@ path or a migration, because the host re-classifies the change from its own diff
    independent review, founder approval and host verification. Previously applied,
    fully hashed recipes may reuse verified archived evidence only with identical
    build inputs and bound image IDs. Legacy unhashed recipes are not eligible.
-   A fresh OSV query is mandatory for every historical rollback candidate.
-   The host refuses OSV evidence older than two hours at application.
-   An OSV outage waits without spending an attempt and cannot authorize release.
-   Only genuine PyPI transport failures permit reuse of verified archived
-   provenance for identical build inputs and bound image IDs.
+   Fresh OSV and PyPI queries are mandatory for every rollback candidate.
+   For all recipe-changing releases, the host refuses query evidence older than two hours or future-dated beyond clock skew.
+   Normal releases and rollbacks share the same evidence collection path.
+   Genuine transport outages wait without spending an attempt.
+   Permanent HTTP, TLS and local persistence failures count toward MAX_ATTEMPTS.
+   Archived inventory is reusable; archived query results are not.
    Signed gateway observations are accumulated in a host-protected monotonic
    record. Older observations cannot remove recorded advisories.
    Historical rollback requires this record and refuses known vulnerable targets.
@@ -222,7 +223,7 @@ path or a migration, because the host re-classifies the change from its own diff
    Before key rotation, the founder must drain unacknowledged observations
    and preserve gateway state. Old envelopes cannot authorize new observations.
    An archive that cannot be verified under the current policy fails closed.
-   Limitations: rollback is unavailable during an OSV outage. The initial
+   Limitations: recipe-changing rollback waits during OSV or PyPI outages. The initial
    transition from an unhashed recipe has no eligible historical hashed
    rollback target.
    Distinct from rollback: recovery of an interrupted or failed apply. The anchored rollback images only restore the
@@ -469,7 +470,7 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   (`payload_listing`, the deploy script's exact file list) from its own clone; its own checks; a signed review with
   a fresh nonce; LOW → `gateway_approve` + sign → outbox (`.json` renamed in last); HIGH, migration or auto-release
   off → unsigned draft in the founder queue. Each commit is decided once (no repeated checks or model calls);
-  infrastructure failures retry at most `MAX_ATTEMPTS` times; a pending host release or no applied release stops it.
+  counted infrastructure failures retry at most `MAX_ATTEMPTS` times; genuine evidence transport outages follow their separate hourly wait policy; a pending host release or no applied release stops it.
   After the reviewer rejects a candidate, every later candidate on the same release base goes to the founder (a
   trivial new commit does not buy a new review). A review whose outcome is unknown (a transport error or a 502/500 after the signer may have
   asked the model) counts the same as a rejection on that base and decides the commit (REVIEW_UNKNOWN); only a review
