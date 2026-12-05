@@ -69,7 +69,10 @@ jobs:
           umask 022
           # Keep pytest temporary repos and archives in RAM (fast, removed after the step).
           TMPDIR="$(mktemp -d /dev/shm/ci-XXXXXX)"; export TMPDIR; trap 'rm -rf "$TMPDIR"' EXIT
+          # Isolate lifecycle tests from xdist worker failures.
+          python -u -m pytest -vv -n 0 tests/test_agent_lifecycle_postgres.py
           python -m pytest -q -rs -n 4 --dist loadgroup --durations=15 \
+            --ignore=tests/test_agent_lifecycle_postgres.py \
             --ignore=tests/test_external_release_postgres.py \
             --ignore=tests/test_open_work_postgres.py \
             --ignore=tests/test_deploy_interlock.py \
