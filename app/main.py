@@ -16,14 +16,15 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from sqlalchemy import func, select
 from starlette._utils import get_route_path
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
-                 event_router, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, registry,
-                 runreport, schemas, stage_c_ci, stage_c_worker, worker)
+                 event_router, metric_sources, metrics_store, models, notebook, packaging, planner, polar_metrics, registry,
+                 runreport, schemas, stage_c_ci, stage_c_close, stage_c_merge_executor, stage_c_handoff, stage_c_worker, worker)
 from app.config import settings
 from app.db import get_db
 from app.notify import NotificationService, fingerprint, notifier
@@ -48,6 +49,8 @@ app = FastAPI(
     version="0.1.0",
 )
 app.middleware("http")(api_auth.middleware)
+from app import planner_api  # noqa: E402 - C3 plan routes live in their own module
+app.include_router(planner_api.router)
 
 _DESK = Path(__file__).resolve().parent / "static" / "desk.html"
 
@@ -368,7 +371,7 @@ def founder_desk_command(body: schemas.DeskCommand, db: Session = Depends(get_db
     unit = _by_key(db, models.BusinessUnit, body.business_unit)
     if project and unit and project.business_unit_id != unit.id:
         raise HTTPException(422, f"project '{project.key}' is not in business unit '{unit.key}'")
-    task = create_task(schemas.TaskCreate(
+    task = _create_task(schemas.TaskCreate(
         title=" ".join((body.title or text[:200]).split()), description=text,
         status=enums.TaskStatus.READY, priority=body.priority, assigned_agent=body.agent,
         # The request text is the objective unless one was given: an empty objective would
@@ -666,8 +669,37 @@ def list_tasks(status: enums.TaskStatus | None = None, db: Session = Depends(get
     return db.execute(stmt.order_by(models.Task.priority, models.Task.created_at)).scalars().all()
 
 
+# A client creates work only in a state that runs nothing it was not allowed to run: IDEA, BACKLOG, or READY (which the
+# worker re-checks at claim). Every other state (REVIEW, DONE, CANCELLED, FAILED, BLOCKED, IN_PROGRESS, ...) is reached
+# only through the guarded status route, the worker or Stage C, so creation cannot skip the founder-only rules.
+_CREATE_STATES = (enums.TaskStatus.IDEA, enums.TaskStatus.BACKLOG, enums.TaskStatus.READY)
+# Context keys the server writes and later trusts. A client may not supply them at creation:
+#   improvement      Stage C lifecycle (stage_c.advance); done_refusal, the Desk and the Stage C read model read it
+#   remote_stage_c   B5 handoff binding (stage_c_handoff); released(), status_refusal and the snapshot read it
+#   write, stage_c   make the task a code-writing task: only the founder's POST /stage-c/tasks (scope re-checked) or a
+#                    handoff import sets them
+#   external_release the worker's release proof, fed to the agent as external input
+#   guardian         repo_guardian's finding; incident  event_router's provenance
+_SERVER_CONTEXT_KEYS = ("improvement", "remote_stage_c", "write", "stage_c", "external_release", "guardian", "incident")
+
+
 @app.post("/tasks", response_model=schemas.TaskOut, status_code=201)
 def create_task(body: schemas.TaskCreate, db: Session = Depends(get_db), request: Request = None):
+    """Create a task from a client body: initial states only, no server-owned context. Nothing is written on a refusal."""
+    if body.status not in _CREATE_STATES:
+        raise HTTPException(422, f"a task is created as {', '.join(s.value for s in _CREATE_STATES)}; "
+                                 f"{body.status.value} is reached only through the status route")
+    if body.context is not None and (reserved := sorted(set(body.context) & set(_SERVER_CONTEXT_KEYS))):
+        raise HTTPException(422, f"context keys {', '.join(reserved)} are written by the server, not at creation")
+    return _create_task(body, db, request)
+
+
+def _create_task(body: schemas.TaskCreate, db: Session, request: Request | None):
+    """Insert a task and its creation audit row. In-process callers (/desk/command, /stage-c/tasks) build `body`
+    themselves; client bodies go through create_task's checks first."""
+    # B5 trust boundary: handoff state in context is server-written only (release / import), never by a caller.
+    if refusal := stage_c_handoff.caller_context_refusal(body.context):
+        raise HTTPException(422, refusal)
     # §150 duplicate protection — an equivalent OPEN task blocks a new one.
     if body.dedupe_key:
         dup = db.execute(
@@ -754,6 +786,8 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
            else approval_identity.principal_of(request))
     if body.status == enums.TaskStatus.READY and not _may_requeue(who):
         raise HTTPException(403, "only the founder or a host operator may make a task READY")
+    if body.status == enums.TaskStatus.READY and (why := planner.founder_only_refusal(task, who)):
+        raise HTTPException(403, why)   # planned subtasks: founder only, never operator or admin credential
     # Same row lock as worker.recover_stale's claim recovery: a person's takeover (even a same-status
     # one, which changes no column) and the worker's requeue serialize, and each sees the other's result.
     db.refresh(task, with_for_update=True)
@@ -762,7 +796,7 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     # Worker-recorded error markers are facts: a status caller may neither write one nor overwrite one (erasing a
     # "PR closed" marker would turn a closed PR's task back into a retryable repair).
     reserved = (stage_c_worker.REPAIR_INTERRUPTED, stage_c_worker.JOB_UNFINISHED, stage_c_ci.MERGE_NOT_RECORDED,
-                stage_c_worker.PR_CLOSED, "PR_FAILED", "superseded:")
+                stage_c_ci.REFRESH_CONTEXT_NOT_REVIEWED, stage_c_worker.PR_CLOSED, "PR_FAILED", "superseded:")
     if body.error and (body.error.startswith(reserved) or (task.error or "").startswith(reserved)):
         db.rollback()
         raise HTTPException(422, "that error marker is recorded by the worker, not set through the status route")
@@ -778,8 +812,21 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     if body.status == enums.TaskStatus.DONE:
         if not (body.evidence or body.result):
             raise HTTPException(422, "DONE requires evidence or a result (§35, §130)")
-
-    before = redact_data(audit.snapshot(task))
+    # B5: a task handed to Stage C never runs here; the founder closes it by hand (DONE or CANCELLED).
+    if refusal := stage_c_handoff.status_refusal(db, task, body.status):
+        db.rollback()
+        raise HTTPException(409, f"{task.key}: {refusal}")
+    # A native Stage C task is DONE only once its founder merge is recorded from GitHub, never on an evidence string.
+    if body.status == enums.TaskStatus.DONE and (refusal := stage_c_worker.done_refusal(db, task)):
+        db.rollback()
+        raise HTTPException(409, f"{task.key}: {refusal}")
+    before = redact_data(audit.snapshot(task))   # before any change, the handoff's withdrawal included
+    # DONE/CANCELLED: the import is withdrawn on Stage C (signed, retried); audited as its own transition.
+    if stage_c_handoff.closed(db, task, body.status, who.id,
+                              {"result": body.result, "evidence": body.evidence, "reason": body.reason}):
+        db.commit()   # closing: the worker applies the close once Stage C's lease has expired (_finalize)
+        db.refresh(task)
+        return task
     previous = task.status
     task.status = body.status
     if body.result:
@@ -867,6 +914,12 @@ def report_run(key: str, body: schemas.RunReport, db: Session = Depends(get_db),
     # outcome, and for any change to REVIEW or a founder-closed task. Check under the row lock before writing;
     # `body.reported_by` is untrusted metadata, never the audit actor.
     db.refresh(task, with_for_update=True)
+    if stage_c_handoff.released(db, task):   # B5: a task handed to Stage C has no local runs on production
+        db.rollback()
+        raise HTTPException(409, f"{task.key} was handed to Stage C; production records no local run for it")
+    if stage_c_handoff.imported(db, task):   # B5: an import runs only through its handoff-bound claim (Stage C worker)
+        db.rollback()
+        raise HTTPException(409, f"{task.key} is a Stage C import; it runs only through its handoff-bound claim")
     st = body.herdr_state
     outcome = runreport.interpret(st)
     outcome.summary = redact(outcome.summary)
@@ -952,6 +1005,7 @@ def report_run(key: str, body: schemas.RunReport, db: Session = Depends(get_db),
     requeue_refusal = None
     if outcome.task_status == enums.TaskStatus.READY:
         requeue_refusal = (None if _may_requeue(who) else "only the founder or a host operator may re-queue a task") \
+            or planner.founder_only_refusal(task, who) \
             or (None if who.is_founder or not stage_c_worker.blocked_repair(db, task)
                 else "re-coding a stopped CI repair is the founder's decision") \
             or worker.ready_refusal(db, task)
@@ -1005,6 +1059,10 @@ def dispatch_plan(key: str, db: Session = Depends(get_db)) -> dict:
     so the server's job ends at producing an unambiguous instruction.
     """
     task = _by_key(db, models.Task, key)
+    if stage_c_handoff.imported(db, task):   # B5: never an attended Herdr plan; only the handoff-bound claim runs it
+        raise HTTPException(409, f"{key} is a Stage C import; it runs only through its handoff-bound claim")
+    if stage_c_handoff.released(db, task):   # B5: a task handed to Stage C has no local runs on production
+        raise HTTPException(409, f"{key} was handed to Stage C; production plans no local run for it")
     project = db.get(models.Project, task.project_id) if task.project_id else None
     agent = db.get(models.Agent, task.assigned_agent_id) if task.assigned_agent_id else None
     if agent is None:
@@ -1016,6 +1074,34 @@ def dispatch_plan(key: str, db: Session = Depends(get_db)) -> dict:
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return plan.as_dict()
+
+
+@app.post("/tasks/{key}/close-retry")
+def close_retry(key: str, request: Request, db: Session = Depends(get_db)) -> dict:
+    """G3: the verified founder re-opens a CLOSE_BLOCKED close of a withdrawn Stage C import for another bounded series."""
+    who = approval_identity.require_founder(request)
+    return {"retried": stage_c_close.retry(db, _by_key(db, models.Task, key), actor=who.id)}
+
+
+@app.post("/tasks/{key}/dispatch")
+def dispatch_task(key: str, request: Request, db: Session = Depends(get_db)) -> dict:
+    """C9: the verified founder dispatches ONE task to the server-side worker, with no terminal and no herdr `next_command`.
+    It asks the worker's own execution gate (worker._eligible: READY, opted in to unattended work, LOW risk, no approval gate,
+    dependencies DONE, owner in the registry, write authorization for a code task, daily budget, backoff) and, only if the
+    worker would run it, records the dispatch; the worker's next tick (about a minute) runs it. It never grants autonomy,
+    authorization or READY: a task that is not already eligible is refused with the gate's reason."""
+    who = approval_identity.require_founder(request)
+    task = _by_key(db, models.Task, key)
+    from app import registry   # late: the registry loads the agent specs from disk
+    reason, _spec = worker._eligible(db, task, registry.load())
+    if reason:
+        db.rollback()
+        raise HTTPException(409, reason)
+    audit.record(db, actor=who.id, action="task.dispatch", entity_type="task", entity_key=task.key, task_id=task.id,
+                 reason="founder dispatched the task to the server-side worker", after={"executor": "company-worker"})
+    db.commit()
+    return {"task": task.key, "dispatched": True, "executor": "company-worker", "next_command": None,
+            "runs": "on the worker's next tick"}
 
 
 @app.post("/dispatch/run")
@@ -1057,7 +1143,8 @@ def run_outer_loop(db: Session = Depends(get_db)) -> dict:
             .join(models.TaskDependency, models.Task.id == models.TaskDependency.depends_on_id)
             .where(models.TaskDependency.task_id == task.id)
         ).scalars())
-        reason = dispatch.skip_reason(task, agent, unit, dependency_statuses)
+        reason = ("stage_c_import" if stage_c_handoff.imported(db, task)   # B5: handoff-bound claim only
+                  else dispatch.skip_reason(task, agent, unit, dependency_statuses))
         if reason:
             skipped.append({"task": task.key, "reason": reason})
             continue
@@ -1106,13 +1193,52 @@ def stage_c_authorize(body: schemas.StageCAuthorize, request: Request, db: Sessi
     worker_sha = ((worker.worker_state(db).get("runtime") or {}).get("git_sha")) or ""
     if not api_sha or api_sha != worker_sha:
         raise HTTPException(409, "the API and the worker do not report the same deployed source SHA")
+    if body.handoff_id is not None and body.expected_source_sha is None:
+        raise HTTPException(422, "an imported task's authorization must name the source SHA the founder was shown")
+    if body.expected_source_sha is not None and body.expected_source_sha != api_sha:
+        raise HTTPException(409, "the deployed source SHA changed since it was shown; review it again")
     try:
         value = control.authorize_pilot(db, body.task_key, api_sha, founder=who.id,
-                                        ttl=timedelta(minutes=body.minutes))
+                                        ttl=timedelta(minutes=body.minutes), handoff_id=body.handoff_id,
+                                        payload_sha256=body.payload_sha256, publish_commit=body.publish_commit,
+                                        auto_publish=body.auto_publish)
     except ValueError as e:
         db.rollback()
         raise HTTPException(422, str(e))
-    return {k: value[k] for k in ("task_key", "source_sha", "expires_at", "issued_by", "action")}
+    return {k: value.get(k) for k in ("task_key", "source_sha", "expires_at", "issued_by", "action", "publish_commit",
+                                      "auto_publish")}
+
+
+@app.post("/stage-c/tasks", status_code=201)
+def stage_c_task(body: schemas.StageCTask, request: Request, db: Session = Depends(get_db)) -> dict:
+    """The founder's code task: BACKLOG, LOW risk, developer, company-os, writing only allowed Stage C files.
+    Founder only, from the verified principal. It runs nothing: Authorize Stage C and Mark READY still decide."""
+    approval_identity.require_founder(request)
+    scope = {"paths": body.paths, "context": body.context}
+    if stage_c_worker.scope_refused(scope, set(stage_c_worker.task_paths())):
+        raise HTTPException(422, "paths must be distinct allowed Stage C files; context must be other app/ or tests/ "
+                                 ".py files (at most 10, 20 files in all)")
+    task = _create_task(schemas.TaskCreate(
+        title=" ".join(body.title.split()), objective=body.objective, success_criteria=body.success_criteria,
+        status=enums.TaskStatus.BACKLOG, assigned_agent="developer", project="company-os",
+        risk_level=enums.RiskLevel.LOW, created_by="founder", reason="founder desk code task",
+        context={"autonomous": True, "write": True, "stage_c": scope}), db, request)
+    return {"key": task.key, "status": task.status.value}
+
+
+@app.post("/stage-c/reconcile-refresh", status_code=202)
+def stage_c_reconcile_refresh(body: schemas.StageCRefreshReconcile, request: Request,
+                              db: Session = Depends(get_db)) -> dict:
+    who = approval_identity.require_founder(request)
+    task = _by_key(db, models.Task, body.task_key)
+    if ((task.context or {}).get("improvement") or {}).get("stage") == "MERGED":
+        return {"outcome": "ALREADY_MERGED"}
+    event = audit.record(db, actor=who.id, action="stage-c.refresh_reconcile.requested",
+                         entity_type="task", entity_key=task.key, task_id=task.id,
+                         after=body.model_dump())
+    db.flush()
+    db.commit()
+    return {"outcome": "REQUESTED", "audit_id": event.id}
 
 
 @app.post("/stage-c/acceptance", status_code=201)
@@ -1160,6 +1286,178 @@ def stage_c_standing_revoke(body: schemas.StageCRevoke, request: Request, db: Se
 def stage_c_revoke(body: schemas.StageCRevoke, request: Request, db: Session = Depends(get_db)) -> dict:
     who = approval_identity.require_decider(request)  # withdrawing authority: founder or host operator
     return {"revoked": control.revoke_pilot_authorization(db, actor=who.id, reason=body.reason)}
+
+
+@app.post("/stage-c/tasks/{key}/revoke-authority", status_code=201)
+def stage_c_revoke_task(key: str, body: schemas.StageCTaskRevoke, request: Request,
+                        db: Session = Depends(get_db)) -> dict:
+    """The founder's persistent, task-scoped revocation of a Stage C task's authority (optionally one delivery head):
+    honoured by every grant, claim, run step, publication and merge check of that task from now on; another task's
+    authorization never clears it. Founder only, from the verified principal (no operator, admin or Desk token)."""
+    who = approval_identity.require_founder(request)
+    task = _by_key(db, models.Task, key)
+    db.refresh(task, with_for_update=True)
+    try:
+        out = stage_c_handoff.revoke_task_authority(db, task, founder=who.id, reason=body.reason,
+                                                    delivery_head=body.delivery_head)
+    except (PermissionError, ValueError) as e:
+        db.rollback()
+        raise HTTPException(422, str(e))
+    db.commit()
+    return out
+
+
+# --------------------------------------------------------------------------- B5 Desk -> Stage C handoff
+# app/stage_c_handoff.py; artifacts/handoff-design-2026-11-09/HANDOFF_DESIGN.md. Off by default on both sides.
+@app.post("/tasks/{key}/handoff", status_code=201)
+def release_task_to_stage_c(key: str, body: schemas.HandoffRelease, request: Request,
+                            db: Session = Depends(get_db)) -> dict:
+    """Production: the verified founder releases the STORED task to Stage C. The request names the task and
+    `source_sha256`, the digest of the task as the founder was shown it (required; stage_c_handoff.view_digest): the
+    packet is built server-side from the stored task, under its row lock, after its eligibility checks, and only if
+    the stored task still has that digest (409 otherwise). No content is ever taken from the request. The Desk
+    screen that computes and sends the digest ships with the Desk release (R4b, #110); until then only a caller that
+    computes it can release. Idempotent per task."""
+    who = approval_identity.require_founder(request)
+    state = worker.worker_state(db)
+    if state.get("status") in ("STALE", "NO_DATA"):   # a stopped worker's last flags are not a current capability
+        raise HTTPException(503, "HANDOFF_WORKER_STALE")
+    autonomy = state.get("autonomy") or {}
+    if autonomy.get("code_write_flag") is not False:
+        raise HTTPException(409, "this worker writes code itself; the handoff sender runs only where code write is off")
+    if autonomy.get("handoff_signing_key") is not True:   # the worker's heartbeat: it can sign, so it can send
+        raise HTTPException(503, "HANDOFF_DISABLED")
+    if autonomy.get("handoff_access") is not True:   # nor without the Access credentials: nothing would ever arrive
+        raise HTTPException(503, "HANDOFF_ACCESS_MISSING")   # refused before any state change
+    task = _by_key(db, models.Task, key)
+    try:
+        return stage_c_handoff.release(db, task, founder=who.id, shown_sha256=body.source_sha256)
+    except stage_c_handoff.HandoffError as e:
+        db.rollback()
+        raise HTTPException(e.status, e.code)
+
+
+@app.post("/tasks/{key}/merge", status_code=202)
+def merge_task(key: str, body: schemas.MergeRequest, request: Request, db: Session = Depends(get_db)) -> dict:
+    """C6: the verified founder authorizes the merge of ONE Stage C task's PR at exactly `head_sha` (typed twice, like
+    scripts/merge-pr). This records the founder merge grant only; the Stage C worker's executor merges through the existing
+    merge gate (reviewer APPROVE, exact-head CI, delivery evidence, handoff lease), and only if it holds a merge credential
+    (ENABLE_STAGE_C_MERGE_EXECUTOR). The default stays the founder's own merge."""
+    who = approval_identity.require_founder(request)
+    task = _by_key(db, models.Task, key)
+    try:
+        grant = stage_c_merge_executor.issue_grant(db, task, body.head_sha, body.typed_head, founder=who.id,
+                                                   ttl=timedelta(minutes=body.minutes))
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(422, str(e))
+    return {"task": key, "state": "MERGE_AUTHORIZED", "head_sha": grant["head_sha"], "expires_at": grant["expires_at"],
+            "issued_by": grant["issued_by"], "executor": "enabled" if stage_c_merge_executor.enabled() else "disabled"}
+
+
+@app.post("/tasks/{key}/merge/revoke")
+def revoke_merge(key: str, request: Request, db: Session = Depends(get_db)) -> dict:
+    who = approval_identity.principal_of(request)
+    try:
+        return {"revoked": stage_c_merge_executor.revoke_grant(db, key, actor=who.id)}
+    except PermissionError:
+        raise HTTPException(403, "only the founder or a host operator may revoke a merge grant")
+
+
+@app.get("/desk/reconciliation")
+def desk_reconciliation(request: Request, db: Session = Depends(get_db)) -> dict:
+    """Read-only reconciliation of every open task (app/reconciliation.py): status, time in status, blocker and its
+    evidence, admissibility and the one next action. Founder only, from the verified principal. Writes nothing."""
+    approval_identity.require_founder(request)
+    from app import reconciliation
+    return reconciliation.build(db)
+
+
+@app.get("/desk/handoffs")
+def desk_handoffs(request: Request, db: Session = Depends(get_db)) -> dict:
+    """Production: released tasks and the last authenticated Stage C report for each. Local read, no network call."""
+    approval_identity.require_founder(request)
+    return {"enabled": stage_c_handoff.sender_enabled(), "handoffs": stage_c_handoff.desk_list(db)}
+
+
+def _handoff_reply(method: str, path: str, status: int, request: bytes | None, data: dict) -> Response:
+    body = stage_c_handoff.canonical(data)
+    return Response(content=body, status_code=status, media_type="application/json",
+                    headers={stage_c_handoff.MAC_HEADER: stage_c_handoff.mac(method, path, status, request, body),
+                             "cache-control": "no-store"})
+
+
+def _handoff_service(request: Request, hid: str):
+    """Stage C machine routes: the receiver flag and exactly the handoff service principal, even in log mode."""
+    if not stage_c_handoff.receiver_enabled():
+        raise HTTPException(403, "the Stage C handoff receiver is disabled")
+    p = approval_identity.principal_of(request)
+    if p.id != stage_c_handoff.SERVICE or getattr(request.state, "caller", None) != "handoff":
+        raise HTTPException(401 if p.kind == "anonymous" else 403, "only the handoff service may call this route")
+    if not re.fullmatch(stage_c_handoff.UUID_RE, hid):
+        raise HTTPException(422, "MALFORMED")
+
+
+async def _handoff_body(request: Request) -> bytes:
+    body = b""
+    async for chunk in request.stream():   # bounded read: a chunk past the cap is refused before it is kept
+        if len(body) + len(chunk) > stage_c_handoff.MAX_REQUEST_BYTES:
+            raise HTTPException(413, "request too large")
+        body += chunk
+    return body
+
+
+def _json(body: bytes):
+    try:
+        return json.loads(body)
+    except ValueError:
+        raise HTTPException(422, "MALFORMED")
+
+
+def _handoff_call(method: str, path: str, request: bytes | None, fn, db: Session) -> Response:
+    try:
+        status, data = fn()
+    except stage_c_handoff.HandoffError as e:
+        db.rollback()
+        status, data = e.status, {"error": e.code}
+    return _handoff_reply(method, path, status, request, data)
+
+
+async def _handoff_call_off_loop(method: str, path: str, request: bytes | None, fn, db: Session) -> Response:
+    """The async receiver routes read their bounded body on the event loop, then run the blocking database work
+    (queries, row locks, commits) in the threadpool, so a lock wait never stalls other requests on this worker."""
+    return await run_in_threadpool(_handoff_call, method, path, request, fn, db)
+
+
+@app.put("/stage-c/handoff-api/{hid}")
+async def handoff_import(hid: str, request: Request, db: Session = Depends(get_db)) -> Response:
+    """Stage C: import one packet signed by production's release key (stage_c_handoff.import_packet)."""
+    _handoff_service(request, hid)
+    raw = await _handoff_body(request)
+    packet = _json(raw)
+    # The same route takes production's signed withdrawal of this import id (a body with "withdrawn": true).
+    fn = (stage_c_handoff.withdraw_import if isinstance(packet, dict) and "withdrawn" in packet
+          else stage_c_handoff.import_packet)
+    bound = stage_c_handoff.request_binding(raw, request.headers.get(stage_c_handoff.REQUEST_NONCE_HEADER))
+    return await _handoff_call_off_loop("PUT", get_route_path(request.scope), bound, lambda: fn(db, hid, packet), db)
+
+
+@app.get("/stage-c/handoff-api/{hid}")
+def handoff_snapshot(hid: str, request: Request, db: Session = Depends(get_db)) -> Response:
+    """Stage C: the report production shows on its Desk. A poll may carry production's signed "open" statement in
+    two headers; it is verified and recorded first (stage_c_handoff.confirm_open), and never changes the reply."""
+    _handoff_service(request, hid)
+    sent_at = request.headers.get(stage_c_handoff.OPEN_AT_HEADER)
+    if sent_at is not None:
+        raw_seq = request.headers.get(stage_c_handoff.OPEN_SEQ_HEADER, "")
+        stage_c_handoff.confirm_open(db, hid, sent_at, request.headers.get(stage_c_handoff.OPEN_SIG_HEADER),
+                                     nonce=request.headers.get(stage_c_handoff.OPEN_NONCE_HEADER, ""),
+                                     seq=int(raw_seq) if raw_seq.isdigit() and len(raw_seq) <= 12 else None,
+                                     publish=request.headers.get(stage_c_handoff.OPEN_PUBLISH_HEADER, ""),
+                                     change=request.headers.get(stage_c_handoff.OPEN_CHANGE_HEADER, ""))
+    bound = stage_c_handoff.request_binding(None, request.headers.get(stage_c_handoff.REQUEST_NONCE_HEADER))
+    return _handoff_call("GET", get_route_path(request.scope), bound,
+                         lambda: (200, stage_c_handoff.snapshot(db, hid)), db)
 
 
 @app.post("/control/agents")
