@@ -1868,10 +1868,13 @@ def test_the_evidence_release_passes_the_new_verifier_too(keys, policy):
     production (6f6bd9a), as the host does: they hold no recipe path (Dockerfile, requirements.txt are production's),
     so its evidence-free, running-format review passes the old and the new verifier. Contrast: the same manifest with
     Dockerfile or requirements.txt among its changed paths is refused by the new verifier (no evidence)."""
-    out = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "--no-renames", "6f6bd9a", "HEAD"],
+    # Pinned to the evidence release (4aac237) and its production base (6f6bd9a): a later branch that changes the recipe
+    # (#113's lock) is a recipe-changing release with its own evidence, not this one.
+    out = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "--no-renames",
+                          "6f6bd9a231af0de210f6e00dc16aabfff722562b", "4aac2372aae40b50798b1a0c51995cd82d42aec5"],
                          capture_output=True, text=True)
     if out.returncode != 0:
-        pytest.skip("production's release (6f6bd9a) is not in this clone")
+        pytest.skip("the pinned evidence release and its production base are not in this clone")
     paths = sorted(set(out.stdout.split()))
     assert paths and not set(paths) & {*rg.RECIPE_PATHS, "requirements.in"}, set(paths) & set(rg.RECIPE_PATHS)
     old_review = signed_review(diff=DIFF)
