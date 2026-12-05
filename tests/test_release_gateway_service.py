@@ -741,7 +741,7 @@ def test_deps_pypi_waits(w):
     asked, and it is retried at most hourly. Once PyPI answers, the commit proceeds to review as normal."""
     running_lock(w)
     bump(w)
-    w.provenance_error = OSError("pypi down")
+    w.provenance_error = ConnectionError("pypi down")
     outcomes = [tick_at(w, NOW + i * svc.EVIDENCE_RETRY_INTERVAL).get("outcome") for i in range(svc.MAX_ATTEMPTS + 3)]
     assert outcomes == ["WAITING_FOR_EVIDENCE"] * (svc.MAX_ATTEMPTS + 3), outcomes
     assert w.review_calls == [] and set(svc._read_state(w.cfg.state).get("attempts", {}).values()) <= {0}   # refunded
@@ -757,7 +757,7 @@ def test_deps_osv_waits(w):
     """An OSV outage waits like a PyPI outage: never GIVEN_UP, reviewer never asked, retried hourly; recovery proceeds."""
     running_lock(w)
     bump(w)
-    w.osv_error = OSError("osv down")
+    w.osv_error = ConnectionError("osv down")
     outcomes = [tick_at(w, NOW + i * svc.EVIDENCE_RETRY_INTERVAL)["outcome"] for i in range(svc.MAX_ATTEMPTS + 3)]
     assert outcomes == ["WAITING_FOR_EVIDENCE"] * (svc.MAX_ATTEMPTS + 3), outcomes
     assert w.review_calls == [] and len(w.osv_calls) == svc.MAX_ATTEMPTS + 3
@@ -1164,8 +1164,8 @@ def test_historical_rollback_outage_e2e(w, known_affected, malformed):
     assert revert != first
     assert w.inputs_of(revert) == w.inputs_of(first)
 
-    w.osv_error = OSError("OSV unavailable")
-    w.provenance_error = OSError("PyPI unavailable")
+    w.osv_error = ConnectionError("OSV unavailable")
+    w.provenance_error = ConnectionError("PyPI unavailable")
 
     review_count = len(w.review_calls)
 
@@ -1196,9 +1196,19 @@ def test_historical_rollback_outage_e2e(w, known_affected, malformed):
     assert not list(w.cfg.founder_queue.glob(f"*-{revert}.json"))
     assert rg.read_ledger(w.cfg.ledger)["last_sha"] == second
 
-    # OSV recovers; PyPI is still temporarily unavailable.
+    # OSV recovers, but unavailable PyPI must still block review.
     w.osv_error = None
     later = NOW + svc.EVIDENCE_RETRY_INTERVAL
+
+    out = tick_at(w, later)
+
+    assert out["outcome"] == "WAITING_FOR_EVIDENCE", out
+    assert len(w.review_calls) == review_count
+    assert not list(w.cfg.founder_queue.glob(f"*-{revert}.json"))
+
+    # Both services recover. Only current evidence may be reviewed.
+    w.provenance_error = None
+    later += svc.EVIDENCE_RETRY_INTERVAL
     out = tick_at(w, later)
 
     if known_affected:
@@ -1219,7 +1229,9 @@ def test_historical_rollback_outage_e2e(w, known_affected, malformed):
     assert evidence["historical_source"]["osv_reused"] is False
     assert evidence["osv"]["queried_at"] == later.isoformat()
     assert evidence["osv"] != original["evidence"]["dependencies"]["osv"]
-    assert evidence["provenance"] == original["evidence"]["dependencies"]["provenance"]
+    assert evidence["provenance"]["queried_at"] == later.isoformat()
+    assert evidence["provenance"] != original["evidence"]["dependencies"]["provenance"]
+    assert w.packets[-1]["dependencies"] == evidence
 
     apply_draft(rollback)
 
@@ -1313,3 +1325,75 @@ def test_observation_signature_tampering_refused(w):
         w.sync_observations()
 
     assert rg.read_dependency_observations(w.cfg.ledger) is None
+
+
+@pytest.mark.parametrize("source", ["osv", "provenance"])
+@pytest.mark.parametrize("failure", [
+    "http404",
+    "http403",
+    "tls",
+    "wrapped_tls",
+    "local_io",
+])
+def test_permanent_dependency_errors_spend_attempts(w, source, failure):
+    import ssl
+    import urllib.error
+
+    errors = {
+        "http404": urllib.error.HTTPError(
+            "https://example.invalid", 404, "not found", {}, None
+        ),
+        "http403": urllib.error.HTTPError(
+            "https://example.invalid", 403, "forbidden", {}, None
+        ),
+        "tls": ssl.SSLCertVerificationError(),
+        "wrapped_tls": urllib.error.URLError(
+            ssl.SSLCertVerificationError()
+        ),
+        "local_io": OSError("local persistence failure"),
+    }
+
+    running_lock(w)
+    sha = bump(w)
+
+    setattr(w, source + "_error", errors[failure])
+
+    outcomes = [
+        tick_at(
+            w, NOW + i * svc.EVIDENCE_RETRY_INTERVAL
+        )["outcome"]
+        for i in range(svc.MAX_ATTEMPTS + 1)
+    ]
+
+    assert outcomes == (
+        ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"]
+    )
+
+    assert not w.review_calls
+    assert not list(w.cfg.founder_queue.glob(f"*-{sha}.json"))
+
+
+@pytest.mark.parametrize("source", ["osv", "provenance"])
+def test_http503_refunds_dependency_attempt(w, source):
+    import urllib.error
+
+    running_lock(w)
+    sha = bump(w)
+
+    setattr(
+        w, source + "_error",
+        urllib.error.HTTPError(
+            "https://example.invalid", 503, "unavailable", {}, None
+        ),
+    )
+
+    assert w.tick()["outcome"] == "WAITING_FOR_EVIDENCE"
+    assert svc._read_state(w.cfg.state)["attempts"][sha] == 0
+    assert not w.review_calls
+
+    setattr(w, source + "_error", None)
+
+    out = tick_at(w, NOW + svc.EVIDENCE_RETRY_INTERVAL)
+
+    assert out["outcome"] == "FOUNDER_REQUIRED", out
+    assert len(w.review_calls) == 1
