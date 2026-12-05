@@ -1080,7 +1080,7 @@ def test_historical_rollback_outage_e2e(w, known_affected, malformed):
             )
 
 
-            if deps["historical_source"]["osv_reused"]:
+            if "historical_source" in deps:
                 rg.check_archived_vulnerabilities(
                     w.cfg.ledger, state, verified[0], deps,
                     policy=policy, founder_key=founder_key,
@@ -1103,7 +1103,7 @@ def test_historical_rollback_outage_e2e(w, known_affected, malformed):
             policy_sig=policy_sig,
             founder_key=founder_key,
             host_facts=host,
-            now=NOW,
+            now=rg._ts(m["issued_at"]),
             apply=apply,
             observe=lambda: observed,
         )
@@ -1173,6 +1173,7 @@ def test_historical_rollback_outage_e2e(w, known_affected, malformed):
         if malformed == "osv":
             w.osv_error = ValueError("malformed OSV answer")
         else:
+            w.osv_error = None
             w.provenance_error = ValueError("malformed PyPI answer")
 
         outcomes = [
@@ -1190,6 +1191,16 @@ def test_historical_rollback_outage_e2e(w, known_affected, malformed):
 
     out = w.tick()
 
+    assert out["outcome"] == "WAITING_FOR_EVIDENCE", out
+    assert len(w.review_calls) == review_count
+    assert not list(w.cfg.founder_queue.glob(f"*-{revert}.json"))
+    assert rg.read_ledger(w.cfg.ledger)["last_sha"] == second
+
+    # OSV recovers; PyPI is still temporarily unavailable.
+    w.osv_error = None
+    later = NOW + svc.EVIDENCE_RETRY_INTERVAL
+    out = tick_at(w, later)
+
     if known_affected:
         assert out["outcome"] == "REFUSED", out
         assert "known vulnerable" in out["detail"]
@@ -1205,8 +1216,9 @@ def test_historical_rollback_outage_e2e(w, known_affected, malformed):
     assert rollback["approver"] == "founder"
     assert rollback["images"] == original["images"]
     assert evidence["historical_source"]["sha"] == first
-    assert evidence["historical_source"]["osv_reused"] is True
-    assert evidence["osv"] == original["evidence"]["dependencies"]["osv"]
+    assert evidence["historical_source"]["osv_reused"] is False
+    assert evidence["osv"]["queried_at"] == later.isoformat()
+    assert evidence["osv"] != original["evidence"]["dependencies"]["osv"]
     assert evidence["provenance"] == original["evidence"]["dependencies"]["provenance"]
 
     apply_draft(rollback)
@@ -1280,7 +1292,7 @@ def test_observation_record_is_monotonic(w):
     }
 
     w.cfg.state.unlink(missing_ok=True)
-    (w.cfg.outbox / rg.DEPENDENCY_OBSERVATION_INBOX).unlink()
+    (w.cfg.outbox / rg.dependency_observation_inbox(w.keys["gateway"][1])).unlink()
 
     assert rg.read_dependency_observations(w.cfg.ledger) == {
         "a==1.0": ["GHSA-test"]
@@ -1292,7 +1304,7 @@ def test_observation_signature_tampering_refused(w):
         w.cfg, {"a==1.0": ["GHSA-test"]}
     )
 
-    path = w.cfg.outbox / rg.DEPENDENCY_OBSERVATION_INBOX
+    path = w.cfg.outbox / rg.dependency_observation_inbox(w.keys["gateway"][1])
     doc = json.loads(path.read_text())
     doc["observations"] = {}
     path.write_text(json.dumps(doc))

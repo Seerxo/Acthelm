@@ -157,8 +157,16 @@ def publish_dependency_observations(cfg, known):
         rg.NS_DEPENDENCY_OBSERVATIONS,
     )
 
+    public_key = subprocess.run(
+        ["ssh-keygen", "-y", "-f", str(cfg.gateway_key)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    ).stdout.strip()
+
     _write_json(
-        cfg.outbox / rg.DEPENDENCY_OBSERVATION_INBOX,
+        cfg.outbox / rg.dependency_observation_inbox(public_key),
         {"observations": payload, "signature": signature},
     )
 
@@ -844,7 +852,7 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
                         "historical build record identity mismatch"
                     )
 
-                facts = rg.rebind_applied_dependencies(
+                facts = rg.historical_dependency_facts(
                     event, source,
                     sha=sha,
                     lock_text=_blob(cfg, sha, "requirements.txt"),
@@ -875,31 +883,38 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
 
     if historical is not None:
         event, source = historical
-        live_osv = None
 
         try:
             with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):
                 live_osv = osv(facts, clock())
-                remember_osv(live_osv)
-                if not rg.valid_dependencies(
-                    facts | {"osv": live_osv}, sha
-                ):
-                    raise ValueError("invalid OSV response")
+
+            if not rg.valid_dependencies(
+                facts | {"osv": live_osv}, sha
+            ):
+                raise ValueError("invalid OSV response")
+
         except rg.Refused as error:
             return _decide(cfg, state, sha, "REFUSED", str(error), now)
+
         except (OSError, TimeoutError) as error:
-            if not transient_evidence_error(error):
-                return _infra(
+            if transient_evidence_error(error):
+                return _evidence_wait(
                     cfg, state, sha, attempts,
-                    f"historical evidence verification failed: {type(error).__name__}",
-                    now,
+                    "fresh OSV query unavailable", now,
                 )
+
+            return _infra(
+                cfg, state, sha, attempts,
+                "OSV verification failed", now,
+            )
+
         except Exception as error:
             return _infra(
                 cfg, state, sha, attempts,
-                f"historical OSV verification failed: {type(error).__name__}",
-                now,
+                f"OSV verification failed: {type(error).__name__}", now,
             )
+
+        remember_osv(live_osv)
 
         try:
             with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):
@@ -907,7 +922,7 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
                     _blob(cfg, sha, "requirements.txt"), clock()
                 )
                 if not rg.valid_dependencies(
-                    facts | {"provenance": live_provenance}, sha
+                    facts | {"osv": live_osv, "provenance": live_provenance}, sha
                 ):
                     raise ValueError("invalid provenance response")
 

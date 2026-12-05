@@ -2131,28 +2131,34 @@ def test_rollback_archive_selection(keys, policy, tmp_path):
 
 def test_rebind_historical_dependency_evidence():
     source = deps()
+    event = {"sha": SHA, "digest": "ab" * 32}
 
-    event = {
-        "sha": SHA,
-        "digest": "ab" * 32,
+    args = {
+        "sha": OTHER,
+        "lock_text": LOCK,
+        "running_lock": RUNNING_LOCK,
+    }
+
+    with pytest.raises(rg.Refused, match="fresh OSV"):
+        rg.rebind_applied_dependencies(event, source, **args)
+
+    live = source["osv"] | {
+        "queried_at": (NOW + timedelta(hours=1)).isoformat(),
+        "response_sha256": "ef" * 32,
     }
 
     d = rg.rebind_applied_dependencies(
-        event,
-        source,
-        sha=OTHER,
-        lock_text=LOCK,
-        running_lock=RUNNING_LOCK,
+        event, source, **args, osv=live
     )
 
     assert rg.valid_dependencies(d, OTHER)
     assert d["sha"] == OTHER
-    assert d["osv"] == source["osv"]
+    assert d["osv"] == live
     assert d["provenance"] == source["provenance"]
     assert d["historical_source"] == {
         "sha": SHA,
         "digest": event["digest"],
-        "osv_reused": True,
+        "osv_reused": False,
     }
 
     packet = rg.review_packet(
@@ -2160,32 +2166,16 @@ def test_rebind_historical_dependency_evidence():
     )
 
     assert rg.valid_packet(packet)
-    assert "Historical dependency evidence" in rg.review_prompt(packet)
-    assert "not a current vulnerability scan" in rg.review_prompt(packet)
-
-    live = source["osv"] | {
-        "queried_at": (NOW + timedelta(hours=1)).isoformat()
-    }
-
-    fresh = rg.rebind_applied_dependencies(
-        event,
-        source,
-        sha=OTHER,
-        lock_text=LOCK,
-        running_lock=RUNNING_LOCK,
-        osv=live,
-    )
-
-    assert fresh["osv"] == live
-    assert fresh["historical_source"]["osv_reused"] is False
+    assert "fresh OSV query is mandatory" in rg.review_prompt(packet)
 
     with pytest.raises(rg.Refused):
         rg.rebind_applied_dependencies(
-            event, source,
-            sha=OTHER,
-            lock_text=LOCK.replace("a==1.0", "a==9.0"),
-            running_lock=RUNNING_LOCK,
+            event, source, osv=live,
+            **(args | {
+                "lock_text": LOCK.replace("a==1.0", "a==9.0")
+            }),
         )
+
 
 
 def test_host_independently_checks_historical_evidence():
@@ -2205,6 +2195,7 @@ def test_host_independently_checks_historical_evidence():
         sha=OTHER,
         lock_text=LOCK,
         running_lock=RUNNING_LOCK,
+        osv=source["osv"],
     )
 
     m["evidence"]["dependencies"] = d
@@ -2250,15 +2241,29 @@ def test_host_independently_checks_historical_evidence():
             m | {"approver": "gateway"}, host
         )
 
-    # Altered vulnerability evidence must be refused.
     original = d["osv"]
-    d["osv"] = original | {"vulnerable": {}}
 
-    with pytest.raises(rg.Refused, match="differs from host archive"):
-        rg._check_dependencies(m, host)
+    d["osv"] = original | {
+        "queried_at": (NOW - timedelta(hours=3)).isoformat()
+    }
+
+    with pytest.raises(rg.Refused, match="recent OSV"):
+        rg._check_dependencies(m, host, now=NOW)
 
     d["osv"] = original
-    rg._check_dependencies(m, host)
+
+    with pytest.raises(rg.Refused, match="recent OSV"):
+        rg._check_dependencies(
+            m, host, now=NOW + timedelta(hours=3)
+        )
+
+    d["historical_source"]["osv_reused"] = True
+
+    with pytest.raises(rg.Refused, match="malformed"):
+        rg._check_dependencies(m, host, now=NOW)
+
+    d["historical_source"]["osv_reused"] = False
+    rg._check_dependencies(m, host, now=NOW)
 
 
 @pytest.mark.parametrize("outcome", ["applied", "failed"])

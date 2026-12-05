@@ -701,12 +701,10 @@ def review_prompt(packet: dict) -> str:
         return RELEASE_REVIEW_PROMPT + (
             "\nHistorical dependency evidence: the source identifies an "
             "already applied release with identical build inputs and image IDs. "
-            "Provenance is historical. If osv_reused is true, the OSV result "
-            "is historical, not a current vulnerability scan. "
-            "The original query times are preserved. "
-            "Historical OSV covers the original query scope, not necessarily "
-            "all versions changed relative to the currently running release. "
-            "Do not infer current absence of vulnerabilities from old evidence. "
+            "Only verified inventory and provenance may be historical. "
+            "A fresh OSV query is mandatory for the current candidate. "
+            "OSV transport failures block review and release. "
+            "The original provenance query time is preserved. "
             "Judge the full candidate diff independently.\n"
         )
     return RELEASE_REVIEW_PROMPT if "dependencies" in packet else RELEASE_REVIEW_PROMPT_V1
@@ -968,7 +966,7 @@ def valid_dependencies(d, sha: str) -> bool:
                 and SHA.fullmatch(historical["sha"])
                 and historical["sha"] != sha
                 and digest_ok(historical["digest"])
-                and isinstance(historical["osv_reused"], bool)
+                and historical["osv_reused"] is False
                 and inst["built_from_sha"] == historical["sha"]
             ):
                 return False
@@ -1109,7 +1107,7 @@ def _check_evidence(m: dict, policy: dict, diff, now: datetime, base: str | None
                                         m["evidence"].get("dependencies")), policy, now)
 
 
-def _check_dependencies(m: dict, host_facts: dict) -> None:
+def _check_dependencies(m: dict, host_facts: dict, *, now=None) -> None:
     """The dependency evidence the review saw (already bound by packet_sha256) must exist exactly when the release
     changes the image recipe, and must be about this host's own image inputs, build record and bound api image."""
     deps = m["evidence"].get("dependencies")
@@ -1125,6 +1123,24 @@ def _check_dependencies(m: dict, host_facts: dict) -> None:
     if deps["inputs_digest"] != host_facts.get("inputs_digest"):
         raise Refused("dependency evidence is for other image inputs than the host computed")
     historical = deps.get("historical_source")
+
+    if historical is not None:
+        age = (
+            _ts(m["issued_at"]) -
+            _ts(deps["osv"]["queried_at"])
+        ).total_seconds()
+
+        apply_age = (
+            (now or _ts(m["issued_at"])) -
+            _ts(deps["osv"]["queried_at"])
+        ).total_seconds()
+
+        if not (
+            -CLOCK_SKEW_S <= age <= 7200
+            and -CLOCK_SKEW_S <= apply_age <= 7200
+        ):
+            raise Refused("historical rollback requires a recent OSV query")
+
     expected_build_sha = m["sha"]
 
     if historical is not None:
@@ -1154,7 +1170,7 @@ def _check_dependencies(m: dict, host_facts: dict) -> None:
             sha=m["sha"],
             lock_text=locks.get("release") or "",
             running_lock=locks.get("running") or "",
-            osv=None if historical["osv_reused"] else deps["osv"],
+            osv=deps["osv"],
         )
 
         if expected != deps:
@@ -1341,7 +1357,7 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
             raise Refused("high-risk change signed by the gateway: founder signature required")
         if not policy["auto_release"]:
             raise Refused("automatic release is switched off by policy")
-    _check_dependencies(m, host_facts)
+    _check_dependencies(m, host_facts, now=now)
     return m
 
 
@@ -1677,11 +1693,11 @@ def find_applied_dependency_evidence(
     return None
 
 
-def rebind_applied_dependencies(
+def historical_dependency_facts(
     event: dict, source: dict, *, sha: str,
-    lock_text: str, running_lock: str, osv=None
+    lock_text: str, running_lock: str
 ) -> dict:
-    """Bind original applied evidence to a new exact-image candidate."""
+    """Verified historical inventory and provenance, without OSV evidence."""
     if (
         not valid_dependencies(source, event["sha"])
         or "historical_source" in source
@@ -1705,13 +1721,29 @@ def rebind_applied_dependencies(
         **source,
         "sha": sha,
         "pins_changed": pins_changed(parse_pins(running_lock), pins),
-        "osv": source["osv"] if osv is None else osv,
+        "osv": None,
         "historical_source": {
             "sha": event["sha"],
             "digest": event["digest"],
-            "osv_reused": osv is None,
+            "osv_reused": False,
         },
     }
+
+    return result
+
+
+def rebind_applied_dependencies(
+    event: dict, source: dict, *, sha: str,
+    lock_text: str, running_lock: str, osv=None
+) -> dict:
+    if osv is None:
+        raise Refused("fresh OSV evidence is mandatory")
+
+    result = historical_dependency_facts(
+        event, source, sha=sha,
+        lock_text=lock_text, running_lock=running_lock,
+    )
+    result["osv"] = osv
 
     if not valid_dependencies(result, sha):
         raise Refused("invalid rebound dependency evidence")
@@ -1721,7 +1753,19 @@ def rebind_applied_dependencies(
 
 NS_DEPENDENCY_OBSERVATIONS = "seerxo-dependency-observations"
 MAX_OBSERVATION_BYTES = 2 << 20
-DEPENDENCY_OBSERVATION_INBOX = "dependency-observations.record"
+def dependency_observation_inbox(public_key):
+    """Scope observation envelopes to the enrolled gateway key."""
+    parts = public_key.split()
+
+    if len(parts) < 2:
+        raise Refused("invalid gateway public key")
+
+    identity = hashlib.sha256(
+        " ".join(parts[:2]).encode()
+    ).hexdigest()
+
+    return f"dependency-observations-{identity}.record"
+
 
 
 def merge_vulnerability_observations(*mappings):
