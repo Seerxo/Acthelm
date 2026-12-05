@@ -148,6 +148,21 @@ def _write_json(path: Path, obj) -> None:
         os.close(dfd)
 
 
+def publish_dependency_observations(cfg, known):
+    payload = rg.merge_vulnerability_observations(known)
+
+    signature = rg.sign(
+        rg.canonical(payload),
+        cfg.gateway_key,
+        rg.NS_DEPENDENCY_OBSERVATIONS,
+    )
+
+    _write_json(
+        cfg.outbox / rg.DEPENDENCY_OBSERVATION_INBOX,
+        {"observations": payload, "signature": signature},
+    )
+
+
 def _read_state(path: Path) -> dict:
     """The gateway's own memory. Missing is empty; anything unreadable or mistyped is refused (fail closed)."""
     try:
@@ -668,29 +683,48 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         ):
             raise ValueError("invalid OSV observation")
 
-        previous = state.get("known_vulnerable", {})
-        current = observation["vulnerable"]
-
-        for mapping in (previous, current):
-            if not isinstance(mapping, dict) or not all(
-                isinstance(k, str)
-                and isinstance(v, list)
-                and v
-                and all(isinstance(x, str) for x in v)
-                for k, v in mapping.items()
-            ):
-                raise rg.Refused("malformed vulnerability observations")
-
-        known = {
-            k: sorted(set(previous.get(k, [])) | set(current.get(k, [])))
-            for k in set(previous) | set(current)
-        }
-
-        if len(rg.canonical(known)) > (2 << 20):
-            raise rg.Refused("vulnerability observations exceed safe limit")
+        known = rg.merge_vulnerability_observations(
+            state.get("known_vulnerable", {}),
+            observation["vulnerable"],
+        )
 
         state = {**state, "known_vulnerable": known}
         _write_json(cfg.state, state)
+
+        protected = rg.read_dependency_observations(cfg.ledger)
+        if protected != known:
+            publish_dependency_observations(cfg, known)
+
+    def observations_ready(*, require=False):
+        nonlocal state
+
+        protected = rg.read_dependency_observations(cfg.ledger)
+        local = state.get("known_vulnerable", {})
+
+        known = rg.merge_vulnerability_observations(
+            protected if protected is not None else {},
+            local,
+        )
+
+        if known != local:
+            state = {**state, "known_vulnerable": known}
+            _write_json(cfg.state, state)
+
+        if protected == known:
+            return True
+
+        if protected is None and not known and not require:
+            return True
+
+        publish_dependency_observations(cfg, known)
+
+        return rg.read_dependency_observations(cfg.ledger) == known
+
+    if not observations_ready():
+        return record(
+            "WAITING_FOR_OBSERVATIONS",
+            reason="waiting for host to persist dependency observations",
+        )
 
     if ledger.get("pending"):
         return record("WAITING", reason="host has an unreconciled pending release")
@@ -855,13 +889,13 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
             return _decide(cfg, state, sha, "REFUSED", str(error), now)
         except (OSError, TimeoutError) as error:
             if not transient_evidence_error(error):
-                return _evidence_wait(
+                return _infra(
                     cfg, state, sha, attempts,
                     f"historical evidence verification failed: {type(error).__name__}",
                     now,
                 )
         except Exception as error:
-            return _evidence_wait(
+            return _infra(
                 cfg, state, sha, attempts,
                 f"historical OSV verification failed: {type(error).__name__}",
                 now,
@@ -881,13 +915,13 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
             return _decide(cfg, state, sha, "REFUSED", str(error), now)
         except (OSError, TimeoutError) as error:
             if not transient_evidence_error(error):
-                return _evidence_wait(
+                return _infra(
                     cfg, state, sha, attempts,
                     f"historical evidence verification failed: {type(error).__name__}",
                     now,
                 )
         except Exception as error:
-            return _evidence_wait(
+            return _infra(
                 cfg, state, sha, attempts,
                 f"historical provenance verification failed: {type(error).__name__}",
                 now,
@@ -951,6 +985,17 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
             return _infra(cfg, state, sha, attempts, f"dependency query failed: {type(error).__name__}", now)
         if not rg.valid_dependencies(dependencies, sha):
             return _decide(cfg, state, sha, "REFUSED", "the dependency evidence is malformed or too large", now)
+    if not observations_ready(require=historical is not None):
+        state = {
+            **state,
+            "attempts": {**state.get("attempts", {}), sha: attempts},
+        }
+        return record(
+            "WAITING_FOR_OBSERVATIONS",
+            sha=sha,
+            reason="waiting for host to persist dependency observations",
+        )
+
     nonce = secrets.token_hex(16)
     packet = rg.review_packet(cfg.repository, running, sha, diff, nonce, dependencies)   # base: what runs
     size = rg.reasoner_request_bytes(packet)

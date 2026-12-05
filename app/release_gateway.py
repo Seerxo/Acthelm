@@ -704,6 +704,8 @@ def review_prompt(packet: dict) -> str:
             "Provenance is historical. If osv_reused is true, the OSV result "
             "is historical, not a current vulnerability scan. "
             "The original query times are preserved. "
+            "Historical OSV covers the original query scope, not necessarily "
+            "all versions changed relative to the currently running release. "
             "Do not infer current absence of vulnerabilities from old evidence. "
             "Judge the full candidate diff independently.\n"
         )
@@ -1715,6 +1717,141 @@ def rebind_applied_dependencies(
         raise Refused("invalid rebound dependency evidence")
 
     return result
+
+
+NS_DEPENDENCY_OBSERVATIONS = "seerxo-dependency-observations"
+MAX_OBSERVATION_BYTES = 2 << 20
+DEPENDENCY_OBSERVATION_INBOX = "dependency-observations.record"
+
+
+def merge_vulnerability_observations(*mappings):
+    """Monotonic union: an observation cannot erase an older advisory."""
+    known = {}
+
+    for mapping in mappings:
+        if not isinstance(mapping, dict):
+            raise Refused("malformed vulnerability observations")
+
+        for pair, advisories in mapping.items():
+            if (
+                not isinstance(pair, str)
+                or not pair
+                or not isinstance(advisories, list)
+                or not advisories
+                or not all(
+                    isinstance(a, str) and a
+                    for a in advisories
+                )
+            ):
+                raise Refused("malformed vulnerability observations")
+
+            known[pair] = sorted(
+                set(known.get(pair, [])) | set(advisories)
+            )
+
+    if len(canonical(known)) > MAX_OBSERVATION_BYTES:
+        raise Refused("vulnerability observations exceed safe limit")
+
+    return known
+
+
+def dependency_observation_path(ledger):
+    return ledger.parent / "dependency-observations.json"
+
+
+def read_dependency_observations(ledger):
+    """Read only a bounded, root-protected observation record."""
+    path = dependency_observation_path(ledger)
+
+    try:
+        fd = os.open(
+            path,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Refused("unreadable dependency observations") from None
+
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != ledger.stat().st_uid
+            or info.st_mode & 0o022
+            or info.st_size > 4 * MAX_OBSERVATION_BYTES
+        ):
+            raise Refused("untrusted dependency observations")
+
+        raw = stream.read(4 * MAX_OBSERVATION_BYTES + 1)
+
+    if len(raw) > 4 * MAX_OBSERVATION_BYTES:
+        raise Refused("oversized dependency observations")
+
+    try:
+        return merge_vulnerability_observations(json.loads(raw))
+    except (ValueError, TypeError):
+        raise Refused("malformed dependency observations") from None
+
+
+def accept_dependency_observations(
+    ledger, payload, signature, gateway_key
+):
+    """Called by the host, never by the unprivileged gateway."""
+    known = merge_vulnerability_observations(payload)
+
+    if not isinstance(signature, str) or not verify(
+        canonical(known),
+        signature,
+        gateway_key,
+        NS_DEPENDENCY_OBSERVATIONS,
+    ):
+        raise Refused("invalid dependency observation signature")
+
+    previous = read_dependency_observations(ledger)
+    merged = merge_vulnerability_observations(
+        previous if previous is not None else {},
+        known,
+    )
+
+    if previous != merged:
+        _write_atomic(
+            dependency_observation_path(ledger),
+            merged,
+        )
+
+    return merged
+
+
+def check_known_dependency_vulnerabilities(ledger, dependencies):
+    known = read_dependency_observations(ledger)
+
+    if known is None:
+        raise Refused("host dependency observation record is missing")
+
+    if not isinstance(dependencies, dict) or not valid_dependencies(
+        dependencies, dependencies.get("sha")
+    ):
+        raise Refused("malformed rollback dependency evidence")
+
+    known = merge_vulnerability_observations(
+        known, dependencies["osv"]["vulnerable"]
+    )
+
+    targets = {
+        f"{n}=={v}" for n, v in dependencies["installed"]["packages"]
+    } | {
+        f"{n}=={v}" for n, v, _ in dependencies["pins"]
+    }
+
+    affected = targets & set(known)
+    if affected:
+        raise Refused(
+            "rollback target has known vulnerable dependencies: "
+            + ", ".join(sorted(affected))
+        )
 
 
 def check_archived_vulnerabilities(

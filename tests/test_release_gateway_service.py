@@ -8,10 +8,12 @@ import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
-from app import release_gateway as rg, release_gateway_service as svc
+from app import release_gateway as rg, release_gateway_service as svc, release_host as host
 
 pytestmark = pytest.mark.skipif(not (shutil.which("ssh-keygen") and shutil.which("git")), reason="needs git, ssh-keygen")
 
@@ -162,9 +164,39 @@ class World:
         att = rg.attestation("codex", packet, out, NOW.isoformat())
         return {"attestation": att, "signature": rg.sign(rg.canonical(att), self.keys[self.review_key][0], rg.NS_REVIEW)}
 
-    def tick(self, clock=None, now=NOW):
-        return svc.tick(self.cfg, now=now, clock=clock or (lambda: now), checks=self.checks, review=self.review,
-                        osv=self.osv, provenance=self.provenance)
+    def sync_observations(self):
+        host.sync_dependency_observations(
+            SimpleNamespace(
+                ledger=self.cfg.ledger,
+                inboxes=[self.cfg.outbox],
+            ),
+            self.keys["gateway"][1],
+        )
+
+    def tick(self, clock=None, now=NOW, auto_ack=True):
+        def run():
+            return svc.tick(
+                self.cfg, now=now,
+                clock=clock or (lambda: now),
+                checks=self.checks, review=self.review,
+                osv=self.osv, provenance=self.provenance,
+            )
+
+        if not auto_ack:
+            return run()
+
+        publish = svc.publish_dependency_observations
+
+        def publish_and_sync(cfg, known):
+            publish(cfg, known)
+            self.sync_observations()
+
+        with patch.object(
+            svc,
+            "publish_dependency_observations",
+            publish_and_sync,
+        ):
+            return run()
 
     def host_verify(self, name):
         """What the production host does with the outbox entry, from its own clone (here: the work tree)."""
@@ -546,7 +578,7 @@ def test_deps_tick_ok(w):
     assert d["pins_changed"] == [["a", "0.9", "1.0"]] and d["installed"]["image"] == draft["images"]["api"]
     assert d["install"]["status"] == "ready" and "command" not in d["install"]
     raw = rg.canonical(draft)                       # the founder signs the queued draft; the host verifies it
-    w.cfg.outbox.mkdir()
+    w.cfg.outbox.mkdir(exist_ok=True)
     (w.cfg.outbox / "x.json").write_bytes(raw)
     (w.cfg.outbox / "x.sig").write_text(rg.sign(raw, w.keys["founder"][0], rg.NS_RELEASE))
     assert w.host_verify("x")["sha"] == sha and running != sha
@@ -682,7 +714,7 @@ def test_deps_simulated_113_carries_full_evidence_including_provenance(w):
     assert ["opentelemetry-api", None, "1.45.2"] in d["pins_changed"]
     draft = json.loads(next(w.cfg.founder_queue.iterdir()).read_text())
     raw = rg.canonical(draft)
-    w.cfg.outbox.mkdir()
+    w.cfg.outbox.mkdir(exist_ok=True)
     (w.cfg.outbox / "x.json").write_bytes(raw)
     (w.cfg.outbox / "x.sig").write_text(rg.sign(raw, w.keys["founder"][0], rg.NS_RELEASE))
     assert w.host_verify("x")["sha"] == sha
@@ -869,7 +901,10 @@ def test_malformed_request(w):
     w.review_error = svc.ReviewNotAsked("review signer declined before review: HTTP 400")
     outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 2)]
     assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] * 2
-    assert len(w.review_calls) == svc.MAX_ATTEMPTS and not w.cfg.outbox.exists()
+    assert len(w.review_calls) == svc.MAX_ATTEMPTS
+    assert not list(w.cfg.outbox.glob("*.json"))
+    assert not list(w.cfg.outbox.glob("*.sig"))
+    assert not list(w.cfg.founder_queue.glob("*.json"))
 
 
 @pytest.mark.parametrize("bad", [
@@ -941,8 +976,13 @@ def test_deps_deadline_waits(w):
     assert w.review_calls == [] and set(svc._read_state(w.cfg.state).get("attempts", {}).values()) <= {0}
 
 
-@pytest.mark.parametrize("known_affected", [False, True])
-def test_historical_rollback_outage_e2e(w, known_affected):
+@pytest.mark.parametrize("known_affected, malformed", [
+    (False, None),
+    (True, None),
+    (False, "osv"),
+    (False, "pypi"),
+])
+def test_historical_rollback_outage_e2e(w, known_affected, malformed):
     running = running_lock(w)
     ledger = rg.read_ledger(w.cfg.ledger)
     config_id = "ef" * 32
@@ -1035,6 +1075,10 @@ def test_historical_rollback_outage_e2e(w, known_affected):
             )
             assert verified is not None
             host["historical_dependency_evidence"] = verified
+            rg.check_known_dependency_vulnerabilities(
+                w.cfg.ledger, deps
+            )
+
 
             if deps["historical_source"]["osv_reused"]:
                 rg.check_archived_vulnerabilities(
@@ -1125,6 +1169,25 @@ def test_historical_rollback_outage_e2e(w, known_affected):
 
     review_count = len(w.review_calls)
 
+    if malformed:
+        if malformed == "osv":
+            w.osv_error = ValueError("malformed OSV answer")
+        else:
+            w.provenance_error = ValueError("malformed PyPI answer")
+
+        outcomes = [
+            tick_at(w, NOW + i * svc.EVIDENCE_RETRY_INTERVAL)["outcome"]
+            for i in range(svc.MAX_ATTEMPTS + 1)
+        ]
+
+        assert outcomes == (
+            ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"]
+        )
+        assert len(w.review_calls) == review_count
+        assert rg.read_ledger(w.cfg.ledger)["last_sha"] == second
+        assert not list(w.cfg.founder_queue.glob(f"*-{revert}.json"))
+        return
+
     out = w.tick()
 
     if known_affected:
@@ -1178,3 +1241,63 @@ def test_transient_evidence_error_classification():
     assert not svc.transient_evidence_error(
         urllib.error.URLError(ssl.SSLCertVerificationError())
     )
+
+
+def test_observation_ack_required_before_review(w):
+    running_lock(w)
+    sha = bump(w)
+
+    result = w.tick(auto_ack=False)
+
+    assert result["outcome"] == "WAITING_FOR_OBSERVATIONS"
+    assert not w.review_calls
+    assert rg.read_dependency_observations(w.cfg.ledger) is None
+
+    state = svc._read_state(w.cfg.state)
+    assert state["attempts"][sha] == 0
+
+    w.sync_observations()
+
+    assert rg.read_dependency_observations(w.cfg.ledger) == {
+        "a==0.9": ["GHSA-x"]
+    }
+
+    assert w.tick(auto_ack=False)["outcome"] == "FOUNDER_REQUIRED"
+    assert len(w.review_calls) == 1
+
+
+def test_observation_record_is_monotonic(w):
+    svc.publish_dependency_observations(
+        w.cfg, {"a==1.0": ["GHSA-test"]}
+    )
+    w.sync_observations()
+
+    svc.publish_dependency_observations(w.cfg, {})
+    w.sync_observations()
+
+    assert rg.read_dependency_observations(w.cfg.ledger) == {
+        "a==1.0": ["GHSA-test"]
+    }
+
+    w.cfg.state.unlink(missing_ok=True)
+    (w.cfg.outbox / rg.DEPENDENCY_OBSERVATION_INBOX).unlink()
+
+    assert rg.read_dependency_observations(w.cfg.ledger) == {
+        "a==1.0": ["GHSA-test"]
+    }
+
+
+def test_observation_signature_tampering_refused(w):
+    svc.publish_dependency_observations(
+        w.cfg, {"a==1.0": ["GHSA-test"]}
+    )
+
+    path = w.cfg.outbox / rg.DEPENDENCY_OBSERVATION_INBOX
+    doc = json.loads(path.read_text())
+    doc["observations"] = {}
+    path.write_text(json.dumps(doc))
+
+    with pytest.raises(rg.Refused, match="signature"):
+        w.sync_observations()
+
+    assert rg.read_dependency_observations(w.cfg.ledger) is None
