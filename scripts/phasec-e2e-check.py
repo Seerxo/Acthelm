@@ -44,6 +44,16 @@ def load(directory: Path, name: str):
     return text if name.endswith(".txt") else json.loads(text)
 
 
+# Format guard only (not authentication), the same rule as app/approval_identity.is_founder_id. Kept here so the checker
+# stays independent of the app; tests/test_pilot_check.py asserts the two agree.
+_FOUNDER_ID = re.compile(r"founder:access:[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}")
+_MAX_ID = 100
+
+
+def _is_founder_id(value) -> bool:
+    return isinstance(value, str) and len(value) <= _MAX_ID and _FOUNDER_ID.fullmatch(value) is not None
+
+
 def _audit(rows, action: str, key: str | None = None) -> list[dict]:
     rows = rows if isinstance(rows, list) else []
     return sorted((r for r in rows if isinstance(r, dict) and r.get("action") == action
@@ -114,8 +124,7 @@ def check(ev: dict, *, founder_login: str, path: str = "tests/test_metrics.py",
         # bound to this handoff and digest that production recorded, and a runnable Stage C task under a current
         # production "open" statement.
         releases = _audit(pa, "handoff.release", P)
-        from app import approval_identity   # the release route's own founder identity check
-        need(any(approval_identity.is_founder_id(r.get("actor")) for r in releases), "no founder release recorded")
+        need(any(_is_founder_id(r.get("actor")) for r in releases), "no founder release recorded")
         if sa is not None:
             imports = [r for r in _audit(sa, "handoff.import") if r.get("entity_key") == f"handoff:{h['id']}"]
             need(len(imports) == 1, f"Stage C has {len(imports)} successful imports of this handoff (need exactly 1)")

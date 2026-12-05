@@ -171,7 +171,27 @@ class Journey:
         return out
 
     # 9. the founder closes the task on production (Desk status route), then the lease applies it
+    def verify_production(self, key, merge):
+        """Production runs the merge commit and main CI is green on it: the VERIFIED state a DONE needs (the same steps
+        as the phasec e2e). Nothing here writes the DONE; the status route still refuses without VERIFIED."""
+        import os
+        from unittest import mock
+        from app import stage_c_verify, watchdog
+        main = {"main_ci": "success", "live_contains_merge": True}   # the shape gh_facts gives (phasec e2e)
+        with mock.patch.object(stage_c_verify, "gh_facts", lambda *a, **k: dict(main)), \
+                mock.patch.dict(os.environ, {"COMPANY_OS_GIT_SHA": merge}):
+            with Session(self.w.prod) as s:
+                watchdog.record_host_metrics(s, {"cpu_used_pct": 1, "runtime": {"api_sha": merge, "worker_sha": merge}})
+            with Session(self.w.prod) as s:
+                task = s.scalar(select(models.Task).where(models.Task.key == key))
+                task.context = {**(task.context or {}), "remote_stage_c": {
+                    **((task.context or {}).get("remote_stage_c") or {}), "next_attempt_at": None}}
+                s.commit()
+            self.w.sync()
+
     def close(self, key, status="DONE", **body):
+        if status == "DONE":
+            self.verify_production(key, MERGE)
         with self.w.on("prod"):
             r = self.w.client().post(f"/tasks/{key}/status", headers=ASSERT, json={
                 "status": status, "actor": "founder", "result": f"merged as PR {PR}", "evidence": "CI green, PR merged", **body})
