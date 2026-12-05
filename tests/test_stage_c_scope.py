@@ -92,7 +92,7 @@ def test_task_paths_are_bounded_and_distinct(profile):
 def test_a_secret_shaped_path_is_refused_even_inside_a_profile_directory(profile):
     profile(["app/", "tests/"])
     for secret in ("app/ghp_" + "a" * 36 + ".py", "app/token_" + "a1" * 20 + ".py"):         # shapes the redactor masks
-        assert sc.SCOPE_PATH.fullmatch(secret) and not sc.path_allowed(secret, sc.allow_patterns())
+        assert sc._identifier_path(secret) and not sc.path_allowed(secret, sc.allow_patterns())
 
 
 # ------------------------------------------------------------------ the real call sites
@@ -152,3 +152,37 @@ def test_host_readiness_refuses_an_unsupported_profile(profile, monkeypatch):
     assert stage_c_worker.host_ready(db) == "stage_c_profile_not_supported"
     profile(["app/", "tests/"])
     assert stage_c_worker.host_ready(db) != "stage_c_profile_not_supported"
+
+
+@pytest.mark.parametrize("path", [
+    "app/" + "app/" * 10000 + "invalid!",
+    "tests/" + "a" * 100000 + "!",
+    "app//x.py",
+    "app/x.py/",
+    "app/x.PY",
+ ], ids=[
+    "long_nested_path",
+    "long_identifier",
+    "empty_segment",
+    "directory_suffix",
+    "uppercase_extension",
+])
+def test_invalid_paths_without_regex_backtracking(path):
+    assert not sc.path_valid(path)
+    assert not stage_c_worker._scope_path(path)
+
+
+@pytest.mark.parametrize("path", [
+    "app/x.py",
+    "app/nested/x_1.py",
+    "tests/test_x.py",
+])
+def test_identifier_path_grammar_preserved(path):
+    assert sc.path_valid(path)
+    assert stage_c_worker._scope_path(path)
+
+
+def test_profile_directory_grammar_preserved():
+    assert not sc.profile_refused(["app/", "tests/nested/"])
+    assert sc.profile_refused(["app//"])
+    assert sc.profile_refused(["app/../"])

@@ -18,7 +18,6 @@ from sqlalchemy import func, select
 from app import (audit, control, coder_source, enums, models, project_profiles, providers, repo_guardian,
                  repo_guardian_github, stage_c, stage_c_ci, stage_c_credential_boundary, stage_c_scope, stage_c_handoff,
                  stage_c_merge_gate, stage_c_runner, stage_c_verify)
-from app.redact import redact
 
 REPOSITORY = "seerxo/acthelm"
 POLICY = Path(__file__).resolve().parents[1] / "agents/repository_guardian.yaml"
@@ -118,14 +117,9 @@ def admission(db, task, read_only=False):
     return "stage_c_scope_refused" if scope_refused(ctx.get("stage_c"), profile_paths) else None
 
 
-_SCOPE_PATH = re.compile(r"(app|tests)(/[a-z0-9_]+)+\.py")
-
-
 def _scope_path(p) -> bool:
-    """A repository path as a plain identifier path (app/... or tests/..., lowercase words, .py) that a secret
-    scanner leaves unchanged: never free text, a credential or a value hidden in a path-shaped string."""
-    return isinstance(p, str) and _SCOPE_PATH.fullmatch(p) is not None and coder_source._safe_path(p) \
-        and redact(p) == p
+    """Use the shared, non-backtracking repository path validator."""
+    return stage_c_scope.path_valid(p)
 
 
 def scope_refused(scope, profile_paths) -> bool:
