@@ -1638,7 +1638,15 @@ def test_a_false_marker_never_drops_a_base_package():
     assert rg.inventory_problem([["a", "1.0"]], pins) is not None                          # no pip: refused
     assert rg.inventory_problem([["a", "1.0"], ["pip", "99"]], pins) is not None           # the false pin: refused
     assert rg.inventory_problem([["a", "1.0"], ["pip", "25.0.1"]], pins) is None
-    assert rg.inventory_problem([["a", "1.0"], ["pip", "26.0"]], [["a", "1.0", ""], ["pip", "26.0", ""]]) is None
+    assert rg.inventory_problem([["a", "1.0"], ["pip", "26.0"]], [["a", "1.0", ""], ["pip", "26.0", ""]]) is not None
+
+
+def test_an_applicable_pin_cannot_override_a_base_package():
+    """47fcb6f REJECT (signer findings log): an applicable pip pin overrode BASE_PACKAGES, so an image with pip 26.0
+    passed while the reviewer was told pip is 25.0.1. The base version is fixed for any applicable pin."""
+    pins = [["a", "1.0", ""], ["pip", "26.0", ""]]
+    assert "base package" in rg.inventory_problem([["a", "1.0"], ["pip", "26.0"]], pins)
+    assert rg.inventory_problem([["a", "1.0"], ["pip", "25.0.1"]], [["a", "1.0", ""], ["pip", "25.0.1", ""]]) is None
 
 
 def test_pathological_lock_line():

@@ -915,6 +915,11 @@ def inventory_ok(installed) -> bool:
 def inventory_problem(packages: list, pins: list) -> str | None:
     """None only if `packages` is exactly the pins whose markers hold (marker_holds) plus BASE_PACKAGES, each at its
     version, and nothing else. Raises Refused for a marker that cannot be evaluated."""
+    for n, v, marker in pins:
+        # The base image's own packages are fixed: an applicable pin may not change them (the reviewer is told pip is
+        # BASE_PACKAGES' version; a silent override would let the installed pip differ from what it was told).
+        if n in BASE_PACKAGES and v != BASE_PACKAGES[n] and marker_holds(marker):
+            return f"lock pins base package {n}=={v}; the base image fixes {n}=={BASE_PACKAGES[n]}"
     want = {**BASE_PACKAGES, **{n: v for n, v, marker in pins if marker_holds(marker)}}
     for n, _, marker in pins:
         if not marker_holds(marker) and n not in BASE_PACKAGES:
