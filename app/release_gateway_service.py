@@ -346,6 +346,28 @@ _OPENER = urllib.request.build_opener(_NoRedirect, _HTTPHandler, _HTTPSHandler)
 _DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("evidence_deadline", default=None)
 
 
+def transient_evidence_error(error: Exception) -> bool:
+    """Only genuine transient transport failures allow archived evidence."""
+    import ssl
+
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (408, 429, 500, 502, 503, 504)
+
+    if isinstance(error, ssl.SSLError):
+        return False
+
+    if isinstance(error, urllib.error.URLError):
+        return (
+            isinstance(error.reason, Exception)
+            and transient_evidence_error(error.reason)
+        )
+
+    if isinstance(error, PermissionError):
+        return False
+
+    return isinstance(error, (OSError, TimeoutError))
+
+
 def _fetch(request, timeout_s: float, cap: int, what: str) -> bytes:
     """One answer under the current deadline: the connect, the header wait, the chunk framing and every body receive
     each wait at most what is left of it (and at most `timeout_s`); the final URL must be the requested one; at most
@@ -633,6 +655,43 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         _write_json(cfg.state, {**state, "last": entry})
         return entry
 
+    def remember_osv(observation):
+        nonlocal state
+
+        if (
+            not isinstance(observation, dict)
+            or set(observation) != rg.OSV_FIELDS
+            or observation["source"] != rg.OSV_SOURCE
+            or not rg.digest_ok(observation["response_sha256"])
+            or not isinstance(observation["queried_at"], str)
+            or not isinstance(observation["vulnerable"], dict)
+        ):
+            raise ValueError("invalid OSV observation")
+
+        previous = state.get("known_vulnerable", {})
+        current = observation["vulnerable"]
+
+        for mapping in (previous, current):
+            if not isinstance(mapping, dict) or not all(
+                isinstance(k, str)
+                and isinstance(v, list)
+                and v
+                and all(isinstance(x, str) for x in v)
+                for k, v in mapping.items()
+            ):
+                raise rg.Refused("malformed vulnerability observations")
+
+        known = {
+            k: sorted(set(previous.get(k, [])) | set(current.get(k, [])))
+            for k in set(previous) | set(current)
+        }
+
+        if len(rg.canonical(known)) > (2 << 20):
+            raise rg.Refused("vulnerability observations exceed safe limit")
+
+        state = {**state, "known_vulnerable": known}
+        _write_json(cfg.state, state)
+
     if ledger.get("pending"):
         return record("WAITING", reason="host has an unreconciled pending release")
     running, parent = ledger.get("last_sha"), rg.chain_parent(ledger)   # differ only right after a rebase
@@ -712,10 +771,52 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         if images is None:
             return record("FOUNDER_ACTION_REQUIRED" if wait.startswith(FOUNDER_ACTION) else "WAITING",
                           sha=sha, reason=wait.removeprefix(FOUNDER_ACTION))
-    facts = None                                # dependency evidence: only for a release that changes the recipe
+    facts = None
+    historical = None
+
     if rg.recipe_paths_changed(paths):
         try:
-            facts, wait = dependency_facts(cfg, running, sha, inputs)
+            build_record, problem = read_build_record(cfg.builds, inputs)
+
+            if (
+                not problem
+                and isinstance(build_record, dict)
+                and build_record.get("status") == "ready"
+                and build_record.get("built_from_sha") != sha
+            ):
+                historical = rg.find_applied_dependency_evidence(
+                    cfg.ledger, ledger,
+                    inputs=inputs, images=images,
+                    policy=policy, founder_key=founder_key,
+                )
+
+            if historical is None:
+                facts, wait = dependency_facts(
+                    cfg, running, sha, inputs
+                )
+            else:
+                event, source = historical
+
+                if (
+                    build_record.get("built_from_sha") != event["sha"]
+                    or build_record.get("images") != images
+                    or build_record.get("installed") != source["installed"]
+                    or any(
+                        build_record.get(k) != v
+                        for k, v in source["install"].items()
+                    )
+                ):
+                    raise rg.Refused(
+                        "historical build record identity mismatch"
+                    )
+
+                facts = rg.rebind_applied_dependencies(
+                    event, source,
+                    sha=sha,
+                    lock_text=_blob(cfg, sha, "requirements.txt"),
+                    running_lock=_blob(cfg, running, "requirements.txt"),
+                )
+                wait = None
         except rg.Refused as refused:
             return _decide(cfg, state, sha, "REFUSED", str(refused), now)
         except subprocess.CalledProcessError:
@@ -737,11 +838,111 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
     if not passed:
         return _decide(cfg, state, sha, "CHECKS_FAILED", str((result or {}).get("summary", ""))[:200], now)
     dependencies = None
-    if facts is not None:
+
+    if historical is not None:
+        event, source = historical
+        live_osv = None
+
+        try:
+            with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):
+                live_osv = osv(facts, clock())
+                remember_osv(live_osv)
+                if not rg.valid_dependencies(
+                    facts | {"osv": live_osv}, sha
+                ):
+                    raise ValueError("invalid OSV response")
+        except rg.Refused as error:
+            return _decide(cfg, state, sha, "REFUSED", str(error), now)
+        except (OSError, TimeoutError) as error:
+            if not transient_evidence_error(error):
+                return _evidence_wait(
+                    cfg, state, sha, attempts,
+                    f"historical evidence verification failed: {type(error).__name__}",
+                    now,
+                )
+        except Exception as error:
+            return _evidence_wait(
+                cfg, state, sha, attempts,
+                f"historical OSV verification failed: {type(error).__name__}",
+                now,
+            )
+
+        try:
+            with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):
+                live_provenance = provenance(
+                    _blob(cfg, sha, "requirements.txt"), clock()
+                )
+                if not rg.valid_dependencies(
+                    facts | {"provenance": live_provenance}, sha
+                ):
+                    raise ValueError("invalid provenance response")
+
+        except rg.Refused as error:
+            return _decide(cfg, state, sha, "REFUSED", str(error), now)
+        except (OSError, TimeoutError) as error:
+            if not transient_evidence_error(error):
+                return _evidence_wait(
+                    cfg, state, sha, attempts,
+                    f"historical evidence verification failed: {type(error).__name__}",
+                    now,
+                )
+        except Exception as error:
+            return _evidence_wait(
+                cfg, state, sha, attempts,
+                f"historical provenance verification failed: {type(error).__name__}",
+                now,
+            )
+
+        try:
+            dependencies = rg.rebind_applied_dependencies(
+                event, source,
+                sha=sha,
+                lock_text=_blob(cfg, sha, "requirements.txt"),
+                running_lock=_blob(cfg, running, "requirements.txt"),
+                osv=live_osv,
+            )
+
+            targets = {
+                f"{n}=={v}"
+                for n, v in dependencies["installed"]["packages"]
+            } | {
+                f"{n}=={v}"
+                for n, v, _ in dependencies["pins"]
+            }
+
+            known = state.get("known_vulnerable", {})
+
+            if not isinstance(known, dict):
+                raise rg.Refused("malformed vulnerability observations")
+
+            affected = targets & set(known)
+
+            if affected:
+                raise rg.Refused(
+                    "rollback target has known vulnerable dependencies: "
+                    + ", ".join(sorted(affected))
+                )
+
+            rg.check_archived_vulnerabilities(
+                cfg.ledger, ledger, event, dependencies,
+                policy=policy, founder_key=founder_key,
+            )
+
+        except rg.Refused as error:
+            return _decide(cfg, state, sha, "REFUSED", str(error), now)
+
+    elif facts is not None:
         try:
             with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):   # a hard bound: interrupts even a blocking read
-                dependencies = {**facts, "osv": osv(facts, clock()),
-                                "provenance": provenance(_blob(cfg, sha, "requirements.txt"), clock())}
+                observation = osv(facts, clock())
+                remember_osv(observation)
+                dependencies = {
+                    **facts,
+                    "osv": observation,
+                    "provenance": provenance(
+                        _blob(cfg, sha, "requirements.txt"), clock()
+                    ),
+                }
         except rg.Refused as refused:   # a lock hash PyPI does not publish: never reviewed
             return _decide(cfg, state, sha, "REFUSED", str(refused), now)
         except (OSError, TimeoutError) as error:   # OSV or PyPI unreachable: transient, exempt from the attempt budget
@@ -800,7 +1001,11 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
             "sequence": ledger.get("last_sequence", 0) + 1, "issued_at": now.isoformat(),
             "expires_at": (now + MANIFEST_LIFETIME).isoformat(), "policy_version": policy["version"],
             "migration_to": ""}
-    if risk != "low" or migration or not policy["auto_release"] or reviewer_already_rejected or ledger.get("chain_base"):
+    if (
+        historical is not None or risk != "low" or migration
+        or not policy["auto_release"] or reviewer_already_rejected
+        or ledger.get("chain_base")
+    ):
         draft = {**base, "approver": "founder", "evidence": evidence}
         _write_json(cfg.founder_queue / f"{base['sequence']:06d}-{sha}.json", draft)
         why = ("the first release after a rebase" if ledger.get("chain_base") else

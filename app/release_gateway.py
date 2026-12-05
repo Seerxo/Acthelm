@@ -696,6 +696,17 @@ PACKET_FIELDS_V1 = {"kind", "repository", "base", "sha", "nonce", "fingerprint",
 def review_prompt(packet: dict) -> str:
     """The constant instructions for this packet: the full prompt when it carries dependency evidence, else the
     pre-dependency prompt (see the cutover note above)."""
+    deps = packet.get("dependencies")
+    if isinstance(deps, dict) and "historical_source" in deps:
+        return RELEASE_REVIEW_PROMPT + (
+            "\nHistorical dependency evidence: the source identifies an "
+            "already applied release with identical build inputs and image IDs. "
+            "Provenance is historical. If osv_reused is true, the OSV result "
+            "is historical, not a current vulnerability scan. "
+            "The original query times are preserved. "
+            "Do not infer current absence of vulnerabilities from old evidence. "
+            "Judge the full candidate diff independently.\n"
+        )
     return RELEASE_REVIEW_PROMPT if "dependencies" in packet else RELEASE_REVIEW_PROMPT_V1
 
 
@@ -946,7 +957,23 @@ def valid_dependencies(d, sha: str) -> bool:
         return True
     try:
         inst, osv, prov = d["install"], d["osv"], d["provenance"]
-        ok = (isinstance(d, dict) and set(d) == DEPENDENCY_FIELDS and d["sha"] == sha and digest_ok(d["inputs_digest"])
+        historical = d.get("historical_source")
+        if "historical_source" in d:
+            if not (
+                isinstance(historical, dict)
+                and set(historical) == {"sha", "digest", "osv_reused"}
+                and isinstance(historical["sha"], str)
+                and SHA.fullmatch(historical["sha"])
+                and historical["sha"] != sha
+                and digest_ok(historical["digest"])
+                and isinstance(historical["osv_reused"], bool)
+                and inst["built_from_sha"] == historical["sha"]
+            ):
+                return False
+        expected = DEPENDENCY_FIELDS | (
+            {"historical_source"} if historical is not None else set()
+        )
+        ok = (isinstance(d, dict) and set(d) == expected and d["sha"] == sha and digest_ok(d["inputs_digest"])
               and isinstance(inst, dict) and set(inst) == INSTALL_FIELDS and inst["status"] == "ready"
               and inst["recipe"] in ("founder", "auto") and _int(inst["attempt"])
               and isinstance(inst["built_at"], str) and isinstance(inst["built_from_sha"], str)
@@ -1095,9 +1122,47 @@ def _check_dependencies(m: dict, host_facts: dict) -> None:
         raise Refused("dependency evidence is malformed or about another commit")
     if deps["inputs_digest"] != host_facts.get("inputs_digest"):
         raise Refused("dependency evidence is for other image inputs than the host computed")
+    historical = deps.get("historical_source")
+    expected_build_sha = m["sha"]
+
+    if historical is not None:
+        if m["approver"] != "founder":
+            raise Refused("historical evidence requires founder approval")
+
+        verified = host_facts.get("historical_dependency_evidence")
+
+        if not isinstance(verified, tuple) or len(verified) != 2:
+            raise Refused("host has no verified historical evidence")
+
+        event, source = verified
+
+        if (
+            event.get("sha") != historical["sha"]
+            or event.get("digest") != historical["digest"]
+            or event.get("bound_images") != m["images"]
+            or event.get("inputs_digest") != deps["inputs_digest"]
+        ):
+            raise Refused("historical evidence source mismatch")
+
+        locks = host_facts.get("requirements") or {}
+
+        expected = rebind_applied_dependencies(
+            event,
+            source,
+            sha=m["sha"],
+            lock_text=locks.get("release") or "",
+            running_lock=locks.get("running") or "",
+            osv=None if historical["osv_reused"] else deps["osv"],
+        )
+
+        if expected != deps:
+            raise Refused("historical evidence differs from host archive")
+
+        expected_build_sha = historical["sha"]
+
     record = host_facts.get("build_record")
     if not isinstance(record, dict) or record.get("inputs_digest") != deps["inputs_digest"] \
-            or record.get("status") != "ready" or record.get("built_from_sha") != m["sha"] \
+            or record.get("status") != "ready" or record.get("built_from_sha") != expected_build_sha \
             or record.get("installed") != deps["installed"]:
         raise Refused("dependency evidence differs from the host's own build record inventory")
     if deps["installed"]["image"] != m["images"]["api"]:
@@ -1136,6 +1201,9 @@ def gateway_approve(manifest: dict, policy: dict, *, now: datetime, diff: str) -
         raise Refused("the gateway only signs releases it approves itself")
     if ROLLBACK_FIELD in manifest:
         raise Refused("a rollback needs the founder's signature (high risk)")
+    dependencies = manifest["evidence"].get("dependencies")
+    if isinstance(dependencies, dict) and "historical_source" in dependencies:
+        raise Refused("historical evidence requires founder approval")
     if not policy["auto_release"]:
         raise Refused("automatic release is switched off by policy")
     if manifest["migration_to"]:
@@ -1467,6 +1535,236 @@ def read_history(ledger: Path) -> list[dict]:
     return events
 
 
+def applied_dependency_evidence(
+    raw: bytes, event: dict, *, signature: str,
+    policy: dict, founder_key: str
+) -> dict:
+    """Read dependency evidence from a manifest bound to a trusted applied history record."""
+    if not isinstance(event, dict) or event.get("event") != "applied":
+        raise Refused("dependency archive is not an applied release")
+    if not isinstance(raw, bytes) or len(raw) > 1 << 20:
+        raise Refused("dependency archive is invalid or too large")
+    if hashlib.sha256(raw).hexdigest() != event.get("digest"):
+        raise Refused("dependency archive digest mismatch")
+    try:
+        manifest = json.loads(raw)
+        _check_shape(manifest)
+        if canonical(manifest) != raw:
+            raise Refused("dependency archive is not canonical")
+        if (
+            manifest["sha"] != event.get("sha")
+            or manifest["sequence"] != event.get("sequence")
+            or manifest["payload_digest"] != event.get("payload_digest")
+            or manifest["images"] != event.get("bound_images")
+        ):
+            raise Refused("dependency archive release identity mismatch")
+        if (
+            manifest["repository"] != policy["repository"]
+            or manifest["branch"] != policy["branch"]
+            or manifest["policy_version"] != event.get("policy_version")
+            or manifest["policy_version"] > policy["version"]
+        ):
+            raise Refused("dependency archive policy mismatch")
+        signer = (
+            founder_key if manifest["approver"] == "founder"
+            else policy["gateway_key"]
+        )
+        if not verify(raw, signature, signer, NS_RELEASE):
+            raise Refused("dependency archive signature mismatch")
+        deps = manifest["evidence"].get("dependencies")
+        if deps is None or not valid_dependencies(deps, manifest["sha"]):
+            raise Refused("dependency archive has no valid evidence")
+        if (
+            deps["inputs_digest"] != event.get("inputs_digest")
+            or deps["installed"]["image"] != manifest["images"]["api"]
+        ):
+            raise Refused("dependency archive image identity mismatch")
+        return deps
+    except Refused:
+        raise
+    except (KeyError, TypeError, ValueError, UnicodeError):
+        raise Refused("dependency archive is malformed") from None
+
+
+MAX_EVIDENCE_ARCHIVE = 2 << 20
+
+
+def dependency_archive_path(ledger: Path, digest: str) -> Path:
+    if not digest_ok(digest):
+        raise Refused("invalid dependency archive digest")
+    return ledger.parent / f"dependency-evidence-{digest}.json"
+
+
+def read_applied_dependency_evidence(
+    ledger: Path, event: dict, *, policy: dict, founder_key: str
+) -> dict:
+    if event.get("event") != "applied":
+        raise Refused("dependency archive is not an applied release")
+    path = dependency_archive_path(ledger, event.get("digest"))
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != ledger.stat().st_uid
+                or info.st_mode & 0o022
+                or info.st_size > MAX_EVIDENCE_ARCHIVE
+            ):
+                raise Refused("untrusted dependency archive")
+            raw = stream.read(MAX_EVIDENCE_ARCHIVE + 1)
+        if len(raw) > MAX_EVIDENCE_ARCHIVE:
+            raise Refused("dependency archive is too large")
+        archive = json.loads(raw)
+        if not isinstance(archive, dict) or set(archive) != {"manifest", "signature"}:
+            raise Refused("invalid dependency archive")
+        return applied_dependency_evidence(
+            canonical(archive["manifest"]),
+            event,
+            signature=archive["signature"],
+            policy=policy,
+            founder_key=founder_key,
+        )
+    except Refused:
+        raise
+    except (OSError, ValueError, TypeError, KeyError):
+        raise Refused("dependency archive unavailable or malformed") from None
+
+
+def find_applied_dependency_evidence(
+    ledger: Path, state: dict, *, inputs: str, images: dict,
+    policy: dict, founder_key: str
+) -> tuple[dict, dict] | None:
+    """Select evidence only for an identical, previously applied image set."""
+    if not digest_ok(inputs) or not images_ok(images):
+        raise Refused("invalid rollback image identity")
+
+    if state.get("pending"):
+        raise Refused("rollback evidence unavailable during pending release")
+
+    history = read_history(ledger)
+    problem = history_problem(state, history)
+    if problem:
+        raise Refused(f"BLOCKED: {problem}")
+
+    for event in reversed(history):
+        if event.get("event") != "applied":
+            continue
+        if event.get("inputs_digest") != inputs:
+            continue
+        if event.get("bound_images") != images:
+            continue
+        if event.get("policy_version") != policy["version"]:
+            continue
+
+        path = dependency_archive_path(ledger, event.get("digest"))
+
+        # Legacy releases have no archived dependency evidence.
+        if not path.exists() and not path.is_symlink():
+            continue
+
+        evidence = read_applied_dependency_evidence(
+            ledger, event,
+            policy=policy, founder_key=founder_key,
+        )
+        if "historical_source" in evidence:
+            continue
+        return event, evidence
+
+    return None
+
+
+def rebind_applied_dependencies(
+    event: dict, source: dict, *, sha: str,
+    lock_text: str, running_lock: str, osv=None
+) -> dict:
+    """Bind original applied evidence to a new exact-image candidate."""
+    if (
+        not valid_dependencies(source, event["sha"])
+        or "historical_source" in source
+        or source["install"]["built_from_sha"] != event["sha"]
+    ):
+        raise Refused("invalid original dependency evidence")
+
+    locked = parse_lock(lock_text, hashed=True)
+    pins = [row for row, _ in locked]
+
+    if pins != source["pins"]:
+        raise Refused("historical dependency pins mismatch")
+
+    if (
+        source["provenance"]["pins"],
+        source["provenance"]["hashes"],
+    ) != (len(locked), sum(len(h) for _, h in locked)):
+        raise Refused("historical provenance counts mismatch")
+
+    result = {
+        **source,
+        "sha": sha,
+        "pins_changed": pins_changed(parse_pins(running_lock), pins),
+        "osv": source["osv"] if osv is None else osv,
+        "historical_source": {
+            "sha": event["sha"],
+            "digest": event["digest"],
+            "osv_reused": osv is None,
+        },
+    }
+
+    if not valid_dependencies(result, sha):
+        raise Refused("invalid rebound dependency evidence")
+
+    return result
+
+
+def check_archived_vulnerabilities(
+    ledger: Path, state: dict, event: dict, dependencies: dict,
+    *, policy: dict, founder_key: str
+) -> None:
+    """Never hide a known target vulnerability behind an offline rollback."""
+    history = read_history(ledger)
+    problem = history_problem(state, history)
+    if problem:
+        raise Refused(f"BLOCKED: {problem}")
+
+    targets = {
+        f"{name}=={version}"
+        for name, version in dependencies["installed"]["packages"]
+    } | {
+        f"{name}=={version}"
+        for name, version, _ in dependencies["pins"]
+    }
+
+    for entry in history:
+        if (
+            entry.get("event") == "reconcile"
+            and entry.get("outcome") == "applied"
+        ):
+            entry = entry | {
+                "event": "applied",
+                "digest": entry["pending_digest"],
+            }
+
+        if entry.get("event") != "applied":
+            continue
+
+        path = dependency_archive_path(ledger, entry.get("digest"))
+        if not path.exists() and not path.is_symlink():
+            continue
+
+        evidence = read_applied_dependency_evidence(
+            ledger, entry,
+            policy=policy, founder_key=founder_key,
+        )
+
+        affected = targets & set(evidence["osv"]["vulnerable"])
+        if affected:
+            raise Refused(
+                "offline rollback has known vulnerable dependencies: "
+                + ", ".join(sorted(affected))
+            )
+
+
 def _append_history(ledger: Path, event: dict) -> None:
     path = history_path(ledger)
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, SHARED_MODE)
@@ -1537,6 +1835,14 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         # pending_release_dir: the one staged directory the deploy driver will accept for this transaction (B6 step 8);
         # chosen by release_host before this write, so no other upload can claim the pending SHA.
         # pending_images: what the driver starts, by content-addressed ID, instead of rebuilding (design §5/§7).
+        if m["evidence"].get("dependencies") is not None:
+            # Persist verified evidence before starting deployment.
+            # An orphaned archive cannot authorize rollback without an
+            # independently recorded applied history event.
+            _write_atomic(
+                dependency_archive_path(ledger, digest),
+                {"manifest": m, "signature": signature},
+            )
         _write_atomic(ledger, {**state, "pending": digest, "pending_sha": m["sha"], "pending_sequence": m["sequence"],
                                "pending_policy_version": policy["version"],
                                # the verified payload, so an `applied` reconcile records it like a normal apply

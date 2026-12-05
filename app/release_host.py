@@ -616,6 +616,44 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
              "driver_bound": bound, "driver_sha256": rg.git_blob_sha256(cfg.clone, sha, "scripts/deploy-company-os.sh"),
              "images_present": images_present(wanted, docker) if rg.images_ok(wanted) else False,
              "anchored_images": images_anchored(wanted, docker) if rg.images_ok(wanted) else False}
+    evidence = manifest.get("evidence")
+    dependencies = (
+        evidence.get("dependencies")
+        if isinstance(evidence, dict) else None
+    )
+
+    if (
+        isinstance(dependencies, dict)
+        and dependencies.get("historical_source") is not None
+    ):
+        founder_key = cfg.founder_key.read_text().strip()
+
+        policy = rg.load_policy(
+            cfg.policy.read_bytes(),
+            cfg.policy_sig.read_text(),
+            founder_key,
+            min_version=ledger.get("min_policy_version", 1),
+        )
+
+        facts["historical_dependency_evidence"] = (
+            rg.find_applied_dependency_evidence(
+                cfg.ledger,
+                ledger,
+                inputs=digest,
+                images=wanted,
+                policy=policy,
+                founder_key=founder_key,
+            )
+        )
+
+    verified = facts.get("historical_dependency_evidence")
+    if verified is not None:
+        event, _ = verified
+        rg.check_archived_vulnerabilities(
+            cfg.ledger, ledger, event, dependencies,
+            policy=policy, founder_key=founder_key,
+        )
+
     return facts
 
 

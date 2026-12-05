@@ -507,6 +507,17 @@ def running_lock(w):
     inputs = w.inputs_of(sha)
     w.cfg.ledger.write_text(json.dumps(json.loads(w.cfg.ledger.read_text()) | {
         "last_sha": sha, "bound_inputs": inputs, "bound_images": bound(inputs)}))
+    state = rg.read_ledger(w.cfg.ledger)
+
+    rg.history_path(w.cfg.ledger).write_bytes(
+        rg.canonical({
+            "event": "bootstrap",
+            "sha": sha,
+            "sequence": state["last_sequence"],
+            "policy_version": state["min_policy_version"],
+        }) + bytes([10])
+    )
+
     w.report(sha)
     return sha
 
@@ -928,3 +939,242 @@ def test_deps_deadline_waits(w):
     outcomes = [tick_at(w, NOW + i * svc.EVIDENCE_RETRY_INTERVAL)["outcome"] for i in range(svc.MAX_ATTEMPTS + 2)]
     assert outcomes == ["WAITING_FOR_EVIDENCE"] * (svc.MAX_ATTEMPTS + 2), outcomes
     assert w.review_calls == [] and set(svc._read_state(w.cfg.state).get("attempts", {}).values()) <= {0}
+
+
+@pytest.mark.parametrize("known_affected", [False, True])
+def test_historical_rollback_outage_e2e(w, known_affected):
+    running = running_lock(w)
+    ledger = rg.read_ledger(w.cfg.ledger)
+    config_id = "ef" * 32
+
+    ledger["images"] = {
+        c: ledger["bound_images"][c]
+        for c in rg.COMPONENTS
+    }
+    ledger["configs"] = {
+        c: config_id for c in rg.COMPONENTS
+    }
+
+    w.cfg.ledger.write_bytes(rg.canonical(ledger))
+
+    rg.history_path(w.cfg.ledger).write_bytes(
+        rg.canonical({
+            "event": "bootstrap",
+            "sha": running,
+            "sequence": ledger["last_sequence"],
+            "policy_version": 1,
+        }) + bytes([10])
+    )
+
+    observed = {
+        c: {
+            "image": ledger["bound_images"][c],
+            "config": config_id,
+            "git_sha": running,
+        }
+        for c in rg.BOUND
+    }
+
+    founder_key = w.keys["founder"][1]
+    policy_bytes = w.cfg.policy.read_bytes()
+    policy_sig = w.cfg.policy_sig.read_text()
+
+    policy = rg.load_policy(
+        policy_bytes, policy_sig, founder_key
+    )
+
+    def draft_for(sha):
+        path = next(w.cfg.founder_queue.glob(f"*-{sha}.json"))
+        return json.loads(path.read_text())
+
+    def apply_draft(m):
+        state = rg.read_ledger(w.cfg.ledger)
+        sha = m["sha"]
+        inputs = w.inputs_of(sha)
+        build, problem = svc.read_build_record(w.builds, inputs)
+
+        assert problem is None
+
+        host = {
+            "repository": w.cfg.repository,
+            "branch": w.cfg.branch,
+            "sha": sha,
+            "payload_digest": rg.payload_digest(
+                rg.payload_listing(w.work, sha)
+            ),
+            "changed_paths": rg.git_changed_paths(
+                w.work, state["last_sha"], sha
+            ),
+            "ancestor_of_parent": True,
+            "diff": rg.git_release_diff(
+                w.work, state["last_sha"], sha
+            ),
+            "inputs_digest": inputs,
+            "build_record": build,
+            "driver_bound": True,
+            "driver_sha256": DRIVER,
+            "images_present": True,
+            "anchored_images": True,
+            "requirements": {
+                k: sh(w.work, "git", "show",
+                      f"{c}:requirements.txt") + "\n"
+                for k, c in (
+                    ("running", state["last_sha"]),
+                    ("release", sha),
+                )
+            },
+        }
+
+        deps = m["evidence"]["dependencies"]
+
+        if "historical_source" in deps:
+            verified = rg.find_applied_dependency_evidence(
+                w.cfg.ledger, state,
+                inputs=inputs, images=m["images"],
+                policy=policy, founder_key=founder_key,
+            )
+            assert verified is not None
+            host["historical_dependency_evidence"] = verified
+
+            if deps["historical_source"]["osv_reused"]:
+                rg.check_archived_vulnerabilities(
+                    w.cfg.ledger, state, verified[0], deps,
+                    policy=policy, founder_key=founder_key,
+                )
+
+        def apply(manifest):
+            for c in rg.BOUND:
+                observed[c] = {
+                    "image": manifest["images"][c],
+                    "config": config_id,
+                    "git_sha": manifest["sha"],
+                }
+
+        raw = rg.canonical(m)
+
+        rg.release_transaction(
+            w.cfg.ledger, raw,
+            rg.sign(raw, w.keys["founder"][0], rg.NS_RELEASE),
+            policy_bytes=policy_bytes,
+            policy_sig=policy_sig,
+            founder_key=founder_key,
+            host_facts=host,
+            now=NOW,
+            apply=apply,
+            observe=lambda: observed,
+        )
+
+        w.report(sha)
+
+    first = bump(w)
+    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"
+
+    original = draft_for(first)
+    apply_draft(original)
+
+    second = bump(
+        w,
+        lock=f"a==2.0{HASH}\n",
+        packages=(("a", "2.0"), ("pip", "25.0.1")),
+    )
+
+    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"
+    apply_draft(draft_for(second))
+
+    if known_affected:
+        rejected = bump(
+            w,
+            lock=f"a==1.0{HASH}" + chr(10),
+            dockerfile=DOCKERFILE + "# different build" + chr(10),
+        )
+
+        original_osv = w.osv
+
+        def affected_osv(facts, now):
+            return original_osv(facts, now) | {
+                "vulnerable": {"a==1.0": ["GHSA-test"]}
+            }
+
+        w.osv = affected_osv
+        w.verdict = "REJECT"
+
+        assert w.tick()["outcome"] == "REVIEW_REFUSED"
+
+        assert "a==1.0" in svc._read_state(
+            w.cfg.state
+        )["known_vulnerable"]
+
+        assert rg.read_ledger(w.cfg.ledger)["last_sha"] == second
+
+        w.osv = original_osv
+        w.verdict = "APPROVE"
+
+    # Restore the exact prior tree as a new forward commit.
+    # Do not overwrite the original host build record.
+    sh(w.work, "git", "restore", "--source", first,
+       "--staged", "--worktree", ".")
+    sh(w.work, "git", "commit", "-qm", "forward revert")
+    revert = sh(w.work, "git", "rev-parse", "HEAD")
+    w.push()
+
+    assert revert != first
+    assert w.inputs_of(revert) == w.inputs_of(first)
+
+    w.osv_error = OSError("OSV unavailable")
+    w.provenance_error = OSError("PyPI unavailable")
+
+    review_count = len(w.review_calls)
+
+    out = w.tick()
+
+    if known_affected:
+        assert out["outcome"] == "REFUSED", out
+        assert "known vulnerable" in out["detail"]
+        assert len(w.review_calls) == review_count
+        assert rg.read_ledger(w.cfg.ledger)["last_sha"] == second
+        return
+
+    assert out["outcome"] == "FOUNDER_REQUIRED", out
+
+    rollback = draft_for(revert)
+    evidence = rollback["evidence"]["dependencies"]
+
+    assert rollback["approver"] == "founder"
+    assert rollback["images"] == original["images"]
+    assert evidence["historical_source"]["sha"] == first
+    assert evidence["historical_source"]["osv_reused"] is True
+    assert evidence["osv"] == original["evidence"]["dependencies"]["osv"]
+    assert evidence["provenance"] == original["evidence"]["dependencies"]["provenance"]
+
+    apply_draft(rollback)
+
+    assert rg.read_ledger(w.cfg.ledger)["last_sha"] == revert
+    assert not rg.read_ledger(w.cfg.ledger).get("pending")
+
+
+def test_transient_evidence_error_classification():
+    import ssl
+    import urllib.error
+
+    for status in (408, 429, 500, 502, 503, 504):
+        error = urllib.error.HTTPError(
+            "https://pypi.org", status, "error", {}, None
+        )
+        assert svc.transient_evidence_error(error)
+
+    for status in (301, 302, 400, 401, 403, 404, 410):
+        error = urllib.error.HTTPError(
+            "https://pypi.org", status, "error", {}, None
+        )
+        assert not svc.transient_evidence_error(error)
+
+    assert svc.transient_evidence_error(TimeoutError())
+    assert svc.transient_evidence_error(ConnectionRefusedError())
+
+    assert not svc.transient_evidence_error(PermissionError())
+    assert not svc.transient_evidence_error(ValueError())
+    assert not svc.transient_evidence_error(ssl.SSLError())
+
+    assert not svc.transient_evidence_error(
+        urllib.error.URLError(ssl.SSLCertVerificationError())
+    )
