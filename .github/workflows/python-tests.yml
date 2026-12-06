@@ -52,6 +52,7 @@ jobs:
           EXTERNAL_RELEASE_TEST_DATABASE_URL: postgresql+psycopg://release_test:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/company_external_release_test
         run: |
           echo "EXTERNAL_RELEASE_TEST_DATABASE_URL=$EXTERNAL_RELEASE_TEST_DATABASE_URL" >> "$GITHUB_ENV"
+          echo "B5_PG_TEST_DROP=1" >> "$GITHUB_ENV"   # tests/test_b5_pg.py drops tables: this disposable database only
           for _attempt in $(seq 1 60); do
             if python -c "import os, psycopg; psycopg.connect(os.environ['EXTERNAL_RELEASE_TEST_DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://', 1), connect_timeout=2).close()" 2>/dev/null; then
               echo "Test PostgreSQL is ready"; exit 0
@@ -83,7 +84,7 @@ jobs:
           umask 022
           # Keep pytest temporary repos and archives in RAM (fast, removed after the step).
           TMPDIR="$(mktemp -d /dev/shm/ci-XXXXXX)"; export TMPDIR; trap 'rm -rf "$TMPDIR"' EXIT
-          python -u -m pytest -vv -o faulthandler_timeout=60 --durations=20 \
+          python -u -m pytest -vv -rs -o faulthandler_timeout=60 --durations=20 \
             tests/test_external_release_postgres.py \
             tests/test_open_work_postgres.py \
             tests/test_deploy_interlock.py \
@@ -92,14 +93,14 @@ jobs:
           # No faulthandler_timeout here: its periodic all-thread traceback dump races CPython 3.12 and
           # segfaulted an xdist worker in these long tests (SIGSEGV in _Py_DumpTracebackThreads; seen on
           # GitHub and the CI host). The job timeout still bounds a real hang.
-          python -u -m pytest -vv -n 4 --durations=20 \
+          python -u -m pytest -vv -rs -n 4 --durations=20 \
             tests/test_stage_c_crash_recovery_postgres.py \
             tests/test_worker_crash_recovery_postgres.py
       - name: Real bound-image and PostgreSQL recovery rehearsal
         env:
           SEERXO_REAL_RECOVERY: "1"
-        run: python -u -m pytest -q -s tests/test_release_recovery_docker.py
+        run: python -u -m pytest -q -rs -s tests/test_release_recovery_docker.py
       - name: Real Desk image build serves the desk stage, not the git copy
         env:
           SEERXO_REAL_DESK_IMAGE: "1"
-        run: python -u -m pytest -q -s tests/test_desk_image_bundle.py
+        run: python -u -m pytest -q -rs -s tests/test_desk_image_bundle.py

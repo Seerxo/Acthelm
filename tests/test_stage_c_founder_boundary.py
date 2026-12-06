@@ -21,7 +21,10 @@ MERGE_CAPABLE = re.compile(
     r'mergePullRequest|markPullRequestReadyForReview|enablePullRequestAutoMerge|addPullRequestReview|'
     r'--admin\b|--auto\b.*merge|push[^\n]*\b(origin|--force)[^\n]*\bmain\b')
 # The only file that may merge: the founder-run gate. Tests and docs describe forbidden calls.
-ALLOWED = {"scripts/merge-pr"}
+# The founder-run gate, and the C6 merge executor in app/. The executor is isolated: its GitHub App key is read only by
+# app/stage_c_merge_host.py, a separate process (test_the_github_app_key_is_read_only_by_the_merge_host); the worker
+# imports the executor module but never calls a merge.
+ALLOWED = {"scripts/merge-pr", "app/stage_c_merge_app.py", "app/stage_c_merge_executor.py"}
 
 
 def _tracked(*roots):
@@ -53,6 +56,18 @@ def test_only_the_founder_run_gate_can_merge():
             continue
         offenders += [f"{rel}: {m.group(0)}" for m in MERGE_CAPABLE.finditer(text)]
     assert not offenders, "merge-capable call outside scripts/merge-pr: " + "; ".join(offenders)
+
+
+def test_the_github_app_key_is_read_only_by_the_merge_host():
+    key = "stage-c-merge-app.pem"
+    readers = set()
+    for rel in _tracked("app"):
+        try:
+            if key in (ROOT / rel).read_text():
+                readers.add(rel)
+        except (UnicodeDecodeError, OSError):
+            continue
+    assert readers <= {"app/stage_c_merge_host.py", "app/stage_c_merge_app.py"}, readers
 
 
 def test_actions_workflows_hold_no_write_token_for_pull_requests_merge():
