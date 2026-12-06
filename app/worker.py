@@ -28,7 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, registry, stage_c,
-                 stage_c_ci, stage_c_runner, stage_c_worker, task_materializer)
+                 stage_c_ci, stage_c_handoff, stage_c_runner, stage_c_worker, task_materializer)
 from app.notify import fingerprint, notifier
 from app.providers import (FALLBACK_HEALTH, RUNNABLE_HEALTH, Health, Provider,
                           ProviderResult, default_providers)
@@ -229,12 +229,25 @@ def _capacity_only(run: models.AgentRun) -> bool:
             and all(a.get("health") in FALLBACK_HEALTH for a in attempts))
 
 
+def underspecified_text(objective, success_criteria) -> list[str]:
+    """The §10 text rule (shared with the B5 release, which never parks a task this gate would hold)."""
+    return [name for name, ok in (("objective", bool((objective or "").strip())),
+                                  ("success_criteria", len((success_criteria or "").strip()) >= 10)) if not ok]
+
+
 def _admission_gate(db: Session, task: models.Task, specs: dict, *,
                     require_ready: bool = True, allowed_statuses: tuple | None = None
                     ) -> tuple[str | None, registry.AgentSpec | None]:
     """Shared safety/dependency gate, independent of execution capacity."""
     ctx = task.context if isinstance(task.context, dict) else {}
-    if ctx.get("autonomous") is not True:
+    if stage_c_handoff.released(db, task):   # B5: Stage C runs it; production never claims or releases it
+        return "handed_off_to_stage_c", None
+    # B5 on Stage C: an import is stored without `autonomous` (a previous worker never claims it); this one admits it
+    # only while its durable record allows it (stage_c_handoff.runnable_import), and never as an ordinary opt-in.
+    if stage_c_handoff.imported(db, task):
+        if not stage_c_handoff.runnable_import(db, task):
+            return "stage_c_handoff_not_runnable", None
+    elif ctx.get("autonomous") is not True:
         return "not_opted_in", None
     if task.risk_level != enums.RiskLevel.LOW or task.approval_required:
         return "needs_human_gate", None
@@ -263,9 +276,7 @@ def _admission_gate(db: Session, task: models.Task, specs: dict, *,
     if unit_id is not None and unit is None:
         return "business_unit_missing", None
     # §10 quality gate: a vague task is held, not handed to a model to guess at.
-    missing = [name for name, ok in (
-        ("objective", bool((task.objective or "").strip())),
-        ("success_criteria", len((task.success_criteria or "").strip()) >= 10),
+    missing = underspecified_text(task.objective, task.success_criteria) + [name for name, ok in (
         ("owner", task.assigned_agent_id is not None),
         ("scope", bool(task.business_unit_id or task.project_id or ctx.get("scope"))),
     ) if not ok]
@@ -435,7 +446,7 @@ def release_dependency_waits(db: Session) -> list[str]:
             .execution_options(populate_existing=True)).all()
         for task in parked:
             ctx = task.context if isinstance(task.context, dict) else {}
-            if ctx.get("release_on_dependencies") is not True:
+            if ctx.get("release_on_dependencies") is not True or stage_c_handoff.released(db, task):
                 continue
             project = db.get(models.Project, task.project_id) if task.project_id else None
             if project and project.status != enums.ProjectStatus.ACTIVE:
@@ -1252,14 +1263,32 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
                autonomy={"stage": "C" if code_ready else "B", "code_write_flag": ENABLE_AUTONOMOUS_CODE_WRITE,
                          "code_write_implemented": True,
                          "stage_c_foundation": list(stage_c.FOUNDATION), "auto_pr": code_ready,
-                         "external_release": ENABLE_AUTOMATIC_EXTERNAL_RELEASE},
+                         "external_release": ENABLE_AUTOMATIC_EXTERNAL_RELEASE,
+                         # B5: the release route sends nothing unless this worker can sign (stage_c_handoff.sign).
+                         "handoff_signing_key": stage_c_handoff._signing_key() is not None,
+                         # B5: and it holds the Access service-token credentials the receiver requires.
+                         "handoff_access": stage_c_handoff.access_credentials()},
                runtime=RUNTIME)
-    if control.agents_paused(db):
+    paused = control.agents_paused(db)
+    # B5 handoff sender (off by default, a no-op then): withdrawals continue while paused, deliveries do not (each
+    # re-reads the pause under its own row lock). Bounded per tick; never fails it. Lease renewals: start_renewal.
+    try:
+        stage_c_handoff.sync(db, paused=paused)
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        log.exception("stage c handoff sync failed")
+    if paused or control.agents_paused(db):   # re-read: a pause committed during the handoff's network work counts
         _heartbeat(db, last="paused")
         return {"paused": True, "model_calls": 0}
     release_external_waits(db, specs)
     release_dependency_waits(db)
     tracked = stage_c_worker.reconcile(db)
+    if stage_c_handoff.receiver_enabled():   # B5: the outcome of external operations a per-task revocation left unknown
+        try:
+            stage_c_handoff.investigate_revoked(db, stage_c_worker.pr_lister())
+        except Exception:  # noqa: BLE001 - retried next tick; never fails it
+            db.rollback()
+            log.exception("stage c revocation investigation failed")
     recovered = recover_stale(db, specs)
     # A finite snapshot: unavailable work cannot monopolize a tick or admit an endless stream of new tasks.
     pending = set(db.scalars(select(models.Task.id).where(models.Task.status == enums.TaskStatus.READY)))
@@ -1388,6 +1417,9 @@ def main() -> int:
         return 0
     beat = [time.monotonic()]
     liveness.start(lambda: beat[0], limit_s=HANG_EXIT_S)
+    # B5: lease renewals run on their own thread in this process, never behind a tick's model call (no-op if off).
+    with SessionLocal() as db:
+        stage_c_handoff.start_renewal(db.get_bind())
     while True:
         with SessionLocal() as db:
             if args.selftest:

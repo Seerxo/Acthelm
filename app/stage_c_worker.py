@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,8 +14,9 @@ from pathlib import Path
 from sqlalchemy import func, select
 
 from app import (audit, control, coder_source, enums, models, project_profiles, providers, repo_guardian,
-                 repo_guardian_github, stage_c, stage_c_ci, stage_c_credential_boundary, stage_c_runner,
-                 stage_c_verify)
+                 repo_guardian_github, stage_c, stage_c_ci, stage_c_credential_boundary, stage_c_handoff,
+                 stage_c_runner, stage_c_verify)
+from app.redact import redact
 
 REPOSITORY = "seerxo/acthelm"
 POLICY = Path(__file__).resolve().parents[1] / "agents/repository_guardian.yaml"
@@ -64,9 +66,15 @@ def mirror_path():
     return jobs_root() / ".control/sez-company.git"
 
 
-def admission(db, task):
+def admission(db, task, read_only=False):
     ctx = task.context if isinstance(task.context, dict) else {}
-    if ctx.get("autonomous") is not True or task.risk_level != enums.RiskLevel.LOW or task.approval_required:
+    # B5: an import is stored without `autonomous` (its content digest excludes it, and a previous worker must never
+    # claim it); its opt-in is its durable, founder-released import record, checked fresh (runnable_import). The
+    # execution lease gates writes only: read-only tracking of published work (reconcile) needs just the record.
+    record = stage_c_handoff.import_record(db, task) if read_only else None
+    opted_in = ctx.get("autonomous") is True or (bool(record and record[1]) if read_only   # an intact record only
+                                                  else stage_c_handoff.runnable_import(db, task))
+    if not opted_in or task.risk_level != enums.RiskLevel.LOW or task.approval_required:
         return "needs_human_gate"
     if ctx.get("write") is not True:
         return "stage_c_scope_refused"
@@ -98,22 +106,74 @@ def admission(db, task):
         return "stage_c_repository_refused"
     if policy["branches"].get(repository) != profile["target_branch"]:
         return "stage_c_branch_refused"
-    scope = ctx.get("stage_c")
+    return "stage_c_scope_refused" if scope_refused(ctx.get("stage_c"), profile_paths) else None
+
+
+_SCOPE_PATH = re.compile(r"(app|tests)(/[a-z0-9_]+)+\.py")
+
+
+def _scope_path(p) -> bool:
+    """A repository path as a plain identifier path (app/... or tests/..., lowercase words, .py) that a secret
+    scanner leaves unchanged: never free text, a credential or a value hidden in a path-shaped string."""
+    return isinstance(p, str) and _SCOPE_PATH.fullmatch(p) is not None and coder_source._safe_path(p) \
+        and redact(p) == p
+
+
+def scope_refused(scope, profile_paths) -> bool:
+    """A task's `context.stage_c` is refused: write paths outside the profile, or read-only context that is not."""
     paths = scope.get("paths") if isinstance(scope, dict) else None
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 20
-            or not all(isinstance(p, str) and coder_source._safe_path(p) and p in profile_paths
-                       for p in paths) or len(set(paths)) != len(paths)
+            or not all(_scope_path(p) and p in profile_paths for p in paths) or len(set(paths)) != len(paths)
             or not {"paths"} <= set(scope) <= {"paths", "context"}):
-        return "stage_c_scope_refused"
+        return True
     # Read-only context: any safe repository file the coder may read; never write scope (run() refuses edits).
     context = scope.get("context", [])
-    if (not isinstance(context, list) or len(context) > stage_c_runner.MAX_CONTEXT_FILES
+    return (not isinstance(context, list) or len(context) > stage_c_runner.MAX_CONTEXT_FILES
             or len(paths) + len(context) > 20     # coder_source exports at most 20 files in all
-            or not all(isinstance(p, str) and coder_source._safe_path(p) and p not in paths
-                       and p.startswith(("app/", "tests/")) and p.endswith(".py") for p in context)
-            or len(set(context)) != len(context)):
-        return "stage_c_scope_refused"
-    return None
+            or not all(_scope_path(p) and p not in paths for p in context)
+            or len(set(context)) != len(context))
+
+
+def task_paths() -> list[str]:
+    """The files a Stage C code task may name as its write scope: the current executor profile ∩ SAFE_FILES."""
+    try:
+        executor = project_profiles.current_executor(project_profiles.load(), REPOSITORY, "sez-company")
+    except Exception:
+        return []
+    return sorted(set(executor["allowed_paths"]) & SAFE_FILES) if executor else []
+
+
+def delivery_commit(task, job, diff: bytes, worktree: Path) -> str:
+    """B5 first delivery: the reviewed change as ONE local commit on task/<KEY> whose parent is the base and whose tree
+    is exactly base + the approved diff (publish's own checks); pushed only by stage_c_runner.publish under the founder's
+    publication grant for exactly this commit (stage_c_handoff.publication_denial). Its SHA is the delivery commit the merge
+    gate binds the founder's PR head to (stage_c_handoff.merge_denial). A re-run finds the same single commit. Any
+    mismatch raises (RUNTIME_ERROR: the founder inspects)."""
+    git = stage_c_runner._git
+    _, _, message = stage_c_runner._public_text(task.key, task.context["improvement"]["approval"])
+    if stage_c_runner._outgoing_credentials(diff):
+        raise ValueError("the approved diff adds a credential-shaped line")
+    with tempfile.TemporaryDirectory(prefix="stage-c-index-") as tmp:
+        index = os.path.join(tmp, "index")
+        git(worktree, "read-tree", job.base, index=index)
+        git(worktree, "apply", "--cached", "--whitespace=nowarn", stdin=diff, index=index)
+        expected = git(worktree, "write-tree", index=index)
+    git(worktree, "add", "-A")
+    if git(worktree, "symbolic-ref", "--short", "HEAD") != f"task/{task.key}" or git(worktree, "write-tree") != expected:
+        raise ValueError(f"worktree is not task/{task.key} at base + the approved diff")
+    if git(worktree, "rev-parse", "HEAD") == job.base:
+        git(worktree, "commit", "-q", "--no-verify", "-m", message)
+    head = git(worktree, "rev-parse", "HEAD")
+    if (git(worktree, "rev-list", "--parents", "-n", "1", head).split() != [head, job.base]
+            or git(worktree, "rev-parse", f"{head}^{{tree}}") != expected):
+        raise ValueError("the delivery commit is not the single reviewed change")
+    return head
+
+
+def pr_lister():
+    """Every PR of a task branch, any state (stage_c_handoff.investigate_revoked, R4a-2b verify_cleanup)."""
+    head = repo_guardian_github.publish_repository(repo_guardian_github.load_policy(POLICY), REPOSITORY)
+    return stage_c_runner.gh_pr_lister(REPOSITORY, "main", head)
 
 
 def publication_role() -> tuple[str, str]:
@@ -278,6 +338,9 @@ def execute(db, task, spec, usable):
         return {"task": task.key, "provider": None, "verdict": denial, "task_status": task.status.value,
                 "run_id": None, "model_calls": 0, "blocked": denial}
     db.commit()
+    # B5: the delivery commit a founder publication grant names (consumed by this run), else None. Such a run only
+    # publishes that commit; a run without one never publishes an import.
+    publishing = stage_c_handoff.publish_grant(db, task, run.id)
     attempt_base = owner_state(db, task.id)[1]  # the owner state this attempt started under
     before = audit.snapshot(task)
     def owns():
@@ -285,18 +348,26 @@ def execute(db, task, spec, usable):
         cancelled and claimed again can return to the same status, agent and owner version)."""
         row, current = owner_state(db, task.id, lock=True)
         return row is not None and current == attempt_base and worker.holds_attempt(db, row, run)
+    def step_refusal():
+        """Why this attempt may not take its next step (None: it may). B5: an import also stops on every grant/claim
+        check for the grant this run consumed (stage_c_handoff.run_denial: receiver off, withdrawn, content drifted,
+        production's "open" lease stale, another or unused grant). That denial is NOT an ownership loss: owns() stays
+        true, so the run ends PUBLISHED_PR_REFUSED and the task goes back to READY (admission holds it until the lease
+        is current again; the consumed grant is not refunded, the founder re-authorizes). Folding it into owns() left
+        the task IN_PROGRESS, "superseded"."""
+        return "task_changed" if not owns() else stage_c_handoff.run_denial(db, task, run.id)
     def wait(seconds):
         db.get(models.Agent, run.agent_id).last_heartbeat_at = worker._now()
         worker._heartbeat(db, last="stage_c_running", last_task=task.key)
         time.sleep(seconds)
     def before_coder_enqueue():
-        if not owns():
+        if reason := step_refusal():
             db.commit()  # release the row lock; the founder's change wins
-            raise stage_c_runner.CoderLaunchRefused("task_changed")
+            raise stage_c_runner.CoderLaunchRefused(reason)
     def before_task_write():
-        if not owns():
+        if reason := step_refusal():
             db.commit()
-            raise PublishedPRRefused("task_changed")
+            raise PublishedPRRefused(reason)
     def after_coder_start(started):
         nonlocal calls
         calls += int(started)
@@ -337,6 +408,8 @@ def execute(db, task, spec, usable):
                                            strip=False).encode()
                 out = {"outcome": "READY_FOR_REVIEW", "diff": diff, "worktree": str(worktree)}
             else:
+                if publishing:   # a publication grant never codes: it publishes an existing delivery only
+                    raise PublishedPRRefused("stage_c_publish_needs_delivery")
                 before_task_write()
                 if root.exists():
                     if (root / "request.json").exists() or not (root / "done/result.json").exists():
@@ -361,9 +434,9 @@ def execute(db, task, spec, usable):
                     and not stage_c_runner.approved_review(db, task, out["diff"])):
                 out = {"outcome": "WAITING_FOR_INDEPENDENT_PROVIDER"}  # diff kept; review resumes later
             if out["outcome"] == "READY_FOR_REVIEW":
-                if not owns():
+                if reason := step_refusal():
                     db.commit()
-                    out = {"outcome": "PUBLISHED_PR_REFUSED", "reason": "task_changed"}
+                    out = {"outcome": "PUBLISHED_PR_REFUSED", "reason": reason}
                 else:
                     db.commit()
                     diff, worktree = out["diff"], Path(out["worktree"])
@@ -387,13 +460,27 @@ def execute(db, task, spec, usable):
                             or task_context_files(task) != job.context
                             or task.objective != original_objective or task.success_criteria != job.success_criteria):
                         out = {"outcome": "WAITING_BEFORE_PUBLISH"}
+                    elif stage_c_handoff.imported(db, task) and not publishing:
+                        # First delivery: an import is never published on Stage C's own authority. The reviewed
+                        # change, committed locally, and its evidence are the delivery; only a later founder
+                        # publication grant for exactly that commit publishes it (below). Automatic publication is
+                        # R4a-2b.
+                        before_task_write()   # this run still holds the grant it consumed (run_denial)
+                        imp_now = (task.context or {}).get("improvement") or {}
+                        commit = delivery_commit(task, job, diff, worktree)
+                        out = {"outcome": "DELIVERY_READY", "commit": commit, "evidence": {
+                            "branch": f"task/{task.key}", "base": base, "commit": commit, "worktree": str(worktree),
+                            "fingerprint": (imp_now.get("approval") or {}).get("fingerprint"),
+                            "review_audit_id": (imp_now.get("approval") or {}).get("audit_id"),
+                            "tests": next((h.get("evidence") for h in reversed(imp_now.get("history", []))
+                                           if h.get("stage") == "TESTING"), None)}}
                     else:
                         # Authoritative PR state is re-read before any push or PR update: a merge or
                         # takeover during the review must stop the publication, never extend the PR.
                         refusal = published_guard(db, task, expected=attempt_base)
                         if refusal:
                             raise PublishedPRRefused(refusal)
-                        def before_publish():
+                        def before_publish(kind=None):
                             if not owns():
                                 db.commit()  # no push or PR update; the founder's change wins
                                 raise PublishedPRRefused("task_changed")
@@ -404,10 +491,17 @@ def execute(db, task, spec, usable):
                             if role != "PASS":
                                 db.commit()
                                 raise PublishedPRRefused("upstream_role_not_read_only")
+                            # B5: an import is published only under the founder's publication grant for exactly
+                            # its recorded delivery commit, while the handoff stands (checked again before the push).
+                            if stage_c_handoff.imported(db, task) and (denial := (
+                                    stage_c_handoff.publication_denial(db, task, run.id, publishing, kind) if publishing
+                                    else "stage_c_import_never_published")):
+                                db.commit()
+                                raise PublishedPRRefused(denial)
                         out = stage_c_runner.publish(db, task, job, diff, worktree,
                                 f"https://github.com/{head_repository}.git",
                                 stage_c_runner.gh_pr_opener(REPOSITORY, "main", head_repository),
-                                before_publish=before_publish,
+                                before_publish=before_publish, existing=publishing,
                                 find_pr=stage_c_runner.gh_pr_lookup(REPOSITORY, "main", head_repository),
                                 pr_absent=stage_c_runner.gh_pr_absent(REPOSITORY, "main", head_repository))
     except PublishedPRRefused as refused:
@@ -503,6 +597,24 @@ def execute(db, task, spec, usable):
         run.status = enums.AgentRunStatus.FAILED
         run.error = out["reason"]
         run.tool_calls = {**run.tool_calls, "attempts": [{"health": "DISABLED"}], "capacity_failure": True}
+    elif outcome == "DELIVERY_READY":
+        # The delivery evidence (append-only, the merge gate's only record) is written only while this run still holds
+        # the grant it consumed; else the run is refused like any step and the task goes back to READY.
+        denial = stage_c_handoff.record_delivery(db, task, run.id, out["commit"], out["evidence"]) \
+            if owns_attempt else None
+        if owns_attempt and denial is None:   # the reviewed, tested change waits for the founder's publication grant
+            task.status = enums.TaskStatus.REVIEW
+            task.result = ("Stage C change reviewed and tested; publication waits for the founder's publication grant "
+                           "for this commit")
+            task.artifacts = {**(task.artifacts or {}), "delivery": out["evidence"], "commit": out["commit"],
+                              "run_id": run.id}
+            run.status = enums.AgentRunStatus.SUCCEEDED
+        elif owns_attempt:   # refused: never reported as a delivery
+            task.status, run.status, run.error = enums.TaskStatus.READY, enums.AgentRunStatus.FAILED, denial
+            outcome = "PUBLISHED_PR_REFUSED"
+            run.tool_calls = {**run.tool_calls, "outcome": outcome}
+        else:
+            run.status = enums.AgentRunStatus.SUCCEEDED
     elif outcome in ("WAITING_FOR_INDEPENDENT_PROVIDER", "WAITING_BEFORE_PUBLISH", "LEASE_BUSY"):
         if owns_attempt:
             task.status = enums.TaskStatus.READY
@@ -895,7 +1007,8 @@ def reconcile(db):
                 and stage_c_ci.merge_recovery_block(db, task) is None):
             db.commit()
             continue
-        if stage not in ("PR_OPEN", "CI", "READY_TO_MERGE", "MERGED", "VERIFYING") or admission(db, task):
+        if stage not in ("PR_OPEN", "CI", "READY_TO_MERGE", "MERGED", "VERIFYING") or admission(db, task,
+                                                                                                read_only=True):
             db.commit()
             continue
         try:

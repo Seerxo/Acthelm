@@ -248,6 +248,7 @@ def test_ordinary_task_names_are_not_credentials(name):
     assert stage_c_runner._redact_secrets(text) == text
 
 
+@pytest.mark.xdist_group("cpu-heavy")   # never beside other CPU-heavy tests in one xdist run; bound and inputs unchanged
 @pytest.mark.parametrize("text", ["a" * (1 << 20), ("e30." * (1 << 18)), ("a." * (1 << 19)),
                                   " " * (1 << 20), "\t" * (1 << 20),
                                   '"' + " " * (1 << 20) + "!", "token" + " " * (1 << 20) + "!"],

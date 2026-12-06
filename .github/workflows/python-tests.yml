@@ -52,6 +52,7 @@ jobs:
           EXTERNAL_RELEASE_TEST_DATABASE_URL: postgresql+psycopg://release_test:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/company_external_release_test
         run: |
           echo "EXTERNAL_RELEASE_TEST_DATABASE_URL=$EXTERNAL_RELEASE_TEST_DATABASE_URL" >> "$GITHUB_ENV"
+          echo "B5_PG_TEST_DROP=1" >> "$GITHUB_ENV"   # tests/test_b5_pg.py drops tables: this disposable database only
           for _attempt in $(seq 1 60); do
             if python -c "import os, psycopg; psycopg.connect(os.environ['EXTERNAL_RELEASE_TEST_DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://', 1), connect_timeout=2).close()" 2>/dev/null; then
               echo "Test PostgreSQL is ready"; exit 0
@@ -68,10 +69,7 @@ jobs:
           umask 022
           # Keep pytest temporary repos and archives in RAM (fast, removed after the step).
           TMPDIR="$(mktemp -d /dev/shm/ci-XXXXXX)"; export TMPDIR; trap 'rm -rf "$TMPDIR"' EXIT
-          # Isolate lifecycle tests from xdist worker failures.
-          python -u -m pytest -vv -n 0 tests/test_agent_lifecycle_postgres.py
-          python -u -m pytest -q -rs -n 0 --durations=15 \
-            --ignore=tests/test_agent_lifecycle_postgres.py \
+          python -m pytest -q -n 4 --dist loadgroup --durations=15 \
             --ignore=tests/test_external_release_postgres.py \
             --ignore=tests/test_open_work_postgres.py \
             --ignore=tests/test_deploy_interlock.py \

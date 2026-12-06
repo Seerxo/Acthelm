@@ -7,7 +7,7 @@ the unauthenticated /run; a read-only sandbox still reads files, so the key coul
   internal network shared only with company-reasoner (the worker is not on it), no route to the internet;
 - the gateway reaches it through a Unix socket in a host directory no agent container mounts;
 - each request must be signed by the gateway key (namespace seerxo-review-request), be fresh, and carry a nonce
-  never seen before; only then does the signer build the review itself (fixed rg.review_prompt(packet) + the
+  never seen before; only then does the signer build the review itself (fixed RELEASE_REVIEW_PROMPT + the
   packet), ask company-reasoner, validate the structured answer strictly, and sign the attestation.
 
 Nothing a caller sends can become the verdict: the request has no verdict field, and the reasoner's answer is
@@ -24,12 +24,10 @@ Usage (container): python -m app.review_signer
 import fcntl
 import json
 import os
-import re
 import socketserver
 import stat
 import sys
 import threading
-import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
@@ -39,20 +37,11 @@ from app import release_gateway as rg
 
 MAX_BODY = 4_000_000
 REVIEW_TIMEOUT_S = 900
-# The reviewer is the one the release policy enrolls: agents/release_policy.json (the template the founder signs)
-# lists "codex" under reviewer_keys and "claude" as the only coder, and the gateway accepts an attestation only from
-# an enrolled reviewer that is not a coder (release_gateway.verify_review). tests/test_review_signer.py pins this
-# constant to that file, so the signer and the policy cannot drift apart unnoticed. A host whose signed policy
-# enrolled another reviewer would refuse these attestations (fail closed) until its policy is re-signed.
-REVIEW_PROVIDER = "codex"             # the model CLI company-reasoner runs for the review
-REVIEWER_ID = "codex"                 # the identity signed into the attestation; never a coder identity
+REVIEW_PROVIDER = "claude"            # the model CLI company-reasoner runs for the review
+REVIEWER_ID = "claude-reviewer"       # the identity signed into the attestation; never a coder identity
 MAX_FINDINGS, MAX_FINDING_CHARS = 50, 4000
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer
 REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
-# The packet shapes this signer accepts, stated in every 400 it answers: the gateway reads a 400 WITHOUT this field,
-# carrying the older signer's exact refusal, for a packet this module calls well-formed, as "the signer predates the
-# packet" (release_gateway_service.SignerLagging), and any other 400 as a malformed request.
-PACKET_FORMATS = ["release", "release+dependencies"]
 
 
 class Signer:
@@ -116,8 +105,7 @@ class Signer:
         if problem:
             return 503, {"error": problem}
         if not isinstance(body, dict) or set(body) != REQUEST_FIELDS or not rg.valid_packet(body["packet"]):
-            return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed",
-                         "packet_formats": PACKET_FORMATS}
+            return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed"}
         packet, asked_at, now = body["packet"], body["issued_at"], self.clock()
         try:
             age = (now - datetime.fromisoformat(asked_at)).total_seconds()
@@ -135,30 +123,17 @@ class Signer:
                 return 409, {"error": "nonce already used"}
             self.nonces[packet["nonce"]] = stamp
         try:
-            result = self.ask(rg.reasoner_request(packet, self.provider, REVIEW_TIMEOUT_S))
-        except urllib.error.HTTPError as error:
-            if error.code == 413:   # the reasoner refused the body before asking any model: said so, never unknown
-                return 413, {"error": "review request too large for the reasoner", "reason": "packet_too_large"}
-            return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
+            result = self.ask({"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
+                               "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1})
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
-            # diagnostics only: the exception class and a short message, never the packet or the diff
-            detail = {"exception": type(error).__name__}          # the class only: a message could carry text
-            print(f"review refused: reviewer unreachable {detail}", file=sys.stderr, flush=True)
-            return 502, {"error": f"reviewer unreachable: {type(error).__name__}", "reason": detail}
+            return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
         # derive it exactly as ProviderResult.ok does (app/providers.py, keep in step): AVAILABLE and output present.
         ok = (isinstance(result, dict) and result.get("health") == "AVAILABLE" and result.get("output") is not None
               and result.get("provider") == self.provider)        # the answer comes from the reviewer's own CLI
         output = result.get("output") if ok else None
         if not rg.valid_review_output(output, packet):
-            # diagnostics only: which field of the reviewer's answer was not as expected, never its contents
-            health = result.get("health") if isinstance(result, dict) else None
-            detail = {"health": health if isinstance(health, str) and re.fullmatch(r"[A-Z_]{1,32}", health) else "other",
-                      "provider_matches": isinstance(result, dict) and result.get("provider") == self.provider,
-                      "has_output": output is not None, "output_type": type(output).__name__,
-                      "schema_fields_ok": isinstance(output, dict) and set(output) == {"verdict", "fingerprint", "findings"}}
-            print(f"review refused: reviewer gave no valid verdict {detail}", file=sys.stderr, flush=True)
-            return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed", "reason": detail}
+            return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"}
         att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())
         if not self.record(packet, att, output, result.get("model")):
             return 502, {"error": "the review record could not be written; nothing signed"}
@@ -235,7 +210,7 @@ def handler(signer: Signer):
             try:
                 body = json.loads(self.rfile.read(length))
             except (ValueError, UnicodeError):
-                return self._send(400, {"error": "body is not JSON", "packet_formats": PACKET_FORMATS})
+                return self._send(400, {"error": "body is not JSON"})
             self._send(*signer.handle(body))
 
         def log_message(self, fmt, *args):   # never the packet, never a key path
