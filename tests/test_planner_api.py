@@ -263,3 +263,35 @@ def test_invalid_scope_does_not_expose_exception_details(
     assert "internal-test-marker" not in r.text
     assert r.json()["detail"] == "scope_invalid: invalid planning paths"
     assert count(engine, models.AuditLog) == 0
+
+
+def test_provider_exception_diagnostics_are_not_exposed(engine, monkeypatch):
+    diagnostic = "INTERNAL_DIAGNOSTIC_MARKER /srv/private/provider.py"
+
+    def broken_reasoner(*args, **kwargs):
+        raise RuntimeError(diagnostic)
+
+    monkeypatch.setattr(planner_api, "_reasoner", lambda: broken_reasoner)
+
+    client = founder()
+    response = client.post(
+        "/tasks/TASK-0500/plan",
+        json={"paths": SCOPE},
+        headers=H,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["state"] == "RETRY"
+    assert response.json()["failures"] == 1
+    assert response.json()["reason"] == "provider_error: provider unavailable"
+    assert diagnostic not in response.text
+
+    read = client.get("/tasks/TASK-0500/plan", headers=H)
+    assert read.status_code == 200
+    assert diagnostic not in read.text
+
+    with Session(engine) as db:
+        task = db.scalar(select(models.Task).where(models.Task.key == "TASK-0500"))
+        assert diagnostic not in str(task.context)
+        for row in db.scalars(select(models.AuditLog)):
+            assert diagnostic not in str(row.reason)

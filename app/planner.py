@@ -234,7 +234,7 @@ def provider_reasoner(provider) -> Reasoner:
         with tempfile.TemporaryDirectory(prefix="planner-") as scratch:
             result = provider.run(prompt, schema, cwd=scratch, timeout_s=300, max_turns=1)
         if not result.ok:
-            raise PlannerInfraError(f"{result.health.value}: {result.error or 'no output'}")
+            raise PlannerInfraError(result.health.value)
         return result.output
     return call
 
@@ -258,6 +258,29 @@ def _calls_today(db: Session, now: datetime) -> int:
     day = now.replace(hour=0, minute=0, second=0, microsecond=0)
     return db.scalar(select(func.count()).select_from(models.AuditLog).where(
         models.AuditLog.action == CALL_ACTION, models.AuditLog.occurred_at >= day.replace(tzinfo=None))) or 0
+
+
+def _public_plan_reason(exc: PlanRefused) -> str:
+    """Expose only fixed validation categories, never exception text."""
+    for code in (
+        "malformed_plan", "oversize", "duplicate", "cycle",
+        "secret_like_text", "forward_dependency", "path_refused",
+    ):
+        if str(exc).startswith(code + ":"):
+            return code
+    return "invalid_plan"
+
+
+def _public_provider_reason(exc: PlannerInfraError) -> str:
+    """Allowlisted provider health codes; no raw provider diagnostics."""
+    for code in (
+        "AVAILABLE", "CREDENTIALS_CONFIGURED", "AUTH_REQUIRED",
+        "RATE_LIMITED", "QUOTA_EXHAUSTED", "BROKEN",
+        "DISABLED", "METERED_BLOCKED",
+    ):
+        if str(exc) == code:
+            return "PlannerInfraError: " + code
+    return "provider unavailable"
 
 
 def _fail(db: Session, parent: models.Task, state: dict, kind: str, why: str, now: datetime, final: bool = False) -> dict:
@@ -293,8 +316,8 @@ def plan(db: Session, parent: models.Task, reasoner: Reasoner, now: datetime | N
         return _fail(db, parent, state, "planning_refused", "only a founder task (depth 0) can be planned", now, final=True)
     try:
         scope = parse_scope(request.get("paths"))
-    except PlanRefused as exc:
-        return _fail(db, parent, state, "planning_refused", str(exc), now, final=True)   # retrying cannot fix the input
+    except PlanRefused:
+        return _fail(db, parent, state, "planning_refused", "scope_invalid", now, final=True)   # retrying cannot fix the input
     if _calls_today(db, now) >= MAX_CALLS_PER_DAY:
         return {"state": "daily_budget", "created": []}
     audit.record(db, actor=ACTOR, action=CALL_ACTION, entity_type="task", entity_key=parent.key, task_id=parent.id,
@@ -302,12 +325,14 @@ def plan(db: Session, parent: models.Task, reasoner: Reasoner, now: datetime | N
     db.commit()    # the call is counted even if the process dies mid-call
     try:
         raw = reasoner(build_prompt(parent, scope), _schema())
-    except Exception as exc:  # noqa: BLE001 - any provider fault is an infrastructure failure, counted and backed off
-        return _fail(db, parent, state, "provider_error", f"{type(exc).__name__}: {exc}", now)
+    except PlannerInfraError as exc:
+        return _fail(db, parent, state, "provider_error", _public_provider_reason(exc), now)
+    except Exception:  # noqa: BLE001 - provider faults remain counted and backed off
+        return _fail(db, parent, state, "provider_error", "provider unavailable", now)
     try:
         subs = validate_plan(raw, scope)
     except PlanRefused as exc:
-        return _fail(db, parent, state, "plan_refused", str(exc), now)
+        return _fail(db, parent, state, "plan_refused", _public_plan_reason(exc), now)
     return _create(db, parent, subs, scope, now)
 
 
