@@ -21,10 +21,13 @@ import {
 import { ErrorBoundary } from "@/components/error-boundary"
 import { checkAgentDetail, checkTaskDetail } from "@/lib/validate"
 import { canOfferReady, isCodeWrite, readyNote } from "@/lib/ready"
-import { AuthorizeStageC, MarkReady } from "@/components/controls"
+import { AuthorizeStageC, CloseTask, MarkReady } from "@/components/controls"
+import { canOfferClose } from "@/lib/founder-actions"
 import { taskPipeline, type StepState } from "@/lib/pipeline"
 import { deliverableItems } from "@/lib/deliverable"
 import { useReturnFocus } from "@/lib/return-focus"
+import { PlanPanel } from "@/pages/plan"
+import { MergePanel } from "@/pages/merge"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 
 export function Confirm({ title, description, action, destructive, onConfirm, children }: {
@@ -141,7 +144,7 @@ function StandsNow({ t }: { t: TaskDetail }) {
       <p className="text-[13px] text-muted-foreground"><span className="font-medium text-foreground">Next: </span>{s.next}</p>
       {/* Where the task is, step by step, from recorded facts only (lib/pipeline.ts); updates live while open. */}
       <Pipeline t={t} />
-      {(s.founder.length > 0 || canOfferReady(t) || isCodeWrite(t)) && (
+      {(s.founder.length > 0 || canOfferReady(t) || isCodeWrite(t) || canOfferClose(t.status)) && (
         <div className="grid gap-2 border-t border-border/70 pt-3">
           <span className="text-xs font-medium text-muted-foreground">What you can do</span>
           <div className="flex flex-wrap items-center gap-2">
@@ -158,9 +161,9 @@ function StandsNow({ t }: { t: TaskDetail }) {
             </>}
             {canOfferReady(t) && <MarkReady taskKey={t.key} status={t.status} codeWrite={isCodeWrite(t)} note={readyNote(t)} />}
             {s.founder.includes("follow-up") && <Button size="sm" variant="outline" className="h-9" onClick={() => { open(null); compose(true) }}>New follow-up task</Button>}
-            {(t.context as { write?: unknown } | null)?.write === true && !["DONE", "CANCELLED"].includes(t.status) && <AuthorizeStageC taskKey={t.key} />}
+            {(t.context as { write?: unknown } | null)?.write === true && !["DONE", "CANCELLED"].includes(t.status) && <AuthorizeStageC taskKey={t.key} handoff={t.stage_c_handoff} sha={data?.runtime?.api.git_sha} />}
+            {canOfferClose(t.status) && <CloseTask taskKey={t.key} status={t.status} released={!!t.stage_c_handoff} />}
           </div>
-          <p className="text-[11px] text-muted-foreground">Closing or cancelling a task is not available in the Desk yet.</p>
         </div>
       )}
     </section>
@@ -209,6 +212,8 @@ function TaskBody({ t }: { t: TaskDetail }) {
         {t.supervisor && <p className="mt-1 text-sm"><Muted>Supervisor verdict: </Muted><Status value={t.supervisor.verdict} />{t.supervisor.notes && <Muted> · {t.supervisor.notes}</Muted>}</p>}
       </Section>
       {t.dependencies.length > 0 && <Section title="Depends on"><Chips items={t.dependencies.map(d => `${d.key} · ${d.status}`)} /></Section>}
+      {!t.origin?.automatic && <PlanPanel taskKey={t.key} />}
+      <MergePanel taskKey={t.key} context={t.context} />
       <Section title="Runs"><Runs runs={t.runs} /></Section>
       <Advanced>
         <Section title="Context">{t.context ? <Pre>{JSON.stringify(t.context, null, 2)}</Pre> : <Muted>None</Muted>}</Section>
