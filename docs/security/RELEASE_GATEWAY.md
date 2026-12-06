@@ -522,7 +522,12 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   clone must be the gateway user's own, mode 0700) and its checks container are set up by the owner on the host (H2, H4, H5). A signed manifest the host has not applied before it expires needs the founder.
 - Host liveness (F2–F4, founder-approved 2026-10-18, done in code): F2 every failure once `pending` names the
   manifest is APPLY_FAILED with the manifest and signature kept; an invalid entry is REJECTED; infrastructure before
-  pending (fetch, git, unreadable policy) is RETRY_LATER with nothing moved. F3 the release directory is
+  pending (fetch, git, unreadable policy) is RETRY_LATER with nothing moved. Admission (`rg.admit_manifest`: JSON
+  of any nesting depth, shape, canonical form, approver, signature, pending, replay, sequence, bootstrap, parent)
+  runs before `host_facts`, so an unsigned, malformed, replayed, reordered or stale manifest is REJECTED before
+  anything consults host state and is never kept as BLOCKED at the head of the queue; `verify_release` repeats it
+  under the ledger lock. An inbox file whose JSON cannot be parsed (nesting included) sorts last and is rejected in
+  its turn; it never stops a step. F3 the release directory is
   `<sha>.<8 hex>` under the pinned `run_root` `/run/company-os-deploy`, exactly what the driver accepts. F4 founder
   reconcile (above).
 - Documented, not fixed (founder decision pending): `release_host.default_run` runs the driver with no timeout, so a

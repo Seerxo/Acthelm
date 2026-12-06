@@ -493,9 +493,83 @@ def test_c4_missing_or_invalid_approver_never_reaches_host_facts(hw, monkeypatch
     path.write_bytes(raw)
     (inbox / "000007.sig").write_text(rg.sign(raw, hw.keys["gateway"][0], rg.NS_RELEASE))
     out = step(hw)
-    assert out["outcome"] == "REJECTED" and "approver must be gateway or founder" in json.dumps(out), out
+    reason = "manifest has missing or unknown fields" if approver is None else "approver must be gateway or founder"
+    assert out["outcome"] == "REJECTED" and reason in json.dumps(out), out
     assert not path.exists() and facts == [] and calls == []
     assert not hw.runs
+
+
+def _count_host_facts(monkeypatch):
+    facts = []
+    real = host.host_facts
+    monkeypatch.setattr(host, "host_facts", lambda *a, **k: facts.append(1) or real(*a, **k))
+    return facts
+
+
+def test_c4_replayed_applied_manifest_is_rejected_before_host_facts(hw, monkeypatch):
+    """Frozen review of 1269b02, finding 1: a validly signed manifest that was already applied, renamed back from
+    .applied in the gateway-writable inbox, reached host_facts' rollback lookups before the replay check and, on
+    degraded host state, stayed BLOCKED at the head of the queue. Admission now rejects it first."""
+    sha, inbox = _founder_release(hw)
+    assert step(hw)["outcome"] == "APPLIED"
+    hw.report(sha)
+    os.replace(inbox / "000007.applied", inbox / "000007.json")
+    calls, facts = _degraded_archive(monkeypatch), _count_host_facts(monkeypatch)
+    out = step(hw)
+    assert out["outcome"] == "REJECTED" and "replay: this exact manifest was already applied" in out["reason"], out
+    assert facts == [] and calls == [] and not (inbox / "000007.json").exists()
+    assert step(hw)["outcome"] == "IDLE"                         # the queue is free again
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"sequence": 6}, "replay or reorder: sequence is not above the last applied release"),
+    ({"parent_sha": "1" * 40}, "manifest does not continue from the release currently applied"),
+])
+def test_c4_stale_or_unchained_signed_manifest_is_rejected_before_host_facts(hw, monkeypatch, change, reason):
+    """A correctly founder-signed rollback claim with a stale sequence or the wrong parent never reaches host
+    state: rejected (final for that file), not kept as BLOCKED, even on degraded host state."""
+    inbox = _historical_claim(hw, hw.keys["founder"][0])
+    path = inbox / "000007.json"
+    raw = rg.canonical(json.loads(path.read_bytes()) | change)
+    path.write_bytes(raw)
+    (inbox / "000007.sig").write_text(rg.sign(raw, hw.keys["founder"][0], rg.NS_RELEASE))
+    calls, facts = _degraded_archive(monkeypatch), _count_host_facts(monkeypatch)
+    out = step(hw)
+    assert out["outcome"] == "REJECTED" and reason in out["reason"], out
+    assert facts == [] and calls == [] and not path.exists() and not hw.runs
+
+
+def test_c4_admission_keeps_a_current_signed_manifest_for_host_state(hw, monkeypatch):
+    """Positive counterpart: a current, correctly chained, founder-signed claim passes admission and reaches
+    host_facts, where degraded host state still fails closed (BLOCKED, kept)."""
+    inbox = _historical_claim(hw, hw.keys["founder"][0])
+    calls, facts = _degraded_archive(monkeypatch), _count_host_facts(monkeypatch)
+    out = step(hw)
+    assert out["outcome"] == "BLOCKED" and facts == [1] and calls == [1], out
+    assert (inbox / "000007.json").exists()
+
+
+@pytest.mark.parametrize("payload", [b"[" * 200_000, b'{"a":' * 100_000 + b"1" + b"}" * 100_000],
+                         ids=["list", "object"])
+def test_deeply_nested_unsigned_inbox_file_never_stops_valid_releases(hw, payload):
+    """Frozen review of 1269b02, finding 2 (present since 6f6bd9a): deeply nested JSON in a gateway-writable inbox
+    raised RecursionError out of every step. It now sorts last, a valid release still applies, and the file is
+    rejected when its turn comes."""
+    sha, inbox = _founder_release(hw)
+    junk = hw.cfg.outbox / "000001-deep.json"                   # a lower name and sequence hint than the release
+    junk.write_bytes(payload)
+    (hw.cfg.outbox / "000001-deep.sig").write_text("x")
+    out = step(hw)
+    assert out["outcome"] == "APPLIED" and out["sha"] == sha, out
+    out = step(hw)
+    assert out["outcome"] == "REJECTED" and "not valid JSON" in out["reason"] and not junk.exists(), out
+    assert step(hw)["outcome"] == "IDLE"
+
+
+def test_admit_manifest_refuses_nesting_and_malformed_bytes_without_raising_other_errors():
+    for raw in (b"[" * 200_000, b"\xff", b"{", b"[]", b'"x"'):
+        with pytest.raises(rg.Refused):
+            rg.admit_manifest(raw, "sig", policy={"gateway_key": "k"}, founder_key="k", state={})
 
 
 def test_c4_signed_rollback_claim_on_degraded_host_state_stays_blocked(hw, monkeypatch):

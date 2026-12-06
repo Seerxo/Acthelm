@@ -1298,22 +1298,21 @@ def chain_parent(state: dict) -> str | None:
     return state.get("chain_base") or state.get("last_sha")
 
 
-def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, founder_key: str, host_facts: dict,
-                   state: dict, now: datetime, history=None) -> dict:
-    """The production host's decision. `host_facts` are computed by the host from its own fetch of the commit:
-    {"repository", "branch", "sha", "payload_digest", "changed_paths" (git_changed_paths), "ancestor_of_parent",
-     "diff" (git_release_diff from parent_sha to sha)}.
-    `state` is the host's root-owned ledger (see `release_transaction`). With no applied release recorded, only the
-    founder may sign: a lost or deleted ledger never re-opens automatic release. `history` loads the host's
-    append-only release history; it is read only for a manifest that declares `rollback_to` (see _check_rollback).
-    Returns the manifest when every check passes; raises Refused otherwise."""
+def admit_manifest(manifest_bytes: bytes, signature: str, *, policy: dict, founder_key: str, state: dict) -> dict:
+    """The checks that need nothing but the manifest bytes, its signature, the policy and the ledger: JSON (nesting
+    included), shape, canonical form, approver and signature, pending, replay, sequence, bootstrap and parent. The
+    host runs them before anything acts on what the manifest claims (host_facts), so an unsigned, replayed,
+    reordered or stale manifest is refused (moved to rejected/) and can never reach host state or be kept as BLOCKED
+    at the head of the queue. verify_release runs them again, under the ledger lock, as its first step."""
     try:
         m = json.loads(manifest_bytes)
-    except (ValueError, UnicodeDecodeError):
+        _check_shape(m)
+        if canonical(m) != manifest_bytes:
+            raise Refused("manifest is not in canonical form")
+    except Refused:
+        raise
+    except (ValueError, RecursionError):             # ValueError: JSON and Unicode; RecursionError: nesting
         raise Refused("manifest is not valid JSON") from None
-    _check_shape(m)
-    if canonical(m) != manifest_bytes:
-        raise Refused("manifest is not in canonical form")
     signer = founder_key if m["approver"] == "founder" else policy["gateway_key"]
     if not verify(manifest_bytes, signature, signer, NS_RELEASE):
         raise Refused(f"manifest is not signed by the {m['approver']} key")
@@ -1327,6 +1326,19 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
         raise Refused("host is not bootstrapped: a founder-signed bootstrap must establish the production baseline")
     if m["parent_sha"] != chain_parent(state):
         raise Refused("manifest does not continue from the release currently applied")
+    return m
+
+
+def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, founder_key: str, host_facts: dict,
+                   state: dict, now: datetime, history=None) -> dict:
+    """The production host's decision. `host_facts` are computed by the host from its own fetch of the commit:
+    {"repository", "branch", "sha", "payload_digest", "changed_paths" (git_changed_paths), "ancestor_of_parent",
+     "diff" (git_release_diff from parent_sha to sha)}.
+    `state` is the host's root-owned ledger (see `release_transaction`). With no applied release recorded, only the
+    founder may sign: a lost or deleted ledger never re-opens automatic release. `history` loads the host's
+    append-only release history; it is read only for a manifest that declares `rollback_to` (see _check_rollback).
+    Returns the manifest when every check passes; raises Refused otherwise."""
+    m = admit_manifest(manifest_bytes, signature, policy=policy, founder_key=founder_key, state=state)
     if host_facts.get("ancestor_of_parent") is not True:
         raise Refused("commit does not descend from the release currently applied")
     if state.get("chain_base") and m["approver"] != "founder":

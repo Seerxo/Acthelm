@@ -231,8 +231,8 @@ def candidates(cfg: Config) -> list[tuple[int, Path]]:
                 if box.is_dir() else []:
             try:
                 seq = json.loads(_read_inbox(path)).get("sequence")
-            except (OSError, ValueError, AttributeError, rg.Refused):
-                seq = None
+            except (OSError, ValueError, AttributeError, RecursionError, rg.Refused):
+                seq = None                                   # invalid: sorted last, rejected when its turn comes
             found.append((seq if isinstance(seq, int) and not isinstance(seq, bool) else 10**12, path))
     return sorted(found)
 
@@ -1141,17 +1141,11 @@ def _step(cfg: Config, *, now: datetime, run, observe, docker, spawn) -> dict:
             signature = _read_inbox(sig_path).decode()
         except OSError as error:                          # missing or unreadable entry: the entry is invalid
             raise rg.Refused(f"manifest or signature unreadable: {type(error).__name__}") from None
-        manifest = json.loads(raw)
-        if not isinstance(manifest, dict):
-            raise rg.Refused("manifest is not an object")
-        # Authenticate before host_facts acts on anything the manifest claims: an unsigned manifest must never reach
-        # host state (archives, observation record) and be kept as BLOCKED. verify_release checks it again in full.
-        if manifest.get("approver") not in ("gateway", "founder"):
-            raise rg.Refused("approver must be gateway or founder")
-        signer = founder_key if manifest["approver"] == "founder" else policy["gateway_key"]
-        if not rg.verify(raw, signature, signer, rg.NS_RELEASE):
-            raise rg.Refused(f"manifest is not signed by the {manifest.get('approver')} key")
         ledger = rg.read_ledger(cfg.ledger)
+        # Admission before host_facts acts on anything the manifest claims: an unsigned, malformed, replayed,
+        # reordered or stale manifest is rejected here and never reaches host state (archives, observation record),
+        # where degraded state would keep it as BLOCKED at the head of the queue. verify_release repeats it in full.
+        manifest = rg.admit_manifest(raw, signature, policy=policy, founder_key=founder_key, state=ledger)
         facts = host_facts(cfg, manifest, ledger, docker)
         ack_compose = deploy_acknowledgements(manifest, facts)
         try:
