@@ -434,6 +434,81 @@ def test_c4_host_keeps_a_founder_manifest_on_host_state_failures(hw, monkeypatch
     assert not hw.runs
 
 
+def _historical_claim(hw, key):
+    """A founder-approved manifest claiming a historical rollback, signed with `key` (the wrong one = forged)."""
+    sha, inbox = _founder_release(hw)
+    path = inbox / "000007.json"
+    draft = json.loads(path.read_bytes())
+    draft["evidence"]["dependencies"] = {"historical_source": {"sha": "1" * 40}}
+    raw = rg.canonical(draft)
+    path.write_bytes(raw)
+    (inbox / "000007.sig").write_text(rg.sign(raw, key, rg.NS_RELEASE))
+    return inbox
+
+
+def _degraded_archive(monkeypatch):
+    """Trusted host state that cannot be used: every rollback lookup is BLOCKED (class S). Counts the lookups."""
+    calls = []
+
+    def blocked(*a, **k):
+        calls.append(1)
+        raise rg.Refused("BLOCKED: dependency archive unavailable (PermissionError)")
+    monkeypatch.setattr(rg, "find_applied_dependency_evidence", blocked)
+    return calls
+
+
+def test_c4_unsigned_manifest_never_reaches_host_state_or_blocks_the_queue(hw, monkeypatch):
+    """Review B (765380fc): host_facts acted on an unverified manifest's claims, so a forged manifest met degraded
+    host state, was kept as BLOCKED and stalled the queue. Authentication now comes first: it is rejected as unsigned
+    and host state is never consulted for it."""
+    calls = _degraded_archive(monkeypatch)
+    facts = []
+    real = host.host_facts
+    monkeypatch.setattr(host, "host_facts", lambda *a, **k: facts.append(1) or real(*a, **k))
+    inbox = _historical_claim(hw, hw.keys["gateway"][0])       # founder approver, gateway signature: forged
+    out = step(hw)
+    assert out["outcome"] == "REJECTED", out
+    assert "not signed by the founder key" in json.dumps(out), out
+    assert not (inbox / "000007.json").exists()                # moved to rejected/, the queue moves on
+    assert facts == [] and calls == []                          # no host_facts, no archive lookup
+    assert not hw.runs
+
+
+@pytest.mark.parametrize("approver", [None, "", "root", "Founder", ["founder"]])
+def test_c4_missing_or_invalid_approver_never_reaches_host_facts(hw, monkeypatch, approver):
+    """An approver outside {gateway, founder}, even on a manifest the gateway key signed, is rejected before
+    host_facts runs: it never selects a key by fallback and never touches host state."""
+    calls = _degraded_archive(monkeypatch)
+    facts = []
+    real = host.host_facts
+    monkeypatch.setattr(host, "host_facts", lambda *a, **k: facts.append(1) or real(*a, **k))
+    inbox = _historical_claim(hw, hw.keys["gateway"][0])
+    path = inbox / "000007.json"
+    draft = json.loads(path.read_bytes())
+    if approver is None:
+        del draft["approver"]
+    else:
+        draft["approver"] = approver
+    raw = rg.canonical(draft)
+    path.write_bytes(raw)
+    (inbox / "000007.sig").write_text(rg.sign(raw, hw.keys["gateway"][0], rg.NS_RELEASE))
+    out = step(hw)
+    assert out["outcome"] == "REJECTED" and "approver must be gateway or founder" in json.dumps(out), out
+    assert not path.exists() and facts == [] and calls == []
+    assert not hw.runs
+
+
+def test_c4_signed_rollback_claim_on_degraded_host_state_stays_blocked(hw, monkeypatch):
+    """Negative counterpart: the same claim, correctly founder-signed, still fails closed on degraded host state
+    (BLOCKED, manifest kept for after the founder repairs the archive), never rejected, never applied."""
+    calls = _degraded_archive(monkeypatch)
+    inbox = _historical_claim(hw, hw.keys["founder"][0])
+    out = step(hw)
+    assert out["outcome"] == "BLOCKED" and "dependency archive unavailable" in out["reason"], out
+    assert (inbox / "000007.json").exists() and calls == [1]
+    assert not hw.runs
+
+
 def test_c4_host_imports_observations_once_per_step(hw, monkeypatch):
     """Characterisation, not a regression test (it passes on 0a3cc40 too): a non-rollback step imports observations
     exactly once. The removed second import inside a historical rollback (host_facts) is verified by code inspection

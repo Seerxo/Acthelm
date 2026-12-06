@@ -1144,6 +1144,13 @@ def _step(cfg: Config, *, now: datetime, run, observe, docker, spawn) -> dict:
         manifest = json.loads(raw)
         if not isinstance(manifest, dict):
             raise rg.Refused("manifest is not an object")
+        # Authenticate before host_facts acts on anything the manifest claims: an unsigned manifest must never reach
+        # host state (archives, observation record) and be kept as BLOCKED. verify_release checks it again in full.
+        if manifest.get("approver") not in ("gateway", "founder"):
+            raise rg.Refused("approver must be gateway or founder")
+        signer = founder_key if manifest["approver"] == "founder" else policy["gateway_key"]
+        if not rg.verify(raw, signature, signer, rg.NS_RELEASE):
+            raise rg.Refused(f"manifest is not signed by the {manifest.get('approver')} key")
         ledger = rg.read_ledger(cfg.ledger)
         facts = host_facts(cfg, manifest, ledger, docker)
         ack_compose = deploy_acknowledgements(manifest, facts)

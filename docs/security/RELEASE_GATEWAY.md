@@ -229,9 +229,12 @@ path or a migration, because the host re-classifies the change from its own diff
    it reuses archived evidence (historical path) or was prepared fresh (`prepare --founder <sha> --retry`). Both
    paths get the same safeguards, at the gateway and at the host: the host record must exist; a target pair already
    recorded as vulnerable is a final refusal; every archived applied release's evidence is checked for recorded
-   advisories. Only a rollback waits for host acknowledgement of the gateway's observations before review
-   (`WAITING_FOR_OBSERVATIONS`, retried no more than hourly, `founder_attention` after 72 h, attempt not spent);
-   no other release waits for it. A gateway crash between recording an observation and publishing it is repaired
+   advisories. Only a rollback waits for host acknowledgement of the gateway's observations before review; no
+   other release waits for it. An observation already pending when the rollback is first seen:
+   `WAITING_FOR_OBSERVATIONS`, re-checked on every tick before any checks, network query or counted attempt (the
+   re-check reads the host record and republishes the signed envelope locally), `founder_attention` 72 h after
+   the first wait. An observation found by this rollback's own fresh OSV query: `WAITING_FOR_EVIDENCE`, the
+   attempt refunded, retried at most every `EVIDENCE_RETRY_INTERVAL` (1 h), `founder_attention` after 72 h. A gateway crash between recording an observation and publishing it is repaired
    by the next tick, which republishes the record.
    The host imports observation envelopes at the start of every step. An invalid envelope (link, non-regular file,
    oversized, malformed JSON or shape, a signature that does not verify under the current gateway key) is not
@@ -251,8 +254,9 @@ path or a migration, because the host re-classifies the change from its own diff
    Limitation: after a rebase or a founder key change, an archive that no longer verifies blocks every rollback
    (BLOCKED / FOUNDER_ACTION_REQUIRED) until the founder resolves it; there is no automated recovery and it is
    never skipped.
-   Residual risk: observation entries are syntax-checked (pair and advisory ID format) but not re-checked against
-   OSV, and the record has no removal mechanism. Whoever holds a valid gateway key (including a compromised one)
+   Residual risk: the gateway checks the advisory IDs of its own OSV answers before recording them, but the host
+   import checks only shape (non-empty strings, size cap) and signature, not the pair or ID format and not OSV;
+   the record has no removal mechanism. Whoever holds a valid gateway key (including a compromised one)
    can record advisories that persist after rotation and refuse rollbacks to the named pairs (fail closed, never
    an approval).
    Limitations: recipe-changing rollback waits during OSV or PyPI outages. The initial
