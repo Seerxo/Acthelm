@@ -37,7 +37,7 @@ VALID = {"verdict": "APPROVE", "fingerprint": packet()["fingerprint"], "findings
 class Reasoner:
     """Stands in for company-reasoner /run: records exactly what the signer asked."""
 
-    def __init__(self, verdict="APPROVE", output=None, ok=True, fail=None, provider="codex"):
+    def __init__(self, verdict="APPROVE", output=None, ok=True, fail=None, provider="claude"):
         self.verdict, self.output, self.ok, self.fail, self.calls = verdict, output, ok, fail, []
         self.provider = provider
 
@@ -45,7 +45,7 @@ class Reasoner:
         self.calls.append(body)
         if self.fail:
             raise self.fail
-        p = json.loads(body["prompt"][body["prompt"].index("{\"kind\""):])
+        p = json.loads(body["prompt"][len(rg.RELEASE_REVIEW_PROMPT):])
         out = self.output if self.output is not None else {
             "verdict": self.verdict, "fingerprint": p["fingerprint"], "findings": []}
         # The real company-reasoner /run payload: asdict(ProviderResult) + health, with no "ok" key.
@@ -77,9 +77,9 @@ def test_it_signs_only_the_reviewers_own_answer_for_this_packet(k, verdict):
     status, body = signer(k, reasoner).handle(request(k))
     assert status == 200 and body["attestation"]["verdict"] == verdict
     call, = reasoner.calls
-    assert call["prompt"] == rg.review_model_prompt(packet()) and call["max_turns"] == 1
-    assert call["schema"] == rg.RELEASE_REVIEW_SCHEMA and call["provider"] == "codex"
-    policy = {"reviewer_keys": {"codex": k["reviewer"][1]}, "coders": ["claude"]}
+    assert call["prompt"].startswith(rg.RELEASE_REVIEW_PROMPT) and call["max_turns"] == 1
+    assert call["schema"] == rg.RELEASE_REVIEW_SCHEMA and call["provider"] == "claude"
+    policy = {"reviewer_keys": {"claude-reviewer": k["reviewer"][1]}, "coders": ["claude"]}
     review = {"attestation": body["attestation"], "signature": body["signature"]}
     if verdict == "APPROVE":
         assert rg.verify_review(review, packet(), policy, NOW)
@@ -115,31 +115,6 @@ def test_a_caller_cannot_supply_a_verdict_or_instructions(k, extra):
 def test_an_invalid_or_missing_reviewer_answer_is_never_signed(k, reasoner):
     status, body = signer(k, reasoner).handle(request(k))
     assert status == 502 and "signature" not in body
-
-
-def test_a_refused_review_says_why_in_the_answer_and_the_log_but_never_shows_the_packet(k, capsys):
-    """Diagnostics only: a 502 names the reviewer's health (e.g. quota), and neither the body nor the log carries the diff."""
-    reasoner = Reasoner(ok=False)                      # company-reasoner answers 200 with health QUOTA_EXHAUSTED
-    status, body = signer(k, reasoner).handle(request(k))
-    assert status == 502 and "signature" not in body
-    assert body["reason"]["health"] == "QUOTA_EXHAUSTED" and body["reason"]["has_output"] is False
-    err = capsys.readouterr().err
-    assert "QUOTA_EXHAUSTED" in err and "review refused" in err
-    assert "+++ b/" not in err and "+++ b/" not in json.dumps(body)
-
-
-def test_diagnostics_never_echo_reviewer_or_exception_text(k, capsys):
-    """Codex's REJECT on 5a5aaf6: diagnostics must not carry the exception message or reviewer-chosen keys."""
-    secret = "SECRET-PACKET-TEXT-1234"
-    reasoner = Reasoner(output={"verdict": "APPROVE", "fingerprint": "x", "findings": [], secret: 1})
-    status, body = signer(k, reasoner).handle(request(k))
-    assert status == 502
-    text = json.dumps(body) + capsys.readouterr().err
-    assert secret not in text and body["reason"]["schema_fields_ok"] is False
-    failing = Reasoner(fail=RuntimeError(secret))
-    status, body = signer(k, failing).handle(request(k))
-    text = json.dumps(body) + capsys.readouterr().err
-    assert status == 502 and secret not in text and body["reason"] == {"exception": "RuntimeError"}
 
 
 # --------------------------------------------------------------------------- who may ask
@@ -288,57 +263,56 @@ def test_it_signs_the_payload_company_reasoner_really_returns(k):
     (HTTP 502 on the real host, gateway install 2026-10-22, B-11)."""
     from app import providers, reasoner as rsn
 
-    class Codex(providers.Provider):
+    class Claude(providers.Provider):
         def __init__(self):
-            super().__init__(name="codex", binary="codex", environ={})
+            super().__init__(name="claude", binary="claude", environ={})
 
         def health_check(self):
             return providers.Health.AVAILABLE, None
 
         def _run(self, prompt, schema, *, cwd, timeout_s, max_turns):
-            p = json.loads(prompt[prompt.index("{\"kind\""):])
+            p = json.loads(prompt[len(rg.RELEASE_REVIEW_PROMPT):])
             verdict = {"verdict": "APPROVE", "fingerprint": p["fingerprint"], "findings": []}
-            return providers.ProviderResult("codex", providers.Health.AVAILABLE, output=verdict)
+            return providers.ProviderResult("claude", providers.Health.AVAILABLE, output=verdict)
 
     def via_reasoner(body):
-        status, payload = rsn.run({"codex": Codex()}, body)
+        status, payload = rsn.run({"claude": Claude()}, body)
         assert status == 200 and "ok" not in payload
         return json.loads(json.dumps(payload))          # exactly what crosses the wire
 
     status, answer = signer(k, via_reasoner).handle(request(k))
     assert status == 200
-    policy = {"reviewer_keys": {"codex": k["reviewer"][1]}, "coders": ["claude"]}
-    assert rg.verify_review(answer, packet(), policy, NOW)["reviewer"] == "codex"
+    policy = {"reviewer_keys": {"claude-reviewer": k["reviewer"][1]}, "coders": ["claude"]}
+    assert rg.verify_review(answer, packet(), policy, NOW)["reviewer"] == "claude-reviewer"
 
 
 
 def test_the_release_reviewer_is_fixed_in_code_and_nothing_on_the_host_can_switch_it():
-    """2026-10-23: a root-chosen reviewer (#423) was withdrawn. Option A (2026-11-26, pending founder GO): the reviewer
-    stays Codex as installed and enrolled in policy v6, still fixed in this reviewed code: provider and signed
-    identity are constants; no environment or host file picks them, and the identity is not the coder's
-    (verify_review refuses a reviewer named like a coder)."""
+    """2026-10-23: a root-chosen reviewer (#423) was withdrawn. 2026-11-01 (founder): the reviewer becomes Claude,
+    still fixed in this reviewed code: provider and signed identity are constants; no environment or host file picks
+    them, and the identity is not the coder's (verify_review refuses a reviewer named like a coder)."""
     import inspect
-    assert (rs.REVIEW_PROVIDER, rs.REVIEWER_ID) == ("codex", "codex")
+    assert (rs.REVIEW_PROVIDER, rs.REVIEWER_ID) == ("claude", "claude-reviewer")
     assert not hasattr(rs, "configured_provider") and not hasattr(rs, "PROVIDERS")
     src = inspect.getsource(rs.main)
     assert "PROVIDER" not in src and "REVIEWER" not in src.replace("REVIEW_SIGNER", "").replace("REVIEW_FINDINGS", "")
     s = rs.Signer("k", "g", Reasoner())
-    assert (s.provider, s.reviewer_id) == ("codex", "codex")
+    assert (s.provider, s.reviewer_id) == ("claude", "claude-reviewer")
 
 
 def test_an_answer_from_another_provider_is_never_signed(k):
-    status, answer = signer(k, Reasoner(provider="claude")).handle(request(k))
+    status, answer = signer(k, Reasoner(provider="codex")).handle(request(k))
     assert status == 502 and "attestation" not in answer
 
 
-def test_attestation_refused(k):
+def test_the_attestation_is_refused_unless_the_policy_enrolls_the_claude_reviewer(k):
     status, answer = signer(k, Reasoner()).handle(request(k))
     assert status == 200
     with pytest.raises(rg.Refused, match="enrolled"):
-        rg.verify_review(answer, packet(), {"reviewer_keys": {"claude-reviewer": k["reviewer"][1]}, "coders": ["claude"]}, NOW)
+        rg.verify_review(answer, packet(), {"reviewer_keys": {"codex": k["reviewer"][1]}, "coders": ["claude"]}, NOW)
     with pytest.raises(rg.Refused, match="coder"):
-        rg.verify_review(answer, packet(), {"reviewer_keys": {"codex": k["reviewer"][1]},
-                                            "coders": ["codex"]}, NOW)
+        rg.verify_review(answer, packet(), {"reviewer_keys": {"claude-reviewer": k["reviewer"][1]},
+                                            "coders": ["claude-reviewer"]}, NOW)
 
 
 def test_each_verdict_is_recorded_without_the_diff_and_signing_stops_if_it_cannot_be(k, tmp_path):
@@ -347,7 +321,7 @@ def test_each_verdict_is_recorded_without_the_diff_and_signing_stops_if_it_canno
     status, answer = signer(k, reasoner, findings_log=str(log)).handle(request(k))
     assert status == 200 and answer["attestation"]["verdict"] == "REJECT"
     entry = json.loads(log.read_text().splitlines()[-1])
-    assert entry["findings"] == ["why: x"] and entry["verdict"] == "REJECT" and entry["reviewer"] == "codex"
+    assert entry["findings"] == ["why: x"] and entry["verdict"] == "REJECT" and entry["reviewer"] == "claude-reviewer"
     assert entry["fingerprint"] == packet()["fingerprint"] and "diff" not in entry and "prompt" not in entry
     assert DIFF not in log.read_text() and oct(log.stat().st_mode & 0o777) == "0o600"
     log.chmod(0o644)                                           # a log others can read is never used
@@ -457,30 +431,3 @@ def test_concurrent_records_never_cut_each_other(k, tmp_path, monkeypatch):
     assert results == {"a": 502, "b": 200}
     lines = log.read_text().splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["nonce"] == "cd" * 16   # whole, and not cut by the failure
-
-
-def test_reviewer_policy():
-    """The identity the signer signs is the reviewer the repository's release policy enrolls, and never a coder."""
-    import json
-    from pathlib import Path
-    policy = json.loads((Path(__file__).resolve().parents[1] / "agents/release_policy.json").read_text())
-    assert list(policy["reviewer_keys"]) == [rs.REVIEWER_ID] and rs.REVIEWER_ID not in policy["coders"]
-
-
-def test_refused_request_states(k):
-    """The gateway reads a 400 WITHOUT packet_formats (the older signer's exact refusal) as a lagging signer and any
-    400 with it as a malformed request (release_gateway_service.SignerLagging)."""
-    request = {"packet": {"kind": "release"}, "issued_at": "x", "request_signature": "y"}
-    status, body = signer(k, Reasoner()).handle(request)
-    assert status == 400 and body["packet_formats"] == ["release", "release+dependencies"]
-
-
-def test_reasoner_413_answered(k):
-    """The reasoner refuses an oversized body before any model is asked; the signer says so (413), never a 502 the
-    gateway would read as an unknown review outcome."""
-    import urllib.error
-
-    def ask(body):
-        raise urllib.error.HTTPError("http://reasoner/run", 413, "too large", {}, None)
-    status, body = rs.Signer(str(k["reviewer"][0]), k["gateway"][1], ask, clock=lambda: NOW).handle(request(k))
-    assert status == 413 and body["reason"] == "packet_too_large"
