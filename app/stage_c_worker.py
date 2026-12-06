@@ -2,6 +2,7 @@
 
 No container, importer, reviewer or lifecycle implementation lives here.
 """
+import fcntl
 import json
 import os
 import re
@@ -259,7 +260,20 @@ def ready(db):
     return None
 
 
-def recover_interrupted(db, task, run):
+LEASE_TTL = timedelta(hours=1)   # bounds one silent hang; recover_stale's Stage C window is the same hour
+
+
+def release_run_lease(db, run) -> None:
+    """Release the repository lease if `run` holds it (its recorded run id), whatever its token is now. Lock order as
+    everywhere: the caller holds the task row, then the lease row."""
+    row = db.scalar(select(models.ControlState).where(models.ControlState.key == stage_c.lease_key(REPOSITORY))
+                    .with_for_update().execution_options(populate_existing=True))
+    value = row.value if row is not None and isinstance(row.value, dict) else {}
+    if type(value.get("run_id")) is int and value["run_id"] == run.id:
+        stage_c.release(db, REPOSITORY, value["token"])
+
+
+def recover_interrupted(db, task, run, *, release_lease: bool = False, legacy: bool = False):
     """A Stage C run whose worker died (restart, crash, disarm) is an infrastructure interruption,
     not a coding failure: no retry is spent, nothing is published, no model is called and no job
     artifact is deleted. Before review the attempt is ABANDONED (its bytes and base are unproven);
@@ -270,11 +284,14 @@ def recover_interrupted(db, task, run):
     run.error = ("worker lost the Stage C run (restart, crash or disarm) before it finished; "
                  "infrastructure interruption, not a coding or test failure")
     run.tool_calls = {**(run.tool_calls or {}), "interrupted": True}
+    if release_lease:   # only on proof its owner is gone: a live owner's lease is never taken from it
+        release_run_lease(db, run)
     if not task or task.status != enums.TaskStatus.IN_PROGRESS:
         return
     imp = (task.context or {}).get("improvement") or {}
     stage = imp.get("stage")
     history = imp.get("history") or []
+    before = {"status": task.status.value, "error": task.error, "stage": stage}
     task.error = run.error
     if stage in (None, "INDEPENDENT_REVIEW"):
         task.status = enums.TaskStatus.READY
@@ -287,9 +304,7 @@ def recover_interrupted(db, task, run):
         task.status = enums.TaskStatus.BLOCKED
         task.error = (f"{REPAIR_INTERRUPTED} worker lost a CI repair of {published_pr(task)['pr']} at {stage}; "
                       "the PR stays tracked. Inspect and discard the job directory, then set READY to retry.")
-        lease = db.get(models.ControlState, stage_c.lease_key(REPOSITORY))
-        if lease and (lease.value or {}).get("holder") == f"stage-c-runner:{task.key}":
-            stage_c.release(db, REPOSITORY, lease.value["token"])
+        _release_task_lease(db, task, legacy)
     else:
         def seen(key):
             return next((h["evidence"][key] for h in reversed(history) if h.get("evidence", {}).get(key)), None)
@@ -299,15 +314,74 @@ def recover_interrupted(db, task, run):
             "source_sha": os.environ.get("COMPANY_OS_GIT_SHA")})
         task.status = enums.TaskStatus.CANCELLED
         task.completed_at = worker._now()
-        lease = db.get(models.ControlState, stage_c.lease_key(REPOSITORY))
-        if lease and (lease.value or {}).get("holder") == f"stage-c-runner:{task.key}":
-            stage_c.release(db, REPOSITORY, lease.value["token"])  # the repository is free again
+        _release_task_lease(db, task, legacy)
+    # Its own row, not "task.status": merge_recovery_block reads a "task.status" BLOCKED row as a founder decision.
+    audit.record(db, actor="company-worker", action="task.stage-c.interrupted", entity_type="task",
+                 entity_key=task.key, reason=task.error, before=before,
+                 after={"status": task.status.value, "error": task.error,
+                        "stage": ((task.context or {}).get("improvement") or {}).get("stage"), "run_id": run.id},
+                 task_id=task.id)
     worker._event(db, "TASK_FAILED", enums.Severity.MEDIUM,
                   f"{task.key} Stage C attempt interrupted at {stage}; retry not spent",
                   task=task, detail=run.error)
 
 
+def _release_task_lease(db, task, legacy: bool) -> None:
+    """A run from before owners were recorded (legacy) is recovered as before: its task's lease is freed by holder
+    name (those leases carry no run id). Any other run's lease is released only by release_run_lease, on proof its
+    owner is gone; otherwise it expires by its own TTL."""
+    if not legacy:
+        return
+    row = db.scalar(select(models.ControlState).where(models.ControlState.key == stage_c.lease_key(REPOSITORY))
+                    .with_for_update().execution_options(populate_existing=True))
+    value = row.value if row is not None and isinstance(row.value, dict) else {}
+    # Only an unbound lease (no run id: taken before leases were run-bound) is freed by holder name.
+    if value.get("holder") == f"stage-c-runner:{task.key}" and "run_id" not in value:
+        stage_c.release(db, REPOSITORY, value["token"])
+
+
 JOB_UNFINISHED = "STAGE_C_JOB_UNFINISHED:"
+
+
+def quiesce_job(task) -> str | None:
+    """Before recovery ends a Stage C run: under the job's launch lock (the one the host launcher takes before it
+    starts a coder or checks container), a request not yet started is cancelled (cancel.json, request removed), so
+    the launcher can never admit it after its run ended: queued (request.json) or already claimed by the launcher
+    (request.claimed.json, which it re-checks for cancel.json under this lock before it starts). A request the host
+    already started, with no result yet, may still have its container running: the run is kept, but only within
+    LEASE_TTL of that start (a coder or checks container is bounded far below it; a start whose launcher and container
+    died, as on a host reboot, never writes a result). Returns why the run is kept; None when it is safe to recover."""
+    job_dir = jobs_root() / task.key if task is not None else None
+    if job_dir is None or not job_dir.is_dir():
+        return None
+    try:
+        fd = stage_c_runner._launch_lock(job_dir, stage_c_runner.LAUNCH_LOCK_TIMEOUT)
+    except (OSError, TimeoutError):
+        return "launch_lock_busy"
+    try:
+        started, done = job_dir / "done/started.json", (job_dir / "done/result.json").exists()
+        if started.exists() and not done:
+            age = time.time() - started.stat().st_mtime
+            return "coder_running" if age < LEASE_TTL.total_seconds() else None
+        if not started.exists() and ((job_dir / "request.json").exists()
+                                     or (job_dir / "request.claimed.json").exists()):
+            (job_dir / "cancel.json").write_text("cancelled: its Stage C run was recovered")
+            (job_dir / "request.json").unlink(missing_ok=True)
+        return None
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _stall_if_no_progress(db, task, run) -> None:
+    """E5: every no-progress wait is bounded; the founder decides when it is worth trying again."""
+    from app import worker
+    if (task.status == enums.TaskStatus.READY and worker._capacity_only(run)
+            and worker._trailing_no_progress(db, task.id, exclude=run.id) >= worker.MAX_NO_PROGRESS_RUNS - 1):
+        run.tool_calls = {**(run.tool_calls or {}), "stalled": True}
+        task.status = enums.TaskStatus.BLOCKED
+        task.error = (f"STALLED: {worker.MAX_NO_PROGRESS_RUNS} attempts in a row made no progress (provider capacity, "
+                      "no independent reviewer, publication or lease wait); check providers and the task, then set READY")
 
 
 def unfinished_job(task) -> bool:
@@ -325,7 +399,7 @@ def execute(db, task, spec, usable):
                           provider=(recorded_coder(imp) if stage == "INDEPENDENT_REVIEW" else next(
                               (n for n in CAN_CODE if any(p.name == n for p in usable)), usable[0].name)),
                           status=enums.AgentRunStatus.STARTED,
-                          tool_calls={"stage_c": True})
+                          tool_calls={"stage_c": True, "owner": worker.process_owner()})  # boot recovery
     if not worker.owns_claim(db, task):  # cancelled or claimed elsewhere since our claim: no run, no authorization spent
         db.rollback()
         return {"task": task.key, "provider": None, "verdict": "SUPERSEDED", "task_status": task.status.value,
@@ -343,6 +417,27 @@ def execute(db, task, spec, usable):
                 "run_id": None, "model_calls": 0, "blocked": "job_unfinished"}
     db.add(run)  # under the task row lock taken by owns_claim, committed with the authorization below
     db.flush()
+    # The repository lease is reserved for this run before any authority is spent, and committed with the
+    # consumption and the STARTED run: a busy repository never costs a grant or standing quota.
+    lease = stage_c.acquire(db, REPOSITORY, f"{stage_c_runner.HOLDER}:{task.key}", LEASE_TTL, run_id=run.id)
+    if lease is None:
+        db.rollback()
+        if worker.owns_claim(db, task):
+            task.status = enums.TaskStatus.READY
+            # E5: a busy repository is a no-progress attempt. It is recorded as one (nothing was reserved, consumed or
+            # started) so the no-progress backoff and the STALLED block still bound a task that keeps finding it busy.
+            busy = models.AgentRun(agent_id=task.assigned_agent_id, task_id=task.id, provider=run.provider,
+                                   status=enums.AgentRunStatus.FAILED, ended_at=worker._now(), error="LEASE_BUSY",
+                                   tool_calls={"stage_c": True, "attempts": [{"health": "DISABLED"}],
+                                               "capacity_failure": True})
+            db.add(busy)
+            db.flush()
+            _stall_if_no_progress(db, task, busy)
+        db.commit()
+        worker._heartbeat(db, last="LEASE_BUSY")
+        db.refresh(task)
+        return {"task": task.key, "provider": None, "verdict": "LEASE_BUSY", "task_status": task.status.value,
+                "run_id": None, "model_calls": 0, "blocked": "lease_busy"}
     denial = control.consume_write_authorization(db, task, os.environ.get("COMPANY_OS_GIT_SHA", ""), run.id)
     if denial:  # lost the authorization between selection and claim: undo the claim, spend nothing
         db.rollback()
@@ -390,6 +485,12 @@ def execute(db, task, spec, usable):
         calls += int(started)
         db.commit()  # the founder's takeover waits until the coder process has started
     calls, out = 0, {"outcome": "FAILED"}
+    # This run's repository lease (run_id=run.id), reserved above, kept with the same token through coding, review and
+    # publication and released only in the attempt's final commit: app/stage_c_arm.decide() answers ARM exactly while
+    # this run holds it, and no other run can reserve the repository while this one is STARTED.
+    def hold_lease():
+        """Renew the reserved lease (same token). LEASE_LOST when this run no longer holds it."""
+        return None if stage_c.renew(db, REPOSITORY, lease, LEASE_TTL) else "LEASE_LOST"
     try:
         repository = f"https://github.com/{REPOSITORY}.git"
         # Task branches go to the configured publish fork (B5: the agent only reads REPOSITORY), else REPOSITORY.
@@ -444,7 +545,8 @@ def execute(db, task, spec, usable):
                     sleep=wait, before_enqueue=before_coder_enqueue, after_start=after_coder_start)
                 out = stage_c_runner.run(db, task, job, coder_call,
                                         stage_c_runner.launcher_checks("sez-company", sleep=wait), jobs_root(),
-                                        ttl=timedelta(hours=1), before_write=before_task_write)
+                                        ttl=LEASE_TTL, before_write=before_task_write, run_id=run.id,
+                                        lease_token=lease)
                 if out["outcome"] == "OWNER_CHANGED":
                     raise PublishedPRRefused(out["detail"])
             if (out["outcome"] == "READY_FOR_REVIEW" and reviewer is None
@@ -454,6 +556,9 @@ def execute(db, task, spec, usable):
                 if reason := step_refusal():
                     db.commit()
                     out = {"outcome": "PUBLISHED_PR_REFUSED", "reason": reason}
+                elif lost := hold_lease():   # review and publication run under this run's own lease
+                    db.commit()
+                    out = {"outcome": lost, "detail": f"{REPOSITORY} lease not held by this run"}
                 else:
                     db.commit()
                     diff, worktree = out["diff"], Path(out["worktree"])
@@ -511,7 +616,8 @@ def execute(db, task, spec, usable):
                             stage_c_runner.gh_pr_opener(REPOSITORY, "main", head_repository),
                             before_publish=before_publish, existing=publishing,
                             find_pr=stage_c_runner.gh_pr_lookup(REPOSITORY, "main", head_repository),
-                            pr_absent=stage_c_runner.gh_pr_absent(REPOSITORY, "main", head_repository))
+                            pr_absent=stage_c_runner.gh_pr_absent(REPOSITORY, "main", head_repository),
+                            run_id=run.id, lease_token=lease)
                 if out["outcome"] == "APPROVED":
                     # Approval never survives revocation of admission or the kill switch.
                     db.expire_all()
@@ -559,7 +665,8 @@ def execute(db, task, spec, usable):
     outcome = out["outcome"]
     run.ended_at = worker._now()
     run.estimated_cost_usd = 0
-    run.tool_calls = {"stage_c": True, "model_calls": calls, "outcome": outcome,
+    run.tool_calls = {"stage_c": True, "owner": (run.tool_calls or {}).get("owner"),   # kept for crash recovery
+                      "model_calls": calls, "outcome": outcome,
                       "company_os_git_sha": os.environ.get("COMPANY_OS_GIT_SHA")}
     if out.get("privacy"):   # categories, paths and line numbers only; never the matched text
         run.tool_calls["privacy"] = out["privacy"]
@@ -590,6 +697,7 @@ def execute(db, task, spec, usable):
     failure_event = None
     # From here to the final commit nothing commits: the check and every write share the task row lock.
     owns_attempt = owns()
+    release_run_lease(db, run)   # with the run's end, in the same commit: never a live run without its lease
     if capacity_failure:
         control.refund_standing_run(db, task, run.id)  # an unavailable provider is not a spent attempt
         if owns_attempt:
@@ -704,13 +812,8 @@ def execute(db, task, spec, usable):
                     "fingerprint": approval["fingerprint"], "review_audit_id": approval["audit_id"]}}
         elif owns_attempt:
             failure_event = worker._set_failure(db, task, outcome)
-    if (owns_attempt and task.status == enums.TaskStatus.READY and worker._capacity_only(run)
-            and worker._trailing_no_progress(db, task.id, exclude=run.id) >= worker.MAX_NO_PROGRESS_RUNS - 1):
-        # E5: every no-progress wait is bounded; the founder decides when it is worth trying again.
-        run.tool_calls = {**(run.tool_calls or {}), "stalled": True}
-        task.status = enums.TaskStatus.BLOCKED
-        task.error = (f"STALLED: {worker.MAX_NO_PROGRESS_RUNS} attempts in a row made no progress (provider capacity, "
-                      "no independent reviewer, publication or lease wait); check providers and the task, then set READY")
+    if owns_attempt:
+        _stall_if_no_progress(db, task, run)
     orphan_pr = None
     if not owns_attempt:
         # Never a delivery or a successful run for this task. A PR pushed while the attempt still owned the task
@@ -820,6 +923,50 @@ def blocked_repair(db, task) -> bool:
     return (task.status == enums.TaskStatus.BLOCKED and stage in REPAIR_STAGES and published_pr(task) is not None
             and not error.startswith((stage_c_ci.MERGE_NOT_RECORDED, PR_CLOSED))
             and (error != "PR_FAILED" or _publication_run(db, task) is None))
+
+
+def done_refusal(db, task) -> str | None:
+    """Why the founder's status route may not set DONE on a task that went through Stage C, or None.
+
+    A task went through Stage C when its context carries an improvement record or the audit trail has an
+    improvement row (context is client-writable at task creation, so neither its presence nor its absence is proof).
+    DONE needs the founder's verified merge, read only from audit rows the server writes: the "improvement.advance"
+    to MERGED that stage_c_ci._record_merge records from GitHub facts (VERIFYING and MEASURED follow only from it),
+    or a refreshed head the founder merged that stage-c-ci reconciled and left for explicit acceptance
+    (REFRESH_CONTEXT_NOT_REVIEWED). Other tasks are not judged here."""
+    from app import stage_c_handoff   # late: stage_c_handoff imports this module lazily too
+    ctx = task.context if isinstance(task.context, dict) else {}
+    imp = ctx.get("improvement")
+    rows = list(db.scalars(select(models.AuditLog).where(
+        models.AuditLog.task_id == task.id, models.AuditLog.entity_key == task.key,
+        models.AuditLog.action.in_(("improvement.advance", "improvement.refresh_reconciled")))))
+    if imp is None and not rows:
+        # A code task handed to Stage C runs there: stage_c_handoff.status_refusal judges its DONE (a fresh report of
+        # a verified merge). A code task that never ran (context.stage_c, set only by the founder's POST /stage-c/tasks
+        # or a handoff import) has no merge to show: it is cancelled, not DONE. Anything else is not Stage C work.
+        if "stage_c" in ctx and not stage_c_handoff.released(db, task):
+            return ("DONE needs a verified founder merge recorded by Stage C; this code task never ran "
+                    "(cancel it instead)")
+        return None
+    stage = imp.get("stage") if isinstance(imp, dict) else None
+
+    def merge_proven(after) -> bool:
+        evidence = after.get("evidence") if isinstance(after, dict) else None
+        return (isinstance(evidence, dict) and isinstance(evidence.get("merged_by"), str) and evidence["merged_by"]
+                and re.fullmatch(r"[0-9a-f]{40}", str(evidence.get("merge_commit") or "")) is not None)
+    merged = any(r.action == "improvement.advance" and isinstance(r.after, dict) and r.after.get("stage") == "MERGED"
+                 and stage_c.verified_merge(r.actor, r.after.get("evidence")) for r in rows)
+    if merged and stage in ("MERGED", "VERIFYING", "MEASURED"):
+        return None
+    refreshed = next((r for r in sorted(rows, key=lambda r: r.id, reverse=True)
+                      if r.action == "improvement.refresh_reconciled"), None)
+    if (refreshed is not None and refreshed.actor == stage_c_ci.ACTOR and isinstance(refreshed.after, dict)
+            and refreshed.after.get("outcome") == "REFRESH_CONTEXT_NOT_REVIEWED"
+            and (task.error or "").startswith(stage_c_ci.REFRESH_CONTEXT_NOT_REVIEWED)
+            and merge_proven({"evidence": refreshed.after})):
+        return None
+    return (f"DONE needs a verified founder merge recorded by Stage C (stage MERGED, VERIFYING or MEASURED); "
+            f"this task is at {stage or 'an unreadable stage'}")
 
 
 class PublishedPRRefused(Exception):
@@ -1213,6 +1360,16 @@ def reconcile(db):
                     task.status = enums.TaskStatus.READY  # normal admission/budgets gate the repair
             elif stage == "VERIFYING":
                 out = stage_c_verify.step(db, task, {})
+            elif stage_c_handoff.imported(db, task):
+                # A production handoff: the deploy that matters is production's, which production verifies with its
+                # own runtime (stage_c_handoff VERIFIED). Stage C reads only main CI on the merge commit for the report
+                # (a red main still blocks here) and never judges its own host's SHAs as that task's deploy.
+                merge = stage_c_verify._evidence(task, "MERGED").get("merge_commit")
+                publisher, contexts = repo_guardian_github.merge_statuses(policy)
+                facts = stage_c_verify.gh_facts(REPOSITORY, merge, None, set(policy["workflows"]),
+                                              publisher=publisher, status_contexts=contexts)
+                stage_c_handoff.record_main_ci(task, merge, facts.get("main_ci"))
+                out = stage_c_verify.step(db, task, {"main_ci": facts.get("main_ci"), "live_contains_merge": None})
             else:
                 merge = stage_c_verify._evidence(task, "MERGED").get("merge_commit")
                 shas = live_shas(db)

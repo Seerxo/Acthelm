@@ -21,17 +21,17 @@ def _mounts(service: dict) -> list[str]:
     return [v if isinstance(v, str) else f'{v.get("source")}:{v.get("target")}' for v in service.get("volumes", [])]
 
 
-def test_the_key_is_mounted_read_only_into_the_worker_and_nowhere_else():
+def test_the_key_is_mounted_read_only_into_the_merge_host_and_nowhere_else():
     holders = {name: svc for name, svc in COMPOSE["services"].items() if any(KEY_TARGET in m for m in _mounts(svc))}
-    assert list(holders) == ["company-worker"]
-    assert all(m.endswith(":ro") for m in _mounts(holders["company-worker"]) if KEY_TARGET in m)
-    host = [m.split(":/run/secrets")[0] for m in _mounts(holders["company-worker"]) if KEY_TARGET in m][0]
+    assert list(holders) == ["company-stage-c-merge"]
+    assert all(m.endswith(":ro") for m in _mounts(holders["company-stage-c-merge"]) if KEY_TARGET in m)
+    host = [m.split(":/run/secrets")[0] for m in _mounts(holders["company-stage-c-merge"]) if KEY_TARGET in m][0]
     assert host.startswith("${STAGE_C_MERGE_APP_KEY_HOST") and "/dev/null" in host            # absent key = a refused device
 
 
 def test_only_the_worker_gets_the_dedicated_key_group():
     holders = [n for n, svc in COMPOSE["services"].items() if svc.get("group_add")]
-    assert holders == ["company-worker"] and "STAGE_C_MERGE_APP_KEY_GID" in COMPOSE["services"]["company-worker"]["group_add"][0]
+    assert holders == ["company-stage-c-merge"] and "STAGE_C_MERGE_APP_KEY_GID" in COMPOSE["services"]["company-stage-c-merge"]["group_add"][0]
 
 
 def test_no_other_service_receives_the_key_path_or_any_app_setting():
@@ -39,7 +39,7 @@ def test_no_other_service_receives_the_key_path_or_any_app_setting():
         env = svc.get("environment") or {}
         env = env if isinstance(env, dict) else dict(e.split("=", 1) for e in env)
         has = [k for k in env if k.startswith("STAGE_C_MERGE_APP") or k == "ENABLE_STAGE_C_MERGE_EXECUTOR"]
-        assert (name == "company-worker") == bool(has), (name, has)
+        assert (name == "company-stage-c-merge") == bool(has), (name, has)
 
 
 def test_the_key_never_enters_an_image_or_the_shared_jobs_directory():
