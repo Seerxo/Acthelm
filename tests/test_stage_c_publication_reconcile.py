@@ -89,7 +89,53 @@ def test_b5_fork_publication_recovers_after_restart_without_another_coder_or_pr_
     fresh.close()
 
 
-@pytest.mark.parametrize("change", ["founder_block", "keyed_founder_block", "owner", "contract", "paused_project", "read_only",
+def test_job_directory_loss_after_restart_recovers_the_pr_without_another_execution(failed_publication, monkeypatch):
+    import shutil
+    db, task, run, coded, providers, reads, _ = failed_publication
+    task_id, key = task.id, task.key
+    engine = db.get_bind()
+    db.close()
+    job = stage_c_worker.jobs_root() / key
+    assert job.is_dir(), "the failed publication keeps its job directory until recovery"
+    shutil.rmtree(job)                                  # the job directory is lost with the worker's disk state
+    fresh = Session(engine)
+    monkeypatch.setattr(stage_c_runner, "gh_pr_lookup", lambda repository, branch, head: (
+        lambda ref, sha: reads.append((ref, sha)) or "https://github.com/seerxo/acthelm/pull/999"))
+    monkeypatch.setattr(stage_c_runner, "gh_pr_opener", lambda *a: pytest.fail("recovery must not create a PR"))
+    stage_c_worker.reconcile(fresh)
+    task = fresh.get(models.Task, task_id)
+    assert task.status == enums.TaskStatus.REVIEW, task.error
+    assert task.context["improvement"]["stage"] == "PR_OPEN"
+    assert task.artifacts["pr"] == "https://github.com/seerxo/acthelm/pull/999"
+    assert len(reads) == 1 and coded == ["claude"] and len(providers["codex"].packets) == 1
+    assert fresh.query(models.AgentRun).count() == 1
+    stage_c_worker.reconcile(fresh)
+    assert len(reads) == 1 and fresh.query(models.AgentRun).count() == 1
+    fresh.close()
+
+
+def test_an_import_without_its_durable_bundle_never_recovers_from_the_mirror(failed_publication, monkeypatch):
+    import shutil
+    from app import stage_c_handoff
+    db, task, run, coded, providers, reads, _ = failed_publication
+    task_id, key = task.id, task.key
+    engine = db.get_bind()
+    db.close()
+    shutil.rmtree(stage_c_worker.jobs_root() / key)     # job directory lost; no delivery evidence was recorded
+    monkeypatch.setattr(stage_c_handoff, "imported", lambda *args: True)
+    fresh = Session(engine)
+    monkeypatch.setattr(stage_c_runner, "gh_pr_lookup", lambda repository, branch, head: (
+        lambda ref, sha: reads.append((ref, sha)) or "https://github.com/seerxo/acthelm/pull/999"))
+    monkeypatch.setattr(stage_c_runner, "gh_pr_opener", lambda *a: pytest.fail("recovery must not create a PR"))
+    stage_c_worker.reconcile(fresh)
+    task = fresh.get(models.Task, task_id)
+    assert task.status != enums.TaskStatus.REVIEW and "pr" not in (task.artifacts or {})
+    assert reads == [] and coded == ["claude"] and len(providers["codex"].packets) == 1
+    assert fresh.query(models.AgentRun).count() == 1
+    fresh.close()
+
+
+@pytest.mark.parametrize("change", ["founder_block","keyed_founder_block", "owner", "contract", "paused_project", "read_only",
                                      "run_id", "commit", "receipt", "review", "run", "legacy", "task_key"])
 def test_unclear_or_changed_authority_never_reopens_a_block(failed_publication, change):
     db, task, run, _, _, reads, _ = failed_publication
