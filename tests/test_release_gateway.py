@@ -255,7 +255,7 @@ def test_understating_the_changed_paths_cannot_hide_a_high_risk_change(keys, pol
                                   "docs/../scripts/x.sh", "./docs/x.md", "docs/\u00e9.md", '"docs/x.md"', "docs//x.md",
                                   ".github/workflows/ci.yml", "agents/release_policy.json", "scripts/deploy-company-os.sh",
                                   "app/release_gateway.py", "app/stage_c_worker.py", "migrations/versions/x.py",
-                                  "docker-compose.yml", "requirements.txt", "CLAUDE.md", "app/api_auth.py"])
+                                  "docker-compose.yml", "requirements.txt", "CLAUDE.md", "app/api_auth.py"], ids=['auth-package', 'app-init', 'models', 'native-auth', 'skill', 'test-config', 'desk-src', 'desk-static', 'gateway-doc', 'parent-path', 'dot-path', 'unicode', 'quoted', 'empty-part', 'ci', 'policy', 'deploy', 'gateway-code', 'stagec-worker', 'migration', 'compose', 'requirements', 'claude', 'flat-auth'])
 def test_the_gateway_cannot_release_a_high_risk_path(keys, policy, path):
     paths = [*LOW, path]
     m = manifest(changed_paths=paths)
@@ -322,7 +322,7 @@ def test_without_passing_trusted_checks_for_this_exact_payload_nothing_ships(key
     (lambda: signed_review(issued=NOW - timedelta(days=2)), "stale"),
     (lambda: signed_review(issued=NOW + timedelta(hours=1)), "future"),
     (lambda: signed_review(att_over={"extra": 1}), "fields"),
-])
+], ids=['missing', 'list', 'nonce-shape', 'agent-key', 'founder-key', 'reviewer', 'reviewer-case', 'nonce', 'diff', 'sha', 'base', 'reject', 'fingerprint', 'prompt', 'stale', 'future', 'extra'])
 def test_a_signed_independent_review_of_this_exact_diff_is_required(keys, policy, review, why):
     m = manifest()
     m["evidence"] = m["evidence"] | {"review": review()}
@@ -624,7 +624,7 @@ def test_a_founder_signed_bootstrap_matching_production_establishes_the_baseline
     (lambda k: statement(k, images={"api": image("api", PARENT)}), "image ID"),
     (lambda k: statement(k, nonce="1"), "nonce"),
     (lambda k: statement(k, extra=1), "shape"),
-])
+], ids=['gateway-key', 'policy-ns', 'recovery-ns', 'host', 'repo', 'policy', 'expired', 'future', 'sha', 'images', 'image-shape', 'nonce', 'extra'])
 def test_an_invalid_bootstrap_is_refused_and_writes_nothing(keys, tmp_path, make, why):
     ledger = tmp_path / "ledger.json"
     refused(why, do_bootstrap, keys, ledger, make(keys))
@@ -1294,7 +1294,7 @@ def test_a_rebase_moves_the_chain_without_deploying_and_only_the_founder_continu
     (lambda k, l: rebase_statement(k, l, base_sha="main"), "40-hex"),
     (lambda k, l: rebase_statement(k, l, expires_at=(NOW - timedelta(seconds=1)).isoformat()), "expired"),
     (lambda k, l: rebase_statement(k, l, host_id="ffff" * 8), "another host"),
-])
+], ids=['recovery-ns', 'release-ns', 'bootstrap-ns', 'gateway-key', 'kind', 'extra', 'repo', 'policy', 'old-sha', 'sequence', 'bool-sequence', 'history', 'images', 'payload', 'old-repo', 'base-sha', 'expired', 'host'])
 def test_an_invalid_rebase_is_refused_and_writes_nothing(keys, tmp_path, make, why):
     ledger, prod = applied_once(keys, tmp_path)
     before, history = ledger.read_text(), rg.history_path(ledger).read_text()
