@@ -697,8 +697,15 @@ def review_prompt(packet: dict) -> str:
     """The constant instructions for this packet: the full prompt when it carries dependency evidence, else the
     pre-dependency prompt (see the cutover note above)."""
     deps = packet.get("dependencies")
+    prompt = RELEASE_REVIEW_PROMPT
+    pins = deps.get("pins") if isinstance(deps, dict) else None
+    if isinstance(pins, list) and ["pip", APPROVED_PIP_UPGRADE, ""] in pins:
+        prompt = prompt.replace(
+            "on CPython 3.12.15 Linux plus pip 25.0.1;",
+            "on CPython 3.12.15 Linux including the explicitly hash-locked pip 26.3;",
+        )
     if isinstance(deps, dict) and "historical_source" in deps:
-        return RELEASE_REVIEW_PROMPT + (
+        return prompt + (
             "\nHistorical dependency evidence: the source identifies an "
             "already applied release with identical build inputs and image IDs. "
             "Only verified build identity and inventory may be historical. "
@@ -707,7 +714,7 @@ def review_prompt(packet: dict) -> str:
             "Evidence transport failures block review and release. "
             "Judge the full candidate diff independently.\n"
         )
-    return RELEASE_REVIEW_PROMPT if "dependencies" in packet else RELEASE_REVIEW_PROMPT_V1
+    return prompt if "dependencies" in packet else RELEASE_REVIEW_PROMPT_V1
 
 
 def review_prompt_sha256(packet: dict) -> str:
@@ -749,6 +756,7 @@ def recipe_changed(git_dir: Path, parent: str, sha: str, scope: tuple[str, ...] 
 # pinned base) itself has in /usr/local/lib/python3.12/site-packages: its layers (amd64 e360d85f…, arm64 50a64a4c…)
 # hold one dist-info, pip-25.0.1. A base digest change must update this, or every inventory is refused.
 BASE_PACKAGES = {"pip": "25.0.1"}
+APPROVED_PIP_UPGRADE = "26.3"
 OSV_SOURCE = "api.osv.dev"
 GIT_READ_TIMEOUT_S = 60                 # one small git read (cat-file) of the lock or a recipe file
 MAX_PAYLOAD_BYTES = 256 << 20           # transferred bytes per git stream, counted while reading (payload ~6 MB)
@@ -924,16 +932,19 @@ def inventory_ok(installed) -> bool:
 
 
 def inventory_problem(packages: list, pins: list) -> str | None:
-    """None only if `packages` is exactly the pins whose markers hold (marker_holds) plus BASE_PACKAGES, each at its
+    """None only if `packages` is exactly the pins whose markers hold (marker_holds) plus base_packages, each at its
     version, and nothing else. Raises Refused for a marker that cannot be evaluated."""
+    base_packages = dict(BASE_PACKAGES)
+    if ["pip", APPROVED_PIP_UPGRADE, ""] in pins:
+        base_packages["pip"] = APPROVED_PIP_UPGRADE
     for n, v, marker in pins:
         # The base image's own packages are fixed: an applicable pin may not change them (the reviewer is told pip is
-        # BASE_PACKAGES' version; a silent override would let the installed pip differ from what it was told).
-        if n in BASE_PACKAGES and v != BASE_PACKAGES[n] and marker_holds(marker):
-            return f"lock pins base package {n}=={v}; the base image fixes {n}=={BASE_PACKAGES[n]}"
-    want = {**BASE_PACKAGES, **{n: v for n, v, marker in pins if marker_holds(marker)}}
+        # base_packages' version; a silent override would let the installed pip differ from what it was told).
+        if n in base_packages and v != base_packages[n] and marker_holds(marker):
+            return f"lock pins base package {n}=={v}; the base image fixes {n}=={base_packages[n]}"
+    want = {**base_packages, **{n: v for n, v, marker in pins if marker_holds(marker)}}
     for n, _, marker in pins:
-        if not marker_holds(marker) and n not in BASE_PACKAGES:
+        if not marker_holds(marker) and n not in base_packages:
             want.pop(n, None)          # a pin whose marker is false must not be installed either (the base's stay)
     got = dict(packages)
     wrong = sorted(f"{n}=={v}" for n, v in got.items() if want.get(n) != v)

@@ -2426,3 +2426,32 @@ def test_host_refuses_changed_install_claim(
         rg.Refused, match="build record inventory"
     ):
         dep_release(keys, policy, d)
+
+
+
+def test_explicit_pip_security_upgrade():
+    old = [["pip", "25.0.1"]]
+    new = [["pip", "26.3"]]
+    pins = [["pip", "26.3", ""]]
+
+    assert rg.inventory_problem(old, []) is None
+    assert rg.inventory_problem(new, pins) is None
+    assert rg.inventory_problem(new, []) is not None
+    assert rg.inventory_problem(old, pins) is not None
+    assert rg.inventory_problem(
+        new, [["pip", "26.3", "sys_platform == 'linux'"]]
+    ) is not None
+    assert rg.inventory_problem(
+        [["pip", "99"]], [["pip", "99", ""]]
+    ) is not None
+
+
+def test_pip_upgrade_review_prompt_preserves_legacy():
+    old = {"dependencies": {"pins": []}}
+    new = {"dependencies": {"pins": [["pip", "26.3", ""]]}}
+
+    assert rg.review_prompt({}) == rg.RELEASE_REVIEW_PROMPT_V1
+    assert rg.review_prompt(old) == rg.RELEASE_REVIEW_PROMPT
+    assert "hash-locked pip 26.3" in rg.review_prompt(new)
+    assert rg.review_prompt_sha256(old) == rg.REVIEW_PROMPT_SHA256
+    assert rg.review_prompt_sha256(old) != rg.review_prompt_sha256(new)
