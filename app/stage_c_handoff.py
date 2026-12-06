@@ -119,6 +119,24 @@ OPEN_AT_HEADER, OPEN_SIG_HEADER = "x-acthelm-handoff-open-at", "x-acthelm-handof
 OPEN_NONCE_HEADER = "x-acthelm-handoff-open-nonce"
 # Production's answer is sequenced (OPEN_SEQ): an older or replayed answer is refused.
 OPEN_SEQ_HEADER = "x-acthelm-handoff-open-seq"
+# R4a-2b: production's answer may carry one publication permit (nonce + the commit it covers), committed by production
+# before it is signed. Signed only when present, so a statement without a permit is byte-identical to #105's.
+OPEN_PUBLISH_HEADER, OPEN_CHANGE_HEADER = "x-acthelm-handoff-open-publish", "x-acthelm-handoff-open-change"
+AUTO_PUBLISH_FLAG = "ENABLE_STAGE_C_AUTO_PUBLISH"
+# Founder limit: automatic publication stays hard OFF, whatever the .env says, unless this build has the capability to
+# discover a publication that completed after its local timeout once the import is withdrawn (cleanup_withdrawn covers
+# the delivery-evidence commits). A code constant, never configuration.
+WITHDRAWN_PUBLICATION_DISCOVERY = True
+AUTO_PUBLISH_REFUSED = ("automatic publication needs the withdrawn-publication discovery capability in this build "
+                        "(stage_c_handoff.WITHDRAWN_PUBLICATION_DISCOVERY); it stays off")
+
+
+def auto_publish_enabled() -> bool:
+    """R4a-2b automatic publication and PR cleanup: off unless this host's .env turns it on (both sides: production
+    issues permits, Stage C asks for them). Even on, an import is published automatically only when the founder's
+    coding grant for it is armed for that (control.authorize_pilot auto_publish) and production commits a permit for
+    every GitHub write. Without WITHDRAWN_PUBLICATION_DISCOVERY it is off whatever the environment says."""
+    return WITHDRAWN_PUBLICATION_DISCOVERY and os.environ.get(AUTO_PUBLISH_FLAG, "").strip().lower() == "true"
 _NONCE = r"^[0-9a-f]{32}$"
 MAX_BACKOFF = timedelta(minutes=15)
 RELEASABLE = (enums.TaskStatus.BACKLOG, enums.TaskStatus.READY, enums.TaskStatus.BLOCKED)
@@ -386,6 +404,11 @@ class _RemoteTask(_Strict):
     history: list[_Step] = Field(max_length=12)
 
 
+class _PublishRequest(_Strict):
+    nonce: str = Field(pattern=_NONCE)
+    change: str = Field(pattern=_SHA40)
+
+
 class Snapshot(_Strict):
     """Stage C's report for the Desk: display and evidence only. Production never finalizes, grants or closes anything
     from its fields; it decides from its own committed state. The one value it carries back is the grant's claim nonce,
@@ -401,6 +424,11 @@ class Snapshot(_Strict):
     production_open: Literal["CURRENT", "STALE"]
     # The newest founder grant's nonce, for production to confirm (echo) in its next signed "open" while still open.
     claim_nonce: str | None = Field(default=None, pattern=_NONCE)
+    # R4a-2b: a Stage C run's request for a publication permit (one GitHub write of exactly this commit).
+    publish_request: _PublishRequest | None = None
+    # After a withdrawal: whether Stage C has withdrawn the PRs it opened (closed) or cannot verify that yet. Display
+    # and one input of production's own check (verify_cleanup); never sufficient alone.
+    cleanup: Literal["NONE", "DONE", "PENDING"] = "NONE"
 
 
 # =========================================================================== production (sender)
@@ -836,7 +864,7 @@ def renew(db: Session, transport: Transport | None = None, *, now: datetime | No
     at = _now(now)
     polls = sorted((r.get("last_attempt_at") or "", t.id) for t, r in _work(db)
                    if t.status == enums.TaskStatus.WAITING_EXTERNAL and r.get("delivery") == "DELIVERED"
-                   and r.get("withdrawal", "NONE") == "NONE"
+                   and (r.get("withdrawal", "NONE") == "NONE" or r.get("close_state") == "CLEANUP_PENDING")
                    and _due(r, at))
     return {"handoff": "enabled",
             "requests": _run(db, [("poll", i) for _, i in polls[:MAX_POLLS]], transport or http_transport, now)}
@@ -1121,6 +1149,13 @@ def _finalize(db: Session, task: models.Task, remote: dict, now: datetime) -> No
     delivery, so nothing is left to clean up. Caller holds the task lock and commits."""
     if not _closing(remote) or not _authority_ended(remote, now):
         return
+    # R4a-2b: a GitHub write a permit authorized before the close may have completed: the close waits, visible, until
+    # production itself verified that no PR of the branch is open (verify_cleanup). Never by elapsed time.
+    if remote.get("publication_permitted") and remote.get("cleanup") != "DONE":
+        if remote.get("close_state") != "CLEANUP_PENDING":
+            _transition(db, task, "handoff.cleanup_pending", close_state="CLEANUP_PENDING",
+                        cleanup=remote.get("cleanup") or "PENDING")
+        return
     previous = task.status
     evidence = remote.get("close_evidence") if isinstance(remote.get("close_evidence"), dict) else {}
     if remote.get("close_to") in (enums.TaskStatus.DONE.value, enums.TaskStatus.CANCELLED.value):
@@ -1184,7 +1219,7 @@ def _poll(db: Session, task_id: int, transport: Transport, now: datetime | None,
     at = _now(now)
     if remote is None or remote.get("delivery") != "DELIVERED" or not _due(remote, at) \
             or task.status != enums.TaskStatus.WAITING_EXTERNAL \
-            or remote.get("withdrawal", "NONE") != "NONE":
+            or (remote.get("withdrawal", "NONE") != "NONE" and remote.get("close_state") != "CLEANUP_PENDING"):
         db.commit()
         return {"task_id": task_id, "kind": "poll", "outcome": "SKIPPED"}
     hid, sha = remote["id"], remote["payload_sha256"]
@@ -1238,11 +1273,20 @@ def _answer(db: Session, task: models.Task, remote: dict, sent: str) -> dict:
     if claim and (remote.get("claim_permit") or {}).get("nonce") != claim:
         remote = _transition(db, task, "handoff.claim_permit", after_extra={"nonce": claim, "seq": seq},
                              claim_permit={"nonce": claim, "seq": seq})
+    # R4a-2b: one publication permit for the newest request, committed (audited) here before it is signed. Never while
+    # the feature is off on production, never after a close (the caller signs nothing then).
+    req = _request_view(snap.get("publish_request"))
+    if auto_publish_enabled() and req and (remote.get("publish_permit") or {}).get("nonce") != req["nonce"]:
+        remote = _transition(db, task, "handoff.publish_permit", after_extra={**req, "seq": seq},
+                             publish_permit={**req, "seq": seq}, publication_permitted=True)
     remote = _transition(db, task, seq=seq, last_signed_at=sent)
     claim = (remote.get("claim_permit") or {}).get("nonce") or ""
+    permit = (remote.get("publish_permit") or {}) if auto_publish_enabled() else {}
+    publish = {"publish": permit["nonce"], "change": permit["change"]} if permit.get("nonce") else {}
     return {OPEN_AT_HEADER: sent, OPEN_NONCE_HEADER: claim, OPEN_SEQ_HEADER: str(seq),
+            **({OPEN_PUBLISH_HEADER: publish["publish"], OPEN_CHANGE_HEADER: publish["change"]} if publish else {}),
             OPEN_SIG_HEADER: sign("open", id=remote["id"], payload_sha256=remote["payload_sha256"], sent_at=sent,
-                                  nonce=claim, seq=seq)}
+                                  nonce=claim, seq=seq, **publish)}
 
 
 def _observe(db, task, snap: Snapshot, now: datetime) -> dict:
@@ -1261,7 +1305,9 @@ def _observe(db, task, snap: Snapshot, now: datetime) -> dict:
     # A report is display and evidence only: it never finalizes a close (nor grants anything); production decides from
     # its own committed state (_finalize, _answer).
     _transition(db, task, **fresh, last_success_at=now.isoformat())
-    dumped = snap.model_dump(mode="json")
+    # The R4a-2b fields are stored only when Stage C sent them (a #105 report stays exactly as it was).
+    dumped = snap.model_dump(mode="json", exclude={k for k in ("publish_request", "cleanup")
+                                                   if k not in snap.model_fields_set})
     changed = {k: v for k, v in dumped.items() if k != "generated_at"} != {
         k: v for k, v in (stored.get("snapshot") or {}).items() if k != "generated_at"}
     task.artifacts = {**(task.artifacts or {}), "remote_stage_c": {
@@ -1494,7 +1540,8 @@ def withdraw_import(db: Session, hid: str, raw, now: datetime | None = None, _re
     return 200, {"id": hid, "withdrawn": True}
 
 
-def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None = None, nonce="", seq=None) -> bool:
+def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None = None, nonce="", seq=None,
+                 publish="", change="") -> bool:
     """Stage C: production's signed statement, sent with a status poll, that the task of this import is still open
     there at `sent_at`. Verified against the stored digest; a time beyond CLOCK_SKEW ahead of this clock is refused.
     Stores last_open_at = max(stored, sent_at): a replay never advances it. Nothing after a withdrawal. Anything
@@ -1506,8 +1553,12 @@ def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None
     ok = (value is not None and not value.get("withdrawn_at") and at <= now + CLOCK_SKEW
           and isinstance(nonce, str) and (nonce == "" or re.fullmatch(_NONCE, nonce) is not None)
           and isinstance(seq, int) and seq > int(value.get("seq") or 0)   # an older or replayed answer: refused
+          and isinstance(publish, str) and (publish == "" or re.fullmatch(_NONCE, publish) is not None)
+          and isinstance(change, str) and (change == "" or re.fullmatch(_SHA40, change) is not None)
+          and bool(publish) == bool(change)
           and signed_by_production(signature, "open", id=hid, payload_sha256=value.get("payload_sha256"),
-                                   sent_at=at.isoformat(), nonce=nonce, seq=seq))
+                                   sent_at=at.isoformat(), nonce=nonce, seq=seq,
+                                   **({"publish": publish, "change": change} if publish else {})))
     if ok:
         last = _utc(value.get("last_open_at"))
         if last is None or at > last:
@@ -1517,6 +1568,7 @@ def confirm_open(db: Session, hid: str, sent_at, signature, now: datetime | None
             # The echoed nonce is production's confirmation of the grant it names; only the newest statement counts,
             # so an older or replayed one never confirms (nor un-confirms) anything.
             row.value = {**value, "last_open_at": at.isoformat(), "open_nonce": nonce or None, "seq": seq,
+                         "open_publish": {"nonce": publish, "change": change} if publish else None,
                          **({"lease_since": at.isoformat()} if new_lease else {})}
     db.commit()
     return bool(ok)
@@ -1591,13 +1643,23 @@ def snapshot(db: Session, hid: str, now: datetime | None = None) -> dict:
             "task_key": task_key, "generated_at": now.isoformat(),
             "authorization": grant, "task": projection,
             "production_open": "CURRENT" if not value.get("withdrawn_at") and open_current(value, now) else "STALE",
-            "claim_nonce": None if value.get("withdrawn_at") else value.get("claim_nonce")}
+            "claim_nonce": None if value.get("withdrawn_at") else value.get("claim_nonce"),
+            # R4a-2b fields only while the feature is on: off, the report is byte-for-byte #105's (mixed versions).
+            **({"publish_request": None if value.get("withdrawn_at") else _request_view(value.get("publish_request")),
+                "cleanup": value.get("cleanup") if value.get("cleanup") in ("DONE", "PENDING") else "NONE"}
+               if auto_publish_enabled() else {})}
+
+
+def _request_view(req) -> dict | None:
+    return ({"nonce": req["nonce"], "change": req["change"]} if isinstance(req, dict)
+            and isinstance(req.get("nonce"), str) and re.fullmatch(_NONCE, req["nonce"])
+            and isinstance(req.get("change"), str) and re.fullmatch(_SHA40, req["change"]) else None)
 
 
 # ---------------------------------------------------------------------------- Stage C grant binding
 IMPORT_CONTEXT = {"write", "stage_c", "remote_stage_c", "improvement"}
 _GRANT_FIELDS = ("task_key", "source_sha", "issued_at", "expires_at", "issued_by", "handoff_id", "payload_sha256",
-                 "lease_since", "claim_nonce", "publish_commit")
+                 "lease_since", "claim_nonce", "publish_commit", "auto_publish")
 
 
 def import_record(db: Session, task, lock: bool = False) -> tuple[str, dict] | None:
@@ -1795,7 +1857,10 @@ def publication_denial(db: Session, task, run_id: int, commit: str, kind: str | 
         return "stage_c_handoff_not_imported"
     grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
     gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
-    if gv.get("publish_commit") != commit or _audited_issue(db, gv).get("publish_commit") != commit:
+    # An armed coding grant (auto path) names no commit: its binding is the newest delivery evidence (merge_denial
+    # head=commit below) plus the committed per-write permit for exactly that commit (publication_permit).
+    if not auto_publish_armed(db, task, run_id) and (
+            gv.get("publish_commit") != commit or _audited_issue(db, gv).get("publish_commit") != commit):
         return "stage_c_handoff_publish_commit_mismatch"   # the live grant no longer says what the founder issued
     return run_denial(db, task, run_id) or merge_denial(
         db, task, head=commit, margin=PUBLISH_LEASE_MARGIN.get(kind, timedelta(0)))
@@ -1889,6 +1954,188 @@ def investigate_revoked(db: Session, list_prs: Callable[[str], list | None]) -> 
                      after={"revocation_id": r.id, "prs": found, "pending_unknown_runs": after["pending_unknown_runs"]})
         db.commit()
         out.append({"task": r.entity_key, "prs": found})
+    return out
+
+
+# ---------------------------------------------------------------------------- R4a-2b automatic publication
+PUBLICATION_OFF = "stage_c_auto_publication_off"
+PERMIT_WAIT = 3 * POLL_EVERY + timedelta(seconds=DEADLINE_S)   # two polls of production's renewal loop, and slack
+PERMIT_STEP_S = 5.0
+
+
+def auto_publish_armed(db: Session, task, run_id: int) -> bool:
+    """The import's coding grant that run `run_id` consumed is armed by the founder for automatic publication
+    (control.authorize_pilot auto_publish, part of its audited issue record). Off on this host: never."""
+    if not auto_publish_enabled() or import_record(db, task) is None or type(run_id) is not int:
+        return False
+    grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
+    gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
+    return (gv.get("auto_publish") is True and gv.get("task_key") == task.key
+            and gv.get("consumed_by_run_id") == run_id and not gv.get("publish_commit"))
+
+
+def publication_permit(db: Session, task, run_id: int, change: str, wait: Callable[[float], None],
+                       kind: str = "pr") -> str | None:
+    """Stage C, immediately before ONE GitHub write (a push or a PR creation) of commit `change` for an import, in run
+    `run_id`: a publication permit production COMMITTED (publish_permit) for exactly this task, change and request
+    nonce, in a signed answer newer than every earlier one, under the current lease and this run's grant. Single use.
+    Asks by putting the request in its report, then waits (committing, so no lock is held) at most PERMIT_WAIT:
+    production unreachable, paused, closing or the task changed means no permit, and nothing is published (fail
+    closed). The caller re-checks its authority afterwards (its row lock was released while waiting)."""
+    rec = import_record(db, task)
+    if rec is None or not rec[0]:
+        return "stage_c_handoff_not_imported"
+    if not auto_publish_armed(db, task, run_id):
+        return PUBLICATION_OFF
+    hid = rec[0]
+    if not isinstance(change, str) or not re.fullmatch(_SHA40, change) or kind not in ("push", "pr"):
+        return "stage_c_publication_change_invalid"
+    deadline = time.monotonic() + PERMIT_WAIT.total_seconds()
+    while True:
+        if denial := run_denial(db, task, run_id):
+            db.commit()
+            return denial
+        grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
+        gv = grant.value if grant is not None and isinstance(grant.value, dict) else {}
+        row = _row(db, hid, lock=True)
+        hv = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
+        # The request (and so the permit answering it) is bound to this import, its grant, the run that consumed it,
+        # the current lease, the commit and the kind of write: a permit never carries over to another of any of them.
+        binding = {"change": change, "grant": gv.get("claim_nonce"), "run": run_id, "lease": hv.get("lease_since"),
+                   "kind": kind}
+        req, got = hv.get("publish_request"), hv.get("open_publish") or {}
+        used = [u for u in hv.get("publish_used") or [] if isinstance(u, dict)]
+        bound = isinstance(req, dict) and all(req.get(k) == v for k, v in binding.items())
+        # Single use: a used request is cleared, so a replayed permit never matches the next request's fresh nonce.
+        if bound and got.get("nonce") == req.get("nonce") and got.get("change") == change:
+            # A push creates no PR (outcome NONE); a PR creation's outcome is UNKNOWN until the run records it
+            # (record_publication) or a later cleanup finds the PR.
+            use = {"nonce": req["nonce"], "change": change, "run": run_id, "at": _now(None).isoformat(), "kind": kind,
+                   "outcome": "NONE" if kind == "push" else "UNKNOWN"}
+            row.value = {**hv, "publish_request": None, "publish_used": (used + [use])[-50:]}
+            audit.record(db, actor="company-worker", action="handoff.publish_permit_used", entity_type="task",
+                         entity_key=task.key, task_id=task.id, after={"id": hid, **use, "seq": hv.get("seq")})
+            db.commit()
+            return None
+        if not bound:
+            row.value = {**hv, "publish_request": {"nonce": uuid.uuid4().hex, **binding}}
+        db.commit()
+        if time.monotonic() >= deadline:
+            return "stage_c_publication_permit_missing"
+        wait(PERMIT_STEP_S)
+
+
+def record_publication(db: Session, task, change: str, pr_url: str) -> None:
+    """Stage C worker: the recorded outcome of a PR creation this service was permitted (publish returned PR_OPEN):
+    that permit's outcome becomes CREATED with the PR number, so a later withdrawal's cleanup closes exactly the PRs
+    this service opened. Caller commits. A PR creation whose outcome the run could not establish stays UNKNOWN."""
+    rec = import_record(db, task)
+    m = re.fullmatch(r"https://github\.com/[^/]+/[^/]+/pull/([1-9][0-9]{0,9})", pr_url or "")
+    if rec is None or not rec[0] or m is None:
+        return
+    row = _row(db, rec[0], lock=True)
+    hv = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
+    used = [dict(u) for u in hv.get("publish_used") or [] if isinstance(u, dict)]
+    for use in reversed(used):
+        if use.get("kind") == "pr" and use.get("change") == change and use.get("outcome") == "UNKNOWN":
+            use.update(outcome="CREATED", pr=int(m.group(1)))
+            row.value = {**hv, "publish_used": used}
+            audit.record(db, actor="company-worker", action="handoff.publication_recorded", entity_type="task",
+                         entity_key=task.key, task_id=task.id, after={"change": change, "pr": int(m.group(1))})
+            return
+
+
+def _cleanup_state(hv: dict, found: dict[int, str] | None) -> str:
+    """DONE only when every permitted PR creation's outcome is explicitly known and its PR is confirmed not open.
+    `found`: the PRs of the branch whose head is a commit this service was permitted to publish (number -> state,
+    all now closed). A CREATED PR must be listed; an UNKNOWN outcome needs at least one listed PR of its commit. "No PR
+    found" is never proof; a failed or unreadable GitHub answer stays PENDING. Elapsed time never decides it."""
+    if found is None:
+        return "PENDING"
+    for use in hv.get("publish_used") or []:
+        if not isinstance(use, dict) or use.get("kind") not in ("push", "pr"):
+            return "PENDING"   # an unreadable permit record: unknown
+        if use["kind"] == "pr" and not ((use.get("outcome") == "CREATED" and use.get("pr") in found)
+                                        or (use.get("outcome") == "UNKNOWN" and found)):
+            return "PENDING"
+    return "DONE"
+
+
+def _delivery_commits(db: Session, task_key: str) -> set:
+    """Every commit an import recorded as its delivery (append-only DELIVERY_EVIDENCE), for its withdrawal cleanup."""
+    return {(r.after or {}).get("commit") for r in db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == DELIVERY_EVIDENCE, models.AuditLog.entity_key == task_key))
+        if isinstance((r.after or {}).get("commit"), str) and re.fullmatch(_SHA40, (r.after or {}).get("commit"))}
+
+
+def cleanup_withdrawn(db: Session, close_prs: Callable[[str, set], dict | None]) -> list[dict]:
+    """Stage C worker: for every withdrawn import that published, close the open PRs of its task branch that this
+    service opened (head commit one it was permitted to publish) and record the cleanup DONE or PENDING
+    (_cleanup_state), audited and reported to production. close_prs(branch, changes) closes those still open and
+    returns them all, every one now confirmed not open; None when GitHub could not be read or a close failed. A
+    PENDING cleanup is persisted on the import, survives restarts and outages, is retried, and never becomes DONE by
+    itself. The delivery-evidence commits count as this service's too: a push or PR creation that completed on GitHub
+    after its local timeout, or a founder-granted publication, is discovered and closed after a withdrawal even when no
+    permit outcome recorded it. Off on this host: nothing is closed."""
+    if not auto_publish_enabled():
+        return []
+    out = []
+    rows = db.scalars(select(models.ControlState).where(models.ControlState.key.like(KEY_PREFIX + "%"))).all()
+    pending = [(r.key, dict(r.value)) for r in rows if isinstance(r.value, dict) and r.value.get("withdrawn_at")
+               and r.value.get("task_key") and r.value.get("cleanup") != "DONE"]
+    delivered = {key: _delivery_commits(db, hv["task_key"]) for key, hv in pending}
+    pending = [(key, hv) for key, hv in pending if hv.get("publish_used") or delivered[key]]
+    db.commit()
+    for key, hv in pending:
+        branch = f"task/{hv['task_key']}"
+        changes = {u["change"] for u in hv.get("publish_used") or []
+                   if isinstance(u, dict) and isinstance(u.get("change"), str)} | delivered[key]
+        try:
+            found = close_prs(branch, changes)
+        except Exception:  # noqa: BLE001 - an unknown outcome stays pending
+            found = None
+        found = found if isinstance(found, dict) and all(type(n) is int for n in found) else None
+        state = _cleanup_state(hv, found)
+        row = db.scalar(select(models.ControlState).where(models.ControlState.key == key).with_for_update())
+        if row is not None and isinstance(row.value, dict) and row.value.get("cleanup") != state:
+            row.value = {**row.value, "cleanup": state}
+            audit.record(db, actor="company-worker", action="handoff.cleanup", entity_type="control_state",
+                         entity_key=key, after={"branch": branch, "cleanup": state,
+                                                "found": sorted(found) if found is not None else None})
+        db.commit()
+        out.append({"import": key, "cleanup": state})
+    return out
+
+
+def verify_cleanup(db: Session, list_prs: Callable[[str], list | None]) -> list[str]:
+    """Production worker: for every CLEANUP_PENDING task, production's own check that what Stage C published is
+    withdrawn: Stage C's newest report says DONE (necessary, never sufficient) AND GitHub, read by production itself,
+    lists no open PR for the task branch (list_prs(branch): every PR of the branch, any state; None when unreadable).
+    Then cleanup DONE is recorded (audited) and the next finalize applies the close. Returns the task keys verified."""
+    out = []
+    for task, remote in _work(db, end=False):
+        if remote.get("close_state") != "CLEANUP_PENDING" or not remote.get("remote_task_key"):
+            continue
+        stored = (task.artifacts or {}).get("remote_stage_c") if isinstance(task.artifacts, dict) else None
+        reported = ((stored or {}).get("snapshot") or {}).get("cleanup") if isinstance(stored, dict) else None
+        if reported != "DONE":
+            continue
+        branch = f"task/{remote['remote_task_key']}"
+        db.commit()   # no lock or transaction across the GitHub read
+        try:
+            pulls = list_prs(branch)
+        except Exception:  # noqa: BLE001 - unreadable: stays pending
+            pulls = None
+        if not isinstance(pulls, list) or any(not isinstance(p, dict) or p.get("state") not in ("closed", "merged")
+                                              for p in pulls):
+            continue
+        task = _locked(db, task.id)
+        remote = _remote(db, task) if task is not None else None
+        if remote is not None and remote.get("close_state") == "CLEANUP_PENDING":
+            _transition(db, task, "handoff.cleanup_verified", after_extra={"branch": branch, "prs": len(pulls)},
+                        cleanup="DONE")
+            out.append(task.key)
+        db.commit()
     return out
 
 

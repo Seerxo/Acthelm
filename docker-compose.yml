@@ -63,6 +63,9 @@ services:
       # Production: the founder's Release route and the Desk list (sender); Stage C: the machine routes (receiver).
       ENABLE_STAGE_C_HANDOFF: ${ENABLE_STAGE_C_HANDOFF:-false}
       ENABLE_STAGE_C_HANDOFF_RECEIVER: ${ENABLE_STAGE_C_HANDOFF_RECEIVER:-false}
+      # R4a-2b automatic publication: off unless both sides opt in; even then only a founder-armed grant publishes,
+      # each GitHub write under production's signed permit. No other variable (no older publish flag) enables it.
+      ENABLE_STAGE_C_AUTO_PUBLISH: ${ENABLE_STAGE_C_AUTO_PUBLISH:-false}
       COMPANY_API_TOKEN_HANDOFF: ${COMPANY_API_TOKEN_HANDOFF:-}
       STAGE_C_HANDOFF_URL: ${STAGE_C_HANDOFF_URL:-}
       # Stage C verifies production's release signatures with this public key (the private key: worker only).
@@ -153,6 +156,7 @@ services:
       # a receiver too: its grant and claim checks need the receiver flag and the public key (never the private key).
       ENABLE_STAGE_C_HANDOFF: ${ENABLE_STAGE_C_HANDOFF:-false}
       ENABLE_STAGE_C_HANDOFF_RECEIVER: ${ENABLE_STAGE_C_HANDOFF_RECEIVER:-false}
+      ENABLE_STAGE_C_AUTO_PUBLISH: ${ENABLE_STAGE_C_AUTO_PUBLISH:-false}   # R4a-2b, both sides opt in
       COMPANY_API_TOKEN_HANDOFF: ${COMPANY_API_TOKEN_HANDOFF:-}
       STAGE_C_HANDOFF_URL: ${STAGE_C_HANDOFF_URL:-}
       STAGE_C_HANDOFF_ACCESS_CLIENT_ID: ${STAGE_C_HANDOFF_ACCESS_CLIENT_ID:-}

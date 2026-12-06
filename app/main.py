@@ -1137,11 +1137,13 @@ def stage_c_authorize(body: schemas.StageCAuthorize, request: Request, db: Sessi
     try:
         value = control.authorize_pilot(db, body.task_key, api_sha, founder=who.id,
                                         ttl=timedelta(minutes=body.minutes), handoff_id=body.handoff_id,
-                                        payload_sha256=body.payload_sha256, publish_commit=body.publish_commit)
+                                        payload_sha256=body.payload_sha256, publish_commit=body.publish_commit,
+                                        auto_publish=body.auto_publish)
     except ValueError as e:
         db.rollback()
         raise HTTPException(422, str(e))
-    return {k: value.get(k) for k in ("task_key", "source_sha", "expires_at", "issued_by", "action", "publish_commit")}
+    return {k: value.get(k) for k in ("task_key", "source_sha", "expires_at", "issued_by", "action", "publish_commit",
+                                      "auto_publish")}
 
 
 @app.post("/stage-c/acceptance", status_code=201)
@@ -1319,7 +1321,9 @@ def handoff_snapshot(hid: str, request: Request, db: Session = Depends(get_db)) 
         raw_seq = request.headers.get(stage_c_handoff.OPEN_SEQ_HEADER, "")
         stage_c_handoff.confirm_open(db, hid, sent_at, request.headers.get(stage_c_handoff.OPEN_SIG_HEADER),
                                      nonce=request.headers.get(stage_c_handoff.OPEN_NONCE_HEADER, ""),
-                                     seq=int(raw_seq) if raw_seq.isdigit() and len(raw_seq) <= 12 else None)
+                                     seq=int(raw_seq) if raw_seq.isdigit() and len(raw_seq) <= 12 else None,
+                                     publish=request.headers.get(stage_c_handoff.OPEN_PUBLISH_HEADER, ""),
+                                     change=request.headers.get(stage_c_handoff.OPEN_CHANGE_HEADER, ""))
     bound = stage_c_handoff.request_binding(None, request.headers.get(stage_c_handoff.REQUEST_NONCE_HEADER))
     return _handoff_call("GET", get_route_path(request.scope), bound,
                          lambda: (200, stage_c_handoff.snapshot(db, hid)), db)
