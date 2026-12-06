@@ -139,3 +139,39 @@ def test_api_serves_the_desk_uncached():
         assert response.status_code == 200
         assert "/api/proxy" not in response.text
         assert response.headers["cache-control"] == "no-store"
+
+
+def test_handoff_service_and_founder_use_separate_access_applications(monkeypatch):
+    """The handoff machine routes accept only an assertion for their own path-scoped Access application
+    (STAGE_C_HANDOFF_ACCESS_AUD); the founder Desk only one for the Desk's (CF_ACCESS_DESK_AUD). Without the handoff
+    AUD the machine routes accept nothing (off)."""
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private.public_key()))
+    jwk["kid"] = "k"
+    monkeypatch.setenv("CF_ACCESS_TEAM_DOMAIN", "test.cloudflareaccess.com")
+    monkeypatch.setenv("CF_ACCESS_DESK_AUD", "desk-aud")
+    monkeypatch.setenv("STAGE_C_HANDOFF_ACCESS_AUD", "handoff-aud")
+    monkeypatch.setenv("CF_ACCESS_DESK_EMAILS", "founder@example.invalid")
+    base = {"iss": "https://test.cloudflareaccess.com", "exp": int(time.time()) + 300, "iat": int(time.time())}
+    service = lambda aud: jwt.encode({**base, "aud": [aud], "sub": "", "common_name": "client-id"},  # noqa: E731
+                                     private, algorithm="RS256", headers={"kid": "k"})
+    founder = lambda aud: jwt.encode({**base, "aud": [aud], "type": "app", "sub": "founder-id",  # noqa: E731
+                                      "email": "founder@example.invalid"}, private, algorithm="RS256",
+                                     headers={"kid": "k"})
+    def run(check, token):
+        async def go():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(
+                    lambda r: httpx.Response(200, json={"keys": [jwk]}))) as client:
+                return await check(token, client=client)
+        return asyncio.run(go())
+    service_ok = lambda token: run(lambda t, client: cloudflare_access.verify_service(  # noqa: E731
+        t, "client-id", client=client), token)
+    assert service_ok(service("handoff-aud")) is True
+    assert service_ok(service("desk-aud")) is False                       # a Desk assertion on the machine paths
+    assert run(cloudflare_access.verify_founder, founder("desk-aud")) is True
+    assert run(cloudflare_access.verify_founder, founder("handoff-aud")) is False   # handoff AUD on founder routes
+    monkeypatch.setenv("STAGE_C_HANDOFF_ACCESS_AUD", "desk-aud")              # the same application as the Desk
+    assert service_ok(service("desk-aud")) is False                       # misconfigured: machine routes closed
+    monkeypatch.delenv("STAGE_C_HANDOFF_ACCESS_AUD")
+    assert service_ok(service("handoff-aud")) is False                    # no handoff AUD: machine paths off
+    assert service_ok(service("desk-aud")) is False                       # never a fallback to the Desk's AUD

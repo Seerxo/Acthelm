@@ -615,3 +615,21 @@ def test_republish_repair_is_gated_before_replacing_the_remote(monkeypatch, tmp_
     assert len(pushes) == 1 and len(hooks["opened"]) == 1
     assert _git(remote, "rev-parse", f"refs/heads/task/{task.key}") == previous
     _assert_not_leaked(db, task, out, OPS_NOTE)
+
+
+def test_privacy_unchanged_binds_parent_and_tree_at_first_publication(tmp_path):
+    """An evidence commit must sit directly on the base and carry exactly the scanned tree."""
+    def git(*a):
+        return subprocess.run(["git", *IDENT, *a], cwd=tmp_path, check=True, capture_output=True,
+                              text=True).stdout.strip()
+    git("init", "-q", "-b", "task/T-1")
+    for name in ("a", "b", "c"):
+        (tmp_path / name).write_text(name)
+        git("add", name)
+        git("commit", "-q", "-m", name)
+    c1, c2, c3 = git("rev-list", "--reverse", "HEAD").split()
+    tree = lambda sha: git("rev-parse", f"{sha}^{{tree}}")
+    unchanged = stage_c_runner._privacy_unchanged
+    assert unchanged(tmp_path, "task/T-1", c3, c2, tree(c3))
+    assert not unchanged(tmp_path, "task/T-1", c3, c1, tree(c3))          # parent is not the base
+    assert not unchanged(tmp_path, "task/T-1", c3, c2, tree(c2))          # tree differs from the scanned one
