@@ -9,17 +9,28 @@ Rollout is staged (docs/AUTONOMOUS_AGENT_ARCHITECTURE.md §7). Stage B reasons w
 tools. Explicit LOW-risk writes use the existing Stage C runtime only after its flag,
 host acceptance and scoped admission pass. Neither path merges or deploys.
 """
+import sys
+
+if __name__ == "__main__":
+    # `python -m app.worker` (the image's CMD) runs this file as __main__, while Stage C imports app.worker. One module
+    # object for both, so the owner lock (_held) that process_owner() takes is the one recover_stale() checks.
+    sys.modules.setdefault("app.worker", sys.modules[__name__])
+
 import argparse
 import dataclasses
+import fcntl
 import hashlib
 import json
 import logging
 import os
+import re
 import socket
+import stat
 import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
@@ -27,7 +38,7 @@ from sqlalchemy import func, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, planner, registry, stage_c,
+from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, planner, registry, stage_c, stage_c_merge_gate,
                  stage_c_ci, stage_c_close, stage_c_handoff, stage_c_merge_executor, stage_c_runner, stage_c_worker, task_materializer)
 from app.notify import fingerprint, notifier
 from app.providers import (FALLBACK_HEALTH, RUNNABLE_HEALTH, Health, Provider,
@@ -52,6 +63,9 @@ STALE_AFTER = timedelta(seconds=RUN_TIMEOUT_S + 300)
 # A tick that makes no progress this long is a hang: exit so docker restarts the worker (app/liveness.py).
 # Longer than the longest legitimate tick (a Stage C attempt may hold one for up to an hour).
 HANG_EXIT_S = float(os.environ.get("WORKER_HANG_EXIT_S", "7200"))
+# A heartbeat never protects a run past this: liveness exits a worker whose tick outlives HANG_EXIT_S (within one
+# 30 s probe), and the run is fenced by holds_attempt meanwhile.
+RUN_MAX_AGE = timedelta(seconds=HANG_EXIT_S)
 RESULT_CLAIM_TTL = timedelta(minutes=5)
 MAX_RESULT_FINALIZATIONS = 3
 WORKER_PROVIDERS = ("claude", "codex")
@@ -65,6 +79,17 @@ RUNTIME = {"git_sha": os.environ.get("COMPANY_OS_GIT_SHA") or None,
 ENABLE_AUTONOMOUS_CODE_WRITE = os.environ.get("ENABLE_AUTONOMOUS_CODE_WRITE", "false").lower() == "true"
 ENABLE_AUTOMATIC_EXTERNAL_RELEASE = os.environ.get("ENABLE_AUTOMATIC_EXTERNAL_RELEASE", "false").lower() == "true"
 MAX_EXTERNAL_INPUT_CHARS = 8000
+# Phase C gap 2, off by default: a BLOCKED code task goes back to READY by itself only when a later run proves its
+# blocker gone (resolution_evidence). Bounded per tick and per task; every resume is audited with its evidence.
+ENABLE_BLOCKED_AUTO_RESUME = os.environ.get("ENABLE_BLOCKED_AUTO_RESUME", "false").lower() == "true"
+AUTO_RESUME_PER_TICK = 1
+AUTO_RESUME_WINDOW = timedelta(days=1)      # at most one automatic resume per task in this window
+AUTO_RESUMED = "task.blocked.auto_resumed"
+# The only block classes (stage_c_worker.execute) whose cause a zero-model fact can prove gone. Not resumable:
+# STALLED (mixed causes), JOB_UNFINISHED and REPAIR_INTERRUPTED (founder inspection), CHECKS_REPEATED, RUNTIME_ERROR,
+# PR/PUSH/DRIFT/privacy, upstream_role_* (security), owner change, ESCALATE and result recovery (founder decisions).
+AUTO_RESUMABLE = ("CODER_CAPACITY:", "LAUNCHER_REFUSED:")
+AUTO_RESUME_PROOF_SCAN = 50
 # A provider that reported quota/rate/auth trouble is not asked again for this long, so
 # an exhausted subscription costs one probe per window, not one per tick.
 # The worker beats every tick (60 s). Ten missed ticks is a dead worker, not a slow one.
@@ -254,9 +279,11 @@ def underspecified_text(objective, success_criteria) -> list[str]:
 
 
 def _admission_gate(db: Session, task: models.Task, specs: dict, *,
-                    require_ready: bool = True, allowed_statuses: tuple | None = None
-                    ) -> tuple[str | None, registry.AgentSpec | None]:
-    """Shared safety/dependency gate, independent of execution capacity."""
+                    require_ready: bool = True, allowed_statuses: tuple | None = None,
+                    code_write_flag: bool | None = None) -> tuple[str | None, registry.AgentSpec | None]:
+    """Shared safety/dependency gate, independent of execution capacity. `code_write_flag` replaces this process's
+    ENABLE_AUTONOMOUS_CODE_WRITE for a read-only caller in another container (app/reconciliation.py reads the
+    worker's own flag from its heartbeat); it can only report, never admit a claim."""
     ctx = task.context if isinstance(task.context, dict) else {}
     if stage_c_handoff.released(db, task):   # B5: Stage C runs it; production never claims or releases it
         return "handed_off_to_stage_c", None
@@ -270,7 +297,7 @@ def _admission_gate(db: Session, task: models.Task, specs: dict, *,
     if task.risk_level != enums.RiskLevel.LOW or task.approval_required:
         return "needs_human_gate", None
     if ctx.get("write"):
-        if not ENABLE_AUTONOMOUS_CODE_WRITE:
+        if not (ENABLE_AUTONOMOUS_CODE_WRITE if code_write_flag is None else code_write_flag):
             return "code_write_disabled", None
         reason = stage_c_worker.admission(db, task)
         if reason:
@@ -771,15 +798,275 @@ def _requeue_unstarted_claim(db: Session, task_id: int) -> bool:
     return True
 
 
-def recover_stale(db: Session, specs: dict | None = None) -> list[str]:
+def _run_alive(db: Session, run: models.AgentRun) -> bool:
+    """A Stage C run still beating: stage_c_worker.execute's wait() stamps its agent's last_heartbeat_at on every
+    launcher poll, so a fresh beat after the run began means a live worker (another process, e.g. a deploy overlap)
+    still owns it. A dead worker's run stops beating, and RUN_MAX_AGE bounds the protection either way. Consulted only
+    for a run whose owner the lock cannot prove (recover_stale): a provable owner, alive or gone, decides alone."""
+    if not (run.tool_calls or {}).get("stage_c") or _aware(run.started_at) <= _now() - RUN_MAX_AGE:
+        return False
+    agent = db.get(models.Agent, run.agent_id) if run.agent_id is not None else None
+    beat = _aware(agent.last_heartbeat_at) if agent is not None else None
+    # ponytail: the end of another run of the same agent also stamps last_heartbeat_at, which can keep a dead run
+    # for at most RUN_MAX_AGE; a per-run beat column if that delay ever matters.
+    return beat is not None and beat >= _aware(run.started_at) and beat > _now() - HEARTBEAT_STALE
+
+
+OWNER_DIR = (".control", "worker-owner")   # under jobs_root(): this host's worker slot and its owner locks
+SLOT, TOKEN = re.compile(r"[0-9a-f]{32}\n?"), re.compile(r"[0-9a-f]{32}")
+OWNER_LOCK_FREE = "owner_lock_free"         # proof that a run's owner process is gone
+OWN_IDLE = "own_process_idle"              # proof the owner is this process, between attempts (not executing it)
+_held: tuple | None = None                  # (slot, token, ino, ctime_ns, fd): this process's owner lock, held until exit
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _owner_dirs(create: bool) -> tuple[int, int, int]:
+    """(jobs filesystem device, fd of jobs_root()/.control/worker-owner, fd of its owners/), opened component by
+    component without following a symlink. Every component is a directory on the jobs filesystem, owned by this uid and
+    not group/other-writable; the two leaves are 0700 (created by the first process when missing). OSError otherwise."""
+    fds = [os.open(stage_c_worker.jobs_root(), _DIR)]
+    try:
+        dev = os.fstat(fds[0]).st_dev
+        for depth, name in enumerate((*OWNER_DIR, "owners")):
+            if create and depth:
+                try:
+                    os.mkdir(name, 0o700, dir_fd=fds[-1])
+                except FileExistsError:
+                    pass
+            fds.append(os.open(name, _DIR, dir_fd=fds[-1]))
+        for depth, fd in enumerate(fds):
+            st = os.fstat(fd)
+            if (st.st_dev != dev or st.st_uid != os.geteuid() or st.st_mode & (0o077 if depth >= 2 else 0o022)):
+                raise PermissionError(f"untrusted owner directory component {depth}")
+        for fd in fds[:-2]:
+            os.close(fd)
+        return dev, fds[-2], fds[-1]
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+
+
+def _slot(slot_dir: int, dev: int, create: bool) -> str:
+    """This host's worker slot: a random id the first worker writes once (0600) on the jobs filesystem. Another host's
+    jobs directory has another slot. OSError/ValueError where it is not trustworthy.
+    Created under an init lock (.init.lock, flock): leftover temp files of a killed creator are removed, and the new slot
+    is published by rename, so no kill at any point can leave a two-link or half-written slot; with the lock, two
+    creators never both publish one."""
+    if create:
+        lock = os.open(".init.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=slot_dir)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for name in os.listdir(slot_dir):
+                if name.startswith(".slot-"):
+                    os.unlink(name, dir_fd=slot_dir)
+            try:
+                os.stat("slot", dir_fd=slot_dir, follow_symlinks=False)
+            except FileNotFoundError:
+                tmp = f".slot-{uuid.uuid4().hex}"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                             dir_fd=slot_dir)
+                try:
+                    os.write(fd, uuid.uuid4().hex.encode() + b"\n")
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.rename(tmp, "slot", src_dir_fd=slot_dir, dst_dir_fd=slot_dir)
+        finally:
+            os.close(lock)
+    fd = os.open("slot", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=slot_dir)
+    try:
+        st = os.fstat(fd)
+        data = os.read(fd, 64).decode("ascii", "replace")
+    finally:
+        os.close(fd)
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077 or st.st_nlink != 1
+            or st.st_dev != dev or not SLOT.fullmatch(data)):
+        raise ValueError("untrusted worker slot")
+    return data.strip()
+
+
+def _take_owner_lock() -> tuple:
+    """Lock a new owner file for this process's whole life: created as .tmp-<token>, flock'ed, then renamed (same
+    inode), so a <token>.lock is never visible unlocked. The fd is never closed or unlocked: the kernel releases the
+    lock only when the process is gone (exit, crash, SIGKILL, container stop or recreation, host reboot)."""
+    dev, slot_dir, owners = _owner_dirs(create=True)
+    try:
+        slot, token = _slot(slot_dir, dev, create=True), uuid.uuid4().hex
+        fd = os.open(f".tmp-{token}", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                     dir_fd=owners)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)   # flock, never lockf: a POSIX lock is per process
+            os.rename(f".tmp-{token}", f"{token}.lock", src_dir_fd=owners, dst_dir_fd=owners)
+            st = os.fstat(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        return slot, token, st.st_ino, st.st_ctime_ns, fd
+    finally:
+        os.close(slot_dir)
+        os.close(owners)
+
+
+def process_owner() -> dict:
+    """The owner recorded on each Stage C run this process starts, evaluated before the run is written: the host slot,
+    this process's owner-lock token and that lock file's inode and ctime. The lock is taken before the token is
+    returned; where it cannot be (no trustworthy slot), the owner has no token and its runs keep the age rule.
+    pid is diagnostic only."""
+    global _held
+    if _held is None:
+        try:
+            _held = _take_owner_lock()
+        except (OSError, ValueError) as exc:
+            log.warning("no worker owner lock: %s", exc)
+            return {"pid": os.getpid()}
+    slot, token, ino, ctime, _ = _held
+    return {"slot": slot, "token": token, "ino": ino, "ctime": ctime, "pid": os.getpid()}
+
+
+def owner_check(owner) -> str:
+    """OWNER_LOCK_FREE is the proof that the process that started a run is gone: on this host's slot, the very file it
+    locked (same inode and ctime on the jobs filesystem, one link, owned by this uid) can be flock'ed now. Container
+    recreation, restart, host reboot and pid reuse all end in that one case. Anything else is the reason the run keeps
+    the age rule: no or old-format owner, no trustworthy slot here, another host's or an older slot, a missing,
+    replaced or foreign lock file, or a lock still held by another live process.
+    OWN_IDLE: the owner is this very process. Recovery runs only between this single-threaded worker's attempts (at
+    the start of run_once, never inside execute()), so a STARTED run naming this process's own token is not being
+    executed: an exception escaped its attempt. It is recovered like a dead owner's."""
+    if (_held is not None and isinstance(owner, dict) and owner.get("token") == _held[1]
+            and owner.get("slot") == _held[0] and owner.get("ino") == _held[2]):
+        return OWN_IDLE
+    if (not isinstance(owner, dict) or not isinstance(owner.get("slot"), str)
+            or not (isinstance(owner.get("token"), str) and TOKEN.fullmatch(owner["token"]))
+            or type(owner.get("ino")) is not int or type(owner.get("ctime")) is not int):
+        return "no_token"
+    try:
+        dev, slot_dir, owners = _owner_dirs(create=False)
+    except OSError:
+        return "no_identity"
+    try:
+        try:
+            if _slot(slot_dir, dev, create=False) != owner["slot"]:
+                return "other_slot"
+        except (OSError, ValueError):
+            return "no_identity"
+        try:
+            fd = os.open(f"{owner['token']}.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=owners)
+        except FileNotFoundError:
+            return "missing"
+        except OSError:
+            return "unreadable"
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1
+                    or st.st_dev != dev):
+                return "not_regular"
+            if st.st_ino != owner["ino"] or st.st_ctime_ns != owner["ctime"]:
+                return "inode_mismatch"
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return "held"
+            except OSError:
+                return "unreadable"
+            return OWNER_LOCK_FREE   # the probe lock is released by the close below
+        finally:
+            os.close(fd)
+    finally:
+        os.close(slot_dir)
+        os.close(owners)
+
+
+def _started_owner_tokens(db: Session) -> set:
+    return {(r.tool_calls or {}).get("owner", {}).get("token") for r in db.execute(select(models.AgentRun).where(
+        models.AgentRun.status == enums.AgentRunStatus.STARTED)).scalars() if isinstance(
+            (r.tool_calls or {}).get("owner"), dict)}
+
+
+def _gc_owner_locks(db: Session) -> None:
+    """After the boot pass committed: remove owner files whose lock is free and that no STARTED run names, and
+    leftover .tmp- files. A file is removed only while this pass holds its lock, never before its run's recovery
+    committed (a failed recovery is retried on the same file).
+    ponytail: one directory scan per daemon start; files of processes that never started a run wait for it."""
+    live = _started_owner_tokens(db)
+    own = _held[1] if _held else None
+    try:
+        _, slot_dir, owners = _owner_dirs(create=False)
+    except OSError:
+        return
+    locked = {}   # name -> (token, fd): free files, held locked by this pass until the re-check below
+    try:
+        for name in os.listdir(owners):
+            token = name[:-5] if name.endswith(".lock") else name[5:] if name.startswith(".tmp-") else None
+            if token is None or token in live or token == own:
+                continue
+            if name.startswith(".tmp-"):
+                # An unpublished owner file: its creator may be about to lock it, so it is left alone unless it is
+                # older than any creator's window (ponytail: one hour, far beyond create-then-flock).
+                try:
+                    if time.time() - os.stat(name, dir_fd=owners, follow_symlinks=False).st_mtime < 3600:
+                        continue
+                except OSError:
+                    continue
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=owners)
+            except OSError:
+                continue
+            try:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked[name] = (token, fd)
+                    continue
+            except OSError:
+                pass
+            os.close(fd)
+        # Re-read after taking the locks: a run committed (and its owner died) after the first read still names its
+        # token, and its file is the only proof its recovery needs.
+        db.rollback()
+        live = _started_owner_tokens(db)
+        for name, (token, _) in locked.items():
+            if token not in live:
+                try:
+                    os.unlink(name, dir_fd=owners)
+                except OSError:
+                    pass
+    finally:
+        for _, fd in locked.values():
+            os.close(fd)
+        os.close(slot_dir)
+        os.close(owners)
+
+
+def recover_stale(db: Session, specs: dict | None = None, *, boot: bool = False) -> list[str]:
+    """Runs this worker lost (boot=True when the long-running worker process starts, main()). A STARTED Stage C run is
+    decided by its recorded owner (owner_check), on every pass:
+    - owner provably gone (its owner lock is free): recovered now, whatever its age, and only then is its repository
+      lease released, so the arming decision turns DISARM instead of staying ARM on a run nothing executes;
+    - owner provably alive (its lock is held): never recovered, whatever its age; a run may outlive the hour (its lease
+      is renewed before review and publication), and a hung owner is ended by its liveness watchdog, which frees the
+      lock;
+    - owner unknown (no or old-format record, another host or slot, a missing or replaced file): the one-hour age
+      rule, as before owners were recorded, extended while the run still beats (_run_alive, at most RUN_MAX_AGE),
+      and its lease is left to expire by its own TTL (freed by holder name only for a pre-owner run's unbound lease).
+    Before a Stage C run is ended, under the task lock and only for the task's newest run, the host launcher is fenced
+    (stage_c_worker.quiesce_job); a run kept for its started coder gets one Desk event. The reason a run is kept is
+    logged."""
     cutoff = _now() - STALE_AFTER
     recovered = []
     runs = db.execute(select(models.AgentRun).where(
         models.AgentRun.status == enums.AgentRunStatus.STARTED,
         models.AgentRun.provider.in_(WORKER_PROVIDERS))).scalars().all()
     for run in runs:
-        run_cutoff = _now() - timedelta(hours=1) if (run.tool_calls or {}).get("stage_c") else cutoff
-        if _aware(run.started_at) > run_cutoff:
+        stage_c_run = bool((run.tool_calls or {}).get("stage_c"))
+        run_cutoff = _now() - timedelta(hours=1) if stage_c_run else cutoff
+        proof = owner_check((run.tool_calls or {}).get("owner")) if stage_c_run else None
+        dead = proof in (OWNER_LOCK_FREE, OWN_IDLE)
+        # One liveness model: the owner lock decides when it can (held keeps, free or own-idle recovers now); only an
+        # unknown owner falls back to the age rule, extended while the run still beats (_run_alive).
+        if proof == "held" or (not dead and (_aware(run.started_at) > run_cutoff or _run_alive(db, run))):
+            if proof and (boot or proof == "held"):
+                log.info("recovery keeps Stage C run %s: %s", run.id, proof)
             continue
         if not (run.tool_calls or {}).get("stage_c") and "result_checkpoint" in (run.tool_calls or {}):
             if _resume_result(db, run.id, registry.load() if specs is None else specs) is not None:
@@ -792,12 +1079,33 @@ def recover_stale(db: Session, specs: dict | None = None) -> list[str]:
         if run is None or run.status != enums.AgentRunStatus.STARTED:
             db.rollback()
             continue
+        # The host launcher is fenced only for this run's own job: under the task lock, with the run re-read as still
+        # STARTED and as the task's newest run (the job directory is per task, and a newer attempt's request exists only
+        # after its run row). A newer run's job is never touched; it is that attempt's to fence.
+        if stage_c_run and task is not None and db.scalar(select(func.max(models.AgentRun.id)).where(
+                models.AgentRun.task_id == task.id)) == run.id:
+            job = stage_c_worker.quiesce_job(task)
+            if job:   # a coder the host already admitted may still be running: never end its run under it
+                db.rollback()
+                log.info("recovery keeps Stage C run %s: %s", run.id, job)
+                key = fingerprint("STAGE_C_RUN_KEPT", str(run.id), job)
+                if db.scalar(select(models.Event.id).where(models.Event.dedupe_key == key).limit(1)) is None:
+                    _event(db, "TASK_BLOCKED", enums.Severity.MEDIUM,
+                           f"{task.key} Stage C run {run.id} kept: {job}", task=task, dedupe=key,
+                           detail="recovery waits for the host launcher; a started job is kept at most one hour")
+                continue
         owns = holds_attempt(db, task, run)  # a cancelled, taken-over or re-claimed task is not this run's
         run.status = enums.AgentRunStatus.FAILED
         run.ended_at = _now()
         run.error = "worker lost the run (restart or crash); requeued"
         if (run.tool_calls or {}).get("stage_c"):
-            stage_c_worker.recover_interrupted(db, task if owns else None, run)  # not a coding failure: no retry spent
+            if dead:   # how the pass knew: the owner's own lock file, free
+                owner = run.tool_calls["owner"]
+                run.tool_calls = {**run.tool_calls, "recovered_by": {
+                    "proof": proof, "token": owner["token"], "ino": owner["ino"]}}
+            # not a coding failure: no retry spent; the lease is released only on proof its owner is gone
+            stage_c_worker.recover_interrupted(db, task if owns else None, run, release_lease=dead,
+                                               legacy="owner" not in (run.tool_calls or {}))
         elif owns:
             _finish_failure(db, task, run.error)
         blocked = False
@@ -824,7 +1132,82 @@ def recover_stale(db: Session, specs: dict | None = None) -> list[str]:
         if _requeue_unstarted_claim(db, task_id):
             recovered.append(key)
     db.commit()
+    if boot:
+        _gc_owner_locks(db)
     return recovered
+
+
+def resolution_evidence(db: Session, task: models.Task) -> dict | None:
+    """Proof from AgentRun rows alone (no model call) that the blocker of a CODER_CAPACITY or LAUNCHER_REFUSED task is
+    gone: after the blocking run ended, another task's Stage C coder was started by the host launcher (model_calls >= 1)
+    and the attempt went past the coder and the launcher (not CODER_FAILED, not LAUNCHER_REFUSED, no capacity failure).
+    CODER_CAPACITY also needs that coder to be the provider that ran out. Preflight or health checks are not proof:
+    both already passed before every refused attempt."""
+    error = task.error or ""
+    blocking = db.scalar(select(models.AgentRun).where(models.AgentRun.task_id == task.id)
+                         .order_by(models.AgentRun.id.desc()).limit(1))
+    if blocking is None or blocking.ended_at is None or not error.startswith(AUTO_RESUMABLE):
+        return None
+    for run in db.scalars(select(models.AgentRun).where(
+            models.AgentRun.task_id != task.id, models.AgentRun.started_at > blocking.ended_at,
+            models.AgentRun.status != enums.AgentRunStatus.STARTED, models.AgentRun.provider.in_(WORKER_PROVIDERS))
+            .order_by(models.AgentRun.id.desc()).limit(AUTO_RESUME_PROOF_SCAN)):
+        calls = run.tool_calls or {}
+        started = calls.get("model_calls")
+        if (calls.get("stage_c") is not True or type(started) is not int or started < 1
+                or calls.get("outcome") in ("CODER_FAILED", "LAUNCHER_REFUSED") or calls.get("capacity_failure")):
+            continue
+        if error.startswith("CODER_CAPACITY:") and run.provider != blocking.provider:
+            continue
+        return {"class": error.split(":", 1)[0], "blocking_run_id": blocking.id,
+                "blocking_ended_at": _aware(blocking.ended_at).isoformat(), "proof_run_id": run.id,
+                "proof_provider": run.provider, "proof_outcome": calls.get("outcome"),
+                "proof_started_at": _aware(run.started_at).isoformat()}
+    return None
+
+
+def resume_resolved_blocks(db: Session, specs: dict) -> list[str]:
+    """ENABLE_BLOCKED_AUTO_RESUME: BLOCKED -> READY for at most AUTO_RESUME_PER_TICK code tasks whose blocker is proven
+    gone. Under the task row lock it passes everything the founder's own READY would (handoff refusal, founder-owned
+    repair, ready_refusal: pause, admission, host acceptance, authorization, owner) plus the claim's admission gate,
+    with retries left and no automatic resume in AUTO_RESUME_WINDOW. Never spends a retry or calls a model; the claim
+    re-checks budgets and authorization before any attempt."""
+    if not ENABLE_BLOCKED_AUTO_RESUME:
+        return []
+    resumed = []
+    candidates = [task_id for task_id, error, ctx in db.execute(
+        select(models.Task.id, models.Task.error, models.Task.context)
+        .where(models.Task.status == enums.TaskStatus.BLOCKED).order_by(models.Task.id))
+        if (error or "").startswith(AUTO_RESUMABLE) and isinstance(ctx, dict) and ctx.get("write") is True]
+    db.commit()
+    for task_id in candidates:
+        if len(resumed) >= AUTO_RESUME_PER_TICK:
+            break
+        task = _locked_task(db, task_id)
+        evidence = None
+        if (task is not None and task.status == enums.TaskStatus.BLOCKED
+                and (task.error or "").startswith(AUTO_RESUMABLE) and (task.context or {}).get("write") is True
+                and task.retry_count < task.max_attempts
+                and stage_c_worker.published_pr(task) is None and not stage_c_worker.blocked_repair(db, task)
+                and stage_c_handoff.status_refusal(db, task, enums.TaskStatus.READY) is None
+                and _admission_gate(db, task, specs, allowed_statuses=(enums.TaskStatus.BLOCKED,))[0] is None
+                and ready_refusal(db, task) is None
+                and db.scalar(select(models.AuditLog.id).where(
+                    models.AuditLog.task_id == task.id, models.AuditLog.action == AUTO_RESUMED,
+                    models.AuditLog.occurred_at >= _now() - AUTO_RESUME_WINDOW).limit(1)) is None):
+            evidence = resolution_evidence(db, task)
+        if evidence is None:
+            db.rollback()
+            continue
+        before = {"status": task.status.value, "error": task.error}
+        task.status = enums.TaskStatus.READY
+        audit.record(db, actor="company-worker", action=AUTO_RESUMED, entity_type="task", entity_key=task.key,
+                     reason=f"blocker resolved: {evidence['class']} (run {evidence['proof_run_id']})",
+                     before=before, after={"status": task.status.value, "error": task.error, "evidence": evidence},
+                     task_id=task.id)
+        db.commit()
+        resumed.append(task.key)
+    return resumed
 
 
 # --------------------------------------------------------------------------- envelope
@@ -1294,10 +1677,9 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
                          "code_write_implemented": True,
                          "stage_c_foundation": list(stage_c.FOUNDATION), "auto_pr": code_ready,
                          "external_release": ENABLE_AUTOMATIC_EXTERNAL_RELEASE,
-                         # B5: the release route sends nothing unless this worker can sign (stage_c_handoff.sign).
                          "handoff_signing_key": stage_c_handoff._signing_key() is not None,
-                         # B5: and it holds the Access service-token credentials the receiver requires.
-                         "handoff_access": stage_c_handoff.access_credentials()},
+                         "handoff_access": stage_c_handoff.access_credentials(),
+                         "blocked_auto_resume": ENABLE_BLOCKED_AUTO_RESUME},
                runtime=RUNTIME)
     paused = control.agents_paused(db)
     # B5 handoff sender (off by default, a no-op then): withdrawals continue while paused, deliveries do not (each
@@ -1329,8 +1711,7 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
     release_dependency_waits(db)
     if (planned := planner.tick(db, providers)) is not None:   # RECONCILER_AUTONOMOUS_PLANNING only; BACKLOG output
         _heartbeat(db, planner=planned)
-    if (merged := stage_c_merge_executor.tick(db)):   # C6: only with a founder merge grant and a merge credential
-        _heartbeat(db, merge_executor=merged)
+    # C6: the merge executor runs in its own process (app/stage_c_merge_host.py); the worker never holds its key.
     tracked = stage_c_worker.reconcile(db)
     if stage_c_handoff.receiver_enabled():   # B5: the outcome of external operations a per-task revocation left unknown
         try:
@@ -1339,6 +1720,7 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
             db.rollback()
             log.exception("stage c revocation investigation failed")
     recovered = recover_stale(db, specs)
+    resumed = resume_resolved_blocks(db, specs)
     # A finite snapshot: unavailable work cannot monopolize a tick or admit an endless stream of new tasks.
     pending = set(db.scalars(select(models.Task.id).where(models.Task.status == enums.TaskStatus.READY)))
     skipped, checked, alerted = {}, {}, set()
@@ -1391,11 +1773,12 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
         outcome = (stage_c_worker.execute(db, task, spec, usable)
                    if (task.context or {}).get("write") is True else execute(db, task, spec, usable))
         _heartbeat(db, last=outcome["verdict"], last_task=task.key)
-        return {"paused": False, "model_calls": 1, "recovered": recovered,
+        return {"paused": False, "model_calls": 1, "recovered": recovered, **({"resumed": resumed} if resumed else {}),
                 "skipped": list(skipped.values()), **outcome}
     _heartbeat(db, last=last)
     return {"paused": False, "model_calls": 0, "skipped": list(skipped.values()),
-            "recovered": recovered, "stage_c": tracked, **(waiting or {"work": None})}
+            "recovered": recovered, **({"resumed": resumed} if resumed else {}), "stage_c": tracked,
+            **(waiting or {"work": None})}
 
 
 # --------------------------------------------------------------------------- triggers
@@ -1466,6 +1849,7 @@ def main() -> int:
         return 0
     beat = [time.monotonic()]
     liveness.start(lambda: beat[0], limit_s=HANG_EXIT_S)
+    booted = args.once   # --once is a `docker exec` beside the live worker: the daemon's boot pass is the daemon's
     # B5: lease renewals run on their own thread in this process, never behind a tick's model call (no-op if off).
     with SessionLocal() as db:
         stage_c_handoff.start_renewal(db.get_bind())
@@ -1475,6 +1859,9 @@ def main() -> int:
                 print(json.dumps({"selftest": create_selftest(db)}))
                 args.selftest = False
             try:
+                if not booted:   # before any work; retried next tick until it succeeds
+                    print(json.dumps({"boot_recovered": recover_stale(db, boot=True)}), flush=True)
+                    booted = True
                 print(json.dumps(run_once(db), default=str), flush=True)
             except Exception:  # a crashed tick must not kill the loop; recovery handles it
                 log.exception("worker tick failed")
