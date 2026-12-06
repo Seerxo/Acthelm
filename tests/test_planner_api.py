@@ -243,3 +243,23 @@ def test_founder_only_refusal_helper():
     for who in (ai.from_caller("host"), ai.from_caller("local"), ai.ANONYMOUS):
         assert planner.founder_only_refusal(t, who)
     assert planner.founder_only_refusal(models.Task(context={}), ai.from_caller("host")) is None
+
+
+def test_invalid_scope_does_not_expose_exception_details(
+    engine, monkeypatch
+):
+    def refused(paths):
+        raise planner.PlanRefused("internal-test-marker")
+
+    monkeypatch.setattr(planner, "parse_scope", refused)
+
+    r = founder().post(
+        "/tasks/TASK-0500/plan",
+        json={"paths": ["app/"]},
+        headers=H,
+    )
+
+    assert r.status_code == 422
+    assert "internal-test-marker" not in r.text
+    assert r.json()["detail"] == "scope_invalid: invalid planning paths"
+    assert count(engine, models.AuditLog) == 0

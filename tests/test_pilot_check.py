@@ -31,14 +31,15 @@ def assert_read_only():
 
 
 def _evidence(status="DONE", verified_first=True, merge_state="MERGED", ci="SUCCESS"):
-    snap = {"activation": "ACTIVATED", "authorization": {"status": "CONSUMED"},
+    snap = {"id": "h", "payload_sha256": "d" * 64, "production_open": "CURRENT", "activation": "ACTIVATED", "authorization": {"status": "CONSUMED"},
             "task": {"status": "REVIEW", "reviewer_verdict": "APPROVED", "fingerprint_match": True,
                      "pr": {"number": 7, "head_sha": "e" * 40}, "ci": {"state": "SUCCESS", "sha": "e" * 40}},
             "merge": {"state": merge_state, "commit": M, "main_ci": {"state": ci, "sha": M}}}
-    rows = [{"id": 1, "action": "task.create", "entity_key": "TASK-0001", "actor": "founder:access:f"},
-            {"id": 2, "action": "handoff.release", "entity_key": "TASK-0001"},
+    rows = [{"id": 1, "action": "task.create", "entity_key": "TASK-0001", "actor": "founder:access:founder@example.invalid"},
+            {"id": 2, "action": "handoff.release", "entity_key": "TASK-0001", "actor": "founder:access:founder@example.invalid"},
             {"id": 3, "action": "handoff.delivery", "entity_key": "TASK-0001"},
-            {"id": 4, "action": "handoff.activation", "entity_key": "TASK-0001"}]
+            {"id": 4, "action": "handoff.activation", "entity_key": "TASK-0001"},
+            {"id": 7, "action": "handoff.observed", "entity_key": "TASK-0001"}]
     verify = {"action": "handoff.production_verification", "entity_key": "TASK-0001", "reason": f"VERIFIED {M}"}
     done = {"action": "task.status", "entity_key": "TASK-0001"}
     rows += [{**verify, "id": 5}, {**done, "id": 6}] if verified_first else [{**done, "id": 5}, {**verify, "id": 6}]
@@ -46,7 +47,7 @@ def _evidence(status="DONE", verified_first=True, merge_state="MERGED", ci="SUCC
                 "id": "h", "payload_sha256": "d" * 64, "delivery": "DELIVERED", "remote_task_key": "TASK-0042",
                 "freshness": "FRESH", "snapshot": snap,
                 "verification": {"state": "UNKNOWN", "production_api_sha": None}}},
-            "prod-audit.json": rows, "sc-audit.json": [],
+            "prod-audit.json": rows, "sc-audit.json": [{"id": 1, "action": "handoff.import", "entity_key": "handoff:h"}],
             "sc-task.json": {"key": "TASK-0042", "runs": [{"id": 1, "status": "SUCCEEDED"}]},
             "pr.json": {"number": 7, "headRefName": "task/TASK-0042", "headRepositoryOwner": {"login": "seerxo-agent"},
                         "files": [{"path": "tests/test_metrics.py"}], "mergedBy": {"login": "founder"},
@@ -83,3 +84,13 @@ def assert_waits(tmp_path):
     assert mod.main([str(tmp_path), "--founder-login", "founder"]) == 0
     (tmp_path / "pr.json").write_text("{not json")
     assert mod.main([str(tmp_path), "--founder-login", "founder"]) == 2          # unreadable: error, no guess
+
+
+def test_founder_id_format_matches_the_app_rule():
+    """The checker keeps its own copy of the founder-id format guard (it must not import the app). Both must agree."""
+    from app import approval_identity as ai
+    checker = _mod()
+    samples = ["founder:access:a@b.co", "founder:access:Someone@x.io", "founder:access:a@b", "operator:x",
+               "founder:access:" + "a" * 90 + "@b.co", "founder:access:a+tag@sub.example.org", "", None, 7]
+    for value in samples:
+        assert checker._is_founder_id(value) == ai.is_founder_id(value), value
