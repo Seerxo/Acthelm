@@ -1528,7 +1528,7 @@ def dep_release(keys, policy, d, *, reviewed="same", paths=RECIPE, record=None, 
     m = manifest(changed_paths=paths, approver="founder")
     m["evidence"] |= {"review": signed_review(deps=seen), "dependencies": d}
     installed = (d or deps())["installed"]
-    rec = {"inputs_digest": INPUTS, "status": "ready", "built_from_sha": m["sha"],
+    rec = {"inputs_digest": INPUTS, **deps()["install"],
            "installed": installed} if record is None else record
     lock = {"running": RUNNING_LOCK, "release": LOCK}
     return release(keys, policy, m, "founder",
@@ -2022,8 +2022,7 @@ def test_dependency_archive_written_after_apply(keys, policy, tmp_path):
         changed_paths=RECIPE,
         build_record={
             "inputs_digest": INPUTS,
-            "status": "ready",
-            "built_from_sha": m["sha"],
+            **d["install"],
             "installed": d["installed"],
         },
         requirements={"running": RUNNING_LOCK, "release": LOCK},
@@ -2074,8 +2073,7 @@ def test_rollback_archive_selection(keys, policy, tmp_path):
         changed_paths=RECIPE,
         build_record={
             "inputs_digest": INPUTS,
-            "status": "ready",
-            "built_from_sha": m["sha"],
+            **d["install"],
             "installed": d["installed"],
         },
         requirements={"running": RUNNING_LOCK, "release": LOCK},
@@ -2147,14 +2145,26 @@ def test_rebind_historical_dependency_evidence():
         "response_sha256": "ef" * 32,
     }
 
+    with pytest.raises(rg.Refused, match="fresh PyPI"):
+        rg.rebind_applied_dependencies(
+            event, source, **args, osv=live
+        )
+
+    fresh_provenance = source["provenance"] | {
+        "queried_at": live["queried_at"],
+        "response_sha256": "12" * 32,
+    }
+
     d = rg.rebind_applied_dependencies(
-        event, source, **args, osv=live
+        event, source, **args,
+        osv=live, provenance=fresh_provenance,
     )
 
     assert rg.valid_dependencies(d, OTHER)
     assert d["sha"] == OTHER
     assert d["osv"] == live
-    assert d["provenance"] == source["provenance"]
+    assert d["provenance"] == fresh_provenance
+    assert d["provenance"] != source["provenance"]
     assert d["historical_source"] == {
         "sha": SHA,
         "digest": event["digest"],
@@ -2170,7 +2180,7 @@ def test_rebind_historical_dependency_evidence():
 
     with pytest.raises(rg.Refused):
         rg.rebind_applied_dependencies(
-            event, source, osv=live,
+            event, source, osv=live, provenance=fresh_provenance,
             **(args | {
                 "lock_text": LOCK.replace("a==1.0", "a==9.0")
             }),
@@ -2196,6 +2206,7 @@ def test_host_independently_checks_historical_evidence():
         lock_text=LOCK,
         running_lock=RUNNING_LOCK,
         osv=source["osv"],
+        provenance=source["provenance"],
     )
 
     m["evidence"]["dependencies"] = d
@@ -2210,8 +2221,7 @@ def test_host_independently_checks_historical_evidence():
         },
         build_record={
             "inputs_digest": INPUTS,
-            "status": "ready",
-            "built_from_sha": SHA,
+            **source["install"],
             "installed": source["installed"],
         },
     )
@@ -2257,6 +2267,17 @@ def test_host_independently_checks_historical_evidence():
             m, host, now=NOW + timedelta(hours=3)
         )
 
+    original_provenance = d["provenance"]
+
+    d["provenance"] = original_provenance | {
+        "queried_at": (NOW - timedelta(hours=3)).isoformat()
+    }
+
+    with pytest.raises(rg.Refused, match="recent PyPI"):
+        rg._check_dependencies(m, host, now=NOW)
+
+    d["provenance"] = original_provenance
+
     d["historical_source"]["osv_reused"] = True
 
     with pytest.raises(rg.Refused, match="malformed"):
@@ -2283,8 +2304,7 @@ def test_dependency_archive_survives_interrupted_apply(
         changed_paths=RECIPE,
         build_record={
             "inputs_digest": INPUTS,
-            "status": "ready",
-            "built_from_sha": m["sha"],
+            **d["install"],
             "installed": d["installed"],
         },
         requirements={
@@ -2341,3 +2361,39 @@ def test_dependency_archive_survives_interrupted_apply(
     # Reconciliation does not promote an archive into
     # an independently applied rollback authorization.
     assert select() is None
+
+
+@pytest.mark.parametrize("field,reason", [
+    ("osv", "recent OSV"),
+    ("provenance", "recent PyPI"),
+])
+@pytest.mark.parametrize("offset", [-10800, 3600])
+def test_normal_release_refuses_invalid_query_age(
+    keys, policy, field, reason, offset
+):
+    d = deps()
+    d[field] = d[field] | {
+        "queried_at": (
+            NOW + timedelta(seconds=offset)
+        ).isoformat()
+    }
+
+    with pytest.raises(rg.Refused, match=reason):
+        dep_release(keys, policy, d)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("attempt", 999),
+    ("recipe", "auto"),
+    ("built_at", "2020-01-01T00:00:00+00:00"),
+])
+def test_host_refuses_changed_install_claim(
+    keys, policy, field, value
+):
+    d = deps()
+    d["install"] = d["install"] | {field: value}
+
+    with pytest.raises(
+        rg.Refused, match="build record inventory"
+    ):
+        dep_release(keys, policy, d)

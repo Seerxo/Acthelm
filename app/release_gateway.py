@@ -701,10 +701,10 @@ def review_prompt(packet: dict) -> str:
         return RELEASE_REVIEW_PROMPT + (
             "\nHistorical dependency evidence: the source identifies an "
             "already applied release with identical build inputs and image IDs. "
-            "Only verified inventory and provenance may be historical. "
+            "Only verified build identity and inventory may be historical. "
             "A fresh OSV query is mandatory for the current candidate. "
-            "OSV transport failures block review and release. "
-            "The original provenance query time is preserved. "
+            "Fresh PyPI provenance is also mandatory. "
+            "Evidence transport failures block review and release. "
             "Judge the full candidate diff independently.\n"
         )
     return RELEASE_REVIEW_PROMPT if "dependencies" in packet else RELEASE_REVIEW_PROMPT_V1
@@ -1124,22 +1124,20 @@ def _check_dependencies(m: dict, host_facts: dict, *, now=None) -> None:
         raise Refused("dependency evidence is for other image inputs than the host computed")
     historical = deps.get("historical_source")
 
-    if historical is not None:
-        age = (
-            _ts(m["issued_at"]) -
-            _ts(deps["osv"]["queried_at"])
-        ).total_seconds()
+    issued = _ts(m["issued_at"])
+    applied = now or issued
 
-        apply_age = (
-            (now or _ts(m["issued_at"])) -
-            _ts(deps["osv"]["queried_at"])
-        ).total_seconds()
+    for field, description in (
+        ("osv", "a recent OSV query"),
+        ("provenance", "recent PyPI provenance"),
+    ):
+        queried = _ts(deps[field]["queried_at"])
 
-        if not (
-            -CLOCK_SKEW_S <= age <= 7200
-            and -CLOCK_SKEW_S <= apply_age <= 7200
-        ):
-            raise Refused("historical rollback requires a recent OSV query")
+        for reference in (issued, applied):
+            age = (reference - queried).total_seconds()
+
+            if not -CLOCK_SKEW_S <= age <= 7200:
+                raise Refused(f"release requires {description}")
 
     expected_build_sha = m["sha"]
 
@@ -1171,6 +1169,7 @@ def _check_dependencies(m: dict, host_facts: dict, *, now=None) -> None:
             lock_text=locks.get("release") or "",
             running_lock=locks.get("running") or "",
             osv=deps["osv"],
+            provenance=deps["provenance"],
         )
 
         if expected != deps:
@@ -1181,7 +1180,8 @@ def _check_dependencies(m: dict, host_facts: dict, *, now=None) -> None:
     record = host_facts.get("build_record")
     if not isinstance(record, dict) or record.get("inputs_digest") != deps["inputs_digest"] \
             or record.get("status") != "ready" or record.get("built_from_sha") != expected_build_sha \
-            or record.get("installed") != deps["installed"]:
+            or record.get("installed") != deps["installed"] \
+            or any(record.get(k) != deps["install"][k] for k in INSTALL_FIELDS):
         raise Refused("dependency evidence differs from the host's own build record inventory")
     if deps["installed"]["image"] != m["images"]["api"]:
         raise Refused("dependency evidence measured another api image than the manifest binds")
@@ -1697,7 +1697,7 @@ def historical_dependency_facts(
     event: dict, source: dict, *, sha: str,
     lock_text: str, running_lock: str
 ) -> dict:
-    """Verified historical inventory and provenance, without OSV evidence."""
+    """Verified historical build identity without live query evidence."""
     if (
         not valid_dependencies(source, event["sha"])
         or "historical_source" in source
@@ -1722,6 +1722,7 @@ def historical_dependency_facts(
         "sha": sha,
         "pins_changed": pins_changed(parse_pins(running_lock), pins),
         "osv": None,
+        "provenance": None,
         "historical_source": {
             "sha": event["sha"],
             "digest": event["digest"],
@@ -1734,7 +1735,7 @@ def historical_dependency_facts(
 
 def rebind_applied_dependencies(
     event: dict, source: dict, *, sha: str,
-    lock_text: str, running_lock: str, osv=None
+    lock_text: str, running_lock: str, osv=None, provenance=None
 ) -> dict:
     if osv is None:
         raise Refused("fresh OSV evidence is mandatory")
@@ -1743,7 +1744,11 @@ def rebind_applied_dependencies(
         event, source, sha=sha,
         lock_text=lock_text, running_lock=running_lock,
     )
+    if provenance is None:
+        raise Refused("fresh PyPI provenance is mandatory")
+
     result["osv"] = osv
+    result["provenance"] = provenance
 
     if not valid_dependencies(result, sha):
         raise Refused("invalid rebound dependency evidence")
