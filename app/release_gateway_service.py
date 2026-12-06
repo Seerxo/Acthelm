@@ -148,6 +148,29 @@ def _write_json(path: Path, obj) -> None:
         os.close(dfd)
 
 
+def publish_dependency_observations(cfg, known):
+    payload = rg.merge_vulnerability_observations(known)
+
+    signature = rg.sign(
+        rg.canonical(payload),
+        cfg.gateway_key,
+        rg.NS_DEPENDENCY_OBSERVATIONS,
+    )
+
+    public_key = subprocess.run(
+        ["ssh-keygen", "-y", "-f", str(cfg.gateway_key)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    ).stdout.strip()
+
+    _write_json(
+        cfg.outbox / rg.dependency_observation_inbox(public_key),
+        {"observations": payload, "signature": signature},
+    )
+
+
 def _read_state(path: Path) -> dict:
     """The gateway's own memory. Missing is empty; anything unreadable or mistyped is refused (fail closed)."""
     try:
@@ -344,6 +367,41 @@ _OPENER = urllib.request.build_opener(_NoRedirect, _HTTPHandler, _HTTPSHandler)
 # The deadline of the evidence check in progress (provenance_evidence, osv_evidence): every read of every answer is
 # bounded by it, and an answer that completes after it is rejected.
 _DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("evidence_deadline", default=None)
+
+
+def transient_evidence_error(error: Exception) -> bool:
+    """Only genuine transient transport failures refund evidence attempts."""
+    import ssl
+
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (408, 429, 500, 502, 503, 504)
+
+    if isinstance(error, ssl.SSLError):
+        return False
+
+    if isinstance(error, urllib.error.URLError):
+        return (
+            isinstance(error.reason, Exception)
+            and transient_evidence_error(error.reason)
+        )
+
+    if isinstance(error, PermissionError):
+        return False
+
+    import errno
+
+    if isinstance(error, socket.gaierror):
+        return error.errno == socket.EAI_AGAIN
+
+    if isinstance(error, (ConnectionError, TimeoutError)):
+        return True
+
+    return isinstance(error, OSError) and error.errno in (
+        errno.ENETUNREACH,
+        errno.EHOSTUNREACH,
+        errno.ENETDOWN,
+        errno.ETIMEDOUT,
+    )
 
 
 def _fetch(request, timeout_s: float, cap: int, what: str) -> bytes:
@@ -633,6 +691,62 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         _write_json(cfg.state, {**state, "last": entry})
         return entry
 
+    def remember_osv(observation):
+        nonlocal state
+
+        if (
+            not isinstance(observation, dict)
+            or set(observation) != rg.OSV_FIELDS
+            or observation["source"] != rg.OSV_SOURCE
+            or not rg.digest_ok(observation["response_sha256"])
+            or not isinstance(observation["queried_at"], str)
+            or not isinstance(observation["vulnerable"], dict)
+        ):
+            raise ValueError("invalid OSV observation")
+
+        known = rg.merge_vulnerability_observations(
+            state.get("known_vulnerable", {}),
+            observation["vulnerable"],
+        )
+
+        state = {**state, "known_vulnerable": known}
+        _write_json(cfg.state, state)
+
+        protected = rg.read_dependency_observations(cfg.ledger)
+        if protected != known:
+            publish_dependency_observations(cfg, known)
+
+    def observations_ready(*, require=False):
+        nonlocal state
+
+        protected = rg.read_dependency_observations(cfg.ledger)
+        local = state.get("known_vulnerable", {})
+
+        known = rg.merge_vulnerability_observations(
+            protected if protected is not None else {},
+            local,
+        )
+
+        if known != local:
+            state = {**state, "known_vulnerable": known}
+            _write_json(cfg.state, state)
+
+        if protected == known:
+            return True
+
+        if protected is None and not known and not require:
+            return True
+
+        publish_dependency_observations(cfg, known)
+
+        return rg.read_dependency_observations(cfg.ledger) == known
+
+    if not observations_ready():
+        return record(
+            "WAITING_FOR_OBSERVATIONS",
+            reason="waiting for host to persist dependency observations",
+        )
+
     if ledger.get("pending"):
         return record("WAITING", reason="host has an unreconciled pending release")
     running, parent = ledger.get("last_sha"), rg.chain_parent(ledger)   # differ only right after a rebase
@@ -712,10 +826,52 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         if images is None:
             return record("FOUNDER_ACTION_REQUIRED" if wait.startswith(FOUNDER_ACTION) else "WAITING",
                           sha=sha, reason=wait.removeprefix(FOUNDER_ACTION))
-    facts = None                                # dependency evidence: only for a release that changes the recipe
+    facts = None
+    historical = None
+
     if rg.recipe_paths_changed(paths):
         try:
-            facts, wait = dependency_facts(cfg, running, sha, inputs)
+            build_record, problem = read_build_record(cfg.builds, inputs)
+
+            if (
+                not problem
+                and isinstance(build_record, dict)
+                and build_record.get("status") == "ready"
+                and build_record.get("built_from_sha") != sha
+            ):
+                historical = rg.find_applied_dependency_evidence(
+                    cfg.ledger, ledger,
+                    inputs=inputs, images=images,
+                    policy=policy, founder_key=founder_key,
+                )
+
+            if historical is None:
+                facts, wait = dependency_facts(
+                    cfg, running, sha, inputs
+                )
+            else:
+                event, source = historical
+
+                if (
+                    build_record.get("built_from_sha") != event["sha"]
+                    or build_record.get("images") != images
+                    or build_record.get("installed") != source["installed"]
+                    or any(
+                        build_record.get(k) != v
+                        for k, v in source["install"].items()
+                    )
+                ):
+                    raise rg.Refused(
+                        "historical build record identity mismatch"
+                    )
+
+                facts = rg.historical_dependency_facts(
+                    event, source,
+                    sha=sha,
+                    lock_text=_blob(cfg, sha, "requirements.txt"),
+                    running_lock=_blob(cfg, running, "requirements.txt"),
+                )
+                wait = None
         except rg.Refused as refused:
             return _decide(cfg, state, sha, "REFUSED", str(refused), now)
         except subprocess.CalledProcessError:
@@ -737,19 +893,105 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
     if not passed:
         return _decide(cfg, state, sha, "CHECKS_FAILED", str((result or {}).get("summary", ""))[:200], now)
     dependencies = None
+
     if facts is not None:
+        querying = False
+
         try:
-            with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):   # a hard bound: interrupts even a blocking read
-                dependencies = {**facts, "osv": osv(facts, clock()),
-                                "provenance": provenance(_blob(cfg, sha, "requirements.txt"), clock())}
-        except rg.Refused as refused:   # a lock hash PyPI does not publish: never reviewed
-            return _decide(cfg, state, sha, "REFUSED", str(refused), now)
-        except (OSError, TimeoutError) as error:   # OSV or PyPI unreachable: transient, exempt from the attempt budget
-            return _evidence_wait(cfg, state, sha, attempts, f"dependency query failed: {type(error).__name__}", now)
-        except Exception as error:   # a malformed or unverifiable answer is a verification failure: counted as before
-            return _infra(cfg, state, sha, attempts, f"dependency query failed: {type(error).__name__}", now)
+            lock_text = _blob(cfg, sha, "requirements.txt")
+
+            with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):
+                querying = True
+                observation = osv(facts, clock())
+
+                querying = False
+                remember_osv(observation)
+
+                querying = True
+                live_provenance = provenance(lock_text, clock())
+
+                querying = False
+
+            dependencies = {
+                **facts,
+                "osv": observation,
+                "provenance": live_provenance,
+            }
+
+        except rg.Refused as error:
+            return _decide(cfg, state, sha, "REFUSED", str(error), now)
+
+        except Exception as error:
+            detail = f"dependency verification failed: {type(error).__name__}"
+
+            if querying and transient_evidence_error(error):
+                return _evidence_wait(
+                    cfg, state, sha, attempts, detail, now
+                )
+
+            return _infra(
+                cfg, state, sha, attempts, detail, now
+            )
+
         if not rg.valid_dependencies(dependencies, sha):
-            return _decide(cfg, state, sha, "REFUSED", "the dependency evidence is malformed or too large", now)
+            return _decide(
+                cfg, state, sha, "REFUSED",
+                "the dependency evidence is malformed or too large", now,
+            )
+
+    if historical is not None:
+        event, source = historical
+
+        try:
+            dependencies = rg.rebind_applied_dependencies(
+                event, source,
+                sha=sha,
+                lock_text=lock_text,
+                running_lock=_blob(cfg, running, "requirements.txt"),
+                osv=observation,
+                provenance=live_provenance,
+            )
+
+            targets = {
+                f"{n}=={v}"
+                for n, v in dependencies["installed"]["packages"]
+            } | {
+                f"{n}=={v}"
+                for n, v, _ in dependencies["pins"]
+            }
+
+            known = state.get("known_vulnerable", {})
+
+            if not isinstance(known, dict):
+                raise rg.Refused("malformed vulnerability observations")
+
+            affected = targets & set(known)
+
+            if affected:
+                raise rg.Refused(
+                    "rollback target has known vulnerable dependencies: "
+                    + ", ".join(sorted(affected))
+                )
+
+            rg.check_archived_vulnerabilities(
+                cfg.ledger, ledger, event, dependencies,
+                policy=policy, founder_key=founder_key,
+            )
+
+        except rg.Refused as error:
+            return _decide(cfg, state, sha, "REFUSED", str(error), now)
+
+    if not observations_ready(require=historical is not None):
+        state = {
+            **state,
+            "attempts": {**state.get("attempts", {}), sha: attempts},
+        }
+        return record(
+            "WAITING_FOR_OBSERVATIONS",
+            sha=sha,
+            reason="waiting for host to persist dependency observations",
+        )
+
     nonce = secrets.token_hex(16)
     packet = rg.review_packet(cfg.repository, running, sha, diff, nonce, dependencies)   # base: what runs
     size = rg.reasoner_request_bytes(packet)
@@ -800,7 +1042,11 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
             "sequence": ledger.get("last_sequence", 0) + 1, "issued_at": now.isoformat(),
             "expires_at": (now + MANIFEST_LIFETIME).isoformat(), "policy_version": policy["version"],
             "migration_to": ""}
-    if risk != "low" or migration or not policy["auto_release"] or reviewer_already_rejected or ledger.get("chain_base"):
+    if (
+        historical is not None or risk != "low" or migration
+        or not policy["auto_release"] or reviewer_already_rejected
+        or ledger.get("chain_base")
+    ):
         draft = {**base, "approver": "founder", "evidence": evidence}
         _write_json(cfg.founder_queue / f"{base['sequence']:06d}-{sha}.json", draft)
         why = ("the first release after a rebase" if ledger.get("chain_base") else

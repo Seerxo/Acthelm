@@ -191,6 +191,34 @@ def untrusted_layout(cfg: Config) -> str | None:
     return None
 
 
+def sync_dependency_observations(cfg, gateway_key):
+    """Import signed observations without trusting writable gateway state."""
+    for box in cfg.inboxes:
+        path = box / rg.dependency_observation_inbox(gateway_key)
+
+        try:
+            raw = _bounded_read(path, 4 * rg.MAX_OBSERVATION_BYTES)
+        except FileNotFoundError:
+            continue
+
+        try:
+            doc = json.loads(raw)
+        except (ValueError, UnicodeError):
+            raise rg.Refused("invalid observation envelope") from None
+
+        if not isinstance(doc, dict) or set(doc) != {
+            "observations", "signature"
+        }:
+            raise rg.Refused("invalid observation envelope")
+
+        rg.accept_dependency_observations(
+            cfg.ledger,
+            doc["observations"],
+            doc["signature"],
+            gateway_key,
+        )
+
+
 def candidates(cfg: Config) -> list[tuple[int, Path]]:
     """Manifests waiting in the inboxes, lowest sequence first. Names are only a hint; the content decides.
     Dot-files are the gateway's in-flight writes (renamed into place last) and are never picked up."""
@@ -616,6 +644,50 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
              "driver_bound": bound, "driver_sha256": rg.git_blob_sha256(cfg.clone, sha, "scripts/deploy-company-os.sh"),
              "images_present": images_present(wanted, docker) if rg.images_ok(wanted) else False,
              "anchored_images": images_anchored(wanted, docker) if rg.images_ok(wanted) else False}
+    evidence = manifest.get("evidence")
+    dependencies = (
+        evidence.get("dependencies")
+        if isinstance(evidence, dict) else None
+    )
+
+    if (
+        isinstance(dependencies, dict)
+        and dependencies.get("historical_source") is not None
+    ):
+        founder_key = cfg.founder_key.read_text().strip()
+
+        policy = rg.load_policy(
+            cfg.policy.read_bytes(),
+            cfg.policy_sig.read_text(),
+            founder_key,
+            min_version=ledger.get("min_policy_version", 1),
+        )
+
+        facts["historical_dependency_evidence"] = (
+            rg.find_applied_dependency_evidence(
+                cfg.ledger,
+                ledger,
+                inputs=digest,
+                images=wanted,
+                policy=policy,
+                founder_key=founder_key,
+            )
+        )
+
+    verified = facts.get("historical_dependency_evidence")
+    if verified is not None:
+        sync_dependency_observations(cfg, policy["gateway_key"])
+
+        rg.check_known_dependency_vulnerabilities(
+            cfg.ledger, dependencies
+        )
+
+        event, _ = verified
+        rg.check_archived_vulnerabilities(
+            cfg.ledger, ledger, event, dependencies,
+            policy=policy, founder_key=founder_key,
+        )
+
     return facts
 
 
@@ -1036,6 +1108,21 @@ def _step(cfg: Config, *, now: datetime, run, observe, docker, spawn) -> dict:
     if rg.read_ledger(cfg.ledger).get("pending"):
         # A started release was never recorded: nothing else is applied, and nothing is moved or discarded.
         return {"outcome": "WAITING_FOR_FOUNDER", "reason": "a previous release is pending reconciliation"}
+    try:
+        policy = rg.load_policy(
+            cfg.policy.read_bytes(),
+            cfg.policy_sig.read_text(),
+            founder_key,
+            min_version=rg.read_ledger(cfg.ledger).get("min_policy_version", 1),
+        )
+    except OSError:
+        return {
+            "outcome": "RETRY_LATER",
+            "reason": "release policy unreadable",
+        }
+
+    sync_dependency_observations(cfg, policy["gateway_key"])
+
     queue = candidates(cfg)
     if not queue:
         _auto_prepare(cfg, now=now, run=spawn, docker=docker)

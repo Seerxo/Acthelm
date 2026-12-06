@@ -2249,3 +2249,97 @@ def test_the_timer_fetches_the_candidate_before_it_classifies_its_recipe(hw, mon
                              now=dt.datetime(2026, 12, 4, tzinfo=dt.timezone.utc))
     print("DBG", calls, g["_git"], flush=True)
     assert calls[0] == ("git", "fetch") and calls[1] == ("recipe", "a" * 40), calls
+
+
+def test_host_timer_persists_signed_dependency_observations(hw):
+    from app import release_gateway_service as svc
+
+    svc.publish_dependency_observations(
+        hw.cfg, {"a==1.0": ["GHSA-test"]}
+    )
+
+    assert step(hw)["outcome"] == "IDLE"
+    assert rg.read_dependency_observations(hw.cfg.ledger) == {
+        "a==1.0": ["GHSA-test"]
+    }
+
+    svc.publish_dependency_observations(hw.cfg, {})
+    assert step(hw)["outcome"] == "IDLE"
+
+    assert rg.read_dependency_observations(hw.cfg.ledger) == {
+        "a==1.0": ["GHSA-test"]
+    }
+    assert not hw.runs
+
+
+def test_host_timer_refuses_tampered_dependency_observations(hw):
+    from app import release_gateway_service as svc
+
+    svc.publish_dependency_observations(
+        hw.cfg, {"a==1.0": ["GHSA-test"]}
+    )
+
+    path = hw.cfg.outbox / rg.dependency_observation_inbox(hw.keys["gateway"][1])
+    doc = json.loads(path.read_text())
+    doc["observations"] = {}
+    path.write_text(json.dumps(doc))
+
+    result = step(hw)
+
+    assert result["outcome"] == "BLOCKED"
+    assert "signature" in result["reason"]
+    assert not hw.runs
+
+
+def test_observation_key_rotation_preserves_host_record(hw):
+    from app import release_gateway_service as svc
+    from tests.test_release_gateway_service import keypair
+
+    old_key = hw.keys["gateway"][1]
+
+    svc.publish_dependency_observations(
+        hw.cfg, {"a==1.0": ["GHSA-old"]}
+    )
+
+    assert step(hw)["outcome"] == "IDLE"
+
+    old_path = hw.cfg.outbox / rg.dependency_observation_inbox(old_key)
+    assert old_path.exists()
+
+    private, public = keypair(hw.tmp, "rotated-gateway")
+
+    policy = json.loads(hw.cfg.policy.read_text())
+    policy["gateway_key"] = public
+
+    raw = rg.canonical(policy)
+    hw.cfg.policy.write_bytes(raw)
+    hw.cfg.policy_sig.write_text(
+        rg.sign(raw, hw.keys["founder"][0], rg.NS_POLICY)
+    )
+
+    hw.cfg.gateway_key = private
+    hw.keys["gateway"] = (private, public)
+
+    # The stale envelope remains, but does not block the host.
+    assert step(hw)["outcome"] == "IDLE"
+    assert old_path.exists()
+
+    svc.publish_dependency_observations(
+        hw.cfg, {"b==2.0": ["GHSA-new"]}
+    )
+
+    assert step(hw)["outcome"] == "IDLE"
+
+    assert rg.read_dependency_observations(hw.cfg.ledger) == {
+        "a==1.0": ["GHSA-old"],
+        "b==2.0": ["GHSA-new"],
+    }
+
+    # A previous key cannot authorize a current-key envelope.
+    current_path = hw.cfg.outbox / rg.dependency_observation_inbox(public)
+    current_path.write_bytes(old_path.read_bytes())
+
+    out = step(hw)
+    assert out["outcome"] == "BLOCKED", out
+    assert "signature" in out["reason"]
+    assert not hw.runs
