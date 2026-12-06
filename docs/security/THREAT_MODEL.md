@@ -113,16 +113,6 @@ public source → CI runner → artifact → release gateway → production host
     `tests/test_release_gateway_service.py::test_deps_a_lock_hash_pypi_does_not_publish_is_refused_and_never_reviewed`.
   - *R4 A malicious artifact on PyPI with no published advisory.* Bound: exact versions and hashes; OSV reports
     only known advisories. Not removable by a lock. Control: one reviewed pin bump per release.
-  - *R6 Rolling back an applied recipe-changing release needs full evidence* (founder decision 2026-12-03). It is a
-    new reviewed forward commit that re-pins in hashed form; restoring an earlier unhashed recipe is refused. A transient
-    PyPI or OSV access failure (including the evidence deadline) never counts toward the 3 attempts: the commit waits
-    (`WAITING_FOR_EVIDENCE`, retried hourly, founder attention after 72 h). A malformed or unverifiable answer still counts;
-    after the third that commit is `GIVEN_UP` and is never retried. Only a NEW commit (new SHA) gets a fresh budget.
-    No emergency bypass. A previously applied hashed recipe may reuse
-    verified build identity and inventory, but never archived OSV or PyPI query
-    results. Both queries must be current. Permanent HTTP and TLS failures
-    consume the attempt budget. Recipe-changing rollback waits during outages. Recovery of an interrupted or failed apply is separate (anchored images restore the previous images;
-    they never undo an applied release).
   - *R5 The release that introduces dependency evidence carries none.* It changes no recipe file (Dockerfile,
     requirements.txt and requirements.in are production's), so it takes the unchanged path under the old and the new
     verifier and is reviewed in the running packet format. The first recipe-changing release after it (the hashed
@@ -130,3 +120,15 @@ public source → CI runner → artifact → release gateway → production host
     change (`docs/security/RELEASE_GATEWAY.md`). Control:
     `tests/test_release_gateway_service.py::test_deps_simulated_113_carries_full_evidence_including_provenance`,
     `tests/test_release_gateway.py::test_the_evidence_release_passes_the_new_verifier_too`.
+  - *R6 Rolling back an applied recipe-changing release needs full evidence* (founder decision 2026-12-03). It is a
+    new reviewed forward commit that re-pins in hashed form; restoring an earlier unhashed recipe is refused. A transient
+    PyPI or OSV access failure (including the evidence deadline) never counts toward the 3 attempts: the commit waits
+    (`WAITING_FOR_EVIDENCE`, retried hourly, founder attention after 72 h). A malformed or unverifiable answer still counts;
+    after the third that commit is `GIVEN_UP` and is never retried. Only a NEW commit (new SHA) gets a fresh budget.
+    No emergency bypass. A rollback (build inputs equal to an applied release's) prepared fresh gets the same
+    known-vulnerability and archive checks as one that reuses archived evidence; an unverifiable archive or host
+    observation record blocks it (founder action), it never skips the check. A previously applied hashed recipe may reuse
+    verified build identity and inventory, but never archived OSV or PyPI query
+    results. Both queries must be current. Permanent HTTP and TLS failures
+    consume the attempt budget. Recipe-changing rollback waits during outages. Recovery of an interrupted or failed apply is separate (anchored images restore the previous images;
+    they never undo an applied release).

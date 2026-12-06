@@ -1191,6 +1191,17 @@ def test_historical_rollback_outage_e2e(w, known_affected, malformed):
 
     out = w.tick()
 
+    if known_affected:
+        # Known-vulnerable rollback target: final refusal from the protected
+        # record, even during the outage, without review or draft.
+        assert out["outcome"] == "REFUSED", out
+        assert "known vulnerable" in out["detail"]
+        assert len(w.review_calls) == review_count
+        assert not list(w.cfg.founder_queue.glob(f"*-{revert}.json"))
+        assert rg.read_ledger(w.cfg.ledger)["last_sha"] == second
+        assert w.tick()["outcome"] != "FOUNDER_REQUIRED"
+        return
+
     assert out["outcome"] == "WAITING_FOR_EVIDENCE", out
     assert len(w.review_calls) == review_count
     assert not list(w.cfg.founder_queue.glob(f"*-{revert}.json"))
@@ -1210,13 +1221,6 @@ def test_historical_rollback_outage_e2e(w, known_affected, malformed):
     w.provenance_error = None
     later += svc.EVIDENCE_RETRY_INTERVAL
     out = tick_at(w, later)
-
-    if known_affected:
-        assert out["outcome"] == "REFUSED", out
-        assert "known vulnerable" in out["detail"]
-        assert len(w.review_calls) == review_count
-        assert rg.read_ledger(w.cfg.ledger)["last_sha"] == second
-        return
 
     assert out["outcome"] == "FOUNDER_REQUIRED", out
 
@@ -1266,28 +1270,34 @@ def test_transient_evidence_error_classification():
         urllib.error.URLError(ssl.SSLCertVerificationError())
     )
 
+    # Mid-stream connection loss is an outage, not a TLS failure (C9).
+    import http.client
+    assert svc.transient_evidence_error(ssl.SSLEOFError())
+    assert svc.transient_evidence_error(ssl.SSLZeroReturnError())
+    assert svc.transient_evidence_error(http.client.IncompleteRead(b""))
+    assert svc.transient_evidence_error(urllib.error.URLError(ssl.SSLEOFError()))
+
 
 def test_observation_ack_required_before_review(w):
+    # A non-rollback release does not consume the observation record, so an
+    # unacknowledged observation never holds it (C2). The observation is still
+    # published, and the host imports it on its next sync. Rollbacks do wait for
+    # acknowledgement: tests/test_release_preflight.py::test_c3_*.
     running_lock(w)
-    sha = bump(w)
+    bump(w)
 
     result = w.tick(auto_ack=False)
 
-    assert result["outcome"] == "WAITING_FOR_OBSERVATIONS"
-    assert not w.review_calls
+    assert result["outcome"] == "FOUNDER_REQUIRED", result
+    assert len(w.review_calls) == 1
     assert rg.read_dependency_observations(w.cfg.ledger) is None
-
-    state = svc._read_state(w.cfg.state)
-    assert state["attempts"][sha] == 0
+    assert (w.cfg.outbox / rg.dependency_observation_inbox(w.keys["gateway"][1])).exists()
 
     w.sync_observations()
 
     assert rg.read_dependency_observations(w.cfg.ledger) == {
         "a==0.9": ["GHSA-x"]
     }
-
-    assert w.tick(auto_ack=False)["outcome"] == "FOUNDER_REQUIRED"
-    assert len(w.review_calls) == 1
 
 
 def test_observation_record_is_monotonic(w):
@@ -1321,10 +1331,18 @@ def test_observation_signature_tampering_refused(w):
     doc["observations"] = {}
     path.write_text(json.dumps(doc))
 
-    with pytest.raises(rg.Refused, match="signature"):
-        w.sync_observations()
+    problems = host.sync_dependency_observations(
+        SimpleNamespace(ledger=w.cfg.ledger, inboxes=[w.cfg.outbox]),
+        w.keys["gateway"][1],
+    )
 
+    # Reported, never imported (class U); the authentic envelope is imported.
+    assert len(problems) == 1 and "signature" in problems[0], problems
     assert rg.read_dependency_observations(w.cfg.ledger) is None
+
+    svc.publish_dependency_observations(w.cfg, {"a==1.0": ["GHSA-test"]})
+    w.sync_observations()
+    assert rg.read_dependency_observations(w.cfg.ledger) == {"a==1.0": ["GHSA-test"]}
 
 
 @pytest.mark.parametrize("source", ["osv", "provenance"])

@@ -697,8 +697,15 @@ def review_prompt(packet: dict) -> str:
     """The constant instructions for this packet: the full prompt when it carries dependency evidence, else the
     pre-dependency prompt (see the cutover note above)."""
     deps = packet.get("dependencies")
+    prompt = RELEASE_REVIEW_PROMPT
+    pins = deps.get("pins") if isinstance(deps, dict) else None
+    if isinstance(pins, list) and ["pip", APPROVED_PIP_UPGRADE, ""] in pins:
+        prompt = prompt.replace(
+            "on CPython 3.12.15 Linux plus pip 25.0.1;",
+            "on CPython 3.12.15 Linux including the explicitly hash-locked pip 26.3;",
+        )
     if isinstance(deps, dict) and "historical_source" in deps:
-        return RELEASE_REVIEW_PROMPT + (
+        return prompt + (
             "\nHistorical dependency evidence: the source identifies an "
             "already applied release with identical build inputs and image IDs. "
             "Only verified build identity and inventory may be historical. "
@@ -707,7 +714,7 @@ def review_prompt(packet: dict) -> str:
             "Evidence transport failures block review and release. "
             "Judge the full candidate diff independently.\n"
         )
-    return RELEASE_REVIEW_PROMPT if "dependencies" in packet else RELEASE_REVIEW_PROMPT_V1
+    return prompt if "dependencies" in packet else RELEASE_REVIEW_PROMPT_V1
 
 
 def review_prompt_sha256(packet: dict) -> str:
@@ -749,6 +756,7 @@ def recipe_changed(git_dir: Path, parent: str, sha: str, scope: tuple[str, ...] 
 # pinned base) itself has in /usr/local/lib/python3.12/site-packages: its layers (amd64 e360d85f…, arm64 50a64a4c…)
 # hold one dist-info, pip-25.0.1. A base digest change must update this, or every inventory is refused.
 BASE_PACKAGES = {"pip": "25.0.1"}
+APPROVED_PIP_UPGRADE = "26.3"
 OSV_SOURCE = "api.osv.dev"
 GIT_READ_TIMEOUT_S = 60                 # one small git read (cat-file) of the lock or a recipe file
 MAX_PAYLOAD_BYTES = 256 << 20           # transferred bytes per git stream, counted while reading (payload ~6 MB)
@@ -924,16 +932,19 @@ def inventory_ok(installed) -> bool:
 
 
 def inventory_problem(packages: list, pins: list) -> str | None:
-    """None only if `packages` is exactly the pins whose markers hold (marker_holds) plus BASE_PACKAGES, each at its
+    """None only if `packages` is exactly the pins whose markers hold (marker_holds) plus base_packages, each at its
     version, and nothing else. Raises Refused for a marker that cannot be evaluated."""
+    base_packages = dict(BASE_PACKAGES)
+    if ["pip", APPROVED_PIP_UPGRADE, ""] in pins:
+        base_packages["pip"] = APPROVED_PIP_UPGRADE
     for n, v, marker in pins:
         # The base image's own packages are fixed: an applicable pin may not change them (the reviewer is told pip is
-        # BASE_PACKAGES' version; a silent override would let the installed pip differ from what it was told).
-        if n in BASE_PACKAGES and v != BASE_PACKAGES[n] and marker_holds(marker):
-            return f"lock pins base package {n}=={v}; the base image fixes {n}=={BASE_PACKAGES[n]}"
-    want = {**BASE_PACKAGES, **{n: v for n, v, marker in pins if marker_holds(marker)}}
+        # base_packages' version; a silent override would let the installed pip differ from what it was told).
+        if n in base_packages and v != base_packages[n] and marker_holds(marker):
+            return f"lock pins base package {n}=={v}; the base image fixes {n}=={base_packages[n]}"
+    want = {**base_packages, **{n: v for n, v, marker in pins if marker_holds(marker)}}
     for n, _, marker in pins:
-        if not marker_holds(marker) and n not in BASE_PACKAGES:
+        if not marker_holds(marker) and n not in base_packages:
             want.pop(n, None)          # a pin whose marker is false must not be installed either (the base's stay)
     got = dict(packages)
     wrong = sorted(f"{n}=={v}" for n, v in got.items() if want.get(n) != v)
@@ -1298,22 +1309,21 @@ def chain_parent(state: dict) -> str | None:
     return state.get("chain_base") or state.get("last_sha")
 
 
-def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, founder_key: str, host_facts: dict,
-                   state: dict, now: datetime, history=None) -> dict:
-    """The production host's decision. `host_facts` are computed by the host from its own fetch of the commit:
-    {"repository", "branch", "sha", "payload_digest", "changed_paths" (git_changed_paths), "ancestor_of_parent",
-     "diff" (git_release_diff from parent_sha to sha)}.
-    `state` is the host's root-owned ledger (see `release_transaction`). With no applied release recorded, only the
-    founder may sign: a lost or deleted ledger never re-opens automatic release. `history` loads the host's
-    append-only release history; it is read only for a manifest that declares `rollback_to` (see _check_rollback).
-    Returns the manifest when every check passes; raises Refused otherwise."""
+def admit_manifest(manifest_bytes: bytes, signature: str, *, policy: dict, founder_key: str, state: dict) -> dict:
+    """The checks that need nothing but the manifest bytes, its signature, the policy and the ledger: JSON (nesting
+    included), shape, canonical form, approver and signature, pending, replay, sequence, bootstrap and parent. The
+    host runs them before anything acts on what the manifest claims (host_facts), so an unsigned, replayed,
+    reordered or stale manifest is refused (moved to rejected/) and can never reach host state or be kept as BLOCKED
+    at the head of the queue. verify_release runs them again, under the ledger lock, as its first step."""
     try:
         m = json.loads(manifest_bytes)
-    except (ValueError, UnicodeDecodeError):
+        _check_shape(m)
+        if canonical(m) != manifest_bytes:
+            raise Refused("manifest is not in canonical form")
+    except Refused:
+        raise
+    except (ValueError, RecursionError):             # ValueError: JSON and Unicode; RecursionError: nesting
         raise Refused("manifest is not valid JSON") from None
-    _check_shape(m)
-    if canonical(m) != manifest_bytes:
-        raise Refused("manifest is not in canonical form")
     signer = founder_key if m["approver"] == "founder" else policy["gateway_key"]
     if not verify(manifest_bytes, signature, signer, NS_RELEASE):
         raise Refused(f"manifest is not signed by the {m['approver']} key")
@@ -1327,6 +1337,19 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
         raise Refused("host is not bootstrapped: a founder-signed bootstrap must establish the production baseline")
     if m["parent_sha"] != chain_parent(state):
         raise Refused("manifest does not continue from the release currently applied")
+    return m
+
+
+def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, founder_key: str, host_facts: dict,
+                   state: dict, now: datetime, history=None) -> dict:
+    """The production host's decision. `host_facts` are computed by the host from its own fetch of the commit:
+    {"repository", "branch", "sha", "payload_digest", "changed_paths" (git_changed_paths), "ancestor_of_parent",
+     "diff" (git_release_diff from parent_sha to sha)}.
+    `state` is the host's root-owned ledger (see `release_transaction`). With no applied release recorded, only the
+    founder may sign: a lost or deleted ledger never re-opens automatic release. `history` loads the host's
+    append-only release history; it is read only for a manifest that declares `rollback_to` (see _check_rollback).
+    Returns the manifest when every check passes; raises Refused otherwise."""
+    m = admit_manifest(manifest_bytes, signature, policy=policy, founder_key=founder_key, state=state)
     if host_facts.get("ancestor_of_parent") is not True:
         raise Refused("commit does not descend from the release currently applied")
     if state.get("chain_base") and m["approver"] != "founder":
@@ -1616,6 +1639,20 @@ def dependency_archive_path(ledger: Path, digest: str) -> Path:
 def read_applied_dependency_evidence(
     ledger: Path, event: dict, *, policy: dict, founder_key: str
 ) -> dict:
+    """An applied release's archived evidence, verified under the current policy. The archive is root-written host
+    state, so every failure is Refused("BLOCKED: ..."): nothing proceeds on it and nothing is decided by it. The
+    reason says which: unavailable (an I/O error) or does not verify (content, digest, signature, policy)."""
+    try:
+        return _read_applied_dependency_evidence(ledger, event, policy=policy, founder_key=founder_key)
+    except OSError as error:
+        raise Refused(f"BLOCKED: dependency archive unavailable ({type(error).__name__})") from None
+    except Refused as error:
+        raise Refused(f"BLOCKED: dependency archive does not verify: {error}") from None
+
+
+def _read_applied_dependency_evidence(
+    ledger: Path, event: dict, *, policy: dict, founder_key: str
+) -> dict:
     if event.get("event") != "applied":
         raise Refused("dependency archive is not an applied release")
     path = dependency_archive_path(ledger, event.get("digest"))
@@ -1644,10 +1681,36 @@ def read_applied_dependency_evidence(
             policy=policy,
             founder_key=founder_key,
         )
-    except Refused:
+    except (Refused, OSError):
         raise
-    except (OSError, ValueError, TypeError, KeyError):
-        raise Refused("dependency archive unavailable or malformed") from None
+    except (ValueError, TypeError, KeyError):
+        raise Refused("dependency archive is malformed") from None
+
+
+def _rollback_history(ledger: Path, state: dict) -> list[dict]:
+    """The history the rollback safeguards read: host state, so unreadable or inconsistent is Refused("BLOCKED")."""
+    try:
+        history = read_history(ledger)
+    except Refused as error:
+        raise Refused(f"BLOCKED: {error}") from None
+    problem = history_problem(state, history)
+    if problem:
+        raise Refused(f"BLOCKED: {problem}")
+    return history
+
+
+def applied_release_with_inputs(ledger: Path, state: dict, inputs: str) -> bool:
+    """Whether an applied release had exactly these build inputs: a recipe change that returns to it is a rollback,
+    whichever evidence path it takes (fresh preparation or archived evidence), and gets the rollback safeguards.
+    Unreadable or inconsistent history is host state: Refused("BLOCKED: ...")."""
+    if not digest_ok(inputs):
+        raise Refused("invalid rollback image identity")
+    history = _rollback_history(ledger, state)
+    return any(
+        e.get("inputs_digest") == inputs
+        and (e.get("event") == "applied" or (e.get("event") == "reconcile" and e.get("outcome") == "applied"))
+        for e in history
+    )
 
 
 def find_applied_dependency_evidence(
@@ -1661,10 +1724,7 @@ def find_applied_dependency_evidence(
     if state.get("pending"):
         raise Refused("rollback evidence unavailable during pending release")
 
-    history = read_history(ledger)
-    problem = history_problem(state, history)
-    if problem:
-        raise Refused(f"BLOCKED: {problem}")
+    history = _rollback_history(ledger, state)
 
     for event in reversed(history):
         if event.get("event") != "applied":
@@ -1845,10 +1905,9 @@ def read_dependency_observations(ledger):
         raise Refused("malformed dependency observations") from None
 
 
-def accept_dependency_observations(
-    ledger, payload, signature, gateway_key
-):
-    """Called by the host, never by the unprivileged gateway."""
+def verify_dependency_observations(payload, signature, gateway_key):
+    """The untrusted half of an import (host only): the observations of one gateway-signed envelope, or Refused.
+    Reads and writes no host state, so a failure here can only mean "this envelope is not imported"."""
     known = merge_vulnerability_observations(payload)
 
     if not isinstance(signature, str) or not verify(
@@ -1859,26 +1918,25 @@ def accept_dependency_observations(
     ):
         raise Refused("invalid dependency observation signature")
 
-    previous = read_dependency_observations(ledger)
-    merged = merge_vulnerability_observations(
-        previous if previous is not None else {},
-        known,
-    )
+    return known
 
-    if previous != merged:
-        _write_atomic(
-            dependency_observation_path(ledger),
-            merged,
-        )
 
-    return merged
+def write_dependency_observations(ledger, merged):
+    """The trusted half (host only): replace the root record with `merged`, a monotonic union the caller built from
+    the record it read and verified observations. Any failure raises (fail closed)."""
+    _write_atomic(dependency_observation_path(ledger), merge_vulnerability_observations(merged))
 
 
 def check_known_dependency_vulnerabilities(ledger, dependencies):
-    known = read_dependency_observations(ledger)
+    """Refused (final) when a rollback target is a known vulnerable name==version. A missing or untrustworthy record
+    is host state, not a property of the release: Refused("BLOCKED: ...") (nothing proceeds, nothing is decided)."""
+    try:
+        known = read_dependency_observations(ledger)
+    except (Refused, OSError) as error:
+        raise Refused(f"BLOCKED: {error}") from None
 
     if known is None:
-        raise Refused("host dependency observation record is missing")
+        raise Refused("BLOCKED: host dependency observation record is missing")
 
     if not isinstance(dependencies, dict) or not valid_dependencies(
         dependencies, dependencies.get("sha")
@@ -1908,10 +1966,7 @@ def check_archived_vulnerabilities(
     *, policy: dict, founder_key: str
 ) -> None:
     """Never hide a known target vulnerability behind an offline rollback."""
-    history = read_history(ledger)
-    problem = history_problem(state, history)
-    if problem:
-        raise Refused(f"BLOCKED: {problem}")
+    history = _rollback_history(ledger, state)
 
     targets = {
         f"{name}=={version}"

@@ -84,7 +84,7 @@ path or a migration, because the host re-classifies the change from its own diff
      host re-parses both blobs from its own clone and refuses any difference. The release's lock must carry a hash on
      every pin (`parse_pins(hashed=True)`, gateway and host).
    - `installed`: the name and version each `*.dist-info/METADATA` states in the bound api image's
-     `/usr/local/lib/python3.12/site-packages`, read by root in `prepare` or the timer
+     `/usr/local/lib/python3.12/site-packages`, read by root in `prepare --founder` only (never by the timer)
      (`release_host.api_inventory`: `docker create`, a streamed, size-bounded (also in entries kept,
      `MAX_SITE_MEMBERS`, RECORD text, `MAX_RECORD_TOTAL`, and RECORD rows, `MAX_RECORD_ROWS` per RECORD and
      `MAX_RECORD_CLAIMS` in total)
@@ -132,7 +132,8 @@ path or a migration, because the host re-classifies the change from its own diff
      below). No advisory detail is fetched and no fixed version or affected range is stated or parsed.
    - The connect, the header wait, the chunk framing and every body receive of an evidence fetch each wait at most
      what is left of the check's deadline (the socket timeout is set from it before every blocking call), and
-     `scripts/verify-lock-hashes.py` runs under the same hard deadline as the gateway.
+     `scripts/verify-lock-hashes.py` (PyPI only) runs under a hard deadline of `PROVENANCE_BUDGET_S` + 60 s
+     (660 s); the gateway's evidence phase (PyPI and OSV) under `EVIDENCE_HARD_DEADLINE_S` (960 s).
    - The host's timer never archives, builds or measures a recipe-changing candidate: `prepare --founder` is the
      only place that builds and measures. Every release read from git (`git archive`, `ls-tree`, `cat-file`)
      is streamed through a bounded loop: the bytes actually transferred are counted (`MAX_PAYLOAD_BYTES`, git is
@@ -201,6 +202,15 @@ path or a migration, because the host re-classifies the change from its own diff
    REVIEWER_ID/PROVIDER; no key material is printed). The rebuilt signer image is built from the branch
    `signer-build`, outside this diff; its identity is the same `codex` as the running one, so enrolled policy v6
    keeps accepting it. A host whose policy enrolled `claude-reviewer` would refuse it (fail closed).
+   Signer deployment constraint (historical rollback packets). The installed b90b008 signer, and the signer
+   commits on the fork branches `release-prep/signer-2stage` (b9d49db) and `release-prep/signer-findings`
+   (130a205), are V1-only: for any packet with dependency evidence they answer exactly `OLD_SIGNER_REFUSAL`, so the
+   gateway waits (`SignerLagging`, uncounted, 72 h). A signer built from main between 6089dd2 and b1a9d88 states
+   `packet_formats` but its `rg.valid_packet` predates `historical_source`: it would refuse a historical rollback
+   packet as malformed, which is counted (GIVEN_UP after MAX_ATTEMPTS). The signer must therefore never be built
+   from those commits; the rebuild source must accept historical packets (this release's `rg.valid_packet`
+   or later). The branch `signer-build` was not found on any remote read on 2026-12-06; the founder confirms the
+   rebuild source before the first recipe-changing release.
    A recipe-changing rollback remains a new forward commit requiring trusted checks,
    independent review, founder approval and host verification. Previously applied,
    fully hashed recipes may reuse verified archived evidence only with identical
@@ -209,12 +219,30 @@ path or a migration, because the host re-classifies the change from its own diff
    For all recipe-changing releases, the host refuses query evidence older than two hours or future-dated beyond clock skew.
    Normal releases and rollbacks share the same evidence collection path.
    Genuine transport outages wait without spending an attempt.
-   Permanent HTTP, TLS and local persistence failures count toward MAX_ATTEMPTS.
+   Transient classes (`transient_evidence_error`): timeouts (including the budgets and the hard deadline while querying), connection refused/reset/aborted, DNS failure, a connection closed mid-stream (`ssl.SSLEOFError`, `ssl.SSLZeroReturnError`, `http.client.IncompleteRead`) and HTTP 408, 429 and 5xx; certificate and other TLS failures and every other HTTP status (including 400) are counted.
+   Permanent HTTP, TLS and local persistence failures (`ObservationPersistenceError`: a fresh OSV answer that
+   cannot be added to the gateway's record) count toward MAX_ATTEMPTS.
    Archived inventory is reusable; archived query results are not.
    Signed gateway observations are accumulated in a host-protected monotonic
    record. Older observations cannot remove recorded advisories.
-   Historical rollback requires this record and refuses known vulnerable targets.
-   The gateway waits for host acknowledgement before review.
+   A rollback is a recipe change whose build inputs (`inputs_digest`) equal those of an applied release, whether
+   it reuses archived evidence (historical path) or was prepared fresh (`prepare --founder <sha> --retry`). Both
+   paths get the same safeguards, at the gateway and at the host: the host record must exist; a target pair already
+   recorded as vulnerable is a final refusal; every archived applied release's evidence is checked for recorded
+   advisories. Only a rollback waits for host acknowledgement of the gateway's observations before review; no
+   other release waits for it. An observation already pending when the rollback is first seen:
+   `WAITING_FOR_OBSERVATIONS`, re-checked on every tick before any checks, network query or counted attempt (the
+   re-check reads the host record and republishes the signed envelope locally), `founder_attention` 72 h after
+   the first wait. An observation found by this rollback's own fresh OSV query: `WAITING_FOR_EVIDENCE`, the
+   attempt refunded, retried at most every `EVIDENCE_RETRY_INTERVAL` (1 h), `founder_attention` after 72 h. A gateway crash between recording an observation and publishing it is repaired
+   by the next tick, which republishes the record.
+   The host imports observation envelopes at the start of every step. An invalid envelope (link, non-regular file,
+   oversized, malformed JSON or shape, a signature that does not verify under the current gateway key) is not
+   imported, is reported on stderr, and blocks nothing. A missing, unreadable or invalid root record, or a failed
+   write of it, fails closed: BLOCKED, the manifest stays in its inbox. In a rollback, a record or archive failure
+   is BLOCKED (host, manifest kept) or FOUNDER_ACTION_REQUIRED (gateway, uncounted, commit not decided); only a
+   known vulnerable target is a final refusal. A historical build record prepared for another commit is
+   FOUNDER_ACTION_REQUIRED naming `prepare --founder <sha> --retry`.
    Malformed historical evidence responses count toward MAX_ATTEMPTS.
    Ordinary evidence outages retain hourly retries and escalation after 72 h.
    A REJECT is never overridden. There is no emergency bypass.
@@ -223,6 +251,14 @@ path or a migration, because the host re-classifies the change from its own diff
    Before key rotation, the founder must drain unacknowledged observations
    and preserve gateway state. Old envelopes cannot authorize new observations.
    An archive that cannot be verified under the current policy fails closed.
+   Limitation: after a rebase or a founder key change, an archive that no longer verifies blocks every rollback
+   (BLOCKED / FOUNDER_ACTION_REQUIRED) until the founder resolves it; there is no automated recovery and it is
+   never skipped.
+   Residual risk: the gateway checks the advisory IDs of its own OSV answers before recording them, but the host
+   import checks only shape (non-empty strings, size cap) and signature, not the pair or ID format and not OSV;
+   the record has no removal mechanism. Whoever holds a valid gateway key (including a compromised one)
+   can record advisories that persist after rotation and refuse rollbacks to the named pairs (fail closed, never
+   an approval).
    Limitations: recipe-changing rollback waits during OSV or PyPI outages. The initial
    transition from an unhashed recipe has no eligible historical hashed
    rollback target.
@@ -230,7 +266,8 @@ path or a migration, because the host re-classifies the change from its own diff
    previous release's images when an apply is interrupted or fails (journalled phases, founder recovery of the
    ledger); they do not undo an applied release.
    OSV fails closed: only `{}` (the API's empty answer) or `{"vulns": [...]}` of `{id, modified}` entries count;
-   an error, unexpected field, page token or missing entry is counted infrastructure, never "no vulnerabilities".
+   an unexpected field, page token or missing entry is counted infrastructure, a transport outage waits uncounted
+   (transient classes above); neither is ever "no vulnerabilities".
    The OSV evidence is the advisory IDs per pinned or installed name==version from that one batch query (at most
    `MAX_OSV_VULNS` IDs, each a plain identifier); the reviewer judges any listed ID itself. Advisory details, affected
    ranges and fixed versions are not fetched, so none is stated or implied: an unlisted pair means "OSV knows of no
@@ -442,7 +479,9 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   but its parents must pass the same check (the founder pre-creates the outbox inside a root-owned parent so the
   gateway cannot replace it with a link). Any failure answers BLOCKED with nothing touched, not even the identity
   report. Inbox entries: only regular files with one hard link, at most 1 MiB, opened without following links; a
-  directory, FIFO or symlink entry is skipped and never moved. The ledger lock is root-only (0600).
+  directory, FIFO or symlink entry is skipped and never moved. Dependency observation envelopes in the inboxes are
+  read the same way; an invalid one is reported and not imported, and never blocks a step (release flow, step 4).
+  The ledger lock is root-only (0600).
 - H9 (install) The timer and the `bootstrap`/`recover` commands run with `WorkingDirectory` set to the root-owned
   install directory: `python3 -m app.release_host` resolves `app` from the current directory, so running it from
   `/opt/company-os` would import the deploy payload as root.
@@ -483,7 +522,12 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   clone must be the gateway user's own, mode 0700) and its checks container are set up by the owner on the host (H2, H4, H5). A signed manifest the host has not applied before it expires needs the founder.
 - Host liveness (F2–F4, founder-approved 2026-10-18, done in code): F2 every failure once `pending` names the
   manifest is APPLY_FAILED with the manifest and signature kept; an invalid entry is REJECTED; infrastructure before
-  pending (fetch, git, unreadable policy) is RETRY_LATER with nothing moved. F3 the release directory is
+  pending (fetch, git, unreadable policy) is RETRY_LATER with nothing moved. Admission (`rg.admit_manifest`: JSON
+  of any nesting depth, shape, canonical form, approver, signature, pending, replay, sequence, bootstrap, parent)
+  runs before `host_facts`, so an unsigned, malformed, replayed, reordered or stale manifest is REJECTED before
+  anything consults host state and is never kept as BLOCKED at the head of the queue; `verify_release` repeats it
+  under the ledger lock. An inbox file whose JSON cannot be parsed (nesting included) sorts last and is rejected in
+  its turn; it never stops a step. F3 the release directory is
   `<sha>.<8 hex>` under the pinned `run_root` `/run/company-os-deploy`, exactly what the driver accepts. F4 founder
   reconcile (above).
 - Documented, not fixed (founder decision pending): `release_host.default_run` runs the driver with no timeout, so a

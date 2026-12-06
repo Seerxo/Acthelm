@@ -484,3 +484,63 @@ def test_reasoner_413_answered(k):
         raise urllib.error.HTTPError("http://reasoner/run", 413, "too large", {}, None)
     status, body = rs.Signer(str(k["reviewer"][0]), k["gateway"][1], ask, clock=lambda: NOW).handle(request(k))
     assert status == 413 and body["reason"] == "packet_too_large"
+
+
+def test_signer_findings_credentials_are_redacted(k, tmp_path):
+    log = tmp_path / "findings.jsonl"
+    synthetic = "sk-" + "A" * 32
+    reasoner = Reasoner(output={
+        "verdict": "REJECT",
+        "fingerprint": packet()["fingerprint"],
+        "findings": ["why: " + synthetic, "safe context"],
+    })
+    status, answer = signer(
+        k, reasoner, findings_log=str(log)
+    ).handle(request(k))
+    assert status == 200
+    assert answer["attestation"]["verdict"] == "REJECT"
+    assert synthetic not in log.read_text()
+    entry = json.loads(log.read_text())
+    assert entry["findings"] == ["why: ***", "safe context"]
+
+
+def test_signer_image_redaction_is_self_contained(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    files = (
+        "app/__init__.py",
+        "app/release_gateway.py",
+        "app/review_signer.py",
+    )
+
+    assert (
+        "COPY " + " ".join(files) + " ./app/"
+        in stage("review-signer")
+    )
+
+    (tmp_path / "app").mkdir()
+
+    for name in files:
+        shutil.copyfile(root / name, tmp_path / name)
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys; "
+            "sys.path.insert(0, sys.argv[1]); "
+            "from app.review_signer import redact; "
+            "assert redact('ordinary text') == 'ordinary text'; "
+            "assert 'unit-test-only-value' not in "
+            "redact('password=unit-test-only-value')",
+            str(tmp_path),
+        ],
+        cwd=tmp_path,
+        check=True,
+        timeout=15,
+    )
