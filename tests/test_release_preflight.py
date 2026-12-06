@@ -16,7 +16,7 @@ import pytest
 from app import release_gateway as rg, release_gateway_service as svc, release_host as host
 from tests.test_release_gateway import deps as valid_deps
 from tests.test_release_gateway_service import (HASH, NOW, World, bump, running_lock, sh, tick_at)
-from tests.test_release_host import hw, signed_docs_release, step  # noqa: F401  (hw is a fixture)
+from tests.test_release_host import hw, signed_docs_release, step, tmp_path  # noqa: F401  (hw is a fixture)
 
 
 @pytest.fixture
