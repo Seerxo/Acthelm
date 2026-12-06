@@ -386,16 +386,17 @@ def write_authorization_denial(db: Session, task, sha: str, now: datetime | None
 def issue_standing(db: Session, paths: list[str], sha: str, *, founder: str, days: int = 3, max_per_day: int = 1,
                    now: datetime | None = None) -> dict:
     """Record the standing authorization for a verified founder principal. Writes nothing unless valid."""
-    from app import stage_c_worker  # late: stage_c_worker imports this module
+    from app import stage_c_scope  # late: stage_c_scope reads the project profile
     if not approval_identity.is_founder_id(founder):
         raise PermissionError("only a verified founder identity may issue a Stage C standing authorization")
     now = now or datetime.now(timezone.utc)
     ttl = timedelta(days=days)
     if (not _SHA.match(sha) or not isinstance(paths, list) or not 1 <= len(paths) <= 20
-            or len(set(paths)) != len(paths) or not all(p in stage_c_worker.SAFE_FILES for p in paths)
+            or len(set(paths)) != len(paths)
+            or not all(stage_c_scope.path_allowed(p, stage_c_scope.allow_patterns()) for p in paths)
             or isinstance(max_per_day, bool) or not 1 <= max_per_day <= STANDING_MAX_PER_DAY
             or not timedelta(0) < ttl <= STANDING_MAX_TTL):
-        raise ValueError("a standing authorization needs 1-20 allow-listed files, a 40-hex SHA, up to "
+        raise ValueError("a standing authorization needs 1-20 files in the repository profile (none hard-denied), a 40-hex SHA, up to "
                          f"{STANDING_MAX_PER_DAY} runs a day and up to {STANDING_MAX_TTL.days} days")
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == STANDING_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))

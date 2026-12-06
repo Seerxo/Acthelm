@@ -37,6 +37,7 @@ PUBLIC = [("GET", r"/health"), ("GET", r"/"), ("GET", r"/ui"),
           ("GET", r"/icons/(sez-192|sez-512|apple-touch-icon)\.png")]  # no operational data
 DESK = [  # the only Desk policy; tests/test_api_auth.py pins it
     ("GET", r"/desk/state"), ("GET", r"/agents/[A-Za-z0-9_-]+"), ("GET", r"/tasks/[A-Za-z0-9_-]+"),
+    ("GET", r"/tasks/[A-Za-z0-9_-]+/plan"),   # C3 read-only plan view (app/planner_api.py)
     ("GET", r"/company/brief"), ("GET", r"/desk/memory"), ("POST", r"/desk/command"),
     # Read-only trend history for the Desk charts (main.py desk_metric_series); without it every chart was 403.
     ("GET", r"/desk/metrics/series"),
@@ -52,10 +53,12 @@ YOUTUBE = [("POST", r"/webhooks/youtube-auto"), ("POST", r"/metrics/observations
            ("POST", r"/webhooks/youtube-packaging"), ("GET", r"/youtube/packaging/[^/]+")]
 # Reachable only by a verified founder principal (Access assertion), on top of its scope: closing work is the
 # founder's. The handlers re-check the principal, so log mode cannot widen these.
-FOUNDER_SCOPE = [("POST", r"/control/agents"), ("POST", r"/tasks/[A-Za-z0-9_-]+/status"),
+FOUNDER_SCOPE = [("POST", r"/tasks/[A-Za-z0-9_-]+/plan"), ("POST", r"/tasks/[A-Za-z0-9_-]+/dispatch"), ("POST", r"/tasks/TASK-[0-9]+/close-retry"),  # C3, C9, G3
+                 ("POST", r"/control/agents"), ("POST", r"/tasks/[A-Za-z0-9_-]+/status"),
                  ("POST", r"/tasks/[A-Za-z0-9_-]+/run-report"), ("POST", r"/phases/[0-9]+"),
                  ("POST", r"/learnings/[0-9]+/approve"), ("POST", r"/stage-c/authorization"),
                  ("POST", r"/stage-c/authorization/revoke"), ("POST", r"/stage-c/tasks/[A-Za-z0-9_-]+/revoke-authority"),
+                 ("POST", r"/stage-c/tasks"), ("POST", r"/stage-c/reconcile-refresh"),
                  ("POST", r"/stage-c/standing"), ("POST", r"/stage-c/standing/revoke"), ("POST", r"/stage-c/acceptance"),
                  ("POST", r"/notifications/[0-9]+/retry"),
                  # Goals steer the business reconciler; the handlers require the founder (no operator path).
@@ -65,7 +68,8 @@ FOUNDER_SCOPE = [("POST", r"/control/agents"), ("POST", r"/tasks/[A-Za-z0-9_-]+/
 # service:handoff, so admin/local/host callers (allowed everywhere above) and founder assertions are refused there.
 _HANDOFF_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 HANDOFF = [("PUT", rf"/stage-c/handoff-api/{_HANDOFF_ID}"), ("GET", rf"/stage-c/handoff-api/{_HANDOFF_ID}")]
-FOUNDER_SCOPE += [("POST", r"/tasks/[A-Za-z0-9_-]+/handoff"), ("GET", r"/desk/handoffs")]
+FOUNDER_SCOPE += [("POST", r"/tasks/[A-Za-z0-9_-]+/handoff"), ("GET", r"/desk/handoffs"),
+                  ("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke")]   # C6
 SCOPES = {"desk": DESK, "youtube": YOUTUBE, "handoff": HANDOFF}
 TOKENS = {"admin": "COMPANY_API_TOKEN_ADMIN", "desk": "COMPANY_API_TOKEN_DESK",
           "youtube": "COMPANY_API_TOKEN_YOUTUBE", "handoff": "COMPANY_API_TOKEN_HANDOFF"}
@@ -113,7 +117,9 @@ TRUSTED = ("local", "host", "admin")
 # anonymous or out-of-scope caller reach them): approval decisions and every experiment mutation. Their
 # handlers additionally require a verified founder principal where the action is the founder's
 # (app/approval_identity.py).
-ENFORCE_ALWAYS = [("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/[0-9]+/approve"),
+ENFORCE_ALWAYS = [("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke"),  # C6
+                  ("POST", r"/tasks/[A-Za-z0-9_-]+/plan"), ("POST", r"/tasks/[A-Za-z0-9_-]+/dispatch"), ("POST", r"/tasks/TASK-[0-9]+/close-retry"),  # C3, C9, G3
+                  ("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/[0-9]+/approve"),
                   # Task status and run reports change what the worker runs (READY re-queues work): never relaxed.
                   ("POST", r"/tasks/[A-Za-z0-9_-]+/status"), ("POST", r"/tasks/[A-Za-z0-9_-]+/run-report"),
                   # Creating READY work and the agent kill switch are privileged writes too (Codex review of #388).
@@ -126,6 +132,7 @@ ENFORCE_ALWAYS = [("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/
                   ("POST", r"/goals"), ("PATCH", r"/goals/[0-9]+"), ("POST", r"/backups"),
                   ("POST", r"/stage-c/authorization"), ("POST", r"/stage-c/authorization/revoke"), ("POST", r"/experiments"),
                   ("POST", r"/stage-c/tasks/[A-Za-z0-9_-]+/revoke-authority"),
+                  ("POST", r"/stage-c/reconcile-refresh"), ("POST", r"/stage-c/tasks"),
                   ("POST", r"/stage-c/standing"), ("POST", r"/stage-c/standing/revoke"), ("POST", r"/stage-c/acceptance"),
                   ("POST", r"/experiments/[A-Za-z0-9_-]+/[a-z-]+"),
                   ("POST", r"/notifications/[0-9]+/retry"),

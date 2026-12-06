@@ -151,9 +151,31 @@ def test_frontend_tests_run_in_exactly_one_place():
     root = Path(__file__).resolve().parents[1]
     assert not (root / ".circleci").exists()            # the only CI is GitHub Actions (frontend.yml, python-tests.yml)
     frontend = (root / ".github/workflows/frontend.yml").read_text()
-    for step in ("npm ci --prefix desk", "npm run build --prefix desk", "git diff --exit-code -- app/static",
+    for step in ("npm ci --prefix desk", "npm run build --prefix desk", "Verify the built Desk bundle",
                  "npm test --prefix desk", "npm run lint --prefix desk"):
         assert step in frontend
+    # The bundle check: exactly the expected entries, regular non-empty files only, and byte for byte reproducible.
+    verify = frontend.split("- name: Verify the built Desk bundle", 1)[1].split("- name:", 1)[0]
+    for line in ('find . -mindepth 1 | LC_ALL=C sort', 'test -z "$(find app/static -mindepth 1 ! -type f ! -type d)"',
+                 '! test -L "app/static/$f"', 'mv app/static "$RUNNER_TEMP/desk-first"', "npm run build --prefix desk",
+                 'diff -r --no-dereference "$RUNNER_TEMP/desk-first" app/static'):
+        assert line in verify, line
+    # The served-bytes test is a REQUIRED gate, read from the parsed workflows (not from their text): the merge
+    # policy requires python-tests.yml; it runs on every pull request; and the step that runs
+    # tests/test_desk_image_bundle.py with SEERXO_REAL_DESK_IMAGE=1 is unconditional (no `if`, no continue-on-error)
+    # in a job that is itself unconditional.
+    import yaml
+    required = github.load_policy(root / "agents/repository_guardian.yaml")["workflows"]
+    assert {".github/workflows/frontend.yml", ".github/workflows/python-tests.yml"} <= set(required)
+    workflow = yaml.safe_load((root / ".github/workflows/python-tests.yml").read_text())
+    assert "pull_request" in workflow[True]            # YAML reads the key `on` as True
+    gates = [(job, step) for job in workflow["jobs"].values() for step in job["steps"]
+             if "tests/test_desk_image_bundle.py" in str(step.get("run", ""))
+             and (step.get("env") or {}).get("SEERXO_REAL_DESK_IMAGE") == "1"]
+    assert len(gates) == 1
+    job, step = gates[0]
+    for part in (job, step):
+        assert "if" not in part and not part.get("continue-on-error"), part
 
 
 CIRCLE = {"login": "circleci-app[bot]", "id": 127350680}
@@ -241,7 +263,7 @@ def test_b5_publish_fork_is_optional_exact_and_canonical(tmp_path):
 def test_b5_repository_policy_in_git_publishes_from_the_agent_fork():
     from pathlib import Path
     policy = github.load_policy(Path(github.__file__).resolve().parents[1] / "agents/repository_guardian.yaml")
-    assert github.publish_repository(policy, "seerxo/acthelm") == "seerxo-agent/seerxo-os"
+    assert github.publish_repository(policy, "seerxo/acthelm") == "seerxo-agent/acthelm"
 
 
 @pytest.mark.parametrize("declaration", [

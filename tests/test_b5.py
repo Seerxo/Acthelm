@@ -369,7 +369,7 @@ def test_e2e(w):
     snap = row["handoff"]["snapshot"]
     assert row["handoff"]["freshness"] == "FRESH" and detail["snapshot"] == snap
     assert set(snap) == {"version", "id", "payload_sha256", "task_key", "generated_at", "authorization", "task",
-                         "production_open", "claim_nonce"} and \
+                         "production_open", "claim_nonce", "closure"} and \
         snap["production_open"] == "CURRENT"
     assert snap["authorization"] == {"status": "CONSUMED", "expires_at": None}   # a status code, no internals
     assert snap["task"]["stage"] == "MERGED" and snap["task"]["pr"] == {"number": 7, "head_sha": HEAD}

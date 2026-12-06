@@ -65,7 +65,8 @@ def load(path: Path | str | None = None) -> dict:
             if (not isinstance(paths, list) or len(paths) > 20
                     or any(not isinstance(path, str) for path in paths)
                     or len(set(paths)) != len(paths)
-                    or not all(coder_source._safe_path(path) for path in paths)):
+                    or not all(coder_source._safe_path(path.rstrip("/")) and path != "/" and not path.startswith("//")
+                               for path in paths)):   # a directory prefix ends in "/" (app/stage_c_scope.py)
                 raise ValueError(f"{name}: unsafe or unbounded allowed paths")
             if write:
                 if not paths or not isinstance(execution, str) or not KEY.fullmatch(execution):
