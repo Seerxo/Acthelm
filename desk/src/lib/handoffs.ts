@@ -2,6 +2,9 @@
 // GET /tasks/{key}.remote_stage_c (desk_view). Everything Stage C said is "Stage C reported", never a production fact.
 // The production task of a released handoff stays WAITING_EXTERNAL, so the lane comes from the Stage C report, and
 // without a fresh report (the API's `freshness`, STALE_AFTER 180s) the lane is UNKNOWN, never the last good value.
+// MERGED, VERIFIED and DONE are three facts from three places (app/stage_c_handoff.py): MERGED is Stage C's report of
+// the founder's merge (with main CI on the merge commit), VERIFIED is production's own decision (main CI green AND
+// production itself runs the merge commit), DONE is the founder's close of the production task. Never conflated.
 // Pure functions, parsed defensively: anything missing or unrecognised is null / UNKNOWN. `npm test`.
 import type { Tone } from "./api.ts"
 import { ciView, parseStageC, reviewView, testView, type Task } from "./stage-c.ts"
@@ -37,12 +40,31 @@ export interface Handoff {
   production_open: "CURRENT" | "STALE" | "UNKNOWN"
   /** NONE; PENDING: closed in production, Stage C has not confirmed the withdrawal; CONFIRMED. */
   withdrawal: "NONE" | "PENDING" | "CONFIRMED"
+  write_enabled: boolean | null
+  /** Stage C reported: the founder's merge, and main CI on that merge commit (null unless bound to it). */
+  merge: { state: "NOT_OBSERVED" | "MERGED" | "UNKNOWN"; commit: string | null; at: string | null
+           main_ci: "SUCCESS" | "FAILURE" | "PENDING" | null }
+  /** Production's own decision (never Stage C's): VERIFIED only with green main CI and production running the commit. */
+  verification: { state: "VERIFIED" | "NOT_VERIFIED" | "UNKNOWN"; reason: string | null; production_api_sha: string | null }
+}
+
+export type Delivery = "MERGED" | "VERIFIED" | "DONE"
+export const DELIVERY_LABEL: Record<Delivery, string> = {
+  MERGED: "Merged · Stage C reported", VERIFIED: "Verified · production", DONE: "Done · founder",
+}
+/** How far the change got, each step from its own source: DONE only from the production task status, VERIFIED only from
+ *  production's verification of a fresh report, MERGED only from Stage C's report. null before the founder's merge. */
+export function deliveryOf(h: Handoff): Delivery | null {
+  if (h.status === "DONE") return "DONE"
+  if (h.verification.state === "VERIFIED" && h.freshness === "FRESH") return "VERIFIED"
+  return h.merge.state === "MERGED" ? "MERGED" : null
 }
 
 type Obj = Record<string, unknown>
 const obj = (v: unknown): Obj => (v && typeof v === "object" && !Array.isArray(v) ? v as Obj : {})
 const str = (v: unknown, max = 200): string | null => (typeof v === "string" && v.length > 0 && v.length <= max ? v : null)
 const ts = (v: unknown): string | null => (typeof v === "string" && v.length <= 40 && !Number.isNaN(Date.parse(v)) ? v : null)
+const sha = (v: unknown): string | null => (typeof v === "string" && /^[a-f0-9]{40}$/.test(v) ? v : null)
 const code = (v: unknown): string | null => (typeof v === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(v) ? v : null)
 const key = (v: unknown): string | null => (typeof v === "string" && /^[A-Z]+-\d{1,6}$/.test(v) ? v : null)
 const oneOf = <T extends string>(v: unknown, allowed: readonly T[]): T | "UNKNOWN" =>
@@ -51,7 +73,8 @@ const oneOf = <T extends string>(v: unknown, allowed: readonly T[]): T | "UNKNOW
 /** One desk_view dict (`row` = the desk_list row around it). null when there is no handoff. */
 export function parseHandoff(view: unknown, row: unknown = null): Handoff | null {
   if (!view || typeof view !== "object" || Array.isArray(view)) return null
-  const h = obj(view), r = obj(row), snap = obj(h.snapshot)
+  const h = obj(view), r = obj(row), snap = obj(h.snapshot), m = obj(snap.merge), v = obj(h.verification)
+  const ci = obj(m.main_ci), commit = sha(m.commit)
   // ponytail: the snapshot task has the /stage-c/state task shape, so the Stage C page's own parser reads it.
   const task = snap.task && typeof snap.task === "object"
     ? parseStageC({ tasks: [{ ...obj(snap.task), key: snap.task_key }] }).tasks![0] : null
@@ -67,6 +90,12 @@ export function parseHandoff(view: unknown, row: unknown = null): Handoff | null
     authorization_expires_at: ts(obj(snap.authorization).expires_at),
     production_open: oneOf(snap.production_open, ["CURRENT", "STALE"] as const),
     withdrawal: h.withdrawal === "PENDING" || h.withdrawal === "CONFIRMED" ? h.withdrawal : "NONE",
+    write_enabled: typeof obj(snap.runtime).write_enabled === "boolean" ? obj(snap.runtime).write_enabled as boolean : null,
+    merge: { state: h.snapshot ? oneOf(m.state, ["NOT_OBSERVED", "MERGED"] as const) : "UNKNOWN", commit, at: ts(m.at),
+             main_ci: commit && sha(ci.sha) === commit && ["SUCCESS", "FAILURE", "PENDING"].includes(ci.state as string)
+               ? ci.state as "SUCCESS" | "FAILURE" | "PENDING" : null },
+    verification: { state: oneOf(v.state, ["VERIFIED", "NOT_VERIFIED"] as const), reason: str(v.reason, 300),
+                    production_api_sha: sha(v.production_api_sha) },
   }
 }
 
@@ -94,11 +123,14 @@ export function liveFreshness(server: string | null | undefined, generatedAt: st
   const at = generatedAt ? Date.parse(generatedAt) : NaN
   return server === "FRESH" && Number.isFinite(at) && now - at <= FRESH_MS ? "FRESH" : "UNKNOWN"
 }
-/** Also: an ACTIVE grant past its reported end time (or with none reported) is EXPIRED, never still "queued". */
 export const live = (h: Handoff, now: number): Handoff => {
+  const freshness = liveFreshness(h.freshness, h.generated_at, now)
   const end = h.authorization_expires_at ? Date.parse(h.authorization_expires_at) : NaN
-  return { ...h, freshness: liveFreshness(h.freshness, h.generated_at, now),
-    authorization: h.authorization === "ACTIVE" && !(Number.isFinite(end) && now < end) ? "EXPIRED" : h.authorization }
+  // Production's VERIFIED rests on a fresh report: once the report ages out, so does the verification.
+  return { ...h, freshness,
+    authorization: h.authorization === "ACTIVE" && !(Number.isFinite(end) && now < end) ? "EXPIRED" : h.authorization,
+    verification: freshness === "FRESH" ? h.verification
+      : { ...h.verification, state: "UNKNOWN", reason: "no fresh Stage C report" } }
 }
 
 export function laneOf(h: Handoff): Lane {
@@ -145,6 +177,11 @@ export function waitingReason(h: Handoff): string | null {
       if (reviewView(t).badge !== "READY") return `Independent review: ${reviewView(t).label}`
       if (ci.kind === "running") return "Waiting for CI on the PR"
       if (ci.kind !== "passed") return `CI: ${ci.label}`
+      if (h.merge.state === "MERGED") {
+        if (h.merge.main_ci === "FAILURE") return "Merged; main CI failed on the merge commit"
+        if (h.verification.state === "VERIFIED") return "Verified in production; waiting for your DONE"
+        return `Merged; not verified in production${h.verification.reason ? `: ${h.verification.reason}` : ""}`
+      }
       // Green checks are not a merge decision: only Stage C's READY_TO_MERGE stage is.
       return t.stage === "READY_TO_MERGE" ? "Ready to merge; waiting for the founder's merge"
         : `Checks passed at ${t.stage ? words(t.stage) : "an unreported stage"}; not ready to merge yet`
