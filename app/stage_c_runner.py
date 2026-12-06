@@ -294,6 +294,109 @@ def discard(job: Job, workdir: Path) -> None:
     subprocess.run([*git, "branch", "-D", "-q", f"task/{job.task_key}"], capture_output=True, timeout=60)
 
 
+# --------------------------------------------------------------------------- durable delivery bundle (B5)
+# A delivered commit lives in the job directory and the mirror's task/<KEY> branch until publication, and discard()
+# removes both. The bundle is the durable copy: written at DELIVERY_READY under a root outside the job directory, its
+# sha256, base and commit recorded in the delivery evidence. Publication verifies the bytes against that record.
+
+DELIVERY_REF = "refs/stage-c/delivery/{key}"
+_FULL_SHA = r"^[0-9a-f]{40}$"
+
+
+class DeliveryBundleRefused(Exception):
+    """The durable delivery bundle cannot be trusted for publication. `code` is the named stop state."""
+
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+
+
+def write_delivery_bundle(mirror: Path, base: str, commit: str, root: Path, key: str) -> dict:
+    """Write `base..commit` as a git bundle at `root/<KEY>-<commit>.bundle` and return its evidence. The bundle is
+    created from a temporary named ref (a bare SHA range carries no ref and yields no bundle), which is removed again.
+    An existing bundle for the same commit is kept only if its bytes are identical."""
+    if not stage_c.TASK_KEY.fullmatch(key):
+        raise ValueError(f"invalid task key {key!r}")
+    if not (re.fullmatch(_FULL_SHA, base) and re.fullmatch(_FULL_SHA, commit)):
+        raise ValueError("delivery bundle needs full commit SHAs")
+    ref = DELIVERY_REF.format(key=key)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{key}-{commit}.bundle"
+    tmp = root / f".{key}-{commit}.{os.getpid()}.tmp"
+    _git(mirror, "update-ref", ref, commit)
+    try:
+        _git(mirror, "bundle", "create", str(tmp), ref, f"^{base}")
+    finally:
+        _git(mirror, "update-ref", "-d", ref)
+    try:
+        if _git(mirror, "bundle", "list-heads", str(tmp)).split()[:2] != [commit, ref]:
+            raise DeliveryBundleRefused("bundle_commit_mismatch", "the bundle does not carry exactly the commit")
+        _git(mirror, "bundle", "verify", str(tmp))
+        digest = hashlib.sha256(tmp.read_bytes()).hexdigest()
+        if path.exists():
+            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise DeliveryBundleRefused("bundle_hash_mismatch", "an existing bundle for this commit differs")
+        else:
+            os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"path": str(path), "sha256": digest, "base": base, "commit": commit}
+
+
+def verify_delivery_bundle(mirror: Path, evidence: dict, key: str) -> None:
+    """Publication's check before it uses a durable bundle: the file's bytes match the recorded sha256, it carries
+    exactly the recorded commit under the task's ref, its prerequisite is present, and the commit's parent is the
+    recorded base. Raises DeliveryBundleRefused with a named code; never writes a ref."""
+    b = evidence.get("bundle") if isinstance(evidence, dict) else None
+    if not isinstance(b, dict) or not isinstance(b.get("path"), str) or not isinstance(b.get("sha256"), str):
+        raise DeliveryBundleRefused("bundle_missing", "no bundle in the delivery evidence")
+    commit, base = evidence.get("commit"), evidence.get("base")
+    if b.get("commit") != commit or b.get("base") != base:
+        raise DeliveryBundleRefused("bundle_commit_mismatch", "bundle and evidence name different commits")
+    try:
+        data = Path(b["path"]).read_bytes()
+    except OSError as e:
+        raise DeliveryBundleRefused("bundle_missing", type(e).__name__) from e
+    if hashlib.sha256(data).hexdigest() != b["sha256"]:
+        raise DeliveryBundleRefused("bundle_hash_mismatch", "bundle bytes differ from the recorded sha256")
+    ref = DELIVERY_REF.format(key=key)
+    try:
+        heads = _git(mirror, "bundle", "list-heads", b["path"]).split()[:2]
+        _git(mirror, "bundle", "verify", b["path"])
+        if heads != [commit, ref]:
+            raise DeliveryBundleRefused("bundle_commit_mismatch", "the bundle carries another commit")
+        if not isinstance(commit, str) or not re.fullmatch(_FULL_SHA, commit):
+            raise DeliveryBundleRefused("bundle_commit_mismatch", "recorded commit is not a full SHA")
+        if _present(mirror, commit):   # else ensure_delivery_commit checks the parent once the commit is fetched
+            _check_parent(mirror, commit, base)
+    except subprocess.CalledProcessError as e:
+        raise DeliveryBundleRefused("bundle_invalid", (e.stderr or b"").decode(errors="replace")[:200]) from e
+
+
+def ensure_delivery_commit(mirror: Path, evidence: dict, key: str) -> None:
+    """After verify_delivery_bundle: put the recorded commit back into the mirror when discard() removed it. Its
+    objects come only from the verified bundle file; the caller has already checked the bundle against the evidence."""
+    commit, base = evidence.get("commit"), evidence.get("base")
+    if not _present(mirror, commit):
+        try:
+            _git(mirror, "bundle", "unbundle", evidence["bundle"]["path"])   # imports objects only; writes no ref
+        except subprocess.CalledProcessError as e:
+            raise DeliveryBundleRefused("bundle_invalid", (e.stderr or b"").decode(errors="replace")[:200]) from e
+        if _git(mirror, "cat-file", "-t", commit).strip() != "commit":
+            raise DeliveryBundleRefused("bundle_missing", "the recorded commit is not in the bundle")
+    _check_parent(mirror, commit, base)
+
+
+def _present(mirror: Path, commit: str) -> bool:
+    return subprocess.run(["git", "-C", str(mirror), "cat-file", "-e", f"{commit}^{{commit}}"],
+                          capture_output=True).returncode == 0
+
+
+def _check_parent(mirror: Path, commit: str, base: str) -> None:
+    if _git(mirror, "rev-parse", "--verify", f"{commit}^") != base:
+        raise DeliveryBundleRefused("bundle_base_mismatch", "the commit's parent is not the recorded base")
+
+
 # --------------------------------------------------------------------------- independent review
 
 REVIEW_SCHEMA = {

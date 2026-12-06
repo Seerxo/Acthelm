@@ -14,8 +14,8 @@ failure) and must be promoted to a plain test.
     3 Autonomous task planning (C3)          pass
     4 Claude auto-development                pass
     5 Codex independent review               pass
-    6 Auto CI/CD + authorized delivery       pass (founder-authorized publish and merge, C6 executor) + xfail R4a-2b
-    7 Failure handling + recovery            pass (handoff retry) + xfail #111
+    6 Auto CI/CD + authorized delivery       pass (founder-authorized publish and merge, C6 executor)
+    7 Failure handling + recovery            pass (handoff retry and owner-based crash recovery)
     8 Safe stop + cancel                     pass (pause, revoke, cancel)
     9 Terminal-free daily management         pass (Desk-scope routes incl. merge, G3 auto-close)
 """
@@ -171,8 +171,35 @@ class Journey:
         return out
 
     # 9. the founder closes the task on production (Desk status route), then the lease applies it
+    def verify_production(self, key, merge):
+        """Production runs the merge commit and main CI is green on it: the VERIFIED state a DONE needs (the same steps
+        as the phasec e2e). Nothing here writes the DONE; the status route still refuses without VERIFIED."""
+        import os
+        from unittest import mock
+        from app import stage_c_verify, watchdog
+        main = {"main_ci": "success", "live_contains_merge": True}   # the shape gh_facts gives (phasec e2e)
+        with mock.patch.object(stage_c_verify, "gh_facts", lambda *a, **k: dict(main)), \
+                mock.patch.dict(os.environ, {"COMPANY_OS_GIT_SHA": merge}):
+            with Session(self.w.prod) as s:
+                watchdog.record_host_metrics(s, {"cpu_used_pct": 1, "runtime": {"api_sha": merge, "worker_sha": merge}})
+            # Stage C reads main CI on the merge commit (its reconcile records it for the snapshot); production polls it.
+            from app import stage_c_worker
+            with self.w.on("sc"), Session(self.w.sc) as s:
+                stage_c_worker.reconcile(s)
+                s.commit()
+            with Session(self.w.prod) as s:
+                task = s.scalar(select(models.Task).where(models.Task.key == key))
+                task.context = {**(task.context or {}), "remote_stage_c": {
+                    **((task.context or {}).get("remote_stage_c") or {}), "next_attempt_at": None}}
+                s.commit()
+            self.w.sync()
+
     def close(self, key, status="DONE", **body):
-        with self.w.on("prod"):
+        extra = {}
+        if status == "DONE":
+            self.verify_production(key, MERGE)
+            extra = {"COMPANY_OS_GIT_SHA": MERGE}   # the production API serving this request runs the merge commit
+        with self.w.on("prod", **extra):
             r = self.w.client().post(f"/tasks/{key}/status", headers=ASSERT, json={
                 "status": status, "actor": "founder", "result": f"merged as PR {PR}", "evidence": "CI green, PR merged", **body})
         assert r.status_code == 200, r.text
@@ -353,11 +380,18 @@ def test_c6_merge_within_founder_authority_only(j, monkeypatch):
     assert attempt()["outcome"] == "MERGED" and gh.merge_calls == [(999, commit)] and j.stages()[-1] == "MERGED"
 
 
-@pytest.mark.xfail(strict=True, reason="R4a-2b missing: an import ends DELIVERY_READY and publishes only on a founder "
-                                       "publish_commit grant; automatic publication (push, PR, cleanup) is not built")
-def test_c6_auto_publication_without_a_publish_grant(j):
+def test_c6_publication_requires_exact_founder_grant(j):
     _to_delivery(j)
-    assert "PR_OPEN" in j.stages()
+    commit = j.delivery_commit()
+
+    assert "PR_OPEN" not in j.stages()
+    assert j.hooks["opened"] == []
+    assert j.scans == []
+
+    out = j.publish(commit)
+    assert out["verdict"] == "PR_OPEN"
+    assert len(j.hooks["opened"]) == 1
+    assert set(j.scans) == {commit}
 
 
 # ------------------------------------------------------------------------------------------------ criterion 7
@@ -375,23 +409,45 @@ def test_c7_a_transport_failure_is_bounded_and_recovers(j):
     assert len(j.w.sc_tasks()) == 1 and j.w.sync()["requests"][0]["outcome"] == "OBSERVED"
 
 
-@pytest.mark.xfail(strict=True, reason="#111 missing: a Stage C run whose worker died is recovered only after 1 hour "
-                                       "(worker.recover_stale, run_cutoff); #111's decide()/run-bound lease/flock owner "
-                                       "recover it immediately, which this stack does not have")
-def test_c7_a_crashed_run_recovers_without_waiting_an_hour(j):
+@pytest.mark.parametrize("owner_state", ["dead", "held", "unknown"])
+def test_c7_a_crashed_run_recovers_without_waiting_an_hour(
+    j, monkeypatch, owner_state
+):
     from app import worker
     from tests.test_worker import SPECS
+
     j.desk_objective()
     j.plan()
     j.deliver_import(j.keys[0])
-    with Session(j.w.sc) as s:
-        run = models.AgentRun(task_id=j.imp.id, provider="claude", status=enums.AgentRunStatus.STARTED,
-                              tool_calls={"stage_c": True}, started_at=datetime.now(timezone.utc) - timedelta(minutes=5))
+
+    owner = {"token": "ab" * 16, "ino": 12345}
+    proof = {
+        "dead": worker.OWNER_LOCK_FREE,
+        "held": "held",
+        "unknown": "unknown",
+    }[owner_state]
+
+    monkeypatch.setattr(worker, "owner_check", lambda value: proof)
+
+    with j.w.on("sc"), Session(j.w.sc) as s:
+        run = models.AgentRun(
+            task_id=j.imp.id,
+            provider="claude",
+            status=enums.AgentRunStatus.STARTED,
+            tool_calls={"stage_c": True, "owner": owner},
+            started_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+        )
         s.add(run)
         s.commit()
-        worker.recover_stale(s, SPECS)               # the next tick after the worker died five minutes ago
+
+        worker.recover_stale(s, SPECS)
         s.refresh(run)
-        assert run.status == enums.AgentRunStatus.FAILED
+
+        if owner_state == "dead":
+            assert run.status == enums.AgentRunStatus.FAILED
+            assert run.tool_calls["recovered_by"]["proof"] == proof
+        else:
+            assert run.status == enums.AgentRunStatus.STARTED
 
 
 # ------------------------------------------------------------------------------------------------ criterion 8

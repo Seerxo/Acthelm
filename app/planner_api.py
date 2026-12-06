@@ -89,8 +89,8 @@ def request_plan(key: str, body: PlanBody, request: Request, db: Session = Depen
     who = approval_identity.require_founder(request)
     try:
         scope = planner.parse_scope(body.paths)
-    except planner.PlanRefused as exc:
-        raise HTTPException(422, str(exc))
+    except planner.PlanRefused:
+        raise HTTPException(422, "scope_invalid: invalid planning paths") from None
     task = _task(db, key, lock=True)
     ctx = _ctx(task)
     if task.status in business_reconciler.CLOSED or int(ctx.get("depth") or 0) >= 1 or isinstance(ctx.get("planner"), dict):

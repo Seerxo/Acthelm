@@ -12,13 +12,38 @@ there is no glob, absolute, parent, backslash or dot-segment form, and no unlimi
 handed exactly the task's files (coder_source.export_source) and the diff and the delivery commit are checked against them.
 """
 import fnmatch
-import re
 
 from app import coder_source
 from app.redact import redact
 
-SCOPE_PATH = re.compile(r"(app|tests)(/[a-z0-9_]+)+\.py")
-PROFILE_PATTERN = re.compile(r"(?:(app|tests)(/[a-z0-9_]+)+\.py|(app|tests)(/[a-z0-9_]+)*/)")   # a file, or a directory prefix
+IDENTIFIER_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyz0123456789_"
+)
+
+
+def _identifier_path(path, *, directory=False):
+    """Validate the existing path grammar without regex backtracking."""
+    if not isinstance(path, str):
+        return False
+
+    suffix = "/" if directory else ".py"
+    if not path.endswith(suffix):
+        return False
+
+    parts = path[:-len(suffix)].split("/")
+
+    if parts[0] not in ("app", "tests"):
+        return False
+
+    if not directory and len(parts) < 2:
+        return False
+
+    return all(
+        part and all(c in IDENTIFIER_CHARS for c in part)
+        for part in parts[1:]
+    )
+
+
 MAX_TASK_PATHS = 20
 MAX_PROFILE_ENTRIES = 200
 
@@ -44,7 +69,7 @@ def denied(path: str) -> bool:
 
 def path_valid(path) -> bool:
     """A repository path as a plain identifier path that a secret scanner leaves unchanged."""
-    return isinstance(path, str) and SCOPE_PATH.fullmatch(path) is not None and coder_source._safe_path(path) \
+    return _identifier_path(path) and coder_source._safe_path(path) \
         and redact(path) == path
 
 
@@ -63,7 +88,7 @@ def profile_refused(patterns) -> bool:
     if not isinstance(patterns, (list, set, tuple)) or not 1 <= len(patterns) <= MAX_PROFILE_ENTRIES:
         return True
     for p in patterns:
-        if not isinstance(p, str) or PROFILE_PATTERN.fullmatch(p) is None or not coder_source._safe_path(p.rstrip("/")):
+        if not isinstance(p, str) or not _identifier_path(p, directory=p.endswith('/')) or not coder_source._safe_path(p.rstrip("/")):
             return True
         if not p.endswith("/") and denied(p):   # a directory prefix is fine: every path under it is still checked
             return True
