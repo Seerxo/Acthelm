@@ -33,8 +33,32 @@ jobs:
           cache-dependency-path: desk/package-lock.json
       - name: Install frontend dependencies
         run: npm ci --prefix desk
+      # The image builds the Desk from desk/ (Dockerfile `desk` stage); app/static in git is a frozen old copy that
+      # is never served. Build from an empty app/static so the check below sees only what this build produced.
       - name: Build Founder Desk
-        run: npm run build --prefix desk
+        run: |
+          rm -rf app/static && mkdir app/static
+          npm run build --prefix desk
+      # The committed app/static is excluded from the image build context (.dockerignore) and never served, so it is
+      # not the reference for the build. Three checks, each pinned by a test:
+      # 1. here: the build output is exactly six regular, non-empty files under one directory (no symlink, no other
+      #    entry of any kind), and a second clean build from the same sources is byte for byte equal;
+      # 2. the committed app/static cannot change unnoticed: tests/test_desk_image_bundle.py pins its six blobs;
+      # 3. the served bytes: python-tests.yml builds the real image with an altered git desk.html and requires every
+      #    served file to equal the desk stage's bytes (tests/test_desk_image_bundle.py). That step is unconditional
+      #    in a workflow the merge policy requires (tests/test_repo_guardian_github.py asserts both from the YAML).
+      - name: Verify the built Desk bundle
+        run: |
+          expected="./desk.html ./icons ./icons/apple-touch-icon.png ./icons/sez-192.png ./icons/sez-512.png ./manifest.webmanifest ./sw.js"
+          test "$(cd app/static && find . -mindepth 1 | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')" = "$expected"
+          test -z "$(find app/static -mindepth 1 ! -type f ! -type d)"
+          test -d app/static/icons && ! test -L app/static/icons
+          for f in desk.html manifest.webmanifest sw.js icons/apple-touch-icon.png icons/sez-192.png icons/sez-512.png; do
+            { test -f "app/static/$f" && ! test -L "app/static/$f" && test -s "app/static/$f"; } || { echo "bad built asset: $f"; exit 1; }
+          done
+          mv app/static "$RUNNER_TEMP/desk-first" && mkdir app/static
+          npm run build --prefix desk
+          diff -r --no-dereference "$RUNNER_TEMP/desk-first" app/static
       - name: Founder Desk unit tests
         run: npm test --prefix desk
       - name: Founder Desk lint
