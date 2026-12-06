@@ -18,7 +18,6 @@ from sqlalchemy import func, select
 from app import (audit, control, coder_source, enums, models, project_profiles, providers, repo_guardian,
                  repo_guardian_github, stage_c, stage_c_ci, stage_c_credential_boundary, stage_c_scope, stage_c_handoff,
                  stage_c_merge_gate, stage_c_runner, stage_c_verify)
-from app.redact import redact
 
 REPOSITORY = "seerxo/acthelm"
 POLICY = Path(__file__).resolve().parents[1] / "agents/repository_guardian.yaml"
@@ -70,6 +69,11 @@ def mirror_path():
     return jobs_root() / ".control/sez-company.git"
 
 
+def delivery_root():
+    """Durable delivery bundles: outside the job tree that discard() removes (STAGE_C_DELIVERY_ROOT overrides)."""
+    return Path(os.environ.get("STAGE_C_DELIVERY_ROOT", str(jobs_root().parent / "delivery")))
+
+
 def admission(db, task, read_only=False):
     ctx = task.context if isinstance(task.context, dict) else {}
     # B5: an import is stored without `autonomous` (its content digest excludes it, and a previous worker must never
@@ -113,14 +117,9 @@ def admission(db, task, read_only=False):
     return "stage_c_scope_refused" if scope_refused(ctx.get("stage_c"), profile_paths) else None
 
 
-_SCOPE_PATH = re.compile(r"(app|tests)(/[a-z0-9_]+)+\.py")
-
-
 def _scope_path(p) -> bool:
-    """A repository path as a plain identifier path (app/... or tests/..., lowercase words, .py) that a secret
-    scanner leaves unchanged: never free text, a credential or a value hidden in a path-shaped string."""
-    return isinstance(p, str) and _SCOPE_PATH.fullmatch(p) is not None and coder_source._safe_path(p) \
-        and redact(p) == p
+    """Use the shared, non-backtracking repository path validator."""
+    return stage_c_scope.path_valid(p)
 
 
 def scope_refused(scope, profile_paths) -> bool:
@@ -601,6 +600,14 @@ def execute(db, task, spec, usable):
                                 else "stage_c_import_never_published")):
                             db.commit()
                             raise PublishedPRRefused(denial)
+                        if publishing:   # B5: the durable bundle must be the approved delivery before anything is pushed
+                            delivery = (task.artifacts or {}).get("delivery") or {}
+                            try:
+                                stage_c_runner.verify_delivery_bundle(mirror_path(), delivery, task.key)
+                                stage_c_runner.ensure_delivery_commit(mirror_path(), delivery, task.key)
+                            except stage_c_runner.DeliveryBundleRefused as error:
+                                db.commit()
+                                raise PublishedPRRefused(f"delivery_{error.code}") from error
                         # R4a-2b: an automatic publication also needs production's committed permit for exactly this
                         # write (it waits without holding locks); the authority is re-checked after the wait.
                         if auto and kind is not None:
@@ -636,8 +643,17 @@ def execute(db, task, spec, usable):
                         before_task_write()   # this run still holds the grant it consumed (run_denial)
                         imp_now = (task.context or {}).get("improvement") or {}
                         commit = delivery_commit(task, job, diff, worktree)
+                        # The durable copy comes first: no delivery without a bundle that survives discard().
+                        try:
+                            bundle = stage_c_runner.write_delivery_bundle(job.mirror, base, commit, delivery_root(),
+                                                                          task.key)
+                        except (stage_c_runner.DeliveryBundleRefused, subprocess.CalledProcessError, OSError,
+                                ValueError) as e:
+                            db.commit()
+                            raise PublishedPRRefused(f"delivery_bundle_failed: {type(e).__name__}") from e
                         out = {"outcome": "DELIVERY_READY", "commit": commit, "evidence": {
                             "branch": f"task/{task.key}", "base": base, "commit": commit, "worktree": str(worktree),
+                            "bundle": bundle,
                             "fingerprint": (imp_now.get("approval") or {}).get("fingerprint"),
                             "review_audit_id": (imp_now.get("approval") or {}).get("audit_id"),
                             "tests": next((h.get("evidence") for h in reversed(imp_now.get("history", []))
@@ -1133,6 +1149,15 @@ def _recover_publication(db, task):
         if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
             raise ValueError("missing base")
         worktree = jobs_root() / task.key / "worktrees" / task.key
+        if not worktree.is_dir():
+            # The job directory is lost: the mirror carries the delivery; an import also has a durable bundle, verified
+            # and restored exactly as publish does. A commit the mirror does not hold fails the checks below (WAITING).
+            delivery = (task.artifacts or {}).get("delivery") or {}
+            # An import's durable bundle is mandatory: missing or invalid evidence refuses here (WAITING), never mirror.
+            if delivery or stage_c_handoff.imported(db, task):
+                stage_c_runner.verify_delivery_bundle(mirror_path(), delivery, task.key)
+                stage_c_runner.ensure_delivery_commit(mirror_path(), delivery, task.key)
+            worktree = mirror_path()
         commit, branch = receipt["commit"], receipt["branch"]
         if stage_c_runner._git(worktree, "rev-list", "--parents", "-n", "1", commit).split() != [commit, base]:
             raise ValueError("commit ancestry mismatch")
