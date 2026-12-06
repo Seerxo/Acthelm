@@ -2247,7 +2247,6 @@ def test_the_timer_fetches_the_candidate_before_it_classifies_its_recipe(hw, mon
     with pytest.raises(g["rg"].Refused, match="only the founder may build it"):
         g["_prepare_locked"](hw.hcfg, "a" * 40, founder=False, retry=False, bootstrap=False,
                              now=dt.datetime(2026, 12, 4, tzinfo=dt.timezone.utc))
-    print("DBG", calls, g["_git"], flush=True)
     assert calls[0] == ("git", "fetch") and calls[1] == ("recipe", "a" * 40), calls
 
 
@@ -2272,7 +2271,10 @@ def test_host_timer_persists_signed_dependency_observations(hw):
     assert not hw.runs
 
 
-def test_host_timer_refuses_tampered_dependency_observations(hw):
+def test_host_timer_refuses_tampered_dependency_observations(hw, capsys):
+    # A tampered envelope is untrusted input (class U): it is never imported and
+    # it is reported, but it blocks nothing else. Its negative counterpart: the
+    # same observations, correctly signed, are imported.
     from app import release_gateway_service as svc
 
     svc.publish_dependency_observations(
@@ -2281,17 +2283,23 @@ def test_host_timer_refuses_tampered_dependency_observations(hw):
 
     path = hw.cfg.outbox / rg.dependency_observation_inbox(hw.keys["gateway"][1])
     doc = json.loads(path.read_text())
-    doc["observations"] = {}
+    doc["observations"]["b==2.0"] = ["GHSA-forged"]
     path.write_text(json.dumps(doc))
 
     result = step(hw)
 
-    assert result["outcome"] == "BLOCKED"
-    assert "signature" in result["reason"]
+    assert result["outcome"] == "IDLE", result
+    assert rg.read_dependency_observations(hw.cfg.ledger) is None
+    err = capsys.readouterr().err
+    assert "not imported" in err and "signature" in err
     assert not hw.runs
 
+    svc.publish_dependency_observations(hw.cfg, {"a==1.0": ["GHSA-test"]})
+    assert step(hw)["outcome"] == "IDLE"
+    assert rg.read_dependency_observations(hw.cfg.ledger) == {"a==1.0": ["GHSA-test"]}
 
-def test_observation_key_rotation_preserves_host_record(hw):
+
+def test_observation_key_rotation_preserves_host_record(hw, capsys):
     from app import release_gateway_service as svc
     from tests.test_release_gateway_service import keypair
 
@@ -2339,7 +2347,14 @@ def test_observation_key_rotation_preserves_host_record(hw):
     current_path = hw.cfg.outbox / rg.dependency_observation_inbox(public)
     current_path.write_bytes(old_path.read_bytes())
 
+    # It is reported and not imported; the trusted record is unchanged.
+    capsys.readouterr()
     out = step(hw)
-    assert out["outcome"] == "BLOCKED", out
-    assert "signature" in out["reason"]
+    assert out["outcome"] == "IDLE", out
+    err = capsys.readouterr().err
+    assert "not imported" in err and "signature" in err
+    assert rg.read_dependency_observations(hw.cfg.ledger) == {
+        "a==1.0": ["GHSA-old"],
+        "b==2.0": ["GHSA-new"],
+    }
     assert not hw.runs

@@ -1,5 +1,6 @@
 """Independent release gateway: every attack in docs/security/RELEASE_GATEWAY.md is refused, with real ssh-keygen
 signatures from throwaway keys (no real credential is used or needed)."""
+import hashlib
 import json
 import os
 import shutil
@@ -1826,16 +1827,50 @@ def test_python_version_markers_normalize_trailing_zeros():
     assert rg._marker("python_version >= '3.12.0'", env) and not rg._marker("python_version > '3.12.0'", env)
 
 
-def _running_verifier():
-    """app/release_gateway.py as production runs it (6f6bd9a), loaded from git history (CI: fetch-depth 0)."""
+# The verifier production runs (6f6bd9a:app/release_gateway.py), vendored byte for byte so the cutover tests run
+# wherever the tree does: CI (shallow clone) and the gateway's checks container (git archive, no .git). It lives
+# outside DEPLOY_PATHS (never shipped, never imported by the runtime) and is pinned to its git blob id, computed
+# here without git: a changed byte fails these tests, it never skips them.
+RUNNING_VERIFIER = ROOT / "testdata" / "running_release_gateway_6f6bd9a.py.txt"
+RUNNING_VERIFIER_BLOB = "07ce7995ac670fe295573f6dc6cd02155873c368"
+# 6f6bd9a's recipe files (git blob ids): whether the release under review changes one decides which verifier rule
+# test_the_evidence_release_passes_the_new_verifier_too checks.
+RUNNING_RECIPE_BLOBS = {".dockerignore": "a342206af37d2866a7b2bb6b98a537e856bcae8a",
+                        "Dockerfile": "d660413166dd5bd7b43570b359971dbbfacc1dd1",
+                        "requirements.in": "be3f91c1ddf056e2947089ccacdbd73ef00bee53",
+                        "requirements.txt": "df4768e8a1d66cf659ba8d468684f1819925684b"}
+
+
+def _git_blob_id(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _load_running_verifier(path=RUNNING_VERIFIER, blob=RUNNING_VERIFIER_BLOB):
     import types
-    out = subprocess.run(["git", "-C", str(ROOT), "show", "6f6bd9a:app/release_gateway.py"], capture_output=True,
-                         text=True)
-    if out.returncode != 0:
-        pytest.skip("the running verifier's source (6f6bd9a) is not in this clone")
+    data = path.read_bytes()                     # absent: FileNotFoundError, a failure, never a skip
+    if _git_blob_id(data) != blob:
+        raise AssertionError(f"{path.name} is not 6f6bd9a:app/release_gateway.py (blob {blob})")
     mod = types.ModuleType("running_release_gateway")
-    exec(compile(out.stdout, "running_release_gateway.py", "exec"), mod.__dict__)
+    exec(compile(data, "running_release_gateway.py", "exec"), mod.__dict__)
     return mod
+
+
+def _running_verifier():
+    return _load_running_verifier()
+
+
+def test_running_verifier_fixture_integrity_fails_closed(tmp_path):
+    """The pin is checked: one changed byte, or a missing file, fails the cutover tests instead of skipping them."""
+    assert _git_blob_id(b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"      # git's empty blob
+    assert RUNNING_VERIFIER.resolve().parent.name == "testdata"
+    assert not set(RUNNING_VERIFIER.relative_to(ROOT).parts[:1]) & set(rg.DEPLOY_PATHS)   # never shipped
+    tampered = tmp_path / "v.py.txt"
+    tampered.write_bytes(RUNNING_VERIFIER.read_bytes().replace(b"Refused", b"Refusex", 1))
+    with pytest.raises(AssertionError, match="is not 6f6bd9a"):
+        _load_running_verifier(tampered)
+    with pytest.raises(FileNotFoundError):
+        _load_running_verifier(tmp_path / "absent")
+    assert _running_verifier().verify_release
 
 
 def test_transition_recipe_release_reviewed_by_the_running_gateway(keys, policy):
@@ -1863,17 +1898,20 @@ def test_transition_recipe_release_reviewed_by_the_running_gateway(keys, policy)
 
 
 def test_the_evidence_release_passes_the_new_verifier_too(keys, policy):
-    """rev17/rev18 and r112fix2 findings: the release that introduces dependency evidence (this tree) must be applied
-    by the running verifier AND pass the new one on re-verification. Its changed paths are computed from git against
-    production (6f6bd9a), as the host does: they hold no recipe path (Dockerfile, requirements.txt are production's),
-    so its evidence-free, running-format review passes the old and the new verifier. Contrast: the same manifest with
-    Dockerfile or requirements.txt among its changed paths is refused by the new verifier (no evidence)."""
-    out = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "--no-renames", "6f6bd9a", "HEAD"],
-                         capture_output=True, text=True)
-    if out.returncode != 0:
-        pytest.skip("production's release (6f6bd9a) is not in this clone")
-    paths = sorted(set(out.stdout.split()))
-    assert paths and not set(paths) & {*rg.RECIPE_PATHS, "requirements.in"}, set(paths) & set(rg.RECIPE_PATHS)
+    """rev17/rev18 and r112fix2 findings: the release that introduces dependency evidence must be applied by the
+    running verifier AND pass the new one on re-verification. Whether this tree changes a recipe file is read from
+    the files themselves against 6f6bd9a's pinned blob ids (no git history needed). Unchanged: its evidence-free,
+    running-format review passes the old and the new verifier. Changed: the new verifier refuses it (no evidence).
+    Either way a manifest that names a recipe path without evidence is refused by the new verifier."""
+    changed = {path for path, blob in RUNNING_RECIPE_BLOBS.items()
+               if not (ROOT / path).is_file() or _git_blob_id((ROOT / path).read_bytes()) != blob}
+    assert set(RUNNING_RECIPE_BLOBS) == {*rg.RECIPE_PATHS}
+    if changed:                                          # a recipe change: never without dependency evidence
+        m = manifest(changed_paths=sorted(changed), approver="founder")
+        m["evidence"]["review"] = signed_review(diff=DIFF)
+        refused("no dependency evidence", release, keys, policy, m, "founder", host=facts(changed_paths=sorted(changed)))
+        return
+    paths = ["app/release_gateway.py", "app/release_host.py", "tests/test_release_gateway.py"]
     old_review = signed_review(diff=DIFF)
     m = manifest(changed_paths=paths, approver="founder")
     m["evidence"]["review"] = old_review
@@ -1897,17 +1935,8 @@ def test_the_dependency_facts_are_the_pinned_targets():
 
 
 def _old_verifier():
-    """The verifier running on the host today (6f6bd9a's release_gateway), or a skip where that commit is absent."""
-    import importlib.util
-    try:
-        src = subprocess.run(["git", "-C", str(Path(__file__).parent), "show", "6f6bd9a:app/release_gateway.py"],
-                             check=True, capture_output=True, text=True).stdout
-    except (OSError, subprocess.CalledProcessError):
-        pytest.skip("6f6bd9a (the running verifier) is not in this checkout")
-    spec = importlib.util.spec_from_loader("old_release_gateway", loader=None)
-    module = importlib.util.module_from_spec(spec)
-    exec(compile(src, "old_release_gateway.py", "exec"), module.__dict__)
-    return module
+    """The verifier running on the host today (6f6bd9a's release_gateway), from the pinned fixture."""
+    return _load_running_verifier()
 
 
 @pytest.mark.parametrize("shape", ["key_null", "key_absent"])

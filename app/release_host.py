@@ -191,32 +191,35 @@ def untrusted_layout(cfg: Config) -> str | None:
     return None
 
 
-def sync_dependency_observations(cfg, gateway_key):
-    """Import signed observations without trusting writable gateway state."""
+def sync_dependency_observations(cfg, gateway_key) -> list[str]:
+    """Import gateway-signed observations into the root record, on every step (the gateway waits for this
+    acknowledgement before a rollback). Two trust domains, two failure rules:
+    - the envelope is gateway-writable input: whatever is wrong with it (missing is fine; a link, not one regular
+      file, too large, not JSON, too deep, the wrong shape, a bad or foreign signature, or more than the record may
+      hold once merged) means it is not imported. The problem is returned and reported; it blocks nothing.
+    - the root record is trusted state: failing to read, trust or write it raises (fail closed, nothing applied).
+    A valid envelope is acknowledged only by the record actually holding it, so one that is not imported or not
+    written is never acknowledged."""
+    problems = []
     for box in cfg.inboxes:
         path = box / rg.dependency_observation_inbox(gateway_key)
-
+        previous = rg.read_dependency_observations(cfg.ledger)          # trusted: raises
         try:
-            raw = _bounded_read(path, 4 * rg.MAX_OBSERVATION_BYTES)
+            doc = json.loads(_bounded_read(path, 4 * rg.MAX_OBSERVATION_BYTES))
+            if not isinstance(doc, dict) or set(doc) != {"observations", "signature"}:
+                raise rg.Refused("invalid observation envelope")
+            known = rg.verify_dependency_observations(doc["observations"], doc["signature"], gateway_key)
+            merged = rg.merge_vulnerability_observations(previous or {}, known)
         except FileNotFoundError:
             continue
-
-        try:
-            doc = json.loads(raw)
-        except (ValueError, UnicodeError):
-            raise rg.Refused("invalid observation envelope") from None
-
-        if not isinstance(doc, dict) or set(doc) != {
-            "observations", "signature"
-        }:
-            raise rg.Refused("invalid observation envelope")
-
-        rg.accept_dependency_observations(
-            cfg.ledger,
-            doc["observations"],
-            doc["signature"],
-            gateway_key,
-        )
+        except (OSError, ValueError, RecursionError, rg.Refused) as error:   # ValueError: JSON, Unicode
+            problems.append(f"{box.name}/{path.name}: not imported: {type(error).__name__}: {error}"[:300])
+            continue
+        if merged != previous:
+            rg.write_dependency_observations(cfg.ledger, merged)        # trusted: raises
+    for problem in problems:
+        print(f"release-host: dependency observations {problem}", file=sys.stderr)
+    return problems
 
 
 def candidates(cfg: Config) -> list[tuple[int, Path]]:
@@ -410,7 +413,8 @@ def api_inventory(image_id: str, docker=subprocess.run, popen=subprocess.Popen) 
     bytecode without a hash; recorded bytecode may only be absent (the base image strips pip's). RECORD rows outside
     site-packages (`../`, the console scripts) are not measured. This proves consistency inside the image only: the
     RECORDs come from the same image and are not authenticated, so a build step can change a file and its RECORD
-    together; nothing here proves the code is PyPI's (the lock has no hashes). Refused on anything
+    together; nothing here proves the code is PyPI's (the lock hashes and their PyPI provenance are checked
+    separately, not against these files). Refused on anything
     unexpected: a member outside site-packages or named twice, a .pyc, a link or other non-regular member, an egg,
     a .pth (it could put unmeasured directories on
     sys.path), a dist-info without one regular, bounded, well-formed METADATA and RECORD, a duplicate name.
@@ -674,19 +678,19 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
             )
         )
 
-    verified = facts.get("historical_dependency_evidence")
-    if verified is not None:
-        sync_dependency_observations(cfg, policy["gateway_key"])
-
-        rg.check_known_dependency_vulnerabilities(
-            cfg.ledger, dependencies
-        )
-
-        event, _ = verified
-        rg.check_archived_vulnerabilities(
-            cfg.ledger, ledger, event, dependencies,
-            policy=policy, founder_key=founder_key,
-        )
+    # A recipe change back to an applied release's exact build inputs is a rollback on either evidence path: the
+    # step imported observations before this; a known vulnerable target is refused (final), a missing or
+    # untrustworthy record or archive is host state (BLOCKED: the manifest stays).
+    if recipe and isinstance(dependencies, dict) and (
+        dependencies.get("historical_source") is not None
+        or rg.applied_release_with_inputs(cfg.ledger, ledger, digest)
+    ):
+        founder_key = cfg.founder_key.read_text().strip()
+        policy = rg.load_policy(cfg.policy.read_bytes(), cfg.policy_sig.read_text(), founder_key,
+                                min_version=ledger.get("min_policy_version", 1))
+        rg.check_known_dependency_vulnerabilities(cfg.ledger, dependencies)
+        rg.check_archived_vulnerabilities(cfg.ledger, ledger, None, dependencies,
+                                          policy=policy, founder_key=founder_key)
 
     return facts
 

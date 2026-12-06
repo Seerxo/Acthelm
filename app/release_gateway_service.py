@@ -69,8 +69,9 @@ MAX_EXPORT_BYTES = rg.MAX_PAYLOAD_BYTES   # tar bytes read from git (what lands 
 MAX_EXPORT_ENTRIES = 100_000         # tar entries (the whole tree, not only the shipped paths)
 MAX_PROVENANCE_PINS = 512            # PyPI requests per release; a bigger lock is refused
 # Wall-clock budget for all of one release's PyPI (resp. OSV) requests together, checked before each request: the
-# tick holds the gateway lock, so a slow but responsive service may not hold it for hours. Exceeded: an infrastructure
-# failure (counted), never a pass. Each request still has its own timeout, so the overshoot is at most one timeout.
+# tick holds the gateway lock, so a slow but responsive service may not hold it for hours. Exceeded: a TimeoutError,
+# never a pass; while querying it is a transient outage (WAITING_FOR_EVIDENCE, uncounted, transient_evidence_error).
+# Each request still has its own timeout, so the overshoot is at most one timeout.
 PROVENANCE_BUDGET_S, OSV_BUDGET_S = 600, 300
 FOUNDER_ACTION = "founder action: "   # dependency_facts' marker for FOUNDER_ACTION_REQUIRED (never a silent wait)
 # A hard wall-clock bound on the whole evidence phase (PyPI provenance + OSV): a SIGALRM timer in the gateway's main
@@ -104,7 +105,7 @@ class _hard_deadline:
         if self.armed:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, self.previous)
-        return False   # dependency_facts' marker for FOUNDER_ACTION_REQUIRED
+        return False   # never suppresses the exception
 
 
 class Config:
@@ -370,11 +371,17 @@ _DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("eviden
 
 
 def transient_evidence_error(error: Exception) -> bool:
-    """Only genuine transient transport failures refund evidence attempts."""
+    """Only genuine transient transport failures refund evidence attempts: HTTP 408, 429 and 5xx; a connection closed
+    or cut short (ssl.SSLEOFError, ssl.SSLZeroReturnError, http.client.IncompleteRead or RemoteDisconnected: the answer
+    is incomplete, so it is never used); refused, reset, unreachable or timed-out connections and EAI_AGAIN. Counted:
+    every other HTTP status, every other TLS error (certificate verification included), a malformed answer."""
     import ssl
 
     if isinstance(error, urllib.error.HTTPError):
         return error.code in (408, 429, 500, 502, 503, 504)
+
+    if isinstance(error, (ssl.SSLEOFError, ssl.SSLZeroReturnError, http.client.IncompleteRead)):
+        return True
 
     if isinstance(error, ssl.SSLError):
         return False
@@ -440,7 +447,8 @@ def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch, monoto
     """The gateway's check that every --hash in the lock is a sha256 PyPI publishes for that exact pinned release
     (one bounded JSON request per pin). Raises rg.Refused when a pin has no hash or a hash is not published: the lock
     names an artifact that is not PyPI's. Any other failure (network, HTTP, size, an answer for another version, no
-    files, a malformed digest) raises another error, which the caller counts as infrastructure; it is never a pass.
+    files, a malformed digest) raises another error; it is never a pass. The caller waits uncounted when
+    transient_evidence_error says so and counts it as infrastructure otherwise.
     response_sha256 covers every raw answer in lock order."""
     locked = rg.parse_lock(lock_text, hashed=True)
     if len(locked) > MAX_PROVENANCE_PINS:
@@ -504,8 +512,9 @@ def _osv_result_ok(r) -> bool:
 def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch, monotonic=time.monotonic) -> dict:
     """The gateway's own OSV answer for every installed and pinned version and each changed pin's old version:
     which advisory IDs affect which name==version (one batch request; no advisory detail, no fixed versions are
-    fetched or stated). Any error raises (the caller
-    counts it as infrastructure and never asks the reviewer). response_sha256 is the batch answer's digest.
+    fetched or stated). Any error raises and the reviewer is not asked: the caller waits uncounted when
+    transient_evidence_error says so and counts it as infrastructure otherwise. response_sha256 is the batch
+    answer's digest.
     The request runs within OSV_BUDGET_S, every read included (_DEADLINE)."""
     token = _DEADLINE.set(time.monotonic() + OSV_BUDGET_S)
     try:
@@ -563,6 +572,11 @@ def default_checks(cfg: Config, sha: str) -> dict:
         except subprocess.TimeoutExpired:
             return {"passed": False, "summary": "checks timed out"}
         return {"passed": r.returncode == 0, "summary": f"exit {r.returncode}"}
+
+
+class ObservationPersistenceError(RuntimeError):
+    """A fresh OSV answer could not be added to the gateway's observation record (e.g. MAX_OBSERVATION_BYTES):
+    local persistence, counted toward MAX_ATTEMPTS, never a final decision."""
 
 
 class ReviewNotAsked(RuntimeError):
@@ -692,6 +706,9 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         return entry
 
     def remember_osv(observation):
+        """Merge one fresh OSV answer into the gateway's own monotonic copy (durable before anything else), then
+        publish the signed envelope for the host. Any failure here is local persistence: counted (_infra), never a
+        final decision, and the answer is not used."""
         nonlocal state
 
         if (
@@ -704,19 +721,21 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         ):
             raise ValueError("invalid OSV observation")
 
-        known = rg.merge_vulnerability_observations(
-            state.get("known_vulnerable", {}),
-            observation["vulnerable"],
-        )
+        try:
+            known = rg.merge_vulnerability_observations(
+                state.get("known_vulnerable", {}),
+                observation["vulnerable"],
+            )
+        except rg.Refused as error:     # e.g. over MAX_OBSERVATION_BYTES: nothing is recorded or acknowledged
+            raise ObservationPersistenceError(str(error)) from None
 
         state = {**state, "known_vulnerable": known}
         _write_json(cfg.state, state)
+        publish_dependency_observations(cfg, known)
 
-        protected = rg.read_dependency_observations(cfg.ledger)
-        if protected != known:
-            publish_dependency_observations(cfg, known)
-
-    def observations_ready(*, require=False):
+    def observations_ready():
+        """True only when the host's root record holds every observation this gateway knows (it never shrinks).
+        Otherwise the envelope is (re)published and False. Raises rg.Refused when the record cannot be trusted."""
         nonlocal state
 
         protected = rg.read_dependency_observations(cfg.ledger)
@@ -734,18 +753,55 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         if protected == known:
             return True
 
-        if protected is None and not known and not require:
-            return True
-
         publish_dependency_observations(cfg, known)
+        return False
 
-        return rg.read_dependency_observations(cfg.ledger) == known
+    def founder_action(sha, reason):
+        """Host state (S) or preparation state (R), never a property of the commit: uncounted, not decided."""
+        return record("FOUNDER_ACTION_REQUIRED", sha=sha, reason=reason.removeprefix("BLOCKED: "))
 
-    if not observations_ready():
-        return record(
-            "WAITING_FOR_OBSERVATIONS",
-            reason="waiting for host to persist dependency observations",
-        )
+    def observation_wait(sha, why):
+        """Before anything expensive or counted: re-checked every tick, escalated like an evidence outage."""
+        nonlocal state
+        since = state.get("observation_wait", {}).get(sha) or now.isoformat()
+        state = {**state, "observation_wait": {**state.get("observation_wait", {}), sha: since}}
+        return record("WAITING_FOR_OBSERVATIONS", sha=sha, reason=why, since=since,
+                      founder_attention=now - datetime.fromisoformat(since) > EVIDENCE_ESCALATE_AFTER)
+
+    def rollback_safeguards(sha, deps, waiting):
+        """A rollback proceeds only with every known observation acknowledged by the host, no target that is a known
+        vulnerable name==version (P: final), and every applied archive verified (S: founder action)."""
+        try:
+            ready, why = observations_ready(), "waiting for the host to persist dependency observations"
+        except rg.Refused as error:
+            return founder_action(sha, f"the host observation record cannot be used: {error}")
+        except (OSError, subprocess.SubprocessError) as error:
+            ready, why = False, f"could not publish dependency observations: {type(error).__name__}"
+        if not ready:
+            return waiting(why)
+        targets = ({f"{n}=={v}" for n, v in deps["installed"]["packages"]}
+                   | {f"{n}=={v}" for n, v, _ in deps["pins"]})
+        affected = targets & set(state.get("known_vulnerable", {}))
+        if affected:
+            return _decide(cfg, state, sha, "REFUSED", "rollback target has known vulnerable dependencies: "
+                           + ", ".join(sorted(affected)), now)
+        try:
+            rg.check_archived_vulnerabilities(cfg.ledger, ledger, None, deps, policy=policy, founder_key=founder_key)
+        except rg.Refused as error:
+            if str(error).startswith("BLOCKED"):
+                return founder_action(sha, str(error))
+            return _decide(cfg, state, sha, "REFUSED", str(error), now)
+        return None
+
+    # Observations not yet acknowledged survive a crash in the gateway's durable state; they are republished here
+    # on every tick, best effort. Nothing waits on it: only a rollback consumes the record (see `rollback` below).
+    try:
+        local = state.get("known_vulnerable", {})
+        protected = rg.read_dependency_observations(cfg.ledger) or {}
+        if local and rg.merge_vulnerability_observations(protected, local) != protected:
+            publish_dependency_observations(cfg, local)
+    except (rg.Refused, OSError, subprocess.SubprocessError):
+        pass   # ponytail: retried next tick; a rollback reports the same failure itself and waits
 
     if ledger.get("pending"):
         return record("WAITING", reason="host has an unreconciled pending release")
@@ -828,10 +884,14 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
                           sha=sha, reason=wait.removeprefix(FOUNDER_ACTION))
     facts = None
     historical = None
+    rollback = False
 
     if rg.recipe_paths_changed(paths):
         try:
             build_record, problem = read_build_record(cfg.builds, inputs)
+            # A recipe change back to the exact build inputs of an applied release is a rollback whichever evidence
+            # path it takes below (archived evidence or a fresh preparation): the rollback safeguards apply to both.
+            rollback = rg.applied_release_with_inputs(cfg.ledger, ledger, inputs)
 
             if (
                 not problem
@@ -861,8 +921,9 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
                         for k, v in source["install"].items()
                     )
                 ):
-                    raise rg.Refused(
-                        "historical build record identity mismatch"
+                    raise rg.Refused(        # preparation state (R), not this commit: the founder prepares it
+                        "BLOCKED: historical build record identity mismatch: the ready record for these inputs "
+                        f"is not the applied release's; the founder runs `prepare --founder {sha} --retry`"
                     )
 
                 facts = rg.historical_dependency_facts(
@@ -873,12 +934,18 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
                 )
                 wait = None
         except rg.Refused as refused:
+            if str(refused).startswith("BLOCKED"):      # host or preparation state: nothing decided or counted
+                return founder_action(sha, str(refused))
             return _decide(cfg, state, sha, "REFUSED", str(refused), now)
         except subprocess.CalledProcessError:
             return _infra(cfg, state, sha, attempts, "could not read the recipe files", now)
         if facts is None:      # an exhausted inventory is the founder's (explicit status, never a silent wait)
             return record("FOUNDER_ACTION_REQUIRED" if wait.startswith(FOUNDER_ACTION) else "WAITING",
                           sha=sha, reason=wait.removeprefix(FOUNDER_ACTION))
+        if rollback:           # cheap, before the attempt is counted and before checks, OSV and PyPI
+            stop = rollback_safeguards(sha, facts, lambda why: observation_wait(sha, why))
+            if stop:
+                return stop
 
     # The attempt is recorded durably BEFORE the checks and the reviewer run: whatever fails afterwards (the
     # founder-queue or outbox write, signing, a crash) has already been counted, so the model is asked at most
@@ -951,46 +1018,14 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
                 osv=observation,
                 provenance=live_provenance,
             )
-
-            targets = {
-                f"{n}=={v}"
-                for n, v in dependencies["installed"]["packages"]
-            } | {
-                f"{n}=={v}"
-                for n, v, _ in dependencies["pins"]
-            }
-
-            known = state.get("known_vulnerable", {})
-
-            if not isinstance(known, dict):
-                raise rg.Refused("malformed vulnerability observations")
-
-            affected = targets & set(known)
-
-            if affected:
-                raise rg.Refused(
-                    "rollback target has known vulnerable dependencies: "
-                    + ", ".join(sorted(affected))
-                )
-
-            rg.check_archived_vulnerabilities(
-                cfg.ledger, ledger, event, dependencies,
-                policy=policy, founder_key=founder_key,
-            )
-
         except rg.Refused as error:
             return _decide(cfg, state, sha, "REFUSED", str(error), now)
 
-    if not observations_ready(require=historical is not None):
-        state = {
-            **state,
-            "attempts": {**state.get("attempts", {}), sha: attempts},
-        }
-        return record(
-            "WAITING_FOR_OBSERVATIONS",
-            sha=sha,
-            reason="waiting for host to persist dependency observations",
-        )
+    if rollback:   # again with this tick's fresh OSV answer; an unacknowledged one waits like an evidence outage
+        stop = rollback_safeguards(sha, dependencies,
+                                   lambda why: _evidence_wait(cfg, state, sha, attempts, why, now))
+        if stop:
+            return stop
 
     nonce = secrets.token_hex(16)
     packet = rg.review_packet(cfg.repository, running, sha, diff, nonce, dependencies)   # base: what runs

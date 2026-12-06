@@ -1616,6 +1616,20 @@ def dependency_archive_path(ledger: Path, digest: str) -> Path:
 def read_applied_dependency_evidence(
     ledger: Path, event: dict, *, policy: dict, founder_key: str
 ) -> dict:
+    """An applied release's archived evidence, verified under the current policy. The archive is root-written host
+    state, so every failure is Refused("BLOCKED: ..."): nothing proceeds on it and nothing is decided by it. The
+    reason says which: unavailable (an I/O error) or does not verify (content, digest, signature, policy)."""
+    try:
+        return _read_applied_dependency_evidence(ledger, event, policy=policy, founder_key=founder_key)
+    except OSError as error:
+        raise Refused(f"BLOCKED: dependency archive unavailable ({type(error).__name__})") from None
+    except Refused as error:
+        raise Refused(f"BLOCKED: dependency archive does not verify: {error}") from None
+
+
+def _read_applied_dependency_evidence(
+    ledger: Path, event: dict, *, policy: dict, founder_key: str
+) -> dict:
     if event.get("event") != "applied":
         raise Refused("dependency archive is not an applied release")
     path = dependency_archive_path(ledger, event.get("digest"))
@@ -1644,10 +1658,36 @@ def read_applied_dependency_evidence(
             policy=policy,
             founder_key=founder_key,
         )
-    except Refused:
+    except (Refused, OSError):
         raise
-    except (OSError, ValueError, TypeError, KeyError):
-        raise Refused("dependency archive unavailable or malformed") from None
+    except (ValueError, TypeError, KeyError):
+        raise Refused("dependency archive is malformed") from None
+
+
+def _rollback_history(ledger: Path, state: dict) -> list[dict]:
+    """The history the rollback safeguards read: host state, so unreadable or inconsistent is Refused("BLOCKED")."""
+    try:
+        history = read_history(ledger)
+    except Refused as error:
+        raise Refused(f"BLOCKED: {error}") from None
+    problem = history_problem(state, history)
+    if problem:
+        raise Refused(f"BLOCKED: {problem}")
+    return history
+
+
+def applied_release_with_inputs(ledger: Path, state: dict, inputs: str) -> bool:
+    """Whether an applied release had exactly these build inputs: a recipe change that returns to it is a rollback,
+    whichever evidence path it takes (fresh preparation or archived evidence), and gets the rollback safeguards.
+    Unreadable or inconsistent history is host state: Refused("BLOCKED: ...")."""
+    if not digest_ok(inputs):
+        raise Refused("invalid rollback image identity")
+    history = _rollback_history(ledger, state)
+    return any(
+        e.get("inputs_digest") == inputs
+        and (e.get("event") == "applied" or (e.get("event") == "reconcile" and e.get("outcome") == "applied"))
+        for e in history
+    )
 
 
 def find_applied_dependency_evidence(
@@ -1661,10 +1701,7 @@ def find_applied_dependency_evidence(
     if state.get("pending"):
         raise Refused("rollback evidence unavailable during pending release")
 
-    history = read_history(ledger)
-    problem = history_problem(state, history)
-    if problem:
-        raise Refused(f"BLOCKED: {problem}")
+    history = _rollback_history(ledger, state)
 
     for event in reversed(history):
         if event.get("event") != "applied":
@@ -1845,10 +1882,9 @@ def read_dependency_observations(ledger):
         raise Refused("malformed dependency observations") from None
 
 
-def accept_dependency_observations(
-    ledger, payload, signature, gateway_key
-):
-    """Called by the host, never by the unprivileged gateway."""
+def verify_dependency_observations(payload, signature, gateway_key):
+    """The untrusted half of an import (host only): the observations of one gateway-signed envelope, or Refused.
+    Reads and writes no host state, so a failure here can only mean "this envelope is not imported"."""
     known = merge_vulnerability_observations(payload)
 
     if not isinstance(signature, str) or not verify(
@@ -1859,26 +1895,25 @@ def accept_dependency_observations(
     ):
         raise Refused("invalid dependency observation signature")
 
-    previous = read_dependency_observations(ledger)
-    merged = merge_vulnerability_observations(
-        previous if previous is not None else {},
-        known,
-    )
+    return known
 
-    if previous != merged:
-        _write_atomic(
-            dependency_observation_path(ledger),
-            merged,
-        )
 
-    return merged
+def write_dependency_observations(ledger, merged):
+    """The trusted half (host only): replace the root record with `merged`, a monotonic union the caller built from
+    the record it read and verified observations. Any failure raises (fail closed)."""
+    _write_atomic(dependency_observation_path(ledger), merge_vulnerability_observations(merged))
 
 
 def check_known_dependency_vulnerabilities(ledger, dependencies):
-    known = read_dependency_observations(ledger)
+    """Refused (final) when a rollback target is a known vulnerable name==version. A missing or untrustworthy record
+    is host state, not a property of the release: Refused("BLOCKED: ...") (nothing proceeds, nothing is decided)."""
+    try:
+        known = read_dependency_observations(ledger)
+    except (Refused, OSError) as error:
+        raise Refused(f"BLOCKED: {error}") from None
 
     if known is None:
-        raise Refused("host dependency observation record is missing")
+        raise Refused("BLOCKED: host dependency observation record is missing")
 
     if not isinstance(dependencies, dict) or not valid_dependencies(
         dependencies, dependencies.get("sha")
@@ -1908,10 +1943,7 @@ def check_archived_vulnerabilities(
     *, policy: dict, founder_key: str
 ) -> None:
     """Never hide a known target vulnerability behind an offline rollback."""
-    history = read_history(ledger)
-    problem = history_problem(state, history)
-    if problem:
-        raise Refused(f"BLOCKED: {problem}")
+    history = _rollback_history(ledger, state)
 
     targets = {
         f"{name}=={version}"
