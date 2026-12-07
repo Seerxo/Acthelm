@@ -250,10 +250,18 @@ path or a migration, because the host re-classifies the change from its own diff
    Previously accepted observations remain in the root-protected record.
    Before key rotation, the founder must drain unacknowledged observations
    and preserve gateway state. Old envelopes cannot authorize new observations.
-   An archive that cannot be verified under the current policy fails closed.
-   Limitation: after a rebase or a founder key change, an archive that no longer verifies blocks every recipe-changing release
-   (BLOCKED / FOUNDER_ACTION_REQUIRED) until the founder resolves it; there is no automated recovery and it is
-   never skipped.
+   The host records the repository, branch and public signing keys used
+   at manifest admission in protected pending state and applied history.
+   Historical archives verify against that original authority, including
+   after a rebase or key rotation. The archive cannot supply its own authority.
+   Applied reconciliation preserves the original context. Historical keys
+   do not authorize new manifests. Reuse of historical build evidence still
+   requires the current policy version and signing authority to match.
+   Missing or corrupted expected archives remain fail-closed.
+   Legacy archives without recorded authority retain strict current-policy
+   verification; deployments with such archives require migration before
+   governance transitions. The initial deployment requires no legacy
+   dependency archives. Known vulnerability observations remain monotonic.
    Residual risk: the gateway checks the advisory IDs of its own OSV answers before recording them, but the host
    import checks only shape (non-empty strings, size cap) and signature, not the pair or ID format and not OSV;
    the record has no removal mechanism. Whoever holds a valid gateway key (including a compromised one)

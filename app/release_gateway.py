@@ -1576,6 +1576,30 @@ def read_history(ledger: Path) -> list[dict]:
     return events
 
 
+def dependency_archive_authority(policy: dict, founder_key: str) -> dict:
+    """Public verification context captured by the host at release admission."""
+    return {
+        "repository": policy["repository"],
+        "branch": policy["branch"],
+        "founder_key": founder_key,
+        "gateway_key": policy["gateway_key"],
+    }
+
+
+def _historical_archive_authority(event: dict, current: dict) -> dict:
+    """Trust only context recorded in protected host history, never archive input."""
+    if "dependency_archive_authority" not in event:
+        return current
+    authority = event["dependency_archive_authority"]
+    if (
+        not isinstance(authority, dict)
+        or set(authority) != set(current)
+        or not all(isinstance(v, str) and v for v in authority.values())
+    ):
+        raise Refused("invalid historical dependency archive authority")
+    return authority
+
+
 def applied_dependency_evidence(
     raw: bytes, event: dict, *, signature: str,
     policy: dict, founder_key: str
@@ -1599,16 +1623,19 @@ def applied_dependency_evidence(
             or manifest["images"] != event.get("bound_images")
         ):
             raise Refused("dependency archive release identity mismatch")
+        authority = _historical_archive_authority(
+            event, dependency_archive_authority(policy, founder_key),
+        )
         if (
-            manifest["repository"] != policy["repository"]
-            or manifest["branch"] != policy["branch"]
+            manifest["repository"] != authority["repository"]
+            or manifest["branch"] != authority["branch"]
             or manifest["policy_version"] != event.get("policy_version")
             or manifest["policy_version"] > policy["version"]
         ):
             raise Refused("dependency archive policy mismatch")
         signer = (
-            founder_key if manifest["approver"] == "founder"
-            else policy["gateway_key"]
+            authority["founder_key"] if manifest["approver"] == "founder"
+            else authority["gateway_key"]
         )
         if not verify(raw, signature, signer, NS_RELEASE):
             raise Refused("dependency archive signature mismatch")
@@ -1639,7 +1666,7 @@ def dependency_archive_path(ledger: Path, digest: str) -> Path:
 def read_applied_dependency_evidence(
     ledger: Path, event: dict, *, policy: dict, founder_key: str
 ) -> dict:
-    """An applied release's archived evidence, verified under the current policy. The archive is root-written host
+    """An applied release's archived evidence, verified under its recorded authority. The archive is root-written host
     state, so every failure is Refused("BLOCKED: ..."): nothing proceeds on it and nothing is decided by it. The
     reason says which: unavailable (an I/O error) or does not verify (content, digest, signature, policy)."""
     try:
@@ -1767,6 +1794,9 @@ def find_applied_dependency_evidence(
             policy=policy, founder_key=founder_key,
         )
         if evidence is None:
+            continue
+        current = dependency_archive_authority(policy, founder_key)
+        if _historical_archive_authority(event, current) != current:
             continue
         if "historical_source" in evidence:
             continue
@@ -2097,6 +2127,10 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         # chosen by release_host before this write, so no other upload can claim the pending SHA.
         # pending_images: what the driver starts, by content-addressed ID, instead of rebuilding (design §5/§7).
         archive_expected = m["evidence"].get("dependencies") is not None
+        archive_authority = (
+            dependency_archive_authority(policy, founder_key)
+            if archive_expected else None
+        )
         if archive_expected:
             # Persist verified evidence before starting deployment.
             # An orphaned archive cannot authorize rollback without an
@@ -2113,6 +2147,8 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
                                "pending_inputs_digest": host_facts["inputs_digest"],
                                **({"pending_driver_sha256": driver_sha} if driver_sha else {}),
                                "pending_dependency_archive_expected": archive_expected,
+                               **({"pending_dependency_archive_authority": archive_authority}
+                                  if archive_expected else {}),
                                "pending_approver": m["approver"],
                                **({"pending_release_dir": release_dir} if release_dir else {})})
         apply(m)                                       # a failure leaves `pending`: fail closed, founder reconciles
@@ -2127,6 +2163,8 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         _append_history(ledger, {"event": "applied", "digest": digest, "sha": m["sha"], "sequence": m["sequence"],
                                  "payload_digest": m["payload_digest"], "images": images, "configs": configs,
                                  "dependency_archive_expected": archive_expected,
+                                 **({"dependency_archive_authority": archive_authority}
+                                    if archive_expected else {}),
                                  "bound_images": bound, "inputs_digest": host_facts["inputs_digest"],
                                  **({"driver_sha256": driver_sha} if driver_sha else {}),
                                  "policy_version": min_policy, "at": now.isoformat()})
@@ -2339,6 +2377,14 @@ def reconcile(ledger: Path, statement: bytes, signature: str, *, founder_key: st
             if type(expected) is not bool:
                 raise Refused("BLOCKED: invalid pending dependency archive expectation")
             archive_fields["dependency_archive_expected"] = expected
+            if expected and "pending_dependency_archive_authority" in state:
+                archive_fields["dependency_archive_authority"] = (
+                    _historical_archive_authority(
+                        {"dependency_archive_authority":
+                         state["pending_dependency_archive_authority"]},
+                        dependency_archive_authority(policy, founder_key),
+                    )
+                )
 
         bound_fields = ({"bound_images": bound_images, "inputs_digest": bound_inputs,
                          **archive_fields,
