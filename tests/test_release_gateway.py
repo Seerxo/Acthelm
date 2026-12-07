@@ -1553,7 +1553,12 @@ def test_parse_pins_reads_the_hashed_lock_and_nothing_else():
     assert rg.parse_pins(LOCK, hashed=True) == PINS == rg.parse_pins(LOCK.replace(" \\\n    ", " "))
     assert PINS[0] == ["a", "1.0", ""] and PINS[2] == ["c", "3", "python_version < '3.14'"]
     assert [len(h) for _, h in rg.parse_lock(LOCK)] == [2, 1, 1]
-    assert len(rg.parse_pins((ROOT / "requirements.txt").read_text())) == 51     # the running format still reads
+    lock_text = (ROOT / "requirements.txt").read_text()
+    pins = rg.parse_pins(lock_text, hashed=True)
+    assert len(pins) == 52
+    assert pins == rg.parse_pins(lock_text)
+    assert ["pip", "26.3", ""] in pins
+    assert ["opentelemetry-api", "1.45.2", ""] in pins
     for text in (f"a==1 \\\n    --hash=md5:{'ab' * 16}\n", f"a==1 \\\n    --hash=sha256:{'ab' * 31}\n",
                  f"a==1 {H} --index-url https://x\n", f"a==1 ; python_version >= '3' --index-url x {H}\n",
                  f"a==1 \\\n    # c\n    {H}\n", f"a==1 \\\n\n    {H}\n", f"a==1 # c \\\n    {H}\n",
