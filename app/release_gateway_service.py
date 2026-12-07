@@ -262,7 +262,7 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
     except subprocess.CalledProcessError:      # e.g. a submodule entry: counted, bounded, never silent
         return _infra(cfg, state, sha, attempts, "could not compute the release content", now)
     try:
-        tar = rg.release_archive(cfg.clone, sha)  # never sign bytes that would ship differently from those reviewed
+        inputs = rg.verified_release(cfg.clone, sha)  # never sign bytes that would ship differently from those reviewed
     except rg.Refused as refused:
         return _decide(cfg, state, sha, "REFUSED", str(refused), now)
     except subprocess.CalledProcessError:
@@ -278,10 +278,6 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
     # §4.1: what may run is decided by the image inputs, BEFORE any check or model call. A gateway release may only
     # reuse the running bound set when nothing it builds from changed; anything else needs the host's pre-sign build
     # record. Without usable images the tick waits: the attempt is not counted and the reviewer is not asked.
-    try:
-        inputs = rg.inputs_digest(tar)
-    except rg.Refused as refused:
-        return _decide(cfg, state, sha, "REFUSED", str(refused), now)
     gateway_ok = (risk == "low" and not migration and policy["auto_release"] and not reviewer_already_rejected
                   and not ledger.get("chain_base") and rg.images_ok(ledger.get("bound_images"))
                   and inputs == ledger.get("bound_inputs"))

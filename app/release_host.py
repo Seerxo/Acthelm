@@ -370,8 +370,7 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
     # What changes is computed from what RUNS (ledger last_sha), never from the manifest's word; after a rebase the
     # running commit comes from the other history (fetched into this clone by the cutover) and only the payload counts.
     running, scope = ledger.get("last_sha") or parent, rg.diff_scope(ledger)
-    tar = rg.release_archive(cfg.clone, sha)           # shipped bytes == hashed bytes, refused BEFORE pending
-    digest = rg.inputs_digest(tar)
+    digest = rg.verified_release(cfg.clone, sha)
     try:
         host_compose = hashlib.sha256(HOST_COMPOSE.read_bytes()).hexdigest()
     except OSError:
@@ -436,15 +435,13 @@ def build_release(cfg: Config, sha: str, directory: Path) -> None:
     """The staged transport's three files, from the host clone at exactly `sha` (same commands as the driver).
     The root-side driver comes from the installed bundle, never the candidate tree. Only the explicit founder
     `prepare --bootstrap` operation may execute staged code; applying a release always uses the installed bundle."""
-    try:
-        tar = rg.release_archive(cfg.clone, sha)      # checked in host_facts already; again here, after pending
+    try:                                              # checked in host_facts already; again here, after pending
+        with open(directory / "src.tgz", "wb") as out, gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as gz:
+            rg.verified_release(cfg.clone, sha, gz)   # streamed into the gzip: the tar is never held whole
+        listing = rg.payload_listing(cfg.clone, sha)
     except rg.Refused as error:
+        (directory / "src.tgz").unlink(missing_ok=True)   # a refused archive leaves nothing to ship
         raise RuntimeError(str(error)) from None      # after `pending`: APPLY_FAILED, never a silent reject
-    listing = rg.payload_listing(cfg.clone, sha)
-    buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
-        gz.write(tar)
-    (directory / "src.tgz").write_bytes(buf.getvalue())
     (directory / "main.sha256").write_text(listing)
     try:
         driver = _bounded_read(BUNDLE.resolve(strict=True) / "scripts" / "deploy-company-os.sh", 64 << 20,
@@ -645,8 +642,7 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
     if parent and subprocess.run(["git", "-C", str(cfg.clone), "merge-base", "--is-ancestor", parent, sha],
                                  capture_output=True).returncode != 0:
         raise rg.Refused("the commit does not descend from the release currently applied: nothing is built")
-    tar = rg.release_archive(cfg.clone, sha)          # P2-5: the shipped bytes are refused before a build
-    digest = rg.inputs_digest(tar)
+    digest = rg.verified_release(cfg.clone, sha)
     path = _build_record_path(digest)
     attempt = 1
     if path.exists():
