@@ -2152,8 +2152,10 @@ def test_rollback_archive_selection(keys, policy, tmp_path):
     state["last_sequence"] -= 1
     path.unlink()
 
-    # Missing evidence cannot authorize offline rollback.
-    assert select() is None
+    # Missing expected evidence blocks rollback.
+    assert event["dependency_archive_expected"] is True
+    with pytest.raises(rg.Refused, match="BLOCKED: dependency archive unavailable"):
+        select()
 
 
 def test_rebind_historical_dependency_evidence():
@@ -2358,6 +2360,7 @@ def test_dependency_archive_survives_interrupted_apply(
 
     assert path.is_file()
     assert rg.read_ledger(ledger)["pending"] == digest
+    assert rg.read_ledger(ledger)["pending_dependency_archive_expected"] is True
 
     def select():
         return rg.find_applied_dependency_evidence(
@@ -2390,6 +2393,21 @@ def test_dependency_archive_survives_interrupted_apply(
     # Reconciliation does not promote an archive into
     # an independently applied rollback authorization.
     assert select() is None
+
+    path.unlink()
+    if outcome == "applied":
+        event = rg.read_history(ledger)[-1]
+        assert event["dependency_archive_expected"] is True
+        with pytest.raises(rg.Refused, match="BLOCKED: dependency archive unavailable"):
+            rg.check_archived_vulnerabilities(
+                ledger, state, None, d,
+                policy=policy, founder_key=keys["founder"][1],
+            )
+    else:
+        rg.check_archived_vulnerabilities(
+            ledger, state, None, d,
+            policy=policy, founder_key=keys["founder"][1],
+        )
 
 
 @pytest.mark.parametrize("field,reason", [
@@ -2455,3 +2473,50 @@ def test_pip_upgrade_review_prompt_preserves_legacy():
     assert "hash-locked pip 26.3" in rg.review_prompt(new)
     assert rg.review_prompt_sha256(old) == rg.REVIEW_PROMPT_SHA256
     assert rg.review_prompt_sha256(old) != rg.review_prompt_sha256(new)
+
+
+def test_legacy_archive_compatibility(keys, policy, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+
+    m = manifest()
+    transact(keys, ledger, m)
+
+    state = rg.read_ledger(ledger)
+    history = rg.read_history(ledger)
+    event = history[-1]
+
+    assert event["dependency_archive_expected"] is False
+    assert not rg.dependency_archive_path(
+        ledger, event["digest"]
+    ).exists()
+
+    def check():
+        rg.check_archived_vulnerabilities(
+            ledger, state, None, deps(),
+            policy=policy, founder_key=keys["founder"][1],
+        )
+
+        assert rg.find_applied_dependency_evidence(
+            ledger, state,
+            inputs=INPUTS, images=m["images"],
+            policy=policy, founder_key=keys["founder"][1],
+        ) is None
+
+    check()
+
+    # A genuinely legacy history record.
+    event.pop("dependency_archive_expected")
+    rg.history_path(ledger).write_bytes(
+        b"".join(rg.canonical(e) + b"\n" for e in history)
+    )
+    check()
+
+    # A malformed explicit expectation must not mean legacy.
+    event["dependency_archive_expected"] = None
+    rg.history_path(ledger).write_bytes(
+        b"".join(rg.canonical(e) + b"\n" for e in history)
+    )
+
+    with pytest.raises(rg.Refused, match="BLOCKED:"):
+        check()

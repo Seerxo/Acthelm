@@ -1309,9 +1309,9 @@ def chain_parent(state: dict) -> str | None:
     return state.get("chain_base") or state.get("last_sha")
 
 
-def admit_manifest(manifest_bytes: bytes, signature: str, *, policy: dict, founder_key: str, state: dict) -> dict:
+def admit_manifest(manifest_bytes: bytes, signature: str, *, policy: dict, founder_key: str, state: dict, now: datetime) -> dict:
     """The checks that need nothing but the manifest bytes, its signature, the policy and the ledger: JSON (nesting
-    included), shape, canonical form, approver and signature, pending, replay, sequence, bootstrap and parent. The
+    included), shape, canonical form, approver and signature, pending, replay, sequence, bootstrap, parent, policy, repository, branch and validity time. The
     host runs them before anything acts on what the manifest claims (host_facts), so an unsigned, replayed,
     reordered or stale manifest is refused (moved to rejected/) and can never reach host state or be kept as BLOCKED
     at the head of the queue. verify_release runs them again, under the ledger lock, as its first step."""
@@ -1337,6 +1337,13 @@ def admit_manifest(manifest_bytes: bytes, signature: str, *, policy: dict, found
         raise Refused("host is not bootstrapped: a founder-signed bootstrap must establish the production baseline")
     if m["parent_sha"] != chain_parent(state):
         raise Refused("manifest does not continue from the release currently applied")
+    if state.get("chain_base") and m["approver"] != "founder":
+        raise Refused("the first release after a rebase needs the founder's signature")
+    if m["policy_version"] != policy["version"]:
+        raise Refused("manifest was approved under a different policy version")
+    if (m["repository"], m["branch"]) != (policy["repository"], policy["branch"]):
+        raise Refused("manifest is for another repository or branch")
+    _check_time(m, now)
     return m
 
 
@@ -1349,15 +1356,9 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
     founder may sign: a lost or deleted ledger never re-opens automatic release. `history` loads the host's
     append-only release history; it is read only for a manifest that declares `rollback_to` (see _check_rollback).
     Returns the manifest when every check passes; raises Refused otherwise."""
-    m = admit_manifest(manifest_bytes, signature, policy=policy, founder_key=founder_key, state=state)
+    m = admit_manifest(manifest_bytes, signature, policy=policy, founder_key=founder_key, state=state, now=now)
     if host_facts.get("ancestor_of_parent") is not True:
         raise Refused("commit does not descend from the release currently applied")
-    if state.get("chain_base") and m["approver"] != "founder":
-        raise Refused("the first release after a rebase needs the founder's signature")
-    if m["policy_version"] != policy["version"]:
-        raise Refused("manifest was approved under a different policy version")
-    if (m["repository"], m["branch"]) != (policy["repository"], policy["branch"]):
-        raise Refused("manifest is for another repository or branch")
     if (host_facts.get("repository"), host_facts.get("branch")) != (policy["repository"], policy["branch"]):
         raise Refused("host fetched another repository or branch")
     if host_facts.get("sha") != m["sha"]:
@@ -1366,7 +1367,6 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
         raise Refused("payload digest differs from the host's own computation")
     if sorted(host_facts.get("changed_paths") or []) != sorted(m["changed_paths"]):
         raise Refused("changed paths differ from the host's own diff")
-    _check_time(m, now)
     _check_evidence(m, policy, host_facts.get("diff"), now, state["last_sha"])
     if ROLLBACK_FIELD in m:
         _check_rollback(m, host_facts, state, history)
@@ -1687,6 +1687,32 @@ def _read_applied_dependency_evidence(
         raise Refused("dependency archive is malformed") from None
 
 
+def _expected_dependency_archive(
+    ledger: Path, event: dict, *, policy: dict, founder_key: str
+) -> dict | None:
+    """An expected but missing archive is degraded host state, not legacy."""
+    expected = event.get("dependency_archive_expected", False)
+    if type(expected) is not bool:
+        raise Refused("BLOCKED: invalid dependency archive expectation")
+
+    if not expected:
+        try:
+            path = dependency_archive_path(ledger, event.get("digest"))
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise Refused(
+                f"BLOCKED: dependency archive unavailable ({type(error).__name__})"
+            ) from None
+        except Refused as error:
+            raise Refused(f"BLOCKED: {error}") from None
+
+    return read_applied_dependency_evidence(
+        ledger, event, policy=policy, founder_key=founder_key,
+    )
+
+
 def _rollback_history(ledger: Path, state: dict) -> list[dict]:
     """The history the rollback safeguards read: host state, so unreadable or inconsistent is Refused("BLOCKED")."""
     try:
@@ -1736,16 +1762,12 @@ def find_applied_dependency_evidence(
         if event.get("policy_version") != policy["version"]:
             continue
 
-        path = dependency_archive_path(ledger, event.get("digest"))
-
-        # Legacy releases have no archived dependency evidence.
-        if not path.exists() and not path.is_symlink():
-            continue
-
-        evidence = read_applied_dependency_evidence(
+        evidence = _expected_dependency_archive(
             ledger, event,
             policy=policy, founder_key=founder_key,
         )
+        if evidence is None:
+            continue
         if "historical_source" in evidence:
             continue
         return event, evidence
@@ -1989,14 +2011,12 @@ def check_archived_vulnerabilities(
         if entry.get("event") != "applied":
             continue
 
-        path = dependency_archive_path(ledger, entry.get("digest"))
-        if not path.exists() and not path.is_symlink():
-            continue
-
-        evidence = read_applied_dependency_evidence(
+        evidence = _expected_dependency_archive(
             ledger, entry,
             policy=policy, founder_key=founder_key,
         )
+        if evidence is None:
+            continue
 
         affected = targets & set(evidence["osv"]["vulnerable"])
         if affected:
@@ -2076,7 +2096,8 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         # pending_release_dir: the one staged directory the deploy driver will accept for this transaction (B6 step 8);
         # chosen by release_host before this write, so no other upload can claim the pending SHA.
         # pending_images: what the driver starts, by content-addressed ID, instead of rebuilding (design §5/§7).
-        if m["evidence"].get("dependencies") is not None:
+        archive_expected = m["evidence"].get("dependencies") is not None
+        if archive_expected:
             # Persist verified evidence before starting deployment.
             # An orphaned archive cannot authorize rollback without an
             # independently recorded applied history event.
@@ -2091,6 +2112,7 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
                                "pending_images": m["images"],
                                "pending_inputs_digest": host_facts["inputs_digest"],
                                **({"pending_driver_sha256": driver_sha} if driver_sha else {}),
+                               "pending_dependency_archive_expected": archive_expected,
                                "pending_approver": m["approver"],
                                **({"pending_release_dir": release_dir} if release_dir else {})})
         apply(m)                                       # a failure leaves `pending`: fail closed, founder reconciles
@@ -2104,6 +2126,7 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         min_policy = max(policy["version"], state.get("min_policy_version", 1))
         _append_history(ledger, {"event": "applied", "digest": digest, "sha": m["sha"], "sequence": m["sequence"],
                                  "payload_digest": m["payload_digest"], "images": images, "configs": configs,
+                                 "dependency_archive_expected": archive_expected,
                                  "bound_images": bound, "inputs_digest": host_facts["inputs_digest"],
                                  **({"driver_sha256": driver_sha} if driver_sha else {}),
                                  "policy_version": min_policy, "at": now.isoformat()})
@@ -2310,7 +2333,15 @@ def reconcile(ledger: Path, statement: bytes, signature: str, *, founder_key: st
                 raise Refused("production's images differ from the previously bound release: that is a recovery, "
                               "not a reconcile")
         digest = hashlib.sha256(statement).hexdigest()
+        archive_fields = {}
+        if st["outcome"] == "applied" and "pending_dependency_archive_expected" in state:
+            expected = state["pending_dependency_archive_expected"]
+            if type(expected) is not bool:
+                raise Refused("BLOCKED: invalid pending dependency archive expectation")
+            archive_fields["dependency_archive_expected"] = expected
+
         bound_fields = ({"bound_images": bound_images, "inputs_digest": bound_inputs,
+                         **archive_fields,
                          **({"driver_sha256": bound_driver} if digest_ok(bound_driver) else {})}
                         if st["outcome"] == "applied" else {})
         _append_history(ledger, {"event": "reconcile", "outcome": st["outcome"], "digest": digest,
