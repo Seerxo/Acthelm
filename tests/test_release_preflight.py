@@ -719,3 +719,46 @@ def test_c9_a_cut_short_osv_answer_waits_and_never_gives_up(w):
     w.osv_error = urllib.error.URLError(ssl.SSLEOFError())
     outcomes = [tick_at(w, NOW + i * svc.EVIDENCE_RETRY_INTERVAL)["outcome"] for i in range(svc.MAX_ATTEMPTS + 1)]
     assert outcomes == ["WAITING_FOR_EVIDENCE"] * (svc.MAX_ATTEMPTS + 1) and w.review_calls == []
+
+
+@pytest.mark.parametrize("fresh", [False, True], ids=["archived", "fresh"])
+@pytest.mark.parametrize("lost", [0, 1], ids=["target", "other"])
+def test_missing_archive_blocks_rollback(w, fresh, lost):
+    first, second = _two_applied(w)
+
+    events = [
+        e for e in rg.read_history(w.cfg.ledger)
+        if e.get("event") == "applied"
+    ]
+    assert len(events) == 2
+    assert all(e["dependency_archive_expected"] is True for e in events)
+
+    archive = rg.dependency_archive_path(
+        w.cfg.ledger, events[lost]["digest"]
+    )
+    assert archive.is_file()
+    original = archive.read_bytes()
+    archive.unlink()
+
+    revert = _revert(w, first)
+
+    if fresh:
+        path = w.builds / f"{w.inputs_of(revert)}.json"
+        record = json.loads(path.read_text())
+        record["built_from_sha"] = revert
+        path.write_text(json.dumps(record))
+
+    out = w.tick()
+
+    assert out["outcome"] == "FOUNDER_ACTION_REQUIRED", out
+    assert "dependency archive unavailable" in out["reason"], out
+    assert revert not in svc._read_state(w.cfg.state).get("done", {})
+    assert w.check_calls.count(revert) == 0
+    assert w.review_calls.count(revert) == 0
+
+    archive.write_bytes(original)
+    archive.chmod(0o640)
+
+    assert tick_at(
+        w, NOW + timedelta(hours=2)
+    )["outcome"] == "FOUNDER_REQUIRED"
