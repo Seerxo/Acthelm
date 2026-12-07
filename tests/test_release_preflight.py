@@ -819,7 +819,10 @@ def test_invalid_admission(hw, monkeypatch, case):
     assert not hw.runs
 
 
-def test_recipe_host_rejects_known_vulnerable_target(hw):
+def test_recipe_host_rejects_known_vulnerable_target(hw: World):
+    # The host fixture constructs and returns the gateway-service World,
+    # adding hcfg, docker and deployment hooks to that same instance.
+    assert isinstance(hw, World)
     running = running_lock(hw)
     sha = bump(hw)
 
