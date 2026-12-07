@@ -85,3 +85,50 @@ public source → CI runner → artifact → release gateway → production host
   driver leaves the release `pending` until the owner reconciles it (fail-closed, but not self-healing).
 - **Model review is not a proof.** Independent review lowers, but does not remove, the risk of a
   harmful change in a scoped path.
+- **Dependency evidence limits** (recipe-changing releases; `docs/security/RELEASE_GATEWAY.md`, evidence
+  `dependencies`). Each item is stated to the reviewer as not measured.
+  - *Hard bounds on external input* (gateway tick lock and host memory): the evidence phase (OSV + PyPI) is cut by
+    a SIGALRM wall-clock deadline that interrupts a blocked read (transient transport timeouts refund the attempt; verification failures count); redirects are refused; answers,
+    RECORD text, RECORD rows, site-packages entries and `requirements.txt` (size from Git before reading) are
+    capped; lock lines are capped and parsed linearly; the review request is measured against the reasoner's limit
+    before it is sent; the OSV batch answer must be exactly well-formed (advisory IDs per pin only: no advisory detail or fixed version is fetched) or there is no evidence. Not bounded here: the
+    release diff, which the gateway and host read whole before checking `MAX_REVIEW_DIFF` (pre-existing review
+    path).
+  - *R1 In-image consistency, not wheel authenticity.* A build step after the install could change a package's
+    files together with its RECORD and METADATA. Bound: such a step is a Dockerfile change, hence a recipe change
+    with evidence and review (`.dockerignore` counts as recipe: it decides what COPY sees); `.pyc`, links, unrecorded files
+    and `.pth` are refused; every file except the RECORD files and the pinned base-image README.txt must match a RECORD row;
+    duplicate METADATA `Name`/`Version` headers are refused; installed set == lock.
+    Removing it needs the host to fetch each wheel and compare (new machinery). Control: CODEOWNERS on
+    `/Dockerfile`; `tests/test_release_host.py::test_inventory_verifies_every_file_against_its_record`.
+  - *R2 Rebuilds without a recipe change are not measured* (apt packages, desk stage). Bound: the base image is pinned
+    by digest and desk uses its npm lockfile; Python packages are `==` pins, and once the lock is hash-pinned and
+    installed with `--require-hashes --only-binary=:all:` (the next recipe change) a rebuild can only install the
+    same artifacts. Removing it needs inventory on every build or an apt snapshot mirror (scope change).
+    Control: every release diff is reviewed; `dependency-scan.yml`.
+  - *R3 Lock hash provenance is checked against PyPI only when a release changes the recipe.* For those releases
+    the gateway requires every hash to be one PyPI publishes for the pinned release (`provenance`, refused
+    otherwise; the host recounts). Bound: a lock change is always a recipe change. What remains: PyPI's own answer
+    is trusted at query time. Control: `tests/test_verify_lock_hashes.py`,
+    `tests/test_release_gateway_service.py::test_deps_a_lock_hash_pypi_does_not_publish_is_refused_and_never_reviewed`.
+  - *R4 A malicious artifact on PyPI with no published advisory.* Bound: exact versions and hashes; OSV reports
+    only known advisories. Not removable by a lock. Control: one reviewed pin bump per release.
+  - *R5 The release that introduces dependency evidence carries none.* It changes no recipe file (Dockerfile,
+    requirements.txt and requirements.in are production's), so it takes the unchanged path under the old and the new
+    verifier and is reviewed in the running packet format. The first recipe-changing release after it (the hashed
+    lock) is the first evidenced packet, with provenance; rolling that back is a new reviewed, fully evidenced recipe
+    change (`docs/security/RELEASE_GATEWAY.md`). Control:
+    `tests/test_release_gateway_service.py::test_deps_simulated_113_carries_full_evidence_including_provenance`,
+    `tests/test_release_gateway.py::test_the_evidence_release_passes_the_new_verifier_too`.
+  - *R6 Rolling back an applied recipe-changing release needs full evidence* (founder decision 2026-12-03). It is a
+    new reviewed forward commit that re-pins in hashed form; restoring an earlier unhashed recipe is refused. A transient
+    PyPI or OSV access failure (including the evidence deadline) never counts toward the 3 attempts: the commit waits
+    (`WAITING_FOR_EVIDENCE`, retried hourly, founder attention after 72 h). A malformed or unverifiable answer still counts;
+    after the third that commit is `GIVEN_UP` and is never retried. Only a NEW commit (new SHA) gets a fresh budget.
+    No emergency bypass. Every recipe change receives the same known-vulnerability and archive checks,
+    irrespective of build-input digest equality or historical evidence reuse. An unverifiable archive or host
+    observation record blocks the release; known vulnerable target pairs are refused before review. A previously applied hashed recipe may reuse
+    verified build identity and inventory, but never archived OSV or PyPI query
+    results. Both queries must be current. Permanent HTTP and TLS failures
+    consume the attempt budget. Recipe-changing releases wait during outages. Recovery of an interrupted or failed apply is separate (anchored images restore the previous images;
+    they never undo an applied release).

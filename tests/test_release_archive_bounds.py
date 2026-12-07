@@ -136,3 +136,12 @@ def test_git_blob_text_bounded(repo, tmp_path, monkeypatch):
     assert time.monotonic() - begun < 10
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid.read_text()), 0)                  # killed and reaped, not left behind
+
+
+def test_dockerignore_change(repo):
+    base = commit(repo)
+    (repo / ".dockerignore").write_text("node_modules\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "ignore")
+    sha = git(repo, "rev-parse", "HEAD")
+    assert rg.git_changed_paths(repo, base, sha) == [".dockerignore"] and rg.recipe_changed(repo, base, sha)
