@@ -193,7 +193,7 @@ def untrusted_layout(cfg: Config) -> str | None:
 
 def sync_dependency_observations(cfg, gateway_key) -> list[str]:
     """Import gateway-signed observations into the root record, on every step (the gateway waits for this
-    acknowledgement before a rollback). Two trust domains, two failure rules:
+    acknowledgement before any recipe change). Two trust domains, two failure rules:
     - the envelope is gateway-writable input: whatever is wrong with it (missing is fine; a link, not one regular
       file, too large, not JSON, too deep, the wrong shape, a bad or foreign signature, or more than the record may
       hold once merged) means it is not imported. The problem is returned and reported; it blocks nothing.
@@ -678,13 +678,9 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
             )
         )
 
-    # A recipe change back to an applied release's exact build inputs is a rollback on either evidence path: the
-    # step imported observations before this; a known vulnerable target is refused (final), a missing or
-    # untrustworthy record or archive is host state (BLOCKED: the manifest stays).
-    if recipe and isinstance(dependencies, dict) and (
-        dependencies.get("historical_source") is not None
-        or rg.applied_release_with_inputs(cfg.ledger, ledger, digest)
-    ):
+    # Every recipe change consumes historical security observations, regardless of its build-input digest.
+    # A known vulnerable target is refused; unavailable trusted records or archives block the release.
+    if recipe and isinstance(dependencies, dict):
         founder_key = cfg.founder_key.read_text().strip()
         policy = rg.load_policy(cfg.policy.read_bytes(), cfg.policy_sig.read_text(), founder_key,
                                 min_version=ledger.get("min_policy_version", 1))

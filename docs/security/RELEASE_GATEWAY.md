@@ -225,21 +225,21 @@ path or a migration, because the host re-classifies the change from its own diff
    Archived inventory is reusable; archived query results are not.
    Signed gateway observations are accumulated in a host-protected monotonic
    record. Older observations cannot remove recorded advisories.
-   A rollback is a recipe change whose build inputs (`inputs_digest`) equal those of an applied release, whether
-   it reuses archived evidence (historical path) or was prepared fresh (`prepare --founder <sha> --retry`). Both
-   paths get the same safeguards, at the gateway and at the host: the host record must exist; a target pair already
-   recorded as vulnerable is a final refusal; every archived applied release's evidence is checked for recorded
-   advisories. Only a rollback waits for host acknowledgement of the gateway's observations before review; no
-   other release waits for it. An observation already pending when the rollback is first seen:
+   Every recipe-changing release consumes dependency security observations and verified applied archives,
+   regardless of whether its build inputs match an earlier release. The gateway and host refuse target pairs
+   recorded as vulnerable, including newly observed vulnerabilities. The gateway requires host acknowledgement
+   before review. Archived evidence reuse still requires identical build inputs and image identity.
+   Releases without recipe changes do not wait for observation acknowledgement.
+   An observation already pending when a recipe change is first seen:
    `WAITING_FOR_OBSERVATIONS`, re-checked on every tick before any checks, network query or counted attempt (the
    re-check reads the host record and republishes the signed envelope locally), `founder_attention` 72 h after
-   the first wait. An observation found by this rollback's own fresh OSV query: `WAITING_FOR_EVIDENCE`, the
+   the first wait. An observation found by this recipe change's own fresh OSV query: `WAITING_FOR_EVIDENCE`, the
    attempt refunded, retried at most every `EVIDENCE_RETRY_INTERVAL` (1 h), `founder_attention` after 72 h. A gateway crash between recording an observation and publishing it is repaired
    by the next tick, which republishes the record.
    The host imports observation envelopes at the start of every step. An invalid envelope (link, non-regular file,
    oversized, malformed JSON or shape, a signature that does not verify under the current gateway key) is not
    imported, is reported on stderr, and blocks nothing. A missing, unreadable or invalid root record, or a failed
-   write of it, fails closed: BLOCKED, the manifest stays in its inbox. In a rollback, a record or archive failure
+   write of it, fails closed: BLOCKED, the manifest stays in its inbox. For a recipe change, a record or archive failure
    is BLOCKED (host, manifest kept) or FOUNDER_ACTION_REQUIRED (gateway, uncounted, commit not decided); only a
    known vulnerable target is a final refusal. A historical build record prepared for another commit is
    FOUNDER_ACTION_REQUIRED naming `prepare --founder <sha> --retry`.
@@ -250,16 +250,24 @@ path or a migration, because the host re-classifies the change from its own diff
    Previously accepted observations remain in the root-protected record.
    Before key rotation, the founder must drain unacknowledged observations
    and preserve gateway state. Old envelopes cannot authorize new observations.
-   An archive that cannot be verified under the current policy fails closed.
-   Limitation: after a rebase or a founder key change, an archive that no longer verifies blocks every rollback
-   (BLOCKED / FOUNDER_ACTION_REQUIRED) until the founder resolves it; there is no automated recovery and it is
-   never skipped.
+   The host records the repository, branch and public signing keys used
+   at manifest admission in protected pending state and applied history.
+   Historical archives verify against that original authority, including
+   after a rebase or key rotation. The archive cannot supply its own authority.
+   Applied reconciliation preserves the original context. Historical keys
+   do not authorize new manifests. Reuse of historical build evidence still
+   requires the current policy version and signing authority to match.
+   Missing or corrupted expected archives remain fail-closed.
+   Legacy archives without recorded authority retain strict current-policy
+   verification; deployments with such archives require migration before
+   governance transitions. The initial deployment requires no legacy
+   dependency archives. Known vulnerability observations remain monotonic.
    Residual risk: the gateway checks the advisory IDs of its own OSV answers before recording them, but the host
    import checks only shape (non-empty strings, size cap) and signature, not the pair or ID format and not OSV;
    the record has no removal mechanism. Whoever holds a valid gateway key (including a compromised one)
-   can record advisories that persist after rotation and refuse rollbacks to the named pairs (fail closed, never
+   can record advisories that persist after rotation and refuse recipe changes targeting the named pairs (fail closed, never
    an approval).
-   Limitations: recipe-changing rollback waits during OSV or PyPI outages. The initial
+   Limitations: recipe-changing releases wait during OSV or PyPI outages. The initial
    transition from an unhashed recipe has no eligible historical hashed
    rollback target.
    Distinct from rollback: recovery of an interrupted or failed apply. The anchored rollback images only restore the
@@ -269,7 +277,7 @@ path or a migration, because the host re-classifies the change from its own diff
    an unexpected field, page token or missing entry is counted infrastructure, a transport outage waits uncounted
    (transient classes above); neither is ever "no vulnerabilities".
    The OSV evidence is the advisory IDs per pinned or installed name==version from that one batch query (at most
-   `MAX_OSV_VULNS` IDs, each a plain identifier); the reviewer judges any listed ID itself. Advisory details, affected
+   `MAX_OSV_VULNS` IDs, each a plain identifier); target pairs with listed advisory IDs are refused before review. Advisory details, affected
    ranges and fixed versions are not fetched, so none is stated or implied: an unlisted pair means "OSV knows of no
    advisory", nothing about fixes.
    Invariants of the dependency evidence (each backed by a fail-closed check and a test): (I1) every claim in the

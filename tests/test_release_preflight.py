@@ -169,17 +169,23 @@ def test_c1_authentic_envelope_beyond_capacity_is_reported_never_acknowledged(hw
 
 # --------------------------------------------------------------------------- C2/C3: acknowledgement lifecycle
 
-def test_c2_unacknowledged_observations_never_block_a_non_rollback_release(w):
-    """The gateway-side mirror of H21: observations the host has not acknowledged block no release that does not
-    consume them (IDLE, docs, an ordinary recipe change). They are still published every tick."""
-    svc._write_json(w.cfg.state, {"known_vulnerable": {"x==1.0": ["GHSA-1"]}})
+def test_c2_recipe_changes_require_observation_acknowledgement(w):
+    svc._write_json(w.cfg.state, {
+        "known_vulnerable": {"x==1.0": ["GHSA-1"]}
+    })
     assert w.tick(auto_ack=False)["outcome"] == "IDLE"
-    assert (w.cfg.outbox / rg.dependency_observation_inbox(w.keys["gateway"][1])).exists()   # republished
+
     running_lock(w)
     sha = bump(w)
     out = w.tick(auto_ack=False)
-    assert out["outcome"] == "FOUNDER_REQUIRED" and len(w.review_calls) == 1, out
-    assert rg.read_dependency_observations(w.cfg.ledger) is None
+
+    assert out["outcome"] == "WAITING_FOR_OBSERVATIONS", out
+    assert not w.review_calls
+    assert not w.check_calls
+    assert sha not in svc._read_state(w.cfg.state).get("done", {})
+
+    w.sync_observations()
+    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"
 
 
 def test_c2_crash_between_local_persistence_and_publication_is_republished(w, monkeypatch):
@@ -187,6 +193,10 @@ def test_c2_crash_between_local_persistence_and_publication_is_republished(w, mo
     nothing, and the next tick (any commit) republishes it for the host."""
     running_lock(w)
     bump(w)
+
+    svc.publish_dependency_observations(w.cfg, {})
+    w.sync_observations()
+    assert rg.read_dependency_observations(w.cfg.ledger) == {}
 
     def crash(cfg, known):
         raise KeyboardInterrupt("killed after the state write")
@@ -196,7 +206,10 @@ def test_c2_crash_between_local_persistence_and_publication_is_republished(w, mo
     monkeypatch.undo()
     assert svc._read_state(w.cfg.state)["known_vulnerable"] == {"a==0.9": ["GHSA-x"]}
     env = w.cfg.outbox / rg.dependency_observation_inbox(w.keys["gateway"][1])
-    assert not env.exists()
+    assert env.exists()
+    assert json.loads(env.read_text())["observations"] == {}
+    assert rg.read_dependency_observations(w.cfg.ledger) == {}
+
     w.tick(auto_ack=False)                                        # restart: any tick republishes
     assert json.loads(env.read_text())["observations"] == {"a==0.9": ["GHSA-x"]}
     w.sync_observations()                                         # the host imports it
@@ -803,4 +816,34 @@ def test_invalid_admission(hw, monkeypatch, case):
     assert out["outcome"] == "REJECTED", out
     assert facts == [] and calls == []
     assert not path.exists()
+    assert not hw.runs
+
+
+def test_recipe_host_rejects_known_vulnerable_target(hw: World):
+    # The host fixture constructs and returns the gateway-service World,
+    # adding hcfg, docker and deployment hooks to that same instance.
+    assert isinstance(hw, World)
+    running = running_lock(hw)
+    sha = bump(hw)
+
+    assert hw.inputs_of(sha) != hw.inputs_of(running)
+    assert hw.tick()["outcome"] == "FOUNDER_REQUIRED"
+
+    manifest = json.loads(next(
+        hw.cfg.founder_queue.glob(f"*-{sha}.json")
+    ).read_text())
+
+    svc.publish_dependency_observations(
+        hw.cfg, {"a==1.0": ["GHSA-test"]}
+    )
+    hw.sync_observations()
+
+    with pytest.raises(rg.Refused, match="known vulnerable"):
+        host.host_facts(
+            hw.hcfg, manifest,
+            rg.read_ledger(hw.cfg.ledger),
+            docker=hw.docker,
+        )
+
+    assert rg.read_ledger(hw.cfg.ledger)["last_sha"] == running
     assert not hw.runs

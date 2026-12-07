@@ -2067,12 +2067,66 @@ def test_dependency_archive_written_after_apply(keys, policy, tmp_path):
         )
 
     assert read() == d
+    assert event["dependency_archive_authority"] == (
+        rg.dependency_archive_authority(policy, keys["founder"][1])
+    )
+
+    # A governance transition must preserve historical verification.
+    rotated = policy | {
+        "version": policy["version"] + 1,
+        "repository": "other/repo",
+        "branch": "other-branch",
+        "gateway_key": keys["reviewer"][1],
+    }
+
+    assert rg.read_applied_dependency_evidence(
+        ledger, event, policy=rotated,
+        founder_key=keys["agent"][1],
+    ) == d
+
+    state = rg.read_ledger(ledger)
+
+    rg.check_archived_vulnerabilities(
+        ledger, state, None, d,
+        policy=rotated, founder_key=keys["agent"][1],
+    )
+
+    vulnerable = d | {"pins": [["a", "0.9", ""]]}
+
+    with pytest.raises(rg.Refused, match="known vulnerable"):
+        rg.check_archived_vulnerabilities(
+            ledger, state, None, vulnerable,
+            policy=rotated, founder_key=keys["agent"][1],
+        )
+
+    # Historical verification is not authorization to reuse a build
+    # under a different repository, policy or signing authority.
+    assert rg.find_applied_dependency_evidence(
+        ledger, state,
+        inputs=INPUTS, images=m["images"],
+        policy=rotated, founder_key=keys["agent"][1],
+    ) is None
 
     path = rg.dependency_archive_path(ledger, event["digest"])
     assert path.is_file()
     assert not path.stat().st_mode & 0o022
 
     original = path.read_bytes()
+
+    # A signature by the new founder cannot replace the historical one.
+    changed = json.loads(original)
+    changed["signature"] = rg.sign(
+        rg.canonical(changed["manifest"]),
+        keys["agent"][0], rg.NS_RELEASE,
+    )
+    path.write_bytes(rg.canonical(changed))
+
+    with pytest.raises(rg.Refused, match="signature mismatch"):
+        rg.read_applied_dependency_evidence(
+            ledger, event, policy=rotated,
+            founder_key=keys["agent"][1],
+        )
+
     path.write_bytes(b"{}")
 
     with pytest.raises(rg.Refused):
@@ -2361,6 +2415,9 @@ def test_dependency_archive_survives_interrupted_apply(
     assert path.is_file()
     assert rg.read_ledger(ledger)["pending"] == digest
     assert rg.read_ledger(ledger)["pending_dependency_archive_expected"] is True
+    assert rg.read_ledger(ledger)["pending_dependency_archive_authority"] == (
+        rg.dependency_archive_authority(policy, keys["founder"][1])
+    )
 
     def select():
         return rg.find_applied_dependency_evidence(
@@ -2389,6 +2446,20 @@ def test_dependency_archive_survives_interrupted_apply(
     assert not state.get("pending")
     assert path.is_file()
     assert state["last_sha"] == release_sha
+
+    if outcome == "applied":
+        event = rg.read_history(ledger)[-1]
+        assert event["dependency_archive_authority"] == (
+            rg.dependency_archive_authority(policy, keys["founder"][1])
+        )
+        rg.check_archived_vulnerabilities(
+            ledger, state, None, d,
+            policy=policy | {
+                "version": policy["version"] + 1,
+                "repository": "other/repo",
+            },
+            founder_key=keys["agent"][1],
+        )
 
     # Reconciliation does not promote an archive into
     # an independently applied rollback authorization.

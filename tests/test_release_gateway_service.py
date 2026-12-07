@@ -1142,7 +1142,13 @@ def test_historical_rollback_outage_e2e(w, known_affected, malformed):
         w.osv = affected_osv
         w.verdict = "REJECT"
 
-        assert w.tick()["outcome"] == "REVIEW_REFUSED"
+        review_count = len(w.review_calls)
+        assert w.inputs_of(rejected) != w.inputs_of(first)
+
+        out = w.tick()
+        assert out["outcome"] == "REFUSED", out
+        assert "known vulnerable" in out["detail"]
+        assert len(w.review_calls) == review_count
 
         assert "a==1.0" in svc._read_state(
             w.cfg.state
@@ -1279,25 +1285,31 @@ def test_transient_evidence_error_classification():
 
 
 def test_observation_ack_required_before_review(w):
-    # A non-rollback release does not consume the observation record, so an
-    # unacknowledged observation never holds it (C2). The observation is still
-    # published, and the host imports it on its next sync. Rollbacks do wait for
-    # acknowledgement: tests/test_release_preflight.py::test_c3_*.
     running_lock(w)
     bump(w)
 
     result = w.tick(auto_ack=False)
 
-    assert result["outcome"] == "FOUNDER_REQUIRED", result
-    assert len(w.review_calls) == 1
+    assert result["outcome"] == "WAITING_FOR_OBSERVATIONS", result
+    assert not w.review_calls
+    assert not w.check_calls
     assert rg.read_dependency_observations(w.cfg.ledger) is None
-    assert (w.cfg.outbox / rg.dependency_observation_inbox(w.keys["gateway"][1])).exists()
 
     w.sync_observations()
+    assert rg.read_dependency_observations(w.cfg.ledger) == {}
 
+    result = w.tick(auto_ack=False)
+    assert result["outcome"] == "WAITING_FOR_EVIDENCE", result
+    assert not w.review_calls
+
+    w.sync_observations()
     assert rg.read_dependency_observations(w.cfg.ledger) == {
         "a==0.9": ["GHSA-x"]
     }
+
+    result = tick_at(w, NOW + svc.EVIDENCE_RETRY_INTERVAL)
+    assert result["outcome"] == "FOUNDER_REQUIRED", result
+    assert len(w.review_calls) == 1
 
 
 def test_observation_record_is_monotonic(w):

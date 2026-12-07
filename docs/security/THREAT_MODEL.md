@@ -125,10 +125,10 @@ public source → CI runner → artifact → release gateway → production host
     PyPI or OSV access failure (including the evidence deadline) never counts toward the 3 attempts: the commit waits
     (`WAITING_FOR_EVIDENCE`, retried hourly, founder attention after 72 h). A malformed or unverifiable answer still counts;
     after the third that commit is `GIVEN_UP` and is never retried. Only a NEW commit (new SHA) gets a fresh budget.
-    No emergency bypass. A rollback (build inputs equal to an applied release's) prepared fresh gets the same
-    known-vulnerability and archive checks as one that reuses archived evidence; an unverifiable archive or host
-    observation record blocks it (founder action), it never skips the check. A previously applied hashed recipe may reuse
+    No emergency bypass. Every recipe change receives the same known-vulnerability and archive checks,
+    irrespective of build-input digest equality or historical evidence reuse. An unverifiable archive or host
+    observation record blocks the release; known vulnerable target pairs are refused before review. A previously applied hashed recipe may reuse
     verified build identity and inventory, but never archived OSV or PyPI query
     results. Both queries must be current. Permanent HTTP and TLS failures
-    consume the attempt budget. Recipe-changing rollback waits during outages. Recovery of an interrupted or failed apply is separate (anchored images restore the previous images;
+    consume the attempt budget. Recipe-changing releases wait during outages. Recovery of an interrupted or failed apply is separate (anchored images restore the previous images;
     they never undo an applied release).

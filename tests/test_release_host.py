@@ -55,7 +55,10 @@ def tmp_path(tmp_path_factory):
 
 
 @pytest.fixture
-def hw(tmp_path, monkeypatch):
+def hw(tmp_path, monkeypatch) -> World:
+    """Return the gateway-service World extended with host configuration,
+    Docker simulation and deployment hooks. All World methods remain available.
+    """
     monkeypatch.setattr(host, "RUN_ROOT", tmp_path / "run")             # production pins /run/company-os-deploy
     monkeypatch.setattr(host, "HOST_COMPOSE", tmp_path / "opt-docker-compose.yml")  # production: /opt/company-os
     monkeypatch.setattr(host, "LEDGER", tmp_path / "ledger.json")         # production pins /var/lib/release-host/...

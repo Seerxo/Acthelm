@@ -754,7 +754,7 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
             return True
 
         publish_dependency_observations(cfg, known)
-        return False
+        return rg.read_dependency_observations(cfg.ledger) == known
 
     def founder_action(sha, reason):
         """Host state (S) or preparation state (R), never a property of the commit: uncounted, not decided."""
@@ -768,8 +768,8 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         return record("WAITING_FOR_OBSERVATIONS", sha=sha, reason=why, since=since,
                       founder_attention=now - datetime.fromisoformat(since) > EVIDENCE_ESCALATE_AFTER)
 
-    def rollback_safeguards(sha, deps, waiting):
-        """A rollback proceeds only with every known observation acknowledged by the host, no target that is a known
+    def dependency_safeguards(sha, deps, waiting):
+        """A recipe change proceeds only with every known observation acknowledged by the host, no target that is a known
         vulnerable name==version (P: final), and every applied archive verified (S: founder action)."""
         try:
             ready, why = observations_ready(), "waiting for the host to persist dependency observations"
@@ -794,14 +794,14 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         return None
 
     # Observations not yet acknowledged survive a crash in the gateway's durable state; they are republished here
-    # on every tick, best effort. Nothing waits on it: only a rollback consumes the record (see `rollback` below).
+    # on every tick, best effort. Recipe changes consume the record; unrelated releases do not wait for acknowledgement.
     try:
         local = state.get("known_vulnerable", {})
         protected = rg.read_dependency_observations(cfg.ledger) or {}
         if local and rg.merge_vulnerability_observations(protected, local) != protected:
             publish_dependency_observations(cfg, local)
     except (rg.Refused, OSError, subprocess.SubprocessError):
-        pass   # ponytail: retried next tick; a rollback reports the same failure itself and waits
+        pass   # ponytail: retried next tick; a recipe change reports the same failure itself and waits
 
     if ledger.get("pending"):
         return record("WAITING", reason="host has an unreconciled pending release")
@@ -884,14 +884,10 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
                           sha=sha, reason=wait.removeprefix(FOUNDER_ACTION))
     facts = None
     historical = None
-    rollback = False
 
     if rg.recipe_paths_changed(paths):
         try:
             build_record, problem = read_build_record(cfg.builds, inputs)
-            # A recipe change back to the exact build inputs of an applied release is a rollback whichever evidence
-            # path it takes below (archived evidence or a fresh preparation): the rollback safeguards apply to both.
-            rollback = rg.applied_release_with_inputs(cfg.ledger, ledger, inputs)
 
             if (
                 not problem
@@ -942,10 +938,9 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         if facts is None:      # an exhausted inventory is the founder's (explicit status, never a silent wait)
             return record("FOUNDER_ACTION_REQUIRED" if wait.startswith(FOUNDER_ACTION) else "WAITING",
                           sha=sha, reason=wait.removeprefix(FOUNDER_ACTION))
-        if rollback:           # cheap, before the attempt is counted and before checks, OSV and PyPI
-            stop = rollback_safeguards(sha, facts, lambda why: observation_wait(sha, why))
-            if stop:
-                return stop
+        stop = dependency_safeguards(sha, facts, lambda why: observation_wait(sha, why))
+        if stop:
+            return stop
 
     # The attempt is recorded durably BEFORE the checks and the reviewer run: whatever fails afterwards (the
     # founder-queue or outbox write, signing, a crash) has already been counted, so the model is asked at most
@@ -1021,8 +1016,8 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         except rg.Refused as error:
             return _decide(cfg, state, sha, "REFUSED", str(error), now)
 
-    if rollback:   # again with this tick's fresh OSV answer; an unacknowledged one waits like an evidence outage
-        stop = rollback_safeguards(sha, dependencies,
+    if dependencies is not None:   # every recipe change, including fresh OSV observations
+        stop = dependency_safeguards(sha, dependencies,
                                    lambda why: _evidence_wait(cfg, state, sha, attempts, why, now))
         if stop:
             return stop
