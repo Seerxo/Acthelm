@@ -1145,7 +1145,7 @@ def _step(cfg: Config, *, now: datetime, run, observe, docker, spawn) -> dict:
         # Admission before host_facts acts on anything the manifest claims: an unsigned, malformed, replayed,
         # reordered or stale manifest is rejected here and never reaches host state (archives, observation record),
         # where degraded state would keep it as BLOCKED at the head of the queue. verify_release repeats it in full.
-        manifest = rg.admit_manifest(raw, signature, policy=policy, founder_key=founder_key, state=ledger)
+        manifest = rg.admit_manifest(raw, signature, policy=policy, founder_key=founder_key, state=ledger, now=now)
         facts = host_facts(cfg, manifest, ledger, docker)
         ack_compose = deploy_acknowledgements(manifest, facts)
         try:

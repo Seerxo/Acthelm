@@ -1309,9 +1309,9 @@ def chain_parent(state: dict) -> str | None:
     return state.get("chain_base") or state.get("last_sha")
 
 
-def admit_manifest(manifest_bytes: bytes, signature: str, *, policy: dict, founder_key: str, state: dict) -> dict:
+def admit_manifest(manifest_bytes: bytes, signature: str, *, policy: dict, founder_key: str, state: dict, now: datetime) -> dict:
     """The checks that need nothing but the manifest bytes, its signature, the policy and the ledger: JSON (nesting
-    included), shape, canonical form, approver and signature, pending, replay, sequence, bootstrap and parent. The
+    included), shape, canonical form, approver and signature, pending, replay, sequence, bootstrap, parent, policy, repository, branch and validity time. The
     host runs them before anything acts on what the manifest claims (host_facts), so an unsigned, replayed,
     reordered or stale manifest is refused (moved to rejected/) and can never reach host state or be kept as BLOCKED
     at the head of the queue. verify_release runs them again, under the ledger lock, as its first step."""
@@ -1337,6 +1337,13 @@ def admit_manifest(manifest_bytes: bytes, signature: str, *, policy: dict, found
         raise Refused("host is not bootstrapped: a founder-signed bootstrap must establish the production baseline")
     if m["parent_sha"] != chain_parent(state):
         raise Refused("manifest does not continue from the release currently applied")
+    if state.get("chain_base") and m["approver"] != "founder":
+        raise Refused("the first release after a rebase needs the founder's signature")
+    if m["policy_version"] != policy["version"]:
+        raise Refused("manifest was approved under a different policy version")
+    if (m["repository"], m["branch"]) != (policy["repository"], policy["branch"]):
+        raise Refused("manifest is for another repository or branch")
+    _check_time(m, now)
     return m
 
 
@@ -1349,15 +1356,9 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
     founder may sign: a lost or deleted ledger never re-opens automatic release. `history` loads the host's
     append-only release history; it is read only for a manifest that declares `rollback_to` (see _check_rollback).
     Returns the manifest when every check passes; raises Refused otherwise."""
-    m = admit_manifest(manifest_bytes, signature, policy=policy, founder_key=founder_key, state=state)
+    m = admit_manifest(manifest_bytes, signature, policy=policy, founder_key=founder_key, state=state, now=now)
     if host_facts.get("ancestor_of_parent") is not True:
         raise Refused("commit does not descend from the release currently applied")
-    if state.get("chain_base") and m["approver"] != "founder":
-        raise Refused("the first release after a rebase needs the founder's signature")
-    if m["policy_version"] != policy["version"]:
-        raise Refused("manifest was approved under a different policy version")
-    if (m["repository"], m["branch"]) != (policy["repository"], policy["branch"]):
-        raise Refused("manifest is for another repository or branch")
     if (host_facts.get("repository"), host_facts.get("branch")) != (policy["repository"], policy["branch"]):
         raise Refused("host fetched another repository or branch")
     if host_facts.get("sha") != m["sha"]:
@@ -1366,7 +1367,6 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
         raise Refused("payload digest differs from the host's own computation")
     if sorted(host_facts.get("changed_paths") or []) != sorted(m["changed_paths"]):
         raise Refused("changed paths differ from the host's own diff")
-    _check_time(m, now)
     _check_evidence(m, policy, host_facts.get("diff"), now, state["last_sha"])
     if ROLLBACK_FIELD in m:
         _check_rollback(m, host_facts, state, history)
