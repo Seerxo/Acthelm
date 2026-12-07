@@ -477,7 +477,14 @@ def _outgoing_credentials(diff: bytes) -> list[str]:
             added.setdefault(path, []).append(line[1:])
     # Per file, each added line and all added lines joined: a token split over adjacent literals is caught too.
     for path, lines in added.items():
-        if any(_CREDENTIAL.search(line) or _jwts(line) for line in lines) or _has_credential("\n".join(lines)):
+        if len(lines) == 1:
+            found = _has_credential(lines[0])
+        else:
+            found = any(
+                _CREDENTIAL.search(line) or _jwts(line)
+                for line in lines
+            ) or _has_credential("\n".join(lines))
+        if found:
             leaked.append(path)
     return leaked
 
