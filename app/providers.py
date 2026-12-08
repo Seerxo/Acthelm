@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Callable
 
@@ -705,7 +705,8 @@ class RemoteProvider(Provider):
             r = self._http().post(f"{self.url}/run", json=body, timeout=timeout_s + 60)
             r.raise_for_status()
             data = r.json()
-            return ProviderResult(**{**data, "health": Health(data["health"])})
+            known = {f.name for f in fields(ProviderResult)}   # a newer reasoner may add provenance fields
+            return ProviderResult(**{k: v for k, v in data.items() if k in known} | {"health": Health(data["health"])})
         except Exception as e:  # noqa: BLE001
             return ProviderResult(self.name, Health.BROKEN, error=provider_error(f"reasoner: {type(e).__name__}: {e}"))
 
