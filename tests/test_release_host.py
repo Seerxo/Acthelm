@@ -1733,6 +1733,7 @@ def test_recipe_diff_after_rebase_uses_running_tree_and_payload_scope(tmp_path):
 ])
 def test_all_new_image_builds_require_founder(hw, monkeypatch, path):
     monkeypatch.setattr(hw, "prepare", lambda sha: None)
+    monkeypatch.setattr(host, "api_inventory", lambda image, docker: {"image": image, "packages": []})
     sha = hw.commit("candidate", **{path: "changed\n"})
     hw.push()
     digest = hw.inputs_of(sha)
@@ -1759,6 +1760,37 @@ def test_all_new_image_builds_require_founder(hw, monkeypatch, path):
     assert ready["status"] == "ready"
     assert ready["images"] == hw.bound
     assert ready["recipe"] == "founder"
+    assert ready["inputs_digest"] == digest and ready["built_from_sha"] == sha
+    if path == ".dockerignore":
+        assert ready["installed"] == {"image": hw.bound["api"], "packages": []}
+    else:
+        assert "installed" not in ready
+
+
+def test_inventory_failure_is_recorded_without_gating_founder_preparation(hw, monkeypatch):
+    monkeypatch.setattr(hw, "prepare", lambda sha: None)
+    sha = hw.commit("recipe candidate", **{".dockerignore": "changed\n"})
+    hw.push()
+    digest = hw.inputs_of(sha)
+
+    def inventory(*args, **kwargs):
+        raise RuntimeError("inventory unavailable")
+
+    monkeypatch.setattr(host, "api_inventory", inventory)
+
+    def build(env, script):
+        images = " ".join(f"{name}={image}" for name, image in hw.bound.items())
+        return 0, f"BOUND inputs={digest} {images}\n"
+
+    with pytest.raises(rg.Refused, match="only the founder may build"):
+        host.prepare(hw.hcfg, sha, now=NOW, run=build, docker=hw.docker)
+    ready = host.prepare(hw.hcfg, sha, founder=True, now=NOW, run=build, docker=hw.docker)
+    assert ready["outcome"] == "PREPARED"
+    record = json.loads((hw.builds / f"{digest}.json").read_bytes())
+    assert record["status"] == "ready" and record["images"] == hw.bound
+    assert record["built_from_sha"] == sha and record["inputs_digest"] == digest
+    assert record["installed_problem"] == "the api image inventory failed: inventory unavailable"
+    assert "installed" not in record
 
 
 def test_requirements_in_alone_needs_founder_even_with_unchanged_images(hw):

@@ -96,6 +96,161 @@ def _missing_required(present: list[str], paths: tuple[str, ...]) -> list[str]:
 # changing `inputs_digest`; prepare and the bound-mode driver both refuse a compose file that differs from this.
 BUILD_TARGETS = {"api": "api", "worker": "worker", "reasoner": "reasoner", "egress": "egress"}
 
+# Dependency evidence is collected for review only; these helpers do not admit a release.
+BASE_PACKAGES = {"pip": "25.0.1"}
+APPROVED_PIP_UPGRADE = "26.3"
+OSV_SOURCE = "api.osv.dev"
+MAX_LOCK_BYTES = 2 << 20
+PROVENANCE_SOURCE = "pypi.org"
+MARKER_TARGETS = tuple({"python_version": "3.12", "python_full_version": "3.12.15", "sys_platform": "linux",
+                        "platform_system": "Linux", "os_name": "posix", "implementation_name": "cpython",
+                        "platform_python_implementation": "CPython", "platform_machine": m}
+                       for m in ("x86_64", "aarch64"))
+_MARKER_TOKEN = re.compile(r"\s*(?:(\(|\)|==|!=|<=|>=|<|>)|'([^']*)'|\"([^\"]*)\"|([a-z_]+))")
+_PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9.!+-]+)(?:\s*;\s*(\S.*))?")
+_HASH_OPTION = re.compile(r"--hash=sha256:([0-9a-f]{64})")
+_TOKEN = re.compile(r"\S+")
+MAX_LOCK_LINE = 64 * 1024
+
+
+def pep503(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+# shortcut: no in/not in/=== marker operators, add them when the lock needs them.
+def _marker(marker: str, env: dict) -> bool:
+    tokens, pos = [], 0
+    while pos < len(marker.rstrip()):
+        m = _MARKER_TOKEN.match(marker, pos)
+        if not m:
+            raise Refused(f"unsupported environment marker: {marker[:80]}")
+        literal = m[2] if m[2] is not None else m[3]
+        tokens.append(m[1] or (("'", literal) if literal is not None else m[4]))
+        pos = m.end()
+
+    def version(value):
+        if not re.fullmatch(r"\d+(\.\d+)*", value):
+            raise Refused(f"unsupported version in marker: {value}")
+        parts = [int(x) for x in value.split(".")]
+        while len(parts) > 1 and parts[-1] == 0:
+            parts.pop()
+        return tuple(parts)
+
+    def atom(i):
+        if tokens[i] == "(":
+            value, i = expr(i + 1)
+            if tokens[i] != ")":
+                raise Refused(f"unsupported environment marker: {marker[:80]}")
+            return value, i + 1
+        var, op, lit = tokens[i:i + 3]
+        if var not in env or op not in ("==", "!=", "<", "<=", ">", ">=") or not isinstance(lit, tuple):
+            raise Refused(f"unsupported environment marker: {marker[:80]}")
+        a, b = env[var], lit[1]
+        if var in ("python_version", "python_full_version"):
+            a, b = version(a), version(b)
+        elif op not in ("==", "!="):
+            raise Refused(f"unsupported environment marker: {marker[:80]}")
+        return {"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op], i + 3
+
+    def expr(i, ops=("or", "and")):
+        if not ops:
+            return atom(i)
+        value, i = expr(i, ops[1:])
+        while i < len(tokens) and tokens[i] == ops[0]:
+            right, i = expr(i + 1, ops[1:])
+            value = value or right if ops[0] == "or" else value and right
+        return value, i
+
+    try:
+        value, end = expr(0)
+    except (IndexError, ValueError, RecursionError):
+        raise Refused(f"unsupported environment marker: {marker[:80]}") from None
+    if end != len(tokens):
+        raise Refused(f"unsupported environment marker: {marker[:80]}")
+    return value
+
+
+def marker_holds(marker: str) -> bool:
+    if not marker:
+        return True
+    answers = {_marker(marker, env) for env in MARKER_TARGETS}
+    if len(answers) != 1:
+        raise Refused(f"environment marker depends on the host machine: {marker[:80]}")
+    return answers.pop()
+
+
+def pins_changed(old: list, new: list) -> list[list]:
+    def spec(pins):
+        return {n: v + (f" ; {m}" if m else "") for n, v, m in pins}
+    a, b = spec(old), spec(new)
+    return [[n, a.get(n), b.get(n)] for n in sorted(a.keys() | b.keys()) if a.get(n) != b.get(n)]
+
+
+def _split_hashes(line: str) -> tuple[str, list[str]]:
+    tokens = [(m.end(), m.group()) for m in _TOKEN.finditer(line)]
+    n = len(tokens)
+    while n and _HASH_OPTION.fullmatch(tokens[n - 1][1]):
+        n -= 1
+    spec = line[:tokens[n - 1][0]].strip() if n else ""
+    return spec, [_HASH_OPTION.fullmatch(t)[1] for _, t in tokens[n:]]
+
+
+def parse_lock(text: str, hashed: bool = False) -> list[tuple[list[str], list[str]]]:
+    if len(text) > MAX_LOCK_BYTES:
+        raise Refused(f"requirements.txt is larger than {MAX_LOCK_BYTES} bytes")
+    pins, buf = [], None
+    for raw in text.splitlines():
+        if len(raw) > MAX_LOCK_LINE or (buf is not None and len(buf) + len(raw) > MAX_LOCK_LINE):
+            raise Refused(f"requirements.txt has a line longer than {MAX_LOCK_LINE} characters")
+        cont = raw.rstrip().endswith("\\")
+        body = raw.rstrip()[:-1] if cont else raw
+        if buf is not None:
+            if "#" in raw or not raw.strip():
+                raise Refused("requirements.txt has a comment or blank line inside a continued line")
+            buf += " " + body.strip()
+        elif cont and "#" in raw:
+            raise Refused("requirements.txt continues a line that has a comment")
+        else:
+            buf = re.split(r"(?:^|\s)#", body, maxsplit=1)[0].strip()
+        if cont:
+            continue
+        line, buf = buf, None
+        if not line:
+            continue
+        spec, hashes = _split_hashes(line)
+        m = _PIN.fullmatch(spec)
+        if not m or "--" in spec:
+            raise Refused(f"requirements.txt line is not an exact == pin: {line[:80]}")
+        if hashed and not hashes:
+            raise Refused(f"requirements.txt pins {m[1][:80]} without --hash: the lock is not hash-pinned")
+        pins.append(([pep503(m[1]), m[2], (m[3] or "").strip()], hashes))
+    if buf is not None:
+        raise Refused("requirements.txt ends inside a continued line")
+    if not pins or len({p[0][0] for p in pins}) != len(pins):
+        raise Refused("requirements.txt is empty or pins a name twice")
+    return pins
+
+
+def parse_pins(text: str, hashed: bool = False) -> list[list[str]]:
+    return [row for row, _ in parse_lock(text, hashed)]
+
+
+def inventory_problem(packages: list, pins: list) -> str | None:
+    base_packages = dict(BASE_PACKAGES)
+    if ["pip", APPROVED_PIP_UPGRADE, ""] in pins:
+        base_packages["pip"] = APPROVED_PIP_UPGRADE
+    for n, v, marker in pins:
+        if n in base_packages and v != base_packages[n] and marker_holds(marker):
+            return f"lock pins base package {n}=={v}; the base image fixes {n}=={base_packages[n]}"
+    want = {**base_packages, **{n: v for n, v, marker in pins if marker_holds(marker)}}
+    for n, _, marker in pins:
+        if not marker_holds(marker) and n not in base_packages:
+            want.pop(n, None)
+    got = dict(packages)
+    wrong = sorted(f"{n}=={v}" for n, v in got.items() if want.get(n) != v)
+    missing = sorted(n for n in want if n not in got)
+    return f"not in the lock: {', '.join(wrong) or '-'}; missing: {', '.join(missing) or '-'}" if wrong or missing else None
+
 
 MAX_PAYLOAD_BYTES = 256 << 20           # transferred bytes per git stream, counted while reading (payload ~6 MB)
 MAX_PAYLOAD_ENTRIES = 20_000            # entries in the payload (it has ~700 on 2026-12-03)

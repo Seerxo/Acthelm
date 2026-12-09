@@ -13,14 +13,20 @@ reason. Attempts per commit are bounded (MAX_ATTEMPTS); a commit that was checke
 retried, so a model call is never repeated for the same content. The host verifier re-checks everything.
 """
 import fcntl
+import hashlib
 import http.client
 import json
+import re
 import socket
 import os
 import secrets
+import signal
 import stat
 import subprocess
 import sys
+import threading
+import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -31,6 +37,140 @@ IDENTITY_MAX_AGE = timedelta(minutes=15)
 MANIFEST_LIFETIME = timedelta(hours=2)
 REVIEW_TIMEOUT_S = 900
 MAX_BUILD_RECORD = 1 << 20           # a build record is a few KiB; the gateway reads nothing bigger
+OSV_URL, OSV_TIMEOUT_S, MAX_OSV_RESPONSE, MAX_OSV_VULNS = "https://api.osv.dev/v1", 30, 4 << 20, 64
+PYPI_URL, PYPI_TIMEOUT_S, MAX_PYPI_RESPONSE = "https://pypi.org/pypi", 30, 8 << 20
+MAX_PROVENANCE_PINS, PROVENANCE_BUDGET_S, OSV_BUDGET_S = 512, 600, 300
+
+
+class _hard_deadline:
+    """Bound the complete evidence collection even if a response drips data within its socket timeout."""
+    def __init__(self, seconds: int):
+        self.seconds, self.armed = seconds, False
+
+    def _fire(self, signum, frame):
+        raise TimeoutError(f"dependency evidence exceeded {self.seconds} seconds")
+
+    def __enter__(self):
+        if threading.current_thread() is threading.main_thread():
+            self.previous = signal.signal(signal.SIGALRM, self._fire)
+            signal.setitimer(signal.ITIMER_REAL, self.seconds)
+            self.armed = True
+        return self
+
+    def __exit__(self, *exc):
+        if self.armed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, self.previous)
+        return False
+
+
+def _unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _fetch(url: str, body: dict | None, timeout: int, cap: int, what: str) -> bytes:
+    request = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"content-type": "application/json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        if response.status != 200 or response.geturl() != url:
+            raise RuntimeError(f"{what} answered HTTP {response.status} from another URL")
+        raw = response.read(cap + 1)
+        if len(raw) > cap:
+            raise RuntimeError(f"{what} answered more than {cap} bytes")
+        declared = response.getheader("Content-Length")
+        if declared is not None and (not declared.isdigit() or int(declared) != len(raw)):
+            raise RuntimeError(f"{what} answered a truncated or malformed body")
+        return raw
+
+
+def _pypi_fetch(name: str, version: str) -> bytes:
+    return _fetch(f"{PYPI_URL}/{name}/{version}/json", None, PYPI_TIMEOUT_S, MAX_PYPI_RESPONSE, "PyPI")
+
+
+def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch, monotonic=time.monotonic) -> dict:
+    """Check every lock hash against the exact PyPI project release; errors never count as evidence."""
+    with _hard_deadline(PROVENANCE_BUDGET_S):
+        return _provenance_evidence(lock_text, now, fetch, monotonic)
+
+
+def _provenance_evidence(lock_text: str, now: datetime, fetch, monotonic) -> dict:
+    locked = rg.parse_lock(lock_text, hashed=True)
+    if len(locked) > MAX_PROVENANCE_PINS:
+        raise rg.Refused(f"the lock has {len(locked)} pins, more than {MAX_PROVENANCE_PINS}")
+    deadline, seen = monotonic() + PROVENANCE_BUDGET_S, []
+    for (name, version, _), hashes in locked:
+        if monotonic() > deadline:
+            raise TimeoutError("the PyPI provenance check exceeded its time budget")
+        raw = fetch(name, version)
+        if monotonic() > deadline:
+            raise TimeoutError("the PyPI provenance check exceeded its time budget")
+        seen.append(hashlib.sha256(raw).hexdigest())
+        answer = json.loads(raw, object_pairs_hook=_unique_keys)
+        files = answer.get("urls") if isinstance(answer, dict) else None
+        info = answer.get("info") if isinstance(answer, dict) else None
+        if not isinstance(info, dict) or info.get("version") != version \
+                or not isinstance(info.get("name"), str) or rg.pep503(info["name"]) != name \
+                or not isinstance(files, list) or not files:
+            raise ValueError(f"PyPI answered another project or version, or no files, for {name}=={version}")
+        published = set()
+        for item in files:
+            digest = (item.get("digests") or {}).get("sha256") if isinstance(item, dict) else None
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(f"PyPI answered a malformed digest for {name}=={version}")
+            published.add(digest)
+        unknown = sorted(set(hashes) - published)
+        if unknown:
+            raise rg.Refused(f"the lock's hash sha256:{unknown[0]} for {name}=={version} is not published by PyPI")
+    return {"source": rg.PROVENANCE_SOURCE, "queried_at": now.isoformat(),
+            "response_sha256": hashlib.sha256(rg.canonical(seen)).hexdigest(),
+            "pins": len(locked), "hashes": sum(len(hashes) for _, hashes in locked)}
+
+
+def _osv_fetch(path: str, body: dict) -> bytes:
+    return _fetch(f"{OSV_URL}/{path}", body, OSV_TIMEOUT_S, MAX_OSV_RESPONSE, "OSV")
+
+
+def _osv_result_ok(result) -> bool:
+    if not isinstance(result, dict) or set(result) - {"vulns"}:
+        return False
+    vulns = result.get("vulns", [])
+    return isinstance(vulns, list) and all(isinstance(v, dict) and set(v) == {"id", "modified"}
+                                           and isinstance(v["id"], str) and isinstance(v["modified"], str)
+                                           for v in vulns)
+
+
+def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch, monotonic=time.monotonic) -> dict:
+    """Query exact installed, pinned and changed-from versions; reject partial or malformed OSV batches."""
+    with _hard_deadline(OSV_BUDGET_S):
+        return _osv_evidence(facts, now, fetch, monotonic)
+
+
+def _osv_evidence(facts: dict, now: datetime, fetch, monotonic) -> dict:
+    queries = sorted({(n, v) for n, v in facts["installed"]["packages"]}
+                     | {(n, v) for n, v, _ in facts["pins"]}
+                     | {(n, old.split(" ; ")[0]) for n, old, _ in facts["pins_changed"] if old})
+    deadline = monotonic() + OSV_BUDGET_S
+    raw = fetch("querybatch", {"queries": [{"package": {"name": n, "ecosystem": "PyPI"}, "version": v}
+                                           for n, v in queries]})
+    if monotonic() > deadline:
+        raise TimeoutError("the OSV queries exceeded their time budget")
+    digest = hashlib.sha256(raw).hexdigest()
+    answer = json.loads(raw, object_pairs_hook=_unique_keys)
+    results = answer.get("results") if isinstance(answer, dict) and set(answer) == {"results"} else None
+    if not isinstance(results, list) or len(results) != len(queries) or not all(map(_osv_result_ok, results)):
+        raise ValueError("OSV answered a malformed, partial or paginated batch")
+    vulnerable = {f"{name}=={version}": sorted({item["id"] for item in result["vulns"]})
+                  for (name, version), result in zip(queries, results) if result.get("vulns")}
+    ids = sorted({item for found in vulnerable.values() for item in found})
+    if len(ids) > MAX_OSV_VULNS or not all(re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", item) for item in ids):
+        raise ValueError("OSV named too many or malformed advisories")
+    return {"source": rg.OSV_SOURCE, "queried_at": now.isoformat(), "response_sha256": digest,
+            "vulnerable": vulnerable}
 
 
 class Config:
