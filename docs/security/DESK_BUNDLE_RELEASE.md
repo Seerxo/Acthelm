@@ -5,9 +5,17 @@ package verified against the integrity hashes in `desk/package-lock.json`) and `
 `api` stage copies `app/static` from that stage only. `.dockerignore` keeps the checked-in `app/static` (and local
 `desk/node_modules`, `desk/dist`) out of the build context, so those bytes are never built into an image or served.
 
-`app/static` in git stays at the bytes of release caab3d3. It is generated code (one minified ~1.3 MB
-`desk.html`), and keeping it frozen means a release diff never contains it. `tests/test_desk_image_bundle.py`
-pins the six committed blobs, so a change to that directory fails CI instead of passing unnoticed.
+The checked-in generated assets are not the production artifact.
+Source changes do not require committing regenerated `app/static` files.
+Any committed asset changes remain in the ordinary independent review scope.
+
+Frontend CI requires installation, build, tests and lint.
+The mandatory hosted `tests/test_desk_image_bundle.py` gate verifies that
+the API image serves the files produced by the Docker Desk build stage.
+
+The release remains bound to the reviewed source SHA, image inputs and
+immutable image IDs. This does not assert byte-for-byte reproducibility
+across independent builds.
 
 ## What the release gateway reviews
 

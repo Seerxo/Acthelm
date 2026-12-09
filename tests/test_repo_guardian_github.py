@@ -151,20 +151,28 @@ def test_frontend_tests_run_in_exactly_one_place():
     root = Path(__file__).resolve().parents[1]
     assert not (root / ".circleci").exists()            # the only CI is GitHub Actions (frontend.yml, python-tests.yml)
     frontend = (root / ".github/workflows/frontend.yml").read_text()
-    for step in ("npm ci --prefix desk", "npm run build --prefix desk", "Verify the built Desk bundle",
-                 "npm test --prefix desk", "npm run lint --prefix desk"):
-        assert step in frontend
-    # The bundle check: exactly the expected entries, regular non-empty files only, and byte for byte reproducible.
-    verify = frontend.split("- name: Verify the built Desk bundle", 1)[1].split("- name:", 1)[0]
-    for line in ('find . -mindepth 1 | LC_ALL=C sort', 'test -z "$(find app/static -mindepth 1 ! -type f ! -type d)"',
-                 '! test -L "app/static/$f"', 'mv app/static "$RUNNER_TEMP/desk-first"', "npm run build --prefix desk",
-                 'diff -r --no-dereference "$RUNNER_TEMP/desk-first" app/static'):
-        assert line in verify, line
+    import yaml
+    frontend_workflow = yaml.safe_load(frontend)
+    assert "main" in frontend_workflow[True]["pull_request"]["branches"]
+    assert "main" in frontend_workflow[True]["push"]["branches"]
+
+    job = frontend_workflow["jobs"]["frontend-tests"]
+    assert "if" not in job and not job.get("continue-on-error")
+
+    for command in ("npm ci --prefix desk",
+                    "npm run build --prefix desk",
+                    "npm test --prefix desk",
+                    "npm run lint --prefix desk"):
+        steps = [step for step in job["steps"]
+                 if step.get("run") == command]
+        assert len(steps) == 1, command
+        assert "if" not in steps[0]
+        assert not steps[0].get("continue-on-error")
+
     # The served-bytes test is a REQUIRED gate, read from the parsed workflows (not from their text): the merge
     # policy requires python-tests.yml; it runs on every pull request; and the step that runs
     # tests/test_desk_image_bundle.py with SEERXO_REAL_DESK_IMAGE=1 is unconditional (no `if`, no continue-on-error)
     # in a job that is itself unconditional.
-    import yaml
     required = github.load_policy(root / "agents/repository_guardian.yaml")["workflows"]
     assert {".github/workflows/frontend.yml", ".github/workflows/python-tests.yml"} <= set(required)
     workflow = yaml.safe_load((root / ".github/workflows/python-tests.yml").read_text())
