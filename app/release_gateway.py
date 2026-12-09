@@ -47,6 +47,7 @@ NS_RECOVERY = "seerxo-ledger-recovery"            # founder only: rebuild a lost
 NS_RECONCILE = "seerxo-ledger-reconcile"          # founder only: close a `pending` release (applied/failed/abandoned)
 NS_REBASE = "seerxo-ledger-rebase"                 # founder only: move the release chain to another repository
 NS_REVIEW_REQUEST = "seerxo-review-request"      # the gateway key: only the gateway may ask for a release review
+NS_OBSERVATION_RECOVERY = "seerxo-observation-recovery"  # founder only: restore one exact anchored observation digest
 MANIFEST_VERSION = 2
 # The verifier and the root-side driver are installed as one versioned bundle; both carry this integer and refuse
 # to run when they disagree (release_host.bundle_problem).
@@ -1295,6 +1296,283 @@ def _append_history(ledger: Path, event: dict) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+    dfd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+# --------------------------------------------------------------------------- dependency observation persistence
+
+MAX_OBSERVATION_BYTES = 2 << 20
+OBSERVATION_EVENT = "dependency_observations"
+OBSERVATION_RESTORE_PREPARE = "dependency_observations_restore_prepare"
+OBSERVATION_RESTORED = "dependency_observations_restored"
+OBSERVATION_RECOVERY_FIELDS = {"kind", "host_id", "repository", "branch", "nonce", "issued_at", "expires_at",
+                               "history_sha256", "observations_sha256", "observations"}
+
+
+def dependency_observation_path(ledger: Path) -> Path:
+    return ledger.parent / "dependency-observations.json"
+
+
+def pending_dependency_observation_path(ledger: Path) -> Path:
+    return ledger.parent / "dependency-observations.pending.json"
+
+
+def observation_digest(observations: dict) -> str:
+    return hashlib.sha256(canonical(observations)).hexdigest()
+
+
+def merge_vulnerability_observations(*mappings: dict) -> dict:
+    """Monotonic union: once an advisory is observed, later snapshots cannot erase it."""
+    known = {}
+    for mapping in mappings:
+        if not isinstance(mapping, dict):
+            raise Refused("malformed vulnerability observations")
+        for package, advisories in mapping.items():
+            if (not isinstance(package, str) or not package or not isinstance(advisories, list) or not advisories
+                    or not all(isinstance(item, str) and item for item in advisories)):
+                raise Refused("malformed vulnerability observations")
+            known[package] = sorted(set(known.get(package, ())) | set(advisories))
+    if len(canonical(known)) > MAX_OBSERVATION_BYTES:
+        raise Refused("vulnerability observations exceed safe limit")
+    return known
+
+
+def _observation_history_state(ledger: Path) -> tuple[str | None, str | None]:
+    """Return (latest committed digest, exact pending digest); invalid or superseding history always refuses."""
+    committed = pending = None
+    restoring = None
+    for event in read_history(ledger):
+        kind = event.get("event")
+        if not isinstance(kind, str):
+            raise Refused("dependency observation history is malformed")
+        if kind == OBSERVATION_EVENT:
+            digest = event.get("observations_sha256")
+            if (restoring is not None or set(event) != {"event", "phase", "observations_sha256"}
+                    or event.get("phase") != "prepare"
+                    or not digest_ok(digest) or pending is not None):
+                raise Refused("dependency observation history is malformed or has an unfinished write")
+            pending = digest
+        elif kind == "dependency_observations_committed":
+            if (set(event) != {"event", "observations_sha256"} or pending is None
+                    or event.get("observations_sha256") != pending):
+                raise Refused("dependency observation history has an invalid commit")
+            committed, pending = pending, None
+        elif kind in {"dependency_observations_recovered", "observation_reestablish"}:
+            raise Refused("dependency observation supersession history is not supported")
+        elif kind == OBSERVATION_RESTORE_PREPARE:
+            digest, statement, history = (event.get("observations_sha256"), event.get("statement_sha256"),
+                                          event.get("history_sha256"))
+            if (set(event) != {"event", "observations_sha256", "statement_sha256", "history_sha256"}
+                    or restoring is not None or not digest_ok(digest) or digest not in {committed, pending}
+                    or not digest_ok(statement) or not digest_ok(history)):
+                raise Refused("dependency observation recovery history is invalid")
+            restoring = event
+        elif kind == OBSERVATION_RESTORED:
+            if (set(event) != {"event", "observations_sha256", "statement_sha256"} or restoring is None
+                    or event.get("observations_sha256") != restoring.get("observations_sha256")
+                    or event.get("statement_sha256") != restoring.get("statement_sha256") or pending is not None):
+                raise Refused("dependency observation recovery history is invalid")
+            committed, restoring = event["observations_sha256"], None
+    return committed, pending
+
+
+def _pending_observation_recovery(ledger: Path) -> dict | None:
+    pending = None
+    for event in read_history(ledger):
+        if event.get("event") == OBSERVATION_RESTORE_PREPARE:
+            pending = event
+        elif event.get("event") == OBSERVATION_RESTORED:
+            pending = None
+    return pending
+
+
+def _read_observation_record(ledger: Path, path: Path) -> dict:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise Refused("unreadable dependency observations") from None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        owner = ledger.parent.stat().st_uid
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != owner
+                or info.st_mode & 0o022 or info.st_size > 4 * MAX_OBSERVATION_BYTES):
+            raise Refused("untrusted dependency observations")
+        raw = stream.read(4 * MAX_OBSERVATION_BYTES + 1)
+    if len(raw) > 4 * MAX_OBSERVATION_BYTES:
+        raise Refused("oversized dependency observations")
+
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate JSON key")
+            value[key] = item
+        return value
+
+    try:
+        return merge_vulnerability_observations(json.loads(raw, object_pairs_hook=unique))
+    except (ValueError, TypeError, RecursionError):
+        raise Refused("malformed dependency observations") from None
+
+
+def _read_committed_dependency_observations(ledger: Path) -> dict | None:
+    committed, pending = _observation_history_state(ledger)
+    if pending is not None or _pending_observation_recovery(ledger) is not None:
+        raise Refused("dependency observation write needs exact-payload recovery")
+    path = dependency_observation_path(ledger)
+    try:
+        observations = _read_observation_record(ledger, path)
+    except FileNotFoundError:
+        if committed is not None:
+            raise Refused("the established dependency observation record is missing; founder recovery is required")
+        return None
+    if committed is None or observation_digest(observations) != committed:
+        raise Refused("dependency observations are not the latest committed record")
+    return observations
+
+
+def _finalize_pending_dependency_observations(ledger: Path) -> bool:
+    """Caller holds _locked(ledger). Finalize only a prepared payload or founder-authorized recovery payload."""
+    committed, pending = _observation_history_state(ledger)
+    restoring = _pending_observation_recovery(ledger)
+    if pending is None and restoring is None:
+        return False
+    authorized_recovery = restoring is not None
+    expected = restoring["observations_sha256"] if authorized_recovery else pending
+    if pending is not None and expected != pending:
+        raise Refused("founder recovery digest differs from the prepared observation digest")
+
+    try:
+        record = _read_observation_record(ledger, dependency_observation_path(ledger))
+    except FileNotFoundError:
+        record = None
+    except Refused:
+        if not authorized_recovery:
+            raise
+        record = None
+    record_digest = observation_digest(record) if record is not None else None
+    if record_digest != expected:
+        if record is not None and record_digest != committed and not authorized_recovery:
+            raise Refused("dependency observation record is inconsistent with its committed and prepared digests")
+        if record is None and committed is not None and not authorized_recovery:
+            raise Refused("the established dependency observation record is missing; founder recovery is required")
+        try:
+            staged = _read_observation_record(ledger, pending_dependency_observation_path(ledger))
+        except (FileNotFoundError, Refused):
+            staged = None
+        if staged is None or observation_digest(staged) != expected:
+            raise Refused("dependency observation payload does not match its prepared or authorized digest")
+        if record is not None and record_digest == committed and merge_vulnerability_observations(record, staged) != staged:
+            raise Refused("pending dependency observation payload would shrink the committed advisory union")
+        _write_atomic(dependency_observation_path(ledger), staged)
+    if pending is not None:
+        _append_history(ledger, {"event": "dependency_observations_committed", "observations_sha256": pending})
+    if observation_digest(_read_observation_record(ledger, dependency_observation_path(ledger))) != expected:
+        raise Refused("pending dependency observations could not be verified after commit")
+    if authorized_recovery:
+        _append_history(ledger, {"event": OBSERVATION_RESTORED, "observations_sha256": expected,
+                                 "statement_sha256": restoring["statement_sha256"]})
+    return True
+
+
+def finalize_pending_dependency_observations(ledger: Path) -> bool:
+    with _locked(ledger):
+        return _finalize_pending_dependency_observations(ledger)
+
+
+def read_dependency_observations(ledger: Path) -> dict | None:
+    """Read the latest committed record; never infer an empty record after one has been anchored."""
+    with _locked(ledger):
+        _finalize_pending_dependency_observations(ledger)
+        return _read_committed_dependency_observations(ledger)
+
+
+def write_dependency_observations(ledger: Path, observations: dict) -> dict:
+    """Persist a monotonic union using staged payload, durable prepare, atomic record, durable commit."""
+    incoming = merge_vulnerability_observations(observations)
+    with _locked(ledger):
+        _finalize_pending_dependency_observations(ledger)
+        current = _read_committed_dependency_observations(ledger)
+        merged = merge_vulnerability_observations(current or {}, incoming)
+        if current is not None and merged == current:
+            return current
+        digest = observation_digest(merged)
+        _write_atomic(pending_dependency_observation_path(ledger), merged)
+        _append_history(ledger, {"event": OBSERVATION_EVENT, "phase": "prepare", "observations_sha256": digest})
+        _write_atomic(dependency_observation_path(ledger), merged)
+        _append_history(ledger, {"event": "dependency_observations_committed", "observations_sha256": digest})
+        return _read_committed_dependency_observations(ledger)
+
+
+def recover_dependency_observations(ledger: Path, statement: bytes, signature: str, *, founder_key: str,
+                                    host_id: str, repository: str, branch: str, now: datetime) -> dict:
+    """Restore only the exact observation digest and history snapshot named by a fresh founder signature."""
+    with _locked(ledger):
+        committed, pending = _observation_history_state(ledger)
+        authorized = pending or committed
+        if authorized is None:
+            raise Refused("there is no established dependency observation digest to recover")
+        restoring = _pending_observation_recovery(ledger)
+        try:
+            existing = _read_observation_record(ledger, dependency_observation_path(ledger))
+        except (FileNotFoundError, Refused):
+            existing = None
+        if (restoring is None and existing is not None
+                and (pending is None and observation_digest(existing) == committed
+                     or pending is not None and observation_digest(existing) == pending)):
+            raise Refused("the dependency observation record is intact; founder recovery is only for unusable state")
+        if len(statement) > 4 * MAX_OBSERVATION_BYTES or not verify(statement, signature, founder_key,
+                                                                    NS_OBSERVATION_RECOVERY):
+            raise Refused("observation recovery statement is not signed by the pinned founder key")
+        try:
+            data = json.loads(statement)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            raise Refused("observation recovery statement is not valid JSON") from None
+        if (not isinstance(data, dict) or set(data) != OBSERVATION_RECOVERY_FIELDS or data.get("kind") != "recover"
+                or canonical(data) != statement):
+            raise Refused("observation recovery statement has the wrong shape or is not canonical")
+        if (data.get("host_id") != host_id or data.get("repository") != repository or data.get("branch") != branch):
+            raise Refused("observation recovery statement is for another host, repository or branch")
+        if not isinstance(data.get("nonce"), str) or not re.fullmatch(r"[0-9a-f]{32,64}", data["nonce"]):
+            raise Refused("observation recovery statement needs a random nonce")
+        issued, expires = _ts(data.get("issued_at")), _ts(data.get("expires_at"))
+        if issued.timestamp() > now.timestamp() + CLOCK_SKEW_S or now >= expires \
+                or (expires - issued).total_seconds() > MAX_LIFETIME_S:
+            raise Refused("observation recovery statement is expired, future-dated or too long-lived")
+        observations = merge_vulnerability_observations(data.get("observations"))
+        if data.get("observations_sha256") != authorized or observation_digest(observations) != authorized:
+            raise Refused("observation recovery payload does not match the exact authorized digest")
+        if pending is not None and existing is not None and observation_digest(existing) == committed \
+                and merge_vulnerability_observations(existing, observations) != observations:
+            raise Refused("observation recovery would shrink the committed advisory union")
+        statement_digest = hashlib.sha256(statement).hexdigest()
+        events = read_history(ledger)
+        if any(e.get("event") == OBSERVATION_RESTORED and e.get("statement_sha256") == statement_digest
+               for e in events):
+            raise Refused("replay: this observation recovery statement was already used")
+        if restoring is None:
+            history = history_path(ledger).read_bytes()
+            history_digest = hashlib.sha256(history).hexdigest()
+            if data.get("history_sha256") != history_digest:
+                raise Refused("observation recovery statement names a different history")
+        elif (restoring.get("statement_sha256") != statement_digest
+              or restoring.get("history_sha256") != data.get("history_sha256")):
+            raise Refused("another founder recovery is already pending")
+
+        # Stage the signed payload before its durable authorization marker; startup can finish only this exact digest.
+        _write_atomic(pending_dependency_observation_path(ledger), observations)
+        if restoring is None:
+            _append_history(ledger, {"event": OBSERVATION_RESTORE_PREPARE, "observations_sha256": authorized,
+                                     "statement_sha256": statement_digest,
+                                     "history_sha256": data["history_sha256"]})
+        _finalize_pending_dependency_observations(ledger)
+        return _read_committed_dependency_observations(ledger)
 
 
 MOVES = ("bootstrap", "applied", "recovery", "reconcile", "rebase")

@@ -1497,3 +1497,279 @@ def test_a_reconcile_statement_already_in_history_is_refused_even_if_the_ledger_
     rg.reconcile(ledger, raw, sig, **args)
     ledger.write_text(json.dumps(pending))                                # the ledger write "was lost"
     refused("already in the release history", rg.reconcile, ledger, raw, sig, **args)
+
+
+# --------------------------------------------------------------------------- E06: dependency observation persistence
+
+def _observation_recovery(keys, ledger, observations, *, digest=None, **over):
+    import hashlib
+    history = rg.history_path(ledger).read_bytes()
+    body = {"kind": "recover", "host_id": "host-1", "repository": "seerxo/os", "branch": "main",
+            "nonce": "aa" * 16, "issued_at": NOW.isoformat(), "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "history_sha256": hashlib.sha256(history).hexdigest(),
+            "observations_sha256": digest or rg.observation_digest(observations), "observations": observations} | over
+    raw = rg.canonical(body)
+    return raw, rg.sign(raw, keys["founder"][0], rg.NS_OBSERVATION_RECOVERY)
+
+
+def test_dependency_observations_initialize_and_only_grow(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    assert rg.read_dependency_observations(ledger) is None
+    assert rg.write_dependency_observations(ledger, {"demo==1": ["GHSA-b", "GHSA-a"]}) == {
+        "demo==1": ["GHSA-a", "GHSA-b"]}
+    assert rg.write_dependency_observations(ledger, {"demo==1": ["GHSA-b"], "other==2": ["GHSA-c"]}) == {
+        "demo==1": ["GHSA-a", "GHSA-b"], "other==2": ["GHSA-c"]}
+    assert rg.read_dependency_observations(ledger) == rg._read_observation_record(
+        ledger, rg.dependency_observation_path(ledger))
+    assert rg._observation_history_state(ledger) == (rg.observation_digest(
+        {"demo==1": ["GHSA-a", "GHSA-b"], "other==2": ["GHSA-c"]}), None)
+
+
+@pytest.mark.parametrize("crash_after", ["stage", "prepare", "record", "commit"])
+def test_dependency_observation_restart_recovers_only_the_exact_prepared_payload(keys, tmp_path, monkeypatch,
+                                                                                 crash_after):
+    ledger = tmp_path / "ledger.json"
+    before = {"demo==1": ["GHSA-a"]}
+    update = {"demo==1": ["GHSA-b"]}
+    rg.write_dependency_observations(ledger, before)
+    write_atomic, append_history = rg._write_atomic, rg._append_history
+    crashed = False
+
+    def crash_write(path, value):
+        nonlocal crashed
+        write_atomic(path, value)
+        if crash_after == "stage" and path == rg.pending_dependency_observation_path(ledger) and not crashed:
+            crashed = True
+            raise RuntimeError("crash after stage")
+        if crash_after == "record" and path == rg.dependency_observation_path(ledger) and not crashed:
+            crashed = True
+            raise RuntimeError("crash after record")
+
+    def crash_history(path, event):
+        nonlocal crashed
+        append_history(path, event)
+        if crash_after == "prepare" and event.get("phase") == "prepare" and not crashed:
+            crashed = True
+            raise RuntimeError("crash after prepare")
+        if crash_after == "commit" and event.get("event") == "dependency_observations_committed" and not crashed:
+            crashed = True
+            raise RuntimeError("crash after commit")
+
+    monkeypatch.setattr(rg, "_write_atomic", crash_write)
+    monkeypatch.setattr(rg, "_append_history", crash_history)
+    with pytest.raises(RuntimeError, match="crash after"):
+        rg.write_dependency_observations(ledger, update)
+    assert crashed
+    monkeypatch.setattr(rg, "_write_atomic", write_atomic)
+    monkeypatch.setattr(rg, "_append_history", append_history)
+
+    if crash_after == "stage":
+        assert rg.read_dependency_observations(ledger) == before
+        assert rg.write_dependency_observations(ledger, update) == {"demo==1": ["GHSA-a", "GHSA-b"]}
+    else:
+        assert rg.read_dependency_observations(ledger) == {"demo==1": ["GHSA-a", "GHSA-b"]}
+    assert rg._observation_history_state(ledger)[1] is None
+
+
+def test_orphaned_unprepared_payload_is_never_treated_as_observation_state(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    rg._write_atomic(rg.pending_dependency_observation_path(ledger), {"demo==1": ["GHSA-forged"]})
+    assert rg.read_dependency_observations(ledger) is None
+    assert rg.write_dependency_observations(ledger, {"demo==1": ["GHSA-authorized"]}) == {
+        "demo==1": ["GHSA-authorized"]}
+    assert "GHSA-forged" not in str(rg.read_dependency_observations(ledger))
+
+
+def test_staged_payload_that_does_not_match_the_prepared_digest_blocks_without_replacement(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    committed = {"demo==1": ["GHSA-a"]}
+    rg.write_dependency_observations(ledger, committed)
+    authorized = {"demo==1": ["GHSA-a", "GHSA-b"]}
+    rg._append_history(ledger, {"event": rg.OBSERVATION_EVENT, "phase": "prepare",
+                               "observations_sha256": rg.observation_digest(authorized)})
+    forged = {"demo==1": ["GHSA-forged"]}
+    rg._write_atomic(rg.pending_dependency_observation_path(ledger), forged)
+    with pytest.raises(rg.Refused, match="does not match its prepared or authorized digest"):
+        rg.read_dependency_observations(ledger)
+    assert rg._read_observation_record(ledger, rg.dependency_observation_path(ledger)) == committed
+    assert rg._observation_history_state(ledger)[1] == rg.observation_digest(authorized)
+
+
+def test_pending_finalization_refuses_a_payload_that_shrinks_the_committed_union(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    committed = {"demo==1": ["GHSA-a", "GHSA-b"]}
+    shrinking = {"demo==1": ["GHSA-a"]}
+    rg.write_dependency_observations(ledger, committed)
+    rg._write_atomic(rg.pending_dependency_observation_path(ledger), shrinking)
+    rg._append_history(ledger, {"event": rg.OBSERVATION_EVENT, "phase": "prepare",
+                               "observations_sha256": rg.observation_digest(shrinking)})
+    with pytest.raises(rg.Refused, match="shrink the committed advisory union"):
+        rg.finalize_pending_dependency_observations(ledger)
+    assert rg._read_observation_record(ledger, rg.dependency_observation_path(ledger)) == committed
+
+
+def _pending_observation_recovery_case(keys, ledger):
+    before, prepared = {"demo==1": ["GHSA-a"]}, {"demo==1": ["GHSA-a", "GHSA-b"]}
+    rg.write_dependency_observations(ledger, before)
+    digest = rg.observation_digest(prepared)
+    rg._append_history(ledger, {"event": rg.OBSERVATION_EVENT, "phase": "prepare", "observations_sha256": digest})
+    rg.dependency_observation_path(ledger).write_text("corrupt primary")
+    return prepared, _observation_recovery(keys, ledger, prepared)
+
+
+def test_founder_recovery_restores_pending_digest_over_a_corrupt_primary(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    prepared, (raw, signature) = _pending_observation_recovery_case(keys, ledger)
+    result = rg.recover_dependency_observations(
+        ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
+        branch="main", now=NOW)
+    assert result == prepared
+    assert rg._observation_history_state(ledger) == (rg.observation_digest(prepared), None)
+    assert [e["event"] for e in rg.read_history(ledger) if e.get("event", "").startswith("dependency_observations_")][-2:] == [
+        "dependency_observations_committed", "dependency_observations_restored"]
+
+
+@pytest.mark.parametrize("crash_after", ["restore_prepare", "record", "commit", "restored"])
+def test_founder_recovery_resumes_durably_and_blocks_replay(keys, tmp_path, monkeypatch, crash_after):
+    ledger = tmp_path / "ledger.json"
+    prepared, (raw, signature) = _pending_observation_recovery_case(keys, ledger)
+    write_atomic, append_history = rg._write_atomic, rg._append_history
+    crashed = False
+
+    def crash_write(path, value):
+        nonlocal crashed
+        write_atomic(path, value)
+        if crash_after == "record" and path == rg.dependency_observation_path(ledger) and not crashed:
+            crashed = True
+            raise RuntimeError("crash after primary restore")
+
+    def crash_append(path, event):
+        nonlocal crashed
+        append_history(path, event)
+        wanted = {"restore_prepare": rg.OBSERVATION_RESTORE_PREPARE, "commit": "dependency_observations_committed",
+                  "restored": rg.OBSERVATION_RESTORED}.get(crash_after)
+        if event.get("event") == wanted and not crashed:
+            crashed = True
+            raise RuntimeError("crash after recovery history")
+
+    monkeypatch.setattr(rg, "_write_atomic", crash_write)
+    monkeypatch.setattr(rg, "_append_history", crash_append)
+    with pytest.raises(RuntimeError, match="crash after"):
+        rg.recover_dependency_observations(
+            ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
+            branch="main", now=NOW)
+    assert crashed
+    monkeypatch.setattr(rg, "_write_atomic", write_atomic)
+    monkeypatch.setattr(rg, "_append_history", append_history)
+
+    assert rg.read_dependency_observations(ledger) == prepared
+    events = rg.read_history(ledger)
+    assert sum(e.get("event") == rg.OBSERVATION_RESTORED for e in events) == 1
+    rg.dependency_observation_path(ledger).unlink()
+    with pytest.raises(rg.Refused, match="replay"):
+        rg.recover_dependency_observations(
+            ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
+            branch="main", now=NOW)
+    assert not rg.dependency_observation_path(ledger).exists()
+
+
+def test_missing_anchored_observation_record_blocks_reads_and_writes(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    rg.write_dependency_observations(ledger, {"demo==1": ["GHSA-a"]})
+    rg.dependency_observation_path(ledger).unlink()
+    with pytest.raises(rg.Refused, match="missing"):
+        rg.read_dependency_observations(ledger)
+    with pytest.raises(rg.Refused, match="missing"):
+        rg.write_dependency_observations(ledger, {"demo==1": ["GHSA-b"]})
+    assert not rg.dependency_observation_path(ledger).exists()
+
+
+def test_malformed_anchored_observation_record_blocks_and_needs_exact_founder_recovery(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    observations = {"demo==1": ["GHSA-a"]}
+    rg.write_dependency_observations(ledger, observations)
+    record = rg.dependency_observation_path(ledger)
+    record.write_text('{"demo==1":["GHSA-forged"]}')
+    with pytest.raises(rg.Refused, match="not the latest committed"):
+        rg.read_dependency_observations(ledger)
+    raw, signature = _observation_recovery(keys, ledger, observations)
+    assert rg.recover_dependency_observations(
+        ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
+        branch="main", now=NOW) == observations
+
+
+@pytest.mark.parametrize("corruption", ["invalid-json", "invalid-event", "invalid-digest", "supersession"])
+def test_malformed_or_superseding_observation_history_fails_closed(keys, tmp_path, corruption):
+    ledger = tmp_path / "ledger.json"
+    rg.write_dependency_observations(ledger, {"demo==1": ["GHSA-a"]})
+    history = rg.history_path(ledger)
+    if corruption == "invalid-json":
+        history.write_bytes(history.read_bytes() + b"{")
+    else:
+        event = ({"event": []} if corruption == "invalid-event" else
+                 {"event": "dependency_observations_committed", "observations_sha256": "bad"}
+                 if corruption == "invalid-digest" else
+                 {"event": "dependency_observations_recovered", "supersedes_sha256": "0" * 64,
+                  "observations_sha256": "1" * 64})
+        with history.open("ab") as stream:
+            stream.write(rg.canonical(event) + b"\n")
+    with pytest.raises(rg.Refused):
+        rg.read_dependency_observations(ledger)
+
+
+def test_founder_recovery_restores_only_the_exact_anchored_digest(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    observations = {"demo==1": ["GHSA-a"]}
+    rg.write_dependency_observations(ledger, observations)
+    rg.dependency_observation_path(ledger).unlink()
+    raw, signature = _observation_recovery(keys, ledger, observations)
+    args = dict(founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
+    assert rg.recover_dependency_observations(ledger, raw, signature, **args) == observations
+    with pytest.raises(rg.Refused, match="intact"):
+        rg.recover_dependency_observations(ledger, raw, signature, **args)
+
+
+def test_founder_cannot_recover_a_different_digest_or_another_host(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    observations = {"demo==1": ["GHSA-a"]}
+    rg.write_dependency_observations(ledger, observations)
+    rg.dependency_observation_path(ledger).unlink()
+    args = dict(founder_key=keys["founder"][1], repository="seerxo/os", branch="main", now=NOW)
+    raw, signature = _observation_recovery(keys, ledger, {"demo==1": ["GHSA-other"]})
+    with pytest.raises(rg.Refused, match="exact authorized digest"):
+        rg.recover_dependency_observations(ledger, raw, signature, host_id="host-1", **args)
+    raw, signature = _observation_recovery(keys, ledger, observations, host_id="another-host")
+    with pytest.raises(rg.Refused, match="another host"):
+        rg.recover_dependency_observations(ledger, raw, signature, host_id="host-1", **args)
+    assert not rg.dependency_observation_path(ledger).exists()
+
+
+def test_founder_recovery_restores_a_missing_pending_payload_without_supersession(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    before, prepared = {"demo==1": ["GHSA-a"]}, {"demo==1": ["GHSA-a", "GHSA-b"]}
+    rg.write_dependency_observations(ledger, before)
+    digest = rg.observation_digest(prepared)
+    rg._write_atomic(rg.pending_dependency_observation_path(ledger), prepared)
+    rg._append_history(ledger, {"event": rg.OBSERVATION_EVENT, "phase": "prepare", "observations_sha256": digest})
+    rg.pending_dependency_observation_path(ledger).unlink()
+    raw, signature = _observation_recovery(keys, ledger, prepared)
+    result = rg.recover_dependency_observations(
+        ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
+        branch="main", now=NOW)
+    assert result == prepared
+    assert rg._observation_history_state(ledger) == (digest, None)
+    assert all(e.get("event") != "dependency_observations_recovered" for e in rg.read_history(ledger))
+
+
+def test_founder_recovery_cannot_shrink_an_intact_prior_committed_union(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    committed, smaller = {"demo==1": ["GHSA-a", "GHSA-b"]}, {"demo==1": ["GHSA-a"]}
+    rg.write_dependency_observations(ledger, committed)
+    digest = rg.observation_digest(smaller)
+    rg._append_history(ledger, {"event": rg.OBSERVATION_EVENT, "phase": "prepare", "observations_sha256": digest})
+    raw, signature = _observation_recovery(keys, ledger, smaller)
+    with pytest.raises(rg.Refused, match="shrink the committed advisory union"):
+        rg.recover_dependency_observations(
+            ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
+            branch="main", now=NOW)
+    assert rg._read_observation_record(ledger, rg.dependency_observation_path(ledger)) == committed
