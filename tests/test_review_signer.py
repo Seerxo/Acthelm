@@ -181,6 +181,25 @@ def test_dependency_evidence_from_another_release_is_refused_before_the_reviewer
     assert reasoner.calls == []
 
 
+@pytest.mark.parametrize("fmt", ["release", "release+dependencies"])
+def test_an_oversized_reasoner_request_is_refused_before_the_nonce_and_the_reviewer(k, fmt):
+    from tests.test_release_reasoner_request_size import ALL, FORMATS, sized
+    at = sized(rg.MAX_REASONER_BODY, ALL, FORMATS[fmt])
+    over = rg.review_packet("seerxo/os", at["base"], at["sha"], at["diff"] + "x", at["nonce"], at.get("dependencies"))
+    reasoner = Reasoner()
+    s = signer(k, reasoner)
+    status, body = s.handle(request(k, over))
+    assert status == 400 and reasoner.calls == [] and s.nonces == {}
+    assert body == {"error": "the review request for this packet exceeds the reviewer's request limit",
+                    "reasoner_request_bytes": rg.MAX_REASONER_BODY + 1,
+                    "max_reasoner_request_bytes": rg.MAX_REASONER_BODY, "packet_formats": rg.PACKET_FORMATS}
+    status, _ = s.handle(request(k, at))                   # the same nonce is still unused, and the limit is inclusive
+    assert status == 200
+    call, = reasoner.calls
+    assert len(rg.encode_reasoner_request(call)) == rg.MAX_REASONER_BODY
+    assert json.loads(call["prompt"][len(rg.review_prompt(at)):]) == at   # the whole packet, nothing cut
+
+
 class SlowNonces(dict):
     """Widens the check-then-set window so a missing lock is observed, not left to scheduling luck."""
 

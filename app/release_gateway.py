@@ -993,6 +993,27 @@ def reasoner_request(packet: dict, provider: str, timeout_s: int) -> dict:
             "timeout_s": timeout_s, "max_turns": 1}
 
 
+# company-reasoner refuses a /run body longer than this (app.reasoner.MAX_BODY, inclusive). Repeated here because the
+# signer image has no app.reasoner; tests keep the two equal. Never raised to fit a release: an oversized one is refused.
+MAX_REASONER_BODY = 2_000_000
+
+
+def encode_reasoner_request(body: dict) -> bytes:
+    """The exact bytes POSTed to company-reasoner /run. ensure_ascii (the default) keeps them ASCII: multibyte text,
+    escapes and lone surrogates all count as their escaped form, never truncated."""
+    return json.dumps(body).encode()
+
+
+def reasoner_request_size(packet: dict, provider: str, timeout_s: int) -> int:
+    """Bytes of the /run body the signer would send for a packet that already passed valid_packet."""
+    return len(encode_reasoner_request(reasoner_request(packet, provider, timeout_s)))
+
+
+def reasoner_request_fits(packet: dict, provider: str, timeout_s: int) -> bool:
+    """Whether company-reasoner would accept that body. A packet that does not fit can never be reviewed."""
+    return reasoner_request_size(packet, provider, timeout_s) <= MAX_REASONER_BODY
+
+
 def review_request(packet: dict, issued_at: str) -> bytes:
     """What the gateway signs to ask company-review-signer for a review: only the gateway key can obtain a signed
     verdict, so no agent can use the production reviewer as an oracle to tune a diff until it passes."""

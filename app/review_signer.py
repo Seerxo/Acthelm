@@ -223,6 +223,11 @@ class Signer:
         if not isinstance(body, dict) or set(body) != REQUEST_FIELDS or not rg.valid_packet(body["packet"]):
             return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed",
                          "packet_formats": rg.PACKET_FORMATS}
+        size = rg.reasoner_request_size(body["packet"], self.provider, REVIEW_TIMEOUT_S)
+        if size > rg.MAX_REASONER_BODY:        # before the nonce is used and before the reasoner is asked
+            return 400, {"error": "the review request for this packet exceeds the reviewer's request limit",
+                         "reasoner_request_bytes": size, "max_reasoner_request_bytes": rg.MAX_REASONER_BODY,
+                         "packet_formats": rg.PACKET_FORMATS}
         packet, asked_at, now = body["packet"], body["issued_at"], self.clock()
         try:
             age = (now - datetime.fromisoformat(asked_at)).total_seconds()
@@ -297,7 +302,7 @@ class Signer:
 
 def reasoner_ask(url: str):
     def ask(body: dict) -> dict:
-        req = urllib.request.Request(url.rstrip("/") + "/run", data=json.dumps(body).encode(), method="POST",
+        req = urllib.request.Request(url.rstrip("/") + "/run", data=rg.encode_reasoner_request(body), method="POST",
                                      headers={"content-type": "application/json"})
         with urllib.request.urlopen(req, timeout=REVIEW_TIMEOUT_S + 60) as resp:
             return json.loads(resp.read())
