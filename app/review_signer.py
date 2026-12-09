@@ -454,7 +454,14 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def _stamp(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
+    import math
+
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
 
 
 def reasoner_ask(url: str):

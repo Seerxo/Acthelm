@@ -719,3 +719,32 @@ def test_nonce_capacity_fails_closed(k, tmp_path, monkeypatch):
 
     restarted = durable(k, reasoner, store)
     assert restarted.handle(request(k, packet(nonce=active)))[0] == 409
+
+
+@pytest.mark.parametrize("value", [
+    float("inf"), float("-inf"), float("nan")
+], ids=["posinf", "neginf", "nan"])
+@pytest.mark.parametrize("field", ["created", "at"])
+def test_nonfinite_nonce_timestamps_are_refused(
+    k, tmp_path, value, field
+):
+    records = [{"created": (NOW - timedelta(days=1)).timestamp()}]
+
+    if field == "created":
+        records[0]["created"] = value
+    else:
+        records.append({
+            "nonce": packet()["nonce"],
+            "at": value,
+        })
+
+    store = tmp_path / "nonces.jsonl"
+    store.write_text("".join(json.dumps(r) + "\n" for r in records))
+    store.chmod(0o600)
+    before = store.read_bytes()
+
+    reasoner = Reasoner()
+
+    assert durable(k, reasoner, store).handle(request(k))[0] == 503
+    assert reasoner.calls == []
+    assert store.read_bytes() == before
