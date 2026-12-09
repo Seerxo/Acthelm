@@ -1212,7 +1212,10 @@ def rebase_statement(cfg: Config, old: Config, statement: Path, signature: Path,
             raise rg.Refused(problem)
         if old.ledger != cfg.ledger:
             raise rg.Refused("the old and new host configs must name the same ledger")
-        waiting = unacknowledged_observations(cfg)
+        waiting = sorted(
+            set(unacknowledged_observations(old))
+            | set(unacknowledged_observations(cfg))
+        )
         if waiting:
             raise rg.Refused(f"dependency observation imports are pending ({', '.join(waiting)[:200]}): they complete "
                              "under the current policy before a rebase")

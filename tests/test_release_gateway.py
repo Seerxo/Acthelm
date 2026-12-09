@@ -2039,3 +2039,20 @@ def test_legacy_observation_history_allows_fresh_import(keys, tmp_path, monkeypa
     assert rg.committed_dependency_observations(ledger) == {
         "other==1": ["GHSA-kept"]
     }
+
+
+def test_sequence_floor_includes_non_move_history_events(tmp_path):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+
+    state = json.loads(ledger.read_text())
+    history = rg.read_history(ledger)
+
+    history.append({
+        "event": "diagnostic",
+        "sequence": state["last_sequence"] + 1,
+    })
+
+    assert rg.history_problem(state, history) == (
+        "the ledger's sequence floor differs from its history"
+    )

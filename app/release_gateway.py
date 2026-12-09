@@ -2110,9 +2110,7 @@ def history_problem(state: dict, history: list[dict]) -> str | None:
     # (restored history copy) disagree on the floors or on what runs; either way nothing is released.
     if state.get("min_policy_version", 1) != max(e.get("policy_version", 1) for e in history):
         return "the ledger's policy floor differs from its history"
-    # Only release moves carry the release sequence; observation imports record theirs as "observation_sequence".
-    if state.get("last_sequence", 0) != max((e.get("sequence", 0) for e in history if e.get("event") in MOVES),
-                                            default=0):
+    if state.get("last_sequence", 0) != max(e.get("sequence", 0) for e in history):
         return "the ledger's sequence floor differs from its history"
     seen = set(state.get("seen", []))
     recorded = {d for e in history for d in (e.get("digest"), e.get("pending_digest")) if isinstance(d, str)}
@@ -2309,7 +2307,7 @@ def recover(ledger: Path, statement: bytes, signature: str, *, founder_key: str,
         seen = [d for e in history for d in (e.get("digest"), e.get("pending_digest")) if isinstance(d, str)]
         if digest in seen:
             raise Refused("replay: this recovery statement was already used")
-        floor = max((e.get("sequence", 0) for e in history if e.get("event") in MOVES), default=0)
+        floor = max(e.get("sequence", 0) for e in history)
         if not _int(st["last_sequence"]) or st["last_sequence"] < floor:
             raise Refused("recovery cannot lower the release sequence below the history")
         if not isinstance(st["last_sha"], str) or not SHA.fullmatch(st["last_sha"]):

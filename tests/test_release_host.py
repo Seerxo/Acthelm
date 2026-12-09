@@ -2110,3 +2110,24 @@ def test_the_founder_recovers_observations_as_the_ledger_owner(hw):
     info = record.stat()
     assert info.st_uid == hw.hcfg.ledger.parent.stat().st_uid and not info.st_mode & 0o022
     assert step(hw) == {"outcome": "IDLE"}
+
+
+def test_rebase_checks_old_configuration_observations(hw, monkeypatch):
+    from copy import copy
+
+    old = hw.hcfg
+    new = copy(old)
+
+    monkeypatch.setattr(
+        host,
+        "unacknowledged_observations",
+        lambda cfg: ["old-policy.observation.json"] if cfg is old else [],
+    )
+
+    with pytest.raises(host.rg.Refused, match="observation imports are pending"):
+        host.rebase_statement(
+            new, old,
+            hw.tmp / "unused.json",
+            hw.tmp / "unused.sig",
+            now=NOW,
+        )
