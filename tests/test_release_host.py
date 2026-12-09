@@ -1727,9 +1727,12 @@ def test_recipe_diff_after_rebase_uses_running_tree_and_payload_scope(tmp_path):
     assert rg.git_release_diff(tmp_path, running, unrelated, rg.diff_scope(state)) == diff
 
 
-@pytest.mark.parametrize("path,recipe", [(".dockerignore", True), ("app/main.py", False)])
-def test_only_unchanged_recipes_build_unattended(hw, monkeypatch, path, recipe):
-    monkeypatch.setattr(hw, "prepare", lambda sha: None)  # exercise host preparation instead of seeding its record
+@pytest.mark.parametrize("path", [
+    ".dockerignore", "app/main.py", "desk/package.json",
+    "desk/vite.config.ts",
+])
+def test_all_new_image_builds_require_founder(hw, monkeypatch, path):
+    monkeypatch.setattr(hw, "prepare", lambda sha: None)
     sha = hw.commit("candidate", **{path: "changed\n"})
     hw.push()
     digest = hw.inputs_of(sha)
@@ -1741,18 +1744,21 @@ def test_only_unchanged_recipes_build_unattended(hw, monkeypatch, path, recipe):
         images = " ".join(f"{name}={image}" for name, image in hw.bound.items())
         return 0, f"BOUND inputs={digest} {images}\n"
 
-    if recipe:
-        with pytest.raises(rg.Refused, match="only the founder may build"):
-            host.prepare(hw.hcfg, sha, now=NOW, run=build, docker=hw.docker)
+    with pytest.raises(rg.Refused, match="only the founder may build"):
+        host.prepare(hw.hcfg, sha, now=NOW, run=build, docker=hw.docker)
+
     assert step(hw, spawn=build)["outcome"] == "IDLE"
-    if recipe:
-        assert not calls and not record.exists()
-        out = host.prepare(hw.hcfg, sha, founder=True, now=NOW, run=build, docker=hw.docker)
-        assert out["outcome"] == "PREPARED"
+    assert not calls and not record.exists()
+
+    out = host.prepare(hw.hcfg, sha, founder=True, now=NOW,
+                       run=build, docker=hw.docker)
+    assert out["outcome"] == "PREPARED"
     assert calls == [sha]
+
     ready = json.loads(record.read_bytes())
-    assert ready["status"] == "ready" and ready["images"] == hw.bound
-    assert ready["recipe"] == ("founder" if recipe else "auto")
+    assert ready["status"] == "ready"
+    assert ready["images"] == hw.bound
+    assert ready["recipe"] == "founder"
 
 
 def test_requirements_in_alone_needs_founder_even_with_unchanged_images(hw):

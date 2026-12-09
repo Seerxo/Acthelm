@@ -591,8 +591,8 @@ def _bounds_line(output: str) -> dict | None:
 def prepare(cfg: Config, sha: str, *, founder: bool = False, retry: bool = False, bootstrap: bool = False,
             now: datetime | None = None, run=default_spawn, docker=subprocess.run) -> dict:
     """Build the four images for one commit's image inputs and write the one build record for them. The timer calls
-    this only for an unchanged recipe; `--retry` and `--bootstrap` are founder-only. Write-once per attempt: a
-    crashed `building` record is never continued by the timer, only moved aside by `--retry`."""
+    no longer prepares images automatically. All preparation requires the founder.
+    Build records remain write-once per attempt; recovery requires explicit `--retry`."""
     if (retry or bootstrap) and not founder:
         raise rg.Refused("--retry and --bootstrap are founder-only (run as root with --founder)")
     now = now or datetime.now(timezone.utc)
@@ -635,8 +635,8 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
     if parent and subprocess.run(["git", "-C", str(cfg.clone), "merge-base", "--is-ancestor", parent, sha],
                                  capture_output=True).returncode != 0:
         raise rg.Refused("the commit does not descend from the release currently applied: nothing is built")
-    if not founder and _recipe_changed(cfg, state, sha):
-        raise rg.Refused("this commit changes the image recipe: only the founder may build it "
+    if not founder:
+        raise rg.Refused("only the founder may build images "
                          "(`python3 -m app.release_host prepare --founder <sha>`)")
     digest = rg.verified_release(cfg.clone, sha)
     path = _build_record_path(digest)
@@ -692,20 +692,13 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
 
 
 def _auto_prepare(cfg: Config, *, now: datetime, run, docker) -> None:
-    """Best-effort, silent: build origin/main before it is signed, but only for an unchanged recipe and only while
-    nothing is pending or queued. The timer never builds a recipe change and never rebuilds a recorded attempt."""
-    try:
-        state = rg.read_ledger(cfg.ledger)
-        if not state.get("last_sha") or state.get("pending"):
-            return
-        _git(cfg, "fetch", "--no-tags", "--quiet", cfg.fetch_url,
-             f"+refs/heads/{cfg.branch}:refs/remotes/origin/{cfg.branch}")
-        sha = _git(cfg, "rev-parse", f"refs/remotes/origin/{cfg.branch}^{{commit}}").strip()
-        if sha == rg.chain_parent(state) or _recipe_changed(cfg, state, sha):
-            return
-        _prepare_locked(cfg, sha, founder=False, retry=False, bootstrap=False, now=now, run=run, docker=docker)
-    except (rg.Refused, RetryLater, OSError, subprocess.SubprocessError, ValueError):
-        return
+    """Unattended image preparation is disabled.
+
+    Repository-controlled build inputs can execute code even when the
+    Dockerfile and dependency recipe files are unchanged.
+    New images require explicit founder preparation.
+    """
+    return
 
 
 # --------------------------------------------------------------------------- retention
@@ -771,8 +764,8 @@ def gc_anchors(cfg: Config, ledger: dict, *, now: datetime, docker=subprocess.ru
 def step(cfg: Config, *, now: datetime | None = None, run=default_run, observe=observe_production,
          docker=subprocess.run, spawn=default_spawn) -> dict:
     """Apply at most one release. Returns {"outcome": ...}. A refused manifest is moved to `rejected` with its
-    reason, so it is never retried; an apply failure leaves it in place and the ledger pending. When idle, prepare
-    origin/main (an unchanged recipe only) and drop unkept anchors. Holds the install lock shared and the build lock
+    reason, so it is never retried; an apply failure leaves it in place and the ledger pending. When idle, drop unkept anchors without preparing images.
+    New image preparation requires the founder. Holds the install lock shared and the build lock
     exclusive for the whole step: prepare, GC and apply never overlap."""
     now = now or datetime.now(timezone.utc)
     try:

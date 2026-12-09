@@ -82,9 +82,14 @@ path or a migration, because the host re-classifies the change from its own diff
    require production to run exactly the new release, append to the history, record. A crash, a failed apply or a
    wrong post-apply identity leaves `pending`: every later release is refused until the founder reconciles.
 
-The host timer skips changes to the root `Dockerfile`, `requirements.txt`, `requirements.in` or
-`.dockerignore`. It uses the same changed paths as the gateway and host verifier, including both ends
-of renames and mode changes. Preparation of a changed recipe requires `prepare --founder`.
+All new image preparation requires explicit `prepare --founder`.
+Unattended pre-sign builds are disabled because repository-controlled build
+inputs can execute code even when the dependency recipe is unchanged.
+
+Recipe classification covers `Dockerfile`, `requirements.txt`,
+`requirements.in` and `.dockerignore`, including renames and mode changes.
+Existing image binding, trusted checks, independent review and manifest
+verification remain mandatory.
 
 After a rebase, the release review scope includes the deployed payload
 and all four recipe paths, including `requirements.in`. Recipe changes
