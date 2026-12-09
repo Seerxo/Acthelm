@@ -46,7 +46,8 @@ class Reasoner:
         self.calls.append(body)
         if self.fail:
             raise self.fail
-        p = json.loads(body["prompt"][len(rg.RELEASE_REVIEW_PROMPT):])
+        p = json.loads(body["prompt"][body["prompt"].index('{"kind": "release"'):])
+        assert body["prompt"] == rg.review_prompt(p) + json.dumps(p)       # this packet's own instructions
         out = self.output if self.output is not None else {
             "verdict": self.verdict, "fingerprint": p["fingerprint"], "findings": []}
         # The real company-reasoner /run payload: asdict(ProviderResult) + health, with no "ok" key.
@@ -138,6 +139,46 @@ def test_only_a_fresh_single_use_gateway_request_is_served(k):
 def test_a_malformed_packet_is_refused_before_the_reviewer(k, p):
     reasoner = Reasoner()
     assert signer(k, reasoner).handle(request(k, p))[0] == 400 and reasoner.calls == []
+
+
+def test_a_refusal_states_the_packet_formats_this_signer_accepts(k):
+    status, body = signer(k, Reasoner()).handle(request(k, "not a packet"))
+    assert status == 400 and body["packet_formats"] == rg.PACKET_FORMATS == ["release", "release+dependencies"]
+    assert body["error"] == "a review request is exactly {packet, issued_at, request_signature}, well-formed"
+
+
+def test_a_dependency_packet_is_signed_and_bound_to_its_own_evidence_and_instructions(k):
+    from tests.test_release_review_packet import dependencies
+    deps_packet = packet(dependencies=dependencies(sha="2" * 40))
+    reasoner = Reasoner()
+    status, body = signer(k, reasoner).handle(request(k, deps_packet))
+    assert status == 200
+    call, = reasoner.calls
+    assert call["prompt"].startswith(rg.DEPENDENCY_REVIEW_PROMPT) and call["provider"] == "codex"
+    att = body["attestation"]
+    assert att["reviewer"] == "codex" and att["prompt_sha256"] == rg.review_prompt_sha256(deps_packet)
+    policy = {"reviewer_keys": {"codex": k["reviewer"][1]}, "coders": ["claude"]}
+    review = {"attestation": att, "signature": body["signature"]}
+    assert rg.verify_review(review, deps_packet, policy, NOW)
+    # The same diff and nonce without the evidence, or with any of it changed, is another packet.
+    other_evidence = deps_packet | {"dependencies": dependencies(sha="2" * 40, inputs_digest="f" * 64)}
+    for other in (packet(), other_evidence):
+        with pytest.raises(rg.Refused, match="another diff"):
+            rg.verify_review(review, other, policy, NOW)
+    # A legacy attestation never verifies for a dependency packet, even with its packet digest forged in.
+    legacy = signer(k, Reasoner()).handle(request(k, packet(nonce="cd" * 16)))[1]["attestation"]
+    forged = legacy | {"packet_sha256": att["packet_sha256"]}
+    forged_review = {"attestation": forged, "signature": rg.sign(rg.canonical(forged), k["reviewer"][0], rg.NS_REVIEW)}
+    with pytest.raises(rg.Refused, match="other instructions"):
+        rg.verify_review(forged_review, deps_packet, policy, NOW)
+
+
+def test_dependency_evidence_from_another_release_is_refused_before_the_reviewer(k):
+    from tests.test_release_review_packet import INVALID
+    reasoner = Reasoner()
+    for name in ("historical_source", "built_from_another_release", "another_commit"):
+        assert signer(k, reasoner).handle(request(k, packet(dependencies=INVALID[name])))[0] == 400
+    assert reasoner.calls == []
 
 
 class SlowNonces(dict):

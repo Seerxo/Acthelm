@@ -7,8 +7,9 @@ the unauthenticated /run; a read-only sandbox still reads files, so the key coul
   internal network shared only with company-reasoner (the worker is not on it), no route to the internet;
 - the gateway reaches it through a Unix socket in a host directory no agent container mounts;
 - each request must be signed by the gateway key (namespace seerxo-review-request), be fresh, and carry a nonce
-  never seen before; only then does the signer build the review itself (fixed RELEASE_REVIEW_PROMPT + the
-  packet), ask company-reasoner, validate the structured answer strictly, and sign the attestation.
+  never seen before; only then does the signer build the review itself (rg.reasoner_request: the fixed instructions
+  for the packet's format + the packet), ask company-reasoner, validate the structured answer strictly, and sign the
+  attestation. It accepts the formats in rg.PACKET_FORMATS and says so in every 400.
 
 Nothing a caller sends can become the verdict: the request has no verdict field, and the reasoner's answer is
 accepted only if it comes from the reviewer provider, matches the schema and copies this packet's fingerprint.
@@ -220,7 +221,8 @@ class Signer:
         if problem:
             return 503, {"error": problem}
         if not isinstance(body, dict) or set(body) != REQUEST_FIELDS or not rg.valid_packet(body["packet"]):
-            return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed"}
+            return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed",
+                         "packet_formats": rg.PACKET_FORMATS}
         packet, asked_at, now = body["packet"], body["issued_at"], self.clock()
         try:
             age = (now - datetime.fromisoformat(asked_at)).total_seconds()
@@ -238,8 +240,7 @@ class Signer:
                 return 409, {"error": "nonce already used"}
             self.nonces[packet["nonce"]] = stamp
         try:
-            result = self.ask({"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
-                               "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1})
+            result = self.ask(rg.reasoner_request(packet, self.provider, REVIEW_TIMEOUT_S))
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
@@ -325,7 +326,7 @@ def handler(signer: Signer):
             try:
                 body = json.loads(self.rfile.read(length))
             except (ValueError, UnicodeError):
-                return self._send(400, {"error": "body is not JSON"})
+                return self._send(400, {"error": "body is not JSON", "packet_formats": rg.PACKET_FORMATS})
             self._send(*signer.handle(body))
 
         def log_message(self, fmt, *args):   # never the packet, never a key path
