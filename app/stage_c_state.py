@@ -34,7 +34,9 @@ OUTCOMES = {"LEASE_BUSY", "CODER_FAILED", "REJECTED", "CHECKS_FAILED", "CHECKS_R
 # task.error prefix -> fixed failure code (order matters: first match wins).
 ERROR_PREFIXES = (
     (stage_c_worker.REPAIR_INTERRUPTED, "REPAIR_INTERRUPTED"), (stage_c_worker.JOB_UNFINISHED, "JOB_UNFINISHED"),
+    (stage_c_ci.MERGE_NOT_RECORDED + stage_c_ci.LATE_BEFORE_READY, "MERGE_AFTER_AUTHORITY"),
     (stage_c_ci.MERGE_NOT_RECORDED, "MERGE_NOT_RECORDED"), (stage_c_worker.PR_CLOSED, "PR_CLOSED"),
+    (stage_c_ci.MERGE_AFTER_AUTHORITY, "MERGE_AFTER_AUTHORITY"),
     ("CHECKS_REPEATED", "CHECKS_REPEATED"), ("LAUNCHER_REFUSED", "LAUNCHER_REFUSED"),
     ("upstream_role_not_read_only", "UPSTREAM_ROLE_NOT_READ_ONLY"), ("PR_FAILED", "PR_FAILED"),
     ("CI failed after", "CI_REPAIRS_EXHAUSTED"), ("PR head moved", "PR_HEAD_MOVED"),
@@ -261,6 +263,7 @@ def _task(db, task, runs):
                 ci_state = "STALE"  # CI about other bytes than the published head is never success
 
     repairs = stage_c_ci.repairs_used(task) if intact and hist else None
+    late = stage_c_ci.late_merge(db, task)
     last = runs[0] if runs else None
     outcome = (last.tool_calls or {}).get("outcome") if last is not None and isinstance(last.tool_calls, dict) else None
     started = task.started_at or (runs[-1].started_at if runs else None)
@@ -275,8 +278,10 @@ def _task(db, task, runs):
         if opened_at is not None else None,
         "ci": {"state": ci_state, "sha": ci_sha} if opened_at is not None else None,
         "last_outcome": (outcome if isinstance(outcome, str) and outcome in OUTCOMES else "OTHER") if outcome else None,
-        "failure_category": _failure(task),
-        "needs_founder": (task.status in NEEDS_FOUNDER or stage == "READY_TO_MERGE") if task.status else None,
+        # A late merge (stage_c_ci.late_merge: durable, never task.error) stays visible whatever error comes later.
+        "failure_category": "MERGE_AFTER_AUTHORITY" if late else _failure(task),
+        "needs_founder": (late is not None or task.status in NEEDS_FOUNDER or stage == "READY_TO_MERGE")
+        if task.status else None,
         "history": [{"stage": h["stage"], "at": _ts(h.get("at"))} for h in hist if h["stage"] in stage_c.STAGES][-MAX_HISTORY:],
     }
 
