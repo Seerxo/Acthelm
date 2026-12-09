@@ -1,5 +1,6 @@
 """E10 dependency admission: a recipe-changing release ships only founder-prepared images whose measured api
 inventory is exactly the lock; recipe-neutral releases are unchanged. Plus the pure provenance/OSV validators."""
+import itertools
 import io
 import tarfile
 from datetime import timedelta
@@ -97,7 +98,7 @@ def _installed(**over):
     ({"installed": _installed(packages=[["demo", "1.1"], ["pip", "25.0.1"]])}, "does not install exactly the lock"),
     ({"installed": _installed(packages=[["pip", "25.0.1"]])}, "missing: demo"),
     ({"installed": _installed(packages=[*PACKAGES, ["winonly", "2.0"]])}, "not in the lock: winonly==2.0"),
-])
+], ids=itertools.count())
 def test_a_recipe_change_fails_closed_without_complete_matching_inventory(keys, policy, rec, match):
     refused(match, recipe_release, keys, policy, rec=record(**rec) if rec is not None else {"none": True})
 

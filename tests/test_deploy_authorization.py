@@ -5,6 +5,7 @@ Incident (2026-10-08): a push to main auto-deployed #168 and ran `alembic upgrad
 b4f8a2d6c1e9` although automatic deploys were meant to refuse schema changes: the workflow set
 COMPANY_OS_AUTOMATIC_DEPLOY=true but the ssh/sudo hop never carried it to the host.
 """
+import itertools
 import importlib.util
 import json
 import os
@@ -135,7 +136,7 @@ def test_the_founder_dispatching_a_main_commit_is_authorized():
     ({"allow_migration_to": "head"}, "12 lowercase hex"),
     ({"allow_migration_to": "b4f8a2d6c1e9 "}, "12 lowercase hex"),
     ({"allow_migration_to": "B4F8A2D6C1E9"}, "12 lowercase hex"),
-])
+], ids=itertools.count())
 def test_anything_else_is_refused_with_a_reason(over, why):
     allowed, reason = ok(**over)
     assert allowed is False and why in reason

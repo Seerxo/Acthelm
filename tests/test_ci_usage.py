@@ -2,6 +2,7 @@
 
 A fake GitHub API serves runs and jobs with pagination and counts calls; no network is used.
 """
+import itertools
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -127,12 +128,12 @@ def test_pagination_reads_every_page():
     assert {p["page"] for path, p in gh.calls if path.endswith("/runs")} == {1, 2}
 
 
-@pytest.mark.parametrize("key", ["workflow_runs", "jobs"])
+@pytest.mark.parametrize("key", ["workflow_runs", "jobs"], ids=itertools.count())
 @pytest.mark.parametrize("pages", [
     [(-1, [1])], [(True, [1])], [(0, [1])], [(2, [1])], [(1, [1, 2])],
     [(3, [1, 2, 3])], [(3, [1, 2]), (4, [3, 4])], [(3, [1, 2]), (2, [])],
     [(4, [1, 2]), (4, [3])], [(2, [1, 1])], [(3, [1, 2]), (3, [1])],
-])
+], ids=itertools.count())
 def test_incomplete_or_contradictory_pages_never_prove_usage(monkeypatch, key, pages):
     monkeypatch.setattr(ci_usage, "PAGE", 2)
     def fetch(path, params):

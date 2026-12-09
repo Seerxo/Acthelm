@@ -1,6 +1,7 @@
 """GET /stage-c/state: the Founder Desk's one Stage C read model. Break caught: a non-founder reads it, the frontend
 gets free text (context, errors, findings, emails, tokens), missing evidence reads as success, CI on other bytes
 reads as green, or the lifecycle state is wrong for running / blocked / failed / ready-to-merge / expired / revoked."""
+import itertools
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -86,11 +87,11 @@ def db(env):
 
 
 # ---------------------------------------------------------------------------------------------- authorization
-@pytest.mark.parametrize("mode", ["enforce", "log"])
+@pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
 @pytest.mark.parametrize("label,headers,host,code", [
     ("anonymous", {}, "172.18.0.5", 401), ("youtube", _bearer(YT), "172.18.0.5", 403),
     ("desk token", _bearer(DESK), "172.18.0.5", 403), ("admin", _bearer(ADMIN), "172.18.0.5", 403),
-    ("local", {}, "127.0.0.1", 403), ("host", {}, "10.0.6.1", 403)])
+    ("local", {}, "127.0.0.1", 403), ("host", {}, "10.0.6.1", 403)], ids=itertools.count())
 def test_only_the_verified_founder_reads_the_stage_c_state(env, monkeypatch, mode, label, headers, host, code):
     monkeypatch.setenv("API_AUTH_MODE", mode)
     r = _c(host).get("/stage-c/state", headers=headers)

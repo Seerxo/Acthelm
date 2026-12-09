@@ -1,4 +1,5 @@
 """Seerxo funnel pull: aggregate counts in, nothing invented, internal-only source."""
+import itertools
 from datetime import datetime, timedelta, timezone
 import json
 
@@ -221,8 +222,8 @@ def test_legitimate_zeros_are_kept_and_an_undefined_rate_is_not_cross_checked():
 
 @pytest.mark.parametrize("field", ["total_users", "signups_1d", "signups_7d", "signups_30d", "activation_cohort",
                                    "activated_7d", "active_users_7d", "quota_hits_7d", "paid_users", "checkout_started_7d",
-                                   "new_signups_generated_7d", "new_signups_failed_only_7d"])
-@pytest.mark.parametrize("bad", [-1, 2.5, float("nan"), float("inf"), "12", True, 10**15, [1], {"n": 1}])
+                                   "new_signups_generated_7d", "new_signups_failed_only_7d"], ids=itertools.count())
+@pytest.mark.parametrize("bad", [-1, 2.5, float("nan"), float("inf"), "12", True, 10**15, [1], {"n": 1}], ids=itertools.count())
 def test_an_invalid_count_rejects_the_whole_snapshot(field, bad):
     db = _db()
     out = _sync(db, {"generated_at": GOOD["generated_at"], field: bad})

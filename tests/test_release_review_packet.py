@@ -1,6 +1,7 @@
 """Review packet formats (E09b): the legacy "release" packet is unchanged byte for byte, and a "release+dependencies"
 packet is accepted only with strictly shaped dependency evidence bound to its own commit, never another release's.
 Needs no ssh-keygen, so it also runs inside the gateway's offline checks container."""
+import itertools
 import copy
 import hashlib
 import json
@@ -127,7 +128,7 @@ INVALID = {
 }
 
 
-@pytest.mark.parametrize("name", sorted(INVALID))
+@pytest.mark.parametrize("name", sorted(INVALID), ids=itertools.count())
 def test_malformed_or_unbound_dependency_evidence_is_not_a_packet(name):
     assert not rg.valid_dependencies(INVALID[name], SHA)
     assert not rg.valid_packet(packet() | {"dependencies": INVALID[name]})

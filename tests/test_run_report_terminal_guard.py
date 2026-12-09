@@ -70,7 +70,7 @@ CALLERS = [("anonymous", {}, "172.18.0.5", 401), ("admin", {"authorization": f"B
 
 
 @pytest.mark.parametrize("key", ["TASK-0001", "TASK-0002"])
-@pytest.mark.parametrize("label,headers,host,code", CALLERS, ids=[c[0] for c in CALLERS])
+@pytest.mark.parametrize("label,headers,host,code", CALLERS, ids=[c[0].split()[0] for c in CALLERS])
 @pytest.mark.parametrize("state", ["completed", "failed", "cancelled", "blocked"])
 def test_nobody_but_the_verified_founder_can_change_a_closed_task(engine, key, label, headers, host, code, state):
     before = _snap(engine, key)
@@ -127,7 +127,7 @@ def test_the_run_report_never_makes_a_task_done(engine):
 
 
 @pytest.mark.parametrize("key", ["TASK-0003", "TASK-0004", "TASK-0005"])
-@pytest.mark.parametrize("label,headers,host,code", CALLERS, ids=[c[0] for c in CALLERS])
+@pytest.mark.parametrize("label,headers,host,code", CALLERS, ids=[c[0].split()[0] for c in CALLERS])
 def test_operator_cannot_create_or_overwrite_review_via_run_report(engine, key, label, headers, host, code):
     before = _snap(engine, key)
     r = _client(host).post(f"/tasks/{key}/run-report", json=FINISHED_REPORT, headers=headers)
@@ -145,7 +145,7 @@ def test_verified_founder_can_record_review_run(engine):
         assert a.actor == f"founder:access:{FOUNDER}"
 
 
-@pytest.mark.parametrize("label,headers,host,code", CALLERS, ids=[c[0] for c in CALLERS])
+@pytest.mark.parametrize("label,headers,host,code", CALLERS, ids=[c[0].split()[0] for c in CALLERS])
 def test_operator_cannot_reopen_a_dead_letter_task_with_a_run_report(engine, label, headers, host, code):
     before = _snap(engine, "TASK-0006")
     body = {**REPORT, "herdr_state": {**REPORT["herdr_state"], "state": "running"}}

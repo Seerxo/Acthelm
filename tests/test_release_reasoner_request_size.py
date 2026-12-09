@@ -2,6 +2,7 @@
 sent, and a packet whose body is over company-reasoner's limit is refused, never truncated. A diff within
 MAX_REVIEW_DIFF characters can still exceed it once JSON-escaped twice (packet inside prompt, prompt inside body).
 Needs no ssh-keygen, so it also runs inside the gateway's offline checks container."""
+import itertools
 import json
 
 import pytest
@@ -44,8 +45,8 @@ def test_each_unit_costs_what_the_double_escape_says():
         assert size(packet(unit)) - base == cost, repr(unit)
 
 
-@pytest.mark.parametrize("fmt", FORMATS)
-@pytest.mark.parametrize("unit", [ALL] + list(UNITS), ids=lambda u: "u" + "-".join(f"{ord(c):x}" for c in u))
+@pytest.mark.parametrize("fmt", FORMATS, ids=itertools.count())
+@pytest.mark.parametrize("unit", [ALL] + list(UNITS), ids=itertools.count())
 def test_the_limit_is_exact_and_inclusive(fmt, unit):
     deps = FORMATS[fmt]
     at = sized(LIMIT, unit, deps)
