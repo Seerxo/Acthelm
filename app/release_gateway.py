@@ -901,9 +901,6 @@ def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str, d
 # provenance_evidence (Evidence Core); APPROVED_PIP_UPGRADE is the base pip upgrade Evidence Core's inventory_problem
 # accepts. This checks shape and binding to the packet's commit only: that the evidence equals the host's own build
 # record, lock and bound api image is the host verifier's check, not made here.
-APPROVED_PIP_UPGRADE = "26.3"
-OSV_SOURCE = "api.osv.dev"
-PROVENANCE_SOURCE = "pypi.org"
 MAX_DEPENDENCIES = 256 * 1024
 DEPENDENCY_FIELDS = {"sha", "inputs_digest", "install", "installed", "pins", "pins_changed", "osv", "provenance"}
 INSTALL_FIELDS = {"status", "recipe", "attempt", "built_at", "built_from_sha"}
