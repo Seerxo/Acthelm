@@ -97,7 +97,7 @@ class World:
     def report(self, last_sha, ok=True, pending=False, at=None, problem=None):
         """The host's identity verdict as root writes it; the gateway only reads it."""
         (self.tmp / "identity.json").write_text(json.dumps({
-            "checked_at": (at or NOW).isoformat(), "ok": ok, "problem": problem, "last_sha": last_sha,
+            "checked_at": (at or NOW).isoformat(), "host_id": "host-1", "ok": ok, "problem": problem, "last_sha": last_sha,
             "pending": pending}))
 
     def commit(self, message, **files):
@@ -142,8 +142,20 @@ class World:
         att = rg.attestation("codex", packet, out, NOW.isoformat())
         return {"attestation": att, "signature": rg.sign(rg.canonical(att), self.keys[self.review_key][0], rg.NS_REVIEW)}
 
-    def tick(self, clock=None):
-        return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=self.checks, review=self.review)
+    def tick(self, clock=None, checks=None):
+        def tick_once():
+            return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=checks or self.checks, review=self.review,
+                            collect_observations=lambda *args: {"demo==1": ["GHSA-observed"]})
+        result = tick_once()
+        if result.get("reason", "").startswith("dependency observations published"):
+            path = self.cfg.outbox / result["observation"]
+            policy = rg.load_policy(self.cfg.policy.read_bytes(), self.cfg.policy_sig.read_text(),
+                                    self.keys["founder"][1])
+            rg.import_dependency_observation_envelope(
+                self.cfg.ledger, path.read_bytes(), gateway_key=policy["gateway_key"], host_id="host-1",
+                repository=self.cfg.repository, branch=self.cfg.branch, now=NOW)
+            result = tick_once()
+        return result
 
     def host_verify(self, name):
         """What the production host does with the outbox entry, from its own clone (here: the work tree)."""
@@ -179,6 +191,26 @@ def test_a_low_risk_commit_becomes_a_manifest_the_host_accepts(w):
     assert not w.cfg.founder_queue.exists()
 
 
+def test_dependency_observation_collection_uses_current_pins_and_base_image_packages(w, monkeypatch):
+    digest = "a" * 64
+    locks = {"candidate": f"pip=={rg.APPROVED_PIP_UPGRADE} --hash=sha256:{digest}\n"
+                          f"demo==1 --hash=sha256:{digest}\n",
+             "running": f"demo==0.9 --hash=sha256:{digest}\n"}
+    monkeypatch.setattr(rg, "git_blob_text", lambda _repo, sha, _path, _cap: locks[sha])
+    seen = {}
+
+    def collect(facts, now):
+        seen.update(facts)
+        return {"vulnerable": {"demo==1": ["GHSA-a"]}}
+
+    monkeypatch.setattr(svc, "osv_evidence", collect)
+    assert svc.collect_dependency_observations(w.cfg, "candidate", "running", {}, NOW) == {
+        "demo==1": ["GHSA-a"]}
+    assert seen["installed"]["packages"] == [["pip", rg.APPROVED_PIP_UPGRADE]]
+    assert seen["pins"] == [["pip", rg.APPROVED_PIP_UPGRADE, ""], ["demo", "1", ""]]
+    assert seen["pins_changed"] == [["demo", "0.9", "1"], ["pip", None, rg.APPROVED_PIP_UPGRADE]]
+
+
 def test_the_same_commit_is_never_checked_or_reviewed_twice(w):
     w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
     w.push()
@@ -205,7 +237,7 @@ def test_failing_checks_stop_before_any_model_call(w):
     w.push()
     w.checks_pass = False
     assert w.tick()["outcome"] == "CHECKS_FAILED"
-    assert w.review_calls == [] and not w.cfg.outbox.exists()
+    assert w.review_calls == [] and (not w.cfg.outbox.exists() or not list(w.cfg.outbox.iterdir()))
 
 
 @pytest.mark.parametrize("setup", [lambda w: setattr(w, "verdict", "REJECT"),
@@ -215,7 +247,7 @@ def test_a_rejected_or_forged_review_is_never_signed(w, setup):
     w.push()
     setup(w)
     assert w.tick()["outcome"] == "REVIEW_REFUSED"
-    assert not w.cfg.outbox.exists()
+    assert not w.cfg.outbox.exists() or not list(w.cfg.outbox.iterdir())
 
 
 def test_an_unreachable_reviewer_is_retried_a_bounded_number_of_times(w):
@@ -224,7 +256,7 @@ def test_an_unreachable_reviewer_is_retried_a_bounded_number_of_times(w):
     w.review_error = svc.ReviewNotAsked("signer socket missing")      # the model was certainly not asked
     outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 2)]
     assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] * 2
-    assert len(w.review_calls) == svc.MAX_ATTEMPTS and not w.cfg.outbox.exists()
+    assert len(w.review_calls) == svc.MAX_ATTEMPTS and (not w.cfg.outbox.exists() or not list(w.cfg.outbox.iterdir()))
 
 
 def test_a_rewritten_main_is_refused(w):
@@ -286,7 +318,7 @@ def test_a_review_that_takes_longer_than_the_clock_skew_still_releases(w):
         return {"attestation": att, "signature": rg.sign(rg.canonical(att), w.keys["reviewer"][0], rg.NS_REVIEW)}
     w.review = slow_review
     times = iter([later])
-    out = svc.tick(w.cfg, now=NOW, clock=lambda: next(times), checks=w.checks, review=w.review)
+    out = w.tick(clock=lambda: next(times))
     assert out["outcome"] == "SIGNED"
     manifest = json.loads((w.cfg.outbox / f"{out['detail']}.json").read_text())
     assert manifest["issued_at"] == later.isoformat()
@@ -325,7 +357,7 @@ def test_ticks_are_serialised_by_a_lock(w):
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         held.append(sha)
         return {"passed": True}
-    svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=checks, review=w.review)
+    w.tick(checks=checks)
     assert held
 
 

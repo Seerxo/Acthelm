@@ -1773,3 +1773,77 @@ def test_founder_recovery_cannot_shrink_an_intact_prior_committed_union(keys, tm
             ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
             branch="main", now=NOW)
     assert rg._read_observation_record(ledger, rg.dependency_observation_path(ledger)) == committed
+
+
+def _observation_envelope(keys, observations, *, sequence=1, candidate=SHA):
+    statement = rg.observation_envelope(
+        observations, host_id="host-1", repository="seerxo/os", branch="main", candidate_sha=candidate,
+        sequence=sequence, issued_at=NOW, nonce=f"{sequence:032x}",
+    )
+    return rg.observation_envelope_file(statement, rg.sign(statement, keys["gateway"][0], rg.NS_OBSERVATION))
+
+
+def test_authenticated_observation_import_ack_binds_envelope_and_committed_root_record(keys, tmp_path):
+    import hashlib
+    ledger = tmp_path / "ledger.json"
+    raw = _observation_envelope(keys, {"demo==1": ["GHSA-a"]})
+    args = dict(gateway_key=keys["gateway"][1], host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
+    ack = rg.import_dependency_observation_envelope(ledger, raw, **args)
+    assert ack["acknowledged"] is True
+    assert ack["envelope_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert ack["observations_sha256"] == rg.observation_digest({"demo==1": ["GHSA-a"]})
+    assert ack["record_sha256"] == hashlib.sha256(rg.dependency_observation_path(ledger).read_bytes()).hexdigest()
+    assert rg.import_dependency_observation_envelope(ledger, raw, **args) == ack | {"acknowledged": True}
+    assert rg.read_dependency_observations(ledger) == {"demo==1": ["GHSA-a"]}
+
+
+def test_authenticated_envelope_replay_recovers_stage_before_prepare_crash(keys, tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger.json"
+    raw = _observation_envelope(keys, {"demo==1": ["GHSA-a"]})
+    args = dict(gateway_key=keys["gateway"][1], host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
+    append = rg._append_history
+    crashed = False
+
+    def crash_before_prepare(path, event):
+        nonlocal crashed
+        if event.get("event") == rg.OBSERVATION_EVENT and not crashed:
+            crashed = True
+            raise RuntimeError("crash before prepare")
+        append(path, event)
+
+    monkeypatch.setattr(rg, "_append_history", crash_before_prepare)
+    with pytest.raises(RuntimeError, match="crash before prepare"):
+        rg.import_dependency_observation_envelope(ledger, raw, **args)
+    assert rg.pending_dependency_observation_path(ledger).exists()
+    monkeypatch.setattr(rg, "_append_history", append)
+    assert rg.import_dependency_observation_envelope(ledger, raw, **args)["acknowledged"] is True
+    assert rg.read_dependency_observations(ledger) == {"demo==1": ["GHSA-a"]}
+
+
+def test_unsigned_or_wrong_host_observation_envelopes_do_not_import_or_ack(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    raw = _observation_envelope(keys, {"demo==1": ["GHSA-a"]})
+    args = dict(gateway_key=keys["gateway"][1], host_id="other-host", repository="seerxo/os", branch="main", now=NOW)
+    with pytest.raises(rg.Refused, match="another host"):
+        rg.import_dependency_observation_envelope(ledger, raw, **args)
+    statement, signature = rg._observation_envelope_file(raw)
+    forged = rg.observation_envelope_file(statement, rg.sign(statement, keys["founder"][0], rg.NS_OBSERVATION))
+    with pytest.raises(rg.Refused, match="signature"):
+        rg.import_dependency_observation_envelope(ledger, forged, **(args | {"host_id": "host-1"}))
+    assert rg.observation_imports(ledger) == []
+    assert rg.read_dependency_observations(ledger) is None
+
+
+def test_dependency_archive_authority_stays_bound_to_its_applied_release(keys):
+    authority = {"repository": "seerxo/os", "branch": "main", "founder_key": keys["founder"][1],
+                 "gateway_key": keys["gateway"][1], "manifest_sha256": "a" * 64, "release_sha": SHA,
+                 "sequence": 3, "history_sha256": "b" * 64, "envelope_sha256": "c" * 64,
+                 "observations_sha256": "d" * 64, "record_sha256": "e" * 64}
+    event = {"digest": "a" * 64, "sha": SHA, "sequence": 3, "dependency_archive_authority": authority}
+    assert rg.applied_dependency_archive_authority(event) == authority
+    reconciled = {"event": "reconcile", "outcome": "applied", "digest": "f" * 64,
+                  "pending_digest": "a" * 64, "sha": SHA, "sequence": 3,
+                  "dependency_archive_authority": authority}
+    assert rg.applied_dependency_archive_authority(reconciled) == authority
+    with pytest.raises(rg.Refused, match="authority"):
+        rg.applied_dependency_archive_authority(event | {"sha": OTHER})

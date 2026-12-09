@@ -82,6 +82,18 @@ path or a migration, because the host re-classifies the change from its own diff
    require production to run exactly the new release, append to the history, record. A crash, a failed apply or a
    wrong post-apply identity leaves `pending`: every later release is refused until the founder reconciles.
 
+Before the gateway makes a release decision for a new commit, it writes a signed dependency-observation envelope to
+the existing outbox and waits. The host imports it under the enrolled gateway key, merges advisories monotonically
+into the E06 root record, and appends an acknowledgement binding the envelope digest to the committed record digest.
+The gateway retains the exact envelope until it verifies that acknowledgement. A replay can repair a stage-before-
+prepare crash; unsigned staging files are never imported. The envelope is bound to one candidate commit and an
+increasing sequence.
+
+An applied history event carries the dependency archive authority captured for that exact manifest, release SHA,
+sequence and pre-apply history, alongside the observation receipt. Interrupted applies retain this authority in the
+pending ledger and applied reconciliation copies it into history. These records preserve provenance across policy or
+repository transitions; they do not authorize reusing prior image or dependency evidence for another release.
+
 All new image preparation requires explicit `prepare --founder`.
 Unattended pre-sign builds are disabled because repository-controlled build
 inputs can execute code even when the dependency recipe is unchanged.

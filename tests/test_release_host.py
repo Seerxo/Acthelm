@@ -17,7 +17,7 @@ import pytest
 
 from app import release_gateway as rg, release_host as host
 from tests.test_release_gateway import Production, configs, images, seed
-from tests.test_release_gateway_service import NOW, World, bound as bound_for_inputs, sh
+from tests.test_release_gateway_service import NOW, World, bound as bound_for_inputs, sh, svc
 
 # World is a class, never None: the old `World is None` guard never skipped, so the Stage C checks image (no
 # ssh-keygen) errored 53 tests (L2 pilot re-measurement, 2026-10-19). Same guard as test_release_gateway_service.
@@ -60,6 +60,7 @@ def hw(tmp_path, monkeypatch):
     monkeypatch.setattr(host, "HOST_COMPOSE", tmp_path / "opt-docker-compose.yml")  # production: /opt/company-os
     monkeypatch.setattr(host, "LEDGER", tmp_path / "ledger.json")         # production pins /var/lib/release-host/...
     monkeypatch.setattr(host, "PIN_REMOTE", False)                         # local repositories, not GitHub remotes
+    monkeypatch.setattr(host, "host_id", lambda: "host-1")
     (tmp_path / "opt-docker-compose.yml").write_text("\n")                 # the base release's compose, untouched
     w = World(tmp_path)
     # The installed verifier+driver bundle (design §4.1): root runs this driver, never the candidate's tree.
@@ -203,7 +204,34 @@ def test_a_gateway_signed_release_is_applied_through_the_existing_driver(hw):
     ledger = json.loads(hw.hcfg.ledger.read_text())
     assert ledger["last_sha"] == sha and ledger["last_sequence"] == 7 and "pending" not in ledger
     assert (hw.cfg.outbox / f"{name}.applied").exists()
+    event = next(e for e in rg.read_history(hw.hcfg.ledger) if e.get("event") == "applied")
+    authority = event["dependency_archive_authority"]
+    assert authority["manifest_sha256"] == hashlib.sha256((hw.cfg.outbox / f"{name}.applied").read_bytes()).hexdigest()
+    assert authority["release_sha"] == sha and authority["sequence"] == 7
+    assert authority["envelope_sha256"] == next(
+        e["envelope_sha256"] for e in rg.observation_imports(hw.hcfg.ledger) if e["candidate_sha"] == sha)
     assert step(hw) == {"outcome": "IDLE"}                                  # applied once
+
+
+def test_host_imports_signed_observations_before_manifest_and_ack_authorizes_exact_applied_archive(hw):
+    sha = hw.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    hw.push()
+    waiting = svc.tick(hw.cfg, now=NOW, checks=hw.checks, review=hw.review,
+                       collect_observations=lambda *args: {"demo==1": ["GHSA-host"]})
+    assert waiting["outcome"] == "WAITING"
+    envelope_path = hw.cfg.outbox / waiting["observation"]
+    assert envelope_path.is_file()
+    assert step(hw) == {"outcome": "IDLE"}       # root imports and records acknowledgement before any release exists
+    imported, = [e for e in rg.observation_imports(hw.hcfg.ledger) if e["candidate_sha"] == sha]
+    assert imported["envelope_sha256"] == hashlib.sha256(envelope_path.read_bytes()).hexdigest()
+    assert envelope_path.is_file()                # gateway retains exact signed bytes until it observes the ack
+    assert hw.tick()["outcome"] == "SIGNED"
+    assert not envelope_path.exists()
+    assert step(hw)["outcome"] == "APPLIED"
+    applied = next(e for e in rg.read_history(hw.hcfg.ledger) if e.get("event") == "applied")
+    authority = rg.applied_dependency_archive_authority(applied, history=rg.read_history(hw.hcfg.ledger))
+    assert authority["manifest_sha256"] == applied["digest"]
+    assert authority["release_sha"] == sha and authority["sequence"] == 7
 
 
 def test_a_tampered_manifest_is_rejected_and_nothing_runs(hw):
@@ -1485,7 +1513,8 @@ def test_the_host_rebases_onto_a_different_history_and_the_founder_releases_the_
     assert out == {"outcome": "APPLIED", "sha": sha, "sequence": draft["sequence"], "approver": "founder"}, out
     ledger = json.loads(new.ledger.read_text())
     assert ledger["last_sha"] == sha and "chain_base" not in ledger and ledger["min_policy_version"] == 2
-    assert [e["event"] for e in rg.read_history(new.ledger)][-2:] == ["rebase", "applied"]
+    assert [e["event"] for e in rg.read_history(new.ledger)][-3:] == [
+        "rebase", "dependency_observations_imported", "applied"]
 
 
 def test_a_gateway_signature_cannot_ship_the_first_release_after_a_rebase(hw, tmp_path):
@@ -1547,7 +1576,8 @@ def test_after_a_release_from_the_new_repository_the_founder_can_rebase_back(hw,
     out = host.rebase_statement(back, new, tmp_path / "back.json", tmp_path / "back.sig", now=NOW,
                                 observe=hw.prod.observe, machine_id=host_id)
     assert out == {"outcome": "REBASE_DONE", "last_sha": sha, "chain_base": running}
-    assert [e["event"] for e in rg.read_history(new.ledger)][-3:] == ["rebase", "applied", "rebase"]
+    assert [e["event"] for e in rg.read_history(new.ledger)][-4:] == [
+        "rebase", "dependency_observations_imported", "applied", "rebase"]
 
 
 def test_a_ledger_left_behind_its_history_blocks_every_release(hw, tmp_path):

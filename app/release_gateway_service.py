@@ -26,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -214,6 +215,93 @@ def _write_json(path: Path, obj) -> None:
         os.close(dfd)
 
 
+def _write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        dfd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def publish_dependency_observations(cfg: Config, observations: dict, *, candidate_sha: str, host_id: str,
+                                    now: datetime) -> Path:
+    pending = sorted(cfg.outbox.glob("*.observation.json")) if cfg.outbox.is_dir() else []
+    if pending:
+        raise rg.Refused("an authenticated dependency observation is still awaiting host acknowledgement")
+    imports = rg.observation_imports(cfg.ledger)
+    sequence = (imports[-1]["sequence"] if imports else 0) + 1
+    statement = rg.observation_envelope(
+        observations, host_id=host_id, repository=cfg.repository, branch=cfg.branch,
+        candidate_sha=candidate_sha, sequence=sequence, issued_at=now,
+    )
+    raw = rg.observation_envelope_file(statement, rg.sign(statement, cfg.gateway_key, rg.NS_OBSERVATION))
+    digest = hashlib.sha256(raw).hexdigest()
+    path = cfg.outbox / f"{sequence:06d}-{digest}.observation.json"
+    _write_bytes(path, raw)
+    return path
+
+
+def _acknowledged_observation(cfg: Config, path: Path) -> dict | None:
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    statement, _ = rg._observation_envelope_file(raw)
+    envelope = json.loads(statement)
+    event = next((e for e in rg.observation_imports(cfg.ledger) if e["envelope_sha256"] == digest), None)
+    if event is None:
+        return None
+    current = rg.read_dependency_observations(cfg.ledger)
+    record_sha = hashlib.sha256(rg.dependency_observation_path(cfg.ledger).read_bytes()).hexdigest()
+    if (current is None or event["candidate_sha"] != envelope.get("candidate_sha")
+            or event["sequence"] != envelope.get("sequence")
+            or event["record_sha256"] != record_sha
+            or event["observations_sha256"] != rg.observation_digest(current)):
+        raise rg.Refused("host acknowledgement does not match its committed root observation record")
+    return {"candidate_sha": event["candidate_sha"], "envelope_sha256": digest,
+            "sequence": event["sequence"], "record_sha256": event["record_sha256"],
+            "observations": envelope["observations"], "observations_sha256": event["observations_sha256"]}
+
+
+def _host_id(cfg: Config) -> str:
+    try:
+        report = json.loads(cfg.identity_report.read_text())
+        value = report.get("host_id") if isinstance(report, dict) else None
+    except (OSError, ValueError):
+        value = None
+    if not isinstance(value, str) or not value:
+        raise rg.Refused("host identity is unavailable for dependency observation publication")
+    return value
+
+
+def collect_dependency_observations(cfg: Config, sha: str, running: str, ledger: dict, now: datetime) -> dict:
+    lock = rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES)
+    if lock is None:
+        raise rg.Refused("release has no dependency lock for observation")
+    pins = rg.parse_pins(lock, hashed=True)
+    previous_lock = rg.git_blob_text(cfg.clone, running, "requirements.txt", rg.MAX_LOCK_BYTES)
+    previous = rg.parse_pins(previous_lock, hashed=True) if previous_lock is not None else pins
+    installed = dict(rg.BASE_PACKAGES)
+    if ["pip", rg.APPROVED_PIP_UPGRADE, ""] in pins:
+        installed["pip"] = rg.APPROVED_PIP_UPGRADE
+    facts = {"installed": {"packages": sorted([name, version] for name, version in installed.items())}, "pins": pins,
+             "pins_changed": rg.pins_changed(previous, pins)}
+    observed = osv_evidence(facts, now)
+    return observed["vulnerable"]
+
+
 def _read_state(path: Path) -> dict:
     """The gateway's own memory. Missing is empty; anything unreadable or mistyped is refused (fail closed)."""
     try:
@@ -340,19 +428,21 @@ def default_review(cfg: Config, packet: dict) -> dict:
     return json.loads(data)
 
 
-def tick(cfg: Config, *, now: datetime | None = None, clock=None, checks=None, review=None, fetch=True) -> dict:
+def tick(cfg: Config, *, now: datetime | None = None, clock=None, checks=None, review=None, fetch=True,
+         collect_observations=None) -> dict:
     """One gateway step under an exclusive lock (two overlapping ticks would lose each other's decisions).
     Returns {"outcome": ..., ...}; every outcome is also kept in the gateway state file."""
     cfg.state.parent.mkdir(parents=True, exist_ok=True)
     with open(cfg.state.with_name(cfg.state.name + ".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            return _tick(cfg, now=now, clock=clock, checks=checks, review=review, fetch=fetch)
+            return _tick(cfg, now=now, clock=clock, checks=checks, review=review, fetch=fetch,
+                         collect_observations=collect_observations)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
+def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observations=None) -> dict:
     clock = clock or (lambda: datetime.now(timezone.utc))
     now = now or clock()
     checks = checks or (lambda sha: default_checks(cfg, sha))
@@ -369,6 +459,25 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
         entry = {"outcome": outcome, "at": now.isoformat(), **extra}
         _write_json(cfg.state, {**state, "last": entry})
         return entry
+
+    observation_files = sorted(cfg.outbox.glob("*.observation.json")) if cfg.outbox.is_dir() else []
+    observed_candidate = None
+    if len(observation_files) > 1:
+        raise rg.Refused("multiple unpublished dependency observation envelopes")
+    if observation_files:
+        path = observation_files[0]
+        observed_candidate = _acknowledged_observation(cfg, path)
+        if observed_candidate is None:
+            return record("WAITING", reason="host has not acknowledged the dependency observation envelope",
+                          observation=path.name)
+        path.unlink()
+        dfd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+        state = {**state, "observed_candidate": observed_candidate}
+        _write_json(cfg.state, state)
 
     if ledger.get("pending"):
         return record("WAITING", reason="host has an unreconciled pending release")
@@ -388,6 +497,18 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
     attempts = state.get("attempts", {}).get(sha, 0)
     if attempts >= MAX_ATTEMPTS:
         return record("GIVEN_UP", sha=sha, reason=f"{attempts} infrastructure failures; the founder decides")
+    observed_candidate = state.get("observed_candidate")
+    if not isinstance(observed_candidate, dict) or observed_candidate.get("candidate_sha") != sha:
+        collector = collect_observations or collect_dependency_observations
+        try:
+            observations = collector(cfg, sha, running, ledger, now)
+            path = publish_dependency_observations(cfg, observations, candidate_sha=sha,
+                                                   host_id=_host_id(cfg), now=now)
+        except Exception as error:
+            return _infra(cfg, state, sha, attempts,
+                          f"dependency observation failed: {type(error).__name__}: {str(error)[:200]}", now)
+        return record("WAITING", sha=sha, reason="dependency observations published; awaiting host acknowledgement",
+                      observation=path.name)
     try:
         subprocess.run(["git", "-C", str(cfg.clone), "merge-base", "--is-ancestor", parent, sha], check=True,
                        capture_output=True)
@@ -456,6 +577,11 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
         return _decide(cfg, state, sha, "REVIEW_UNKNOWN", unknown, now)
     now = clock()   # the review may take many minutes: freshness and the manifest's lifetime start now
     evidence = {"trusted_checks": {"runner": "gateway", "sha": sha, "payload_digest": digest, "passed": True},
+                "dependencies": {"envelope_sha256": observed_candidate["envelope_sha256"],
+                                 "sequence": observed_candidate["sequence"],
+                                 "record_sha256": observed_candidate["record_sha256"],
+                                 "observations_sha256": observed_candidate["observations_sha256"],
+                                 "vulnerable": observed_candidate["observations"]},
                 "review": {"nonce": nonce, "attestation": answer["attestation"], "signature": answer.get("signature")}}
     try:
         rg.verify_review(evidence["review"], packet, policy, now)

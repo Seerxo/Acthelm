@@ -196,7 +196,8 @@ def candidates(cfg: Config) -> list[tuple[int, Path]]:
     Dot-files are the gateway's in-flight writes (renamed into place last) and are never picked up."""
     found = []
     for box in cfg.inboxes:
-        for path in sorted(p for p in box.glob("*.json") if not p.name.startswith(".") and _regular(p)) \
+        for path in sorted(p for p in box.glob("*.json") if not p.name.startswith(".")
+                           and not p.name.endswith(".observation.json") and _regular(p)) \
                 if box.is_dir() else []:
             try:
                 seq = json.loads(_read_inbox(path)).get("sequence")
@@ -671,7 +672,7 @@ def write_identity_report(cfg: Config, now: datetime, observed: dict) -> dict:
                    if ledger.get("last_sha") else "host is not bootstrapped")
     except rg.Refused as error:
         ledger, problem = {}, str(error)
-    report = {"checked_at": now.isoformat(), "ok": problem is None, "problem": problem,
+    report = {"checked_at": now.isoformat(), "host_id": host_id(), "ok": problem is None, "problem": problem,
               "last_sha": ledger.get("last_sha"), "pending": bool(ledger.get("pending"))}
     rg._write_atomic(cfg.identity_report, report)
     return report
@@ -975,11 +976,6 @@ def _step(cfg: Config, *, now: datetime, run, observe, docker, spawn) -> dict:
     if rg.read_ledger(cfg.ledger).get("pending"):
         # A started release was never recorded: nothing else is applied, and nothing is moved or discarded.
         return {"outcome": "WAITING_FOR_FOUNDER", "reason": "a previous release is pending reconciliation"}
-    queue = candidates(cfg)
-    if not queue:
-        _auto_prepare(cfg, now=now, run=spawn, docker=docker)
-        gc_anchors(cfg, rg.read_ledger(cfg.ledger), now=now, docker=docker)
-        return {"outcome": "IDLE"}
     try:
         policy = rg.load_policy(
             cfg.policy.read_bytes(),
@@ -991,6 +987,37 @@ def _step(cfg: Config, *, now: datetime, run, observe, docker, spawn) -> dict:
         return {"outcome": "RETRY_LATER", "reason": "release policy unreadable"}
     except (ValueError, RecursionError) as error:
         return {"outcome": "BLOCKED", "reason": str(error)}
+
+    # Observation envelopes are imported before release manifests. The outbox copy remains until the gateway
+    # observes this root-history acknowledgement; a stage-before-prepare crash is repaired by replaying this file.
+    envelopes = sorted({p for box in cfg.inboxes for p in box.glob("*.observation.json") if _regular(p)})
+    for path in envelopes:
+        try:
+            raw = _read_inbox(path)
+            ack = rg.import_dependency_observation_envelope(
+                cfg.ledger, raw, gateway_key=policy["gateway_key"], host_id=host_id(),
+                repository=cfg.repository, branch=cfg.branch, now=now,
+            )
+        except rg.LockBusy as error:
+            return {"outcome": "RETRY_LATER", "observation": path.name, "reason": str(error)}
+        except Exception as error:
+            return {"outcome": "BLOCKED", "observation": path.name,
+                    "reason": f"{type(error).__name__}: {error}"[:500]}
+        if ack.get("acknowledged") is not True:
+            return {"outcome": "RETRY_LATER", "observation": path.name,
+                    "reason": "host observation acknowledgement was not durable"}
+    try:
+        rg.read_dependency_observations(cfg.ledger)
+    except rg.LockBusy as error:
+        return {"outcome": "RETRY_LATER", "reason": str(error)}
+    except rg.Refused as error:
+        return {"outcome": "BLOCKED", "reason": f"dependency observations: {error}"}
+
+    queue = candidates(cfg)
+    if not queue:
+        _auto_prepare(cfg, now=now, run=spawn, docker=docker)
+        gc_anchors(cfg, rg.read_ledger(cfg.ledger), now=now, docker=docker)
+        return {"outcome": "IDLE"}
 
     _, path = queue[0]
     sig_path = path.with_suffix(".sig")

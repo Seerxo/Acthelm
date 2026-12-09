@@ -19,6 +19,7 @@ A release is a manifest (canonical JSON) plus an SSH signature. The host recompu
 changed paths from its own fetch, so nothing the manifest claims about content is trusted.
 """
 import ast
+import base64
 import fcntl
 import fnmatch
 import hashlib
@@ -26,6 +27,7 @@ import io
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import tarfile
@@ -48,6 +50,7 @@ NS_RECONCILE = "seerxo-ledger-reconcile"          # founder only: close a `pendi
 NS_REBASE = "seerxo-ledger-rebase"                 # founder only: move the release chain to another repository
 NS_REVIEW_REQUEST = "seerxo-review-request"      # the gateway key: only the gateway may ask for a release review
 NS_OBSERVATION_RECOVERY = "seerxo-observation-recovery"  # founder only: restore one exact anchored observation digest
+NS_OBSERVATION = "seerxo-dependency-observation"       # gateway only: publish authenticated host observations
 MANIFEST_VERSION = 2
 # The verifier and the root-side driver are installed as one versioned bundle; both carry this integer and refuse
 # to run when they disagree (release_host.bundle_problem).
@@ -1456,6 +1459,9 @@ MAX_OBSERVATION_BYTES = 2 << 20
 OBSERVATION_EVENT = "dependency_observations"
 OBSERVATION_RESTORE_PREPARE = "dependency_observations_restore_prepare"
 OBSERVATION_RESTORED = "dependency_observations_restored"
+OBSERVATION_IMPORTED = "dependency_observations_imported"
+OBSERVATION_ENVELOPE_FIELDS = {"kind", "host_id", "repository", "branch", "candidate_sha", "sequence", "nonce", "issued_at",
+                               "observations"}
 OBSERVATION_RECOVERY_FIELDS = {"kind", "host_id", "repository", "branch", "nonce", "issued_at", "expires_at",
                                "history_sha256", "observations_sha256", "observations"}
 
@@ -1470,6 +1476,70 @@ def pending_dependency_observation_path(ledger: Path) -> Path:
 
 def observation_digest(observations: dict) -> str:
     return hashlib.sha256(canonical(observations)).hexdigest()
+
+
+def observation_envelope(observations: dict, *, host_id: str, repository: str, branch: str, candidate_sha: str,
+                         sequence: int,
+                         issued_at: datetime, nonce: str | None = None) -> bytes:
+    if not SHA.fullmatch(candidate_sha):
+        raise Refused("dependency observation envelope needs a release commit")
+    body = {"kind": "dependency-observation", "host_id": host_id, "repository": repository, "branch": branch,
+            "candidate_sha": candidate_sha,
+            "sequence": sequence, "nonce": nonce or secrets.token_hex(16), "issued_at": issued_at.isoformat(),
+            "observations": merge_vulnerability_observations(observations)}
+    return canonical(body)
+
+
+def observation_envelope_file(statement: bytes, signature: str) -> bytes:
+    """One durable transport object keeps the exact signed bytes and signature together."""
+    return canonical({"statement": base64.b64encode(statement).decode("ascii"), "signature": signature})
+
+
+def _observation_envelope_file(raw: bytes) -> tuple[bytes, str]:
+    try:
+        obj = json.loads(raw)
+        if not isinstance(obj, dict) or set(obj) != {"statement", "signature"} or canonical(obj) != raw:
+            raise ValueError
+        statement = base64.b64decode(obj["statement"], validate=True)
+        signature = obj["signature"]
+        if not isinstance(signature, str) or not signature:
+            raise ValueError
+        return statement, signature
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise Refused("dependency observation envelope is malformed") from None
+
+
+def verify_observation_envelope(raw: bytes, *, signature: str | None = None, gateway_key: str,
+                                host_id: str, repository: str, branch: str, now: datetime,
+                                last_sequence: int = 0) -> tuple[dict, str]:
+    transport_digest = hashlib.sha256(raw).hexdigest()
+    if signature is None:
+        statement, signature = _observation_envelope_file(raw)
+    else:
+        statement = raw
+    if len(statement) > 4 * MAX_OBSERVATION_BYTES or not verify(statement, signature, gateway_key, NS_OBSERVATION):
+        raise Refused("dependency observation envelope signature is invalid")
+    try:
+        data = json.loads(statement)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise Refused("dependency observation envelope is not valid JSON") from None
+    if not isinstance(data, dict) or set(data) != OBSERVATION_ENVELOPE_FIELDS or data.get("kind") != "dependency-observation" \
+            or canonical(data) != statement:
+        raise Refused("dependency observation envelope has the wrong shape")
+    if (data["host_id"], data["repository"], data["branch"]) != (host_id, repository, branch):
+        raise Refused("dependency observation envelope is for another host, repository or branch")
+    if not isinstance(data.get("candidate_sha"), str) or not SHA.fullmatch(data["candidate_sha"]):
+        raise Refused("dependency observation envelope names no release commit")
+    if not _int(data["sequence"]) or data["sequence"] != last_sequence + 1:
+        raise Refused("dependency observation envelope sequence is stale or has a gap")
+    if not isinstance(data["nonce"], str) or not re.fullmatch(r"[0-9a-f]{32,64}", data["nonce"]):
+        raise Refused("dependency observation envelope needs a random nonce")
+    # A prepared envelope stays valid until acknowledgement; its sequence makes later replay stale.
+    issued = _ts(data["issued_at"])
+    if issued.timestamp() > now.timestamp() + CLOCK_SKEW_S:
+        raise Refused("dependency observation envelope is future-dated")
+    observations = merge_vulnerability_observations(data["observations"])
+    return data | {"observations": observations}, transport_digest
 
 
 def merge_vulnerability_observations(*mappings: dict) -> dict:
@@ -1644,17 +1714,114 @@ def write_dependency_observations(ledger: Path, observations: dict) -> dict:
     """Persist a monotonic union using staged payload, durable prepare, atomic record, durable commit."""
     incoming = merge_vulnerability_observations(observations)
     with _locked(ledger):
-        _finalize_pending_dependency_observations(ledger)
-        current = _read_committed_dependency_observations(ledger)
-        merged = merge_vulnerability_observations(current or {}, incoming)
-        if current is not None and merged == current:
-            return current
-        digest = observation_digest(merged)
-        _write_atomic(pending_dependency_observation_path(ledger), merged)
-        _append_history(ledger, {"event": OBSERVATION_EVENT, "phase": "prepare", "observations_sha256": digest})
-        _write_atomic(dependency_observation_path(ledger), merged)
-        _append_history(ledger, {"event": "dependency_observations_committed", "observations_sha256": digest})
-        return _read_committed_dependency_observations(ledger)
+        return _write_dependency_observations_locked(ledger, incoming)
+
+
+def _write_dependency_observations_locked(ledger: Path, incoming: dict) -> dict:
+    _finalize_pending_dependency_observations(ledger)
+    current = _read_committed_dependency_observations(ledger)
+    merged = merge_vulnerability_observations(current or {}, incoming)
+    if current is not None and merged == current:
+        return current
+    digest = observation_digest(merged)
+    _write_atomic(pending_dependency_observation_path(ledger), merged)
+    _append_history(ledger, {"event": OBSERVATION_EVENT, "phase": "prepare", "observations_sha256": digest})
+    _write_atomic(dependency_observation_path(ledger), merged)
+    _append_history(ledger, {"event": "dependency_observations_committed", "observations_sha256": digest})
+    return _read_committed_dependency_observations(ledger)
+
+
+def observation_imports(ledger: Path) -> list[dict]:
+    imports = [event for event in read_history(ledger) if event.get("event") == OBSERVATION_IMPORTED]
+    for sequence, event in enumerate(imports, 1):
+        if (set(event) != {"event", "sequence", "candidate_sha", "envelope_sha256", "envelope_observations_sha256",
+                           "observations_sha256", "record_sha256"}
+                or event.get("sequence") != sequence
+                or not isinstance(event.get("candidate_sha"), str) or not SHA.fullmatch(event["candidate_sha"])
+                or not all(digest_ok(event.get(key)) for key in
+                           ("envelope_sha256", "envelope_observations_sha256", "observations_sha256", "record_sha256"))):
+            raise Refused("dependency observation acknowledgement history is malformed")
+    return imports
+
+
+def import_dependency_observation_envelope(ledger: Path, raw: bytes, *, gateway_key: str, host_id: str,
+                                           repository: str, branch: str, now: datetime) -> dict:
+    """Import only a signed envelope and acknowledge it only after its root-owned record is committed."""
+    statement, signature = _observation_envelope_file(raw)
+    with _locked(ledger):
+        imports = observation_imports(ledger)
+        digest = hashlib.sha256(raw).hexdigest()
+        previous = next((event for event in imports if event.get("envelope_sha256") == digest), None)
+        if previous:
+            current = _read_committed_dependency_observations(ledger)
+            committed, pending = _observation_history_state(ledger)
+            if current is None or pending is not None or observation_digest(current) != committed:
+                raise Refused("acknowledged dependency observation record no longer verifies")
+            return previous | {"acknowledged": True}
+        sequence = imports[-1].get("sequence", 0) if imports else 0
+        data, _ = verify_observation_envelope(raw, gateway_key=gateway_key, host_id=host_id,
+                                               repository=repository, branch=branch, now=now,
+                                               last_sequence=sequence)
+        observations = _write_dependency_observations_locked(ledger, data["observations"])
+        record_sha = hashlib.sha256(dependency_observation_path(ledger).read_bytes()).hexdigest()
+        event = {"event": OBSERVATION_IMPORTED, "sequence": data["sequence"], "candidate_sha": data["candidate_sha"],
+                 "envelope_sha256": digest,
+                 "envelope_observations_sha256": observation_digest(data["observations"]),
+                 "observations_sha256": observation_digest(observations), "record_sha256": record_sha}
+        _append_history(ledger, event)
+        return event | {"acknowledged": True}
+
+
+def verify_observation_receipt(ledger: Path, candidate_sha: str, evidence: dict) -> dict:
+    imports = observation_imports(ledger)
+    receipt = next((event for event in imports if event.get("envelope_sha256") == evidence.get("envelope_sha256")), None)
+    if (receipt is None or receipt.get("candidate_sha") != candidate_sha
+            or receipt.get("sequence") != evidence.get("sequence")
+            or receipt.get("record_sha256") != evidence.get("record_sha256")
+            or receipt.get("observations_sha256") != evidence.get("observations_sha256")
+            or receipt.get("envelope_observations_sha256") != observation_digest(evidence.get("vulnerable"))):
+        raise Refused("dependency observation evidence has no matching host acknowledgement")
+    current = _read_committed_dependency_observations(ledger)
+    record_sha = hashlib.sha256(dependency_observation_path(ledger).read_bytes()).hexdigest()
+    if current is None or record_sha != receipt["record_sha256"]:
+        raise Refused("dependency observation acknowledgement no longer matches the committed root record")
+    return receipt
+
+
+def dependency_archive_authority(policy: dict, founder_key: str, *, manifest_sha256: str, release_sha: str,
+                                 sequence: int, history_sha256: str, receipt: dict) -> dict:
+    """Authority captured with an applied observation archive; later policy edits cannot rewrite its provenance."""
+    return {"repository": policy["repository"], "branch": policy["branch"], "founder_key": founder_key,
+            "gateway_key": policy["gateway_key"], "manifest_sha256": manifest_sha256, "release_sha": release_sha,
+            "sequence": sequence, "history_sha256": history_sha256,
+            "envelope_sha256": receipt["envelope_sha256"], "observations_sha256": receipt["observations_sha256"],
+            "record_sha256": receipt["record_sha256"]}
+
+
+def applied_dependency_archive_authority(event: dict, *, history: list[dict] | None = None) -> dict:
+    authority = event.get("dependency_archive_authority")
+    fields = {"repository", "branch", "founder_key", "gateway_key", "manifest_sha256", "release_sha", "sequence",
+              "history_sha256", "envelope_sha256", "observations_sha256", "record_sha256"}
+    manifest_digest = (event.get("pending_digest") if event.get("event") == "reconcile"
+                       and event.get("outcome") == "applied" else event.get("digest"))
+    if (not isinstance(authority, dict) or set(authority) != fields
+            or not all(isinstance(authority.get(k), str) and authority[k] for k in fields - {"sequence"})
+            or not _int(authority.get("sequence"))
+            or not all(digest_ok(authority[k]) for k in
+                       ("manifest_sha256", "history_sha256", "envelope_sha256", "observations_sha256", "record_sha256"))
+            or authority["manifest_sha256"] != manifest_digest
+            or authority["release_sha"] != event.get("sha")
+            or authority["sequence"] != event.get("sequence")):
+        raise Refused("invalid applied dependency archive authority")
+    if history is not None:
+        try:
+            position = next(i for i, item in enumerate(history) if item is event or item == event)
+        except StopIteration:
+            raise Refused("dependency archive authority is absent from applied history") from None
+        prefix = b"".join(canonical(item) + b"\n" for item in history[:position])
+        if hashlib.sha256(prefix).hexdigest() != authority["history_sha256"]:
+            raise Refused("dependency archive authority names another applied history")
+    return authority
 
 
 def recover_dependency_observations(ledger: Path, statement: bytes, signature: str, *, founder_key: str,
@@ -1777,6 +1944,15 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         m = verify_release(manifest_bytes, signature, policy=policy, founder_key=founder_key,
                            host_facts=host_facts, state=state, now=now, history=lambda: read_history(ledger))
         digest = hashlib.sha256(manifest_bytes).hexdigest()
+        archive_authority = None
+        dependency_evidence = m["evidence"].get("dependencies")
+        if dependency_evidence is not None:
+            receipt = verify_observation_receipt(ledger, m["sha"], dependency_evidence)
+            history_bytes = history_path(ledger).read_bytes() if history_path(ledger).exists() else b""
+            archive_authority = dependency_archive_authority(
+                policy, founder_key, manifest_sha256=digest, release_sha=m["sha"], sequence=m["sequence"],
+                history_sha256=hashlib.sha256(history_bytes).hexdigest(), receipt=receipt,
+            )
         driver_sha = host_facts.get("driver_sha256") if digest_ok(host_facts.get("driver_sha256")) else None
         # pending_release_dir: the one staged directory the deploy driver will accept for this transaction (B6 step 8);
         # chosen by release_host before this write, so no other upload can claim the pending SHA.
@@ -1787,6 +1963,8 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
                                "pending_payload_digest": m["payload_digest"],
                                "pending_images": m["images"],
                                "pending_inputs_digest": host_facts["inputs_digest"],
+                               **({"pending_dependency_archive_authority": archive_authority}
+                                  if archive_authority else {}),
                                **({"pending_driver_sha256": driver_sha} if driver_sha else {}),
                                "pending_approver": m["approver"],
                                **({"pending_release_dir": release_dir} if release_dir else {})})
@@ -1801,6 +1979,7 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         min_policy = max(policy["version"], state.get("min_policy_version", 1))
         _append_history(ledger, {"event": "applied", "digest": digest, "sha": m["sha"], "sequence": m["sequence"],
                                  "payload_digest": m["payload_digest"], "images": images, "configs": configs,
+                                 **({"dependency_archive_authority": archive_authority} if archive_authority else {}),
                                  "bound_images": bound, "inputs_digest": host_facts["inputs_digest"],
                                  **({"driver_sha256": driver_sha} if driver_sha else {}),
                                  "policy_version": min_policy, "at": now.isoformat()})
@@ -2010,9 +2189,20 @@ def reconcile(ledger: Path, statement: bytes, signature: str, *, founder_key: st
         bound_fields = ({"bound_images": bound_images, "inputs_digest": bound_inputs,
                          **({"driver_sha256": bound_driver} if digest_ok(bound_driver) else {})}
                         if st["outcome"] == "applied" else {})
+        archive_authority = None
+        if st["outcome"] == "applied" and state.get("pending_dependency_archive_authority") is not None:
+            archive_authority = state["pending_dependency_archive_authority"]
+            prefix = history_path(ledger).read_bytes() if history_path(ledger).exists() else b""
+            if hashlib.sha256(prefix).hexdigest() != archive_authority.get("history_sha256"):
+                raise Refused("pending dependency archive authority names another applied history")
+            applied_dependency_archive_authority(
+                {"digest": pending, "sha": st["release_sha"], "sequence": sequence,
+                 "dependency_archive_authority": archive_authority},
+            )
         _append_history(ledger, {"event": "reconcile", "outcome": st["outcome"], "digest": digest,
                                  "pending_digest": pending, "sha": st["release_sha"], "sequence": sequence,
                                  "images": st["images"], "configs": st["configs"], **bound_fields,
+                                 **({"dependency_archive_authority": archive_authority} if archive_authority else {}),
                                  "policy_version": min_policy, "at": now.isoformat(),
                                  **({"payload_digest": state["pending_payload_digest"]}
                                     if st["outcome"] == "applied" and state.get("pending_payload_digest") else {})})
