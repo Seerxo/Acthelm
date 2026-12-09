@@ -271,3 +271,20 @@ def test_known_vulnerabilities_use_the_measured_inventory_not_changed_from_versi
     refused(r"demo==1.0 \(OSV-now\)", rg.check_known_vulnerabilities, m, host_facts, {"demo==1.0": ["OSV-now"]})
     m["evidence"]["dependency_measurements"]["osv"]["vulnerable"] = {"pip==25.0.1": ["OSV-pip"]}
     refused(r"pip==25.0.1 \(OSV-pip\)", rg.check_known_vulnerabilities, m, host_facts, None)
+
+
+@pytest.mark.parametrize(
+    "host_facts",
+    [
+        {"changed_paths": []},
+        {"changed_paths": [], "lock": None},
+        {"changed_paths": [], "lock": ""},
+        {"changed_paths": [], "lock": " \n"},
+    ],
+    ids=["missing", "null", "empty", "blank"],
+)
+def test_missing_dependency_lock_fails_closed(host_facts):
+    with pytest.raises(rg.Refused, match="dependency lock"):
+        rg.check_known_vulnerabilities(
+            {"evidence": {}}, host_facts, {}
+        )

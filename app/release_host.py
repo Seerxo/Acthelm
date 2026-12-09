@@ -523,7 +523,8 @@ def _unclaimed(files: dict, claimed: dict) -> str | None:
 
 
 def _lock_text(cfg: Config, sha: str) -> str | None:
-    """The lock at `sha` for dependency admission; None (refused only for a recipe change) when absent or oversized."""
+    """The lock at `sha` for dependency admission; None when absent or oversized.
+    Dependency admission must refuse an unavailable lock."""
     try:
         return rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES)
     except rg.Refused:

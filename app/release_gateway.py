@@ -1315,7 +1315,12 @@ def check_known_vulnerabilities(m: dict, host_facts: dict, observations: dict | 
         packages = dict(host_facts["build_record"]["installed"]["packages"])
     else:
         lock = host_facts.get("lock")
-        packages = applicable_packages(parse_pins(lock) if isinstance(lock, str) else [])
+        if not isinstance(lock, str) or not lock.strip():
+            raise Refused("missing or empty dependency lock")
+        pins = parse_pins(lock)
+        if not pins:
+            raise Refused("dependency lock has no pins")
+        packages = applicable_packages(pins)
     found = sorted(f"{n}=={v} ({', '.join(known[f'{n}=={v}'])})" for n, v in packages.items() if f"{n}=={v}" in known)
     if found:
         raise Refused(f"known vulnerable dependency: {'; '.join(found)}"[:500])

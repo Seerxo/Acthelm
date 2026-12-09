@@ -83,6 +83,7 @@ def facts(**over):
     return {"repository": "seerxo/os", "branch": "main", "sha": SHA, "payload_digest": DIGEST, "changed_paths": LOW,
             "ancestor_of_parent": True, "diff": DIFF, "inputs_digest": INPUTS, "driver_bound": True,
             "driver_sha256": DRIVER, "images_present": True, "anchored_images": True,
+            "lock": "fixture-dependency==1.0\n",
             "migration_heads": {"abc123def456"}, "parent_migration_heads": {"abc123def456"}} | over
 
 
@@ -2009,11 +2010,16 @@ def test_legacy_observation_history_allows_fresh_import(keys, tmp_path, monkeypa
     append = rg._append_history
 
     def legacy_append(path, event):
-        event = dict(event)
+        # Only the persisted history copy uses the legacy format.
+        # The original acknowledgement remains unchanged.
         if event.get("event") == rg.OBSERVATION_IMPORTED:
-            event.pop("queried_at", None)
-            event.pop("response_sha256", None)
-        append(path, event)
+            legacy_event = {
+                key: value for key, value in event.items()
+                if key not in ("queried_at", "response_sha256")
+            }
+            append(path, legacy_event)
+        else:
+            append(path, event)
 
     with monkeypatch.context() as patch:
         patch.setattr(rg, "_append_history", legacy_append)
