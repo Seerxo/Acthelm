@@ -668,3 +668,54 @@ def test_concurrent_records_never_cut_each_other(k, tmp_path, monkeypatch):
     assert results == {"a": 502, "b": 200}
     lines = log.read_text().splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["nonce"] == "cd" * 16   # whole, and not cut by the failure
+
+
+def test_nonce_compaction_preserves_live_reservations(k, tmp_path, monkeypatch):
+    expired = (NOW - timedelta(days=1)).timestamp()
+    active = "cd" * 16
+    new = "ef" * 16
+
+    records = [
+        {"nonce": f"{i:032x}", "at": expired}
+        for i in range(20)
+    ]
+    records.append({"nonce": active, "at": NOW.timestamp()})
+
+    store = store_at(tmp_path, lines=records)
+    limit = store.stat().st_size
+    monkeypatch.setattr(rs, "MAX_NONCE_STORE_BYTES", limit)
+
+    reasoner = Reasoner()
+    s = durable(k, reasoner, store)
+
+    assert s.handle(request(k, packet(nonce=new)))[0] == 200
+    assert store.stat().st_size <= limit
+
+    entries = [json.loads(line) for line in store.read_text().splitlines()]
+    assert entries[0]["created"] == expired
+    assert {entry["nonce"] for entry in entries[1:]} == {active, new}
+
+    restarted = durable(k, reasoner, store)
+    assert restarted.handle(request(k, packet(nonce=active)))[0] == 409
+    assert restarted.handle(request(k, packet(nonce=new)))[0] == 409
+    assert len(reasoner.calls) == 1
+
+
+def test_nonce_capacity_fails_closed(k, tmp_path, monkeypatch):
+    active = "cd" * 16
+    store = store_at(tmp_path, lines=[
+        {"nonce": active, "at": NOW.timestamp()}
+    ])
+
+    before = store.read_bytes()
+    monkeypatch.setattr(rs, "MAX_NONCE_STORE_BYTES", len(before))
+
+    reasoner = Reasoner()
+    s = durable(k, reasoner, store)
+
+    assert s.handle(request(k, packet(nonce="ef" * 16)))[0] == 503
+    assert reasoner.calls == []
+    assert store.read_bytes() == before
+
+    restarted = durable(k, reasoner, store)
+    assert restarted.handle(request(k, packet(nonce=active)))[0] == 409

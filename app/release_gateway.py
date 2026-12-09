@@ -1905,17 +1905,35 @@ def _write_dependency_observations_locked(ledger: Path, incoming: dict) -> dict:
 
 
 def observation_imports(ledger: Path) -> list[dict]:
-    imports = [event for event in read_history(ledger) if event.get("event") == OBSERVATION_IMPORTED]
+    imports = [event for event in read_history(ledger)
+               if event.get("event") == OBSERVATION_IMPORTED]
+
+    legacy_fields = {
+        "event", "observation_sequence", "candidate_sha",
+        "envelope_sha256", "envelope_observations_sha256",
+        "observations_sha256", "record_sha256",
+    }
+    bound_fields = legacy_fields | {"queried_at", "response_sha256"}
+
     for sequence, event in enumerate(imports, 1):
-        if (set(event) != {"event", "observation_sequence", "candidate_sha", "envelope_sha256", "envelope_observations_sha256",
-                           "observations_sha256", "record_sha256", "queried_at", "response_sha256"}
-                or event.get("observation_sequence") != sequence or not _aware(event.get("queried_at"))
-                or not digest_ok(event.get("response_sha256"))
-                or not isinstance(event.get("candidate_sha"), str) or not SHA.fullmatch(event["candidate_sha"])
-                or not all(digest_ok(event.get(key)) for key in
-                           ("envelope_sha256", "envelope_observations_sha256", "observations_sha256", "record_sha256"))):
+        fields = set(event)
+        if (fields not in (legacy_fields, bound_fields)
+                or event.get("observation_sequence") != sequence
+                or not isinstance(event.get("candidate_sha"), str)
+                or not SHA.fullmatch(event["candidate_sha"])
+                or not all(digest_ok(event.get(key)) for key in (
+                    "envelope_sha256", "envelope_observations_sha256",
+                    "observations_sha256", "record_sha256"
+                ))):
             raise Refused("dependency observation acknowledgement history is malformed")
+
+        if fields == bound_fields and (
+                not _aware(event.get("queried_at"))
+                or not digest_ok(event.get("response_sha256"))):
+            raise Refused("dependency observation acknowledgement history is malformed")
+
     return imports
+
 
 
 def import_dependency_observation_envelope(ledger: Path, raw: bytes, *, gateway_key: str, host_id: str,
@@ -1955,7 +1973,10 @@ def verify_observation_receipt(ledger: Path, candidate_sha: str, evidence: dict,
     OSV query, as the signed envelope recorded it, still inside the freshness window at `now`."""
     imports = observation_imports(ledger)
     receipt = next((event for event in imports if event.get("envelope_sha256") == evidence.get("envelope_sha256")), None)
-    if (receipt is None or receipt.get("candidate_sha") != candidate_sha
+    if (receipt is None
+            or "queried_at" not in receipt
+            or "response_sha256" not in receipt
+            or receipt.get("candidate_sha") != candidate_sha
             or receipt.get("queried_at") != evidence.get("queried_at")
             or receipt.get("response_sha256") != evidence.get("response_sha256")
             or receipt.get("observation_sequence") != evidence.get("sequence")

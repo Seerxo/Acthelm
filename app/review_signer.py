@@ -209,44 +209,69 @@ class Signer:
         return None
 
     def _load_nonces(self) -> bool:
-        """Read the nonce store into self.nonces (under self.lock). An empty or missing store is begun with its
-        creation stamp; a torn final line is cut off; anything else malformed fails closed."""
+        """Load bounded nonce state, retaining only unexpired records."""
         fd = self._open_log(self.nonce_store, os.O_RDWR)
         if fd is None:
             return False
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            data = b""
-            while chunk := os.read(fd, 1 << 20):
-                data += chunk
-            lines = data.split(b"\n")
-            torn = lines.pop()                       # b"" when the file ends with a newline
-            if lines:
-                header = json.loads(lines[0])
-                if not (isinstance(header, dict) and set(header) == {"created"} and _stamp(header["created"])):
-                    return False
-                created, nonces = header["created"], {}
-                for line in lines[1:]:
-                    rec = json.loads(line)
-                    if not (isinstance(rec, dict) and set(rec) == {"nonce", "at"} and isinstance(rec["nonce"], str)
-                            and _stamp(rec["at"])):
+            if os.fstat(fd).st_size > MAX_NONCE_STORE_BYTES:
+                return False
+
+            now = self.clock().timestamp()
+            created = None
+            nonces = {}
+            complete = 0
+            torn = b""
+
+            with os.fdopen(os.dup(fd), "rb") as stream:
+                while True:
+                    raw = stream.readline(MAX_NONCE_STORE_BYTES + 1)
+                    if not raw:
+                        break
+                    if complete + len(raw) > MAX_NONCE_STORE_BYTES:
                         return False
-                    nonces[rec["nonce"]] = max(rec["at"], nonces.get(rec["nonce"], rec["at"]))
-            # Only the start of what this code appends here can be a torn write; anything else is corruption.
-            start = b'{"at": ' if lines else b'{"created": '
-            if torn[:len(start)] != start[:len(torn)]:
+                    if not raw.endswith(b"\n"):
+                        torn = raw
+                        break
+
+                    record = json.loads(raw)
+                    if created is None:
+                        if not (isinstance(record, dict)
+                                and set(record) == {"created"}
+                                and _stamp(record["created"])):
+                            return False
+                        created = record["created"]
+                    else:
+                        if not (isinstance(record, dict)
+                                and set(record) == {"nonce", "at"}
+                                and isinstance(record["nonce"], str)
+                                and _stamp(record["at"])):
+                            return False
+
+                        at = record["at"]
+                        if now - at <= 2 * rg.CLOCK_SKEW_S:
+                            nonce = record["nonce"]
+                            nonces[nonce] = max(at, nonces.get(nonce, at))
+
+                    complete += len(raw)
+
+            prefix = b'{"created": ' if created is None else b'{"at": '
+            if torn[:len(prefix)] != prefix[:len(torn)]:
                 return False
             if torn:
-                os.ftruncate(fd, len(data) - len(torn))
+                os.ftruncate(fd, complete)
                 os.fsync(fd)
-            if lines:
-                self.nonces = nonces
-            else:
-                created = self.clock().timestamp()
+
+            if created is None:
+                created = now
                 _write_all(fd, (json.dumps({"created": created}) + "\n").encode())
-            self.nonces_created, self.nonces_loaded = created, True
+
+            self.nonces = nonces
+            self.nonces_created = created
+            self.nonces_loaded = True
             return True
-        except (OSError, ValueError, UnicodeDecodeError):
+        except (OSError, ValueError, UnicodeDecodeError, OverflowError):
             return False
         finally:
             os.close(fd)
@@ -348,22 +373,78 @@ class Signer:
         if fd is None:
             return False
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)                    # and across processes sharing the file
+            fcntl.flock(fd, fcntl.LOCK_EX)
             start = os.fstat(fd).st_size
+            data = (json.dumps(entry, sort_keys=True) + "\n").encode()
+
+            if path is not None and path == self.nonce_store:
+                if start == 0:
+                    return False
+                if start + len(data) > MAX_NONCE_STORE_BYTES:
+                    return self._compact_nonces(entry)
+
             try:
-                _write_all(fd, (json.dumps(entry, sort_keys=True) + "\n").encode())   # on disk before anything else
+                _write_all(fd, data)
             except OSError:
-                try:                                          # never leave a partial line for the next record
+                try:
                     os.ftruncate(fd, start)
                     os.fsync(fd)
                 except OSError:
                     pass
                 raise
-            finally:
-                os.close(fd)
+            return True
         except OSError:
             return False
-        return True
+        finally:
+            os.close(fd)
+
+    def _compact_nonces(self, entry: dict) -> bool:
+        """Atomically replace nonce state under the signer lock."""
+        import tempfile
+
+        if self.nonces_created is None:
+            return False
+
+        payload = bytearray(
+            (json.dumps({"created": self.nonces_created}) + "\n").encode()
+        )
+
+        for nonce, at in self.nonces.items():
+            payload.extend(
+                (json.dumps({"nonce": nonce, "at": at}, sort_keys=True)
+                 + "\n").encode()
+            )
+            if len(payload) > MAX_NONCE_STORE_BYTES:
+                return False
+
+        payload.extend((json.dumps(entry, sort_keys=True) + "\n").encode())
+        if len(payload) > MAX_NONCE_STORE_BYTES:
+            return False
+
+        parent = self.nonce_store.parent
+        fd, temp = tempfile.mkstemp(prefix=".nonces-", dir=parent)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+                _write_all(fd, bytes(payload))
+            finally:
+                os.close(fd)
+
+            os.replace(temp, self.nonce_store)
+            dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+            return True
+        finally:
+            try:
+                os.unlink(temp)
+            except FileNotFoundError:
+                pass
+
+
+MAX_NONCE_STORE_BYTES = 1 << 20
 
 
 def _write_all(fd: int, data: bytes) -> None:

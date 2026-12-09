@@ -2000,3 +2000,42 @@ def test_archive_authority_survives_applied_reconcile_recovery_and_a_rebase(keys
     observed(keys, ledger, OTHER)                                     # imports continue on the recovered ledger
     do_rebase(keys, ledger, prod, rebase_statement(keys, ledger, images=images(PARENT)))
     assert authority() == pending and authority()["gateway_key"] == keys["gateway"][1]
+
+
+def test_legacy_observation_history_allows_fresh_import(keys, tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+    append = rg._append_history
+
+    def legacy_append(path, event):
+        event = dict(event)
+        if event.get("event") == rg.OBSERVATION_IMPORTED:
+            event.pop("queried_at", None)
+            event.pop("response_sha256", None)
+        append(path, event)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rg, "_append_history", legacy_append)
+        legacy = observed(
+            keys, ledger, SHA, {"other==1": ["GHSA-kept"]}
+        )
+
+    history = rg.observation_imports(ledger)
+    assert len(history) == 1
+    assert "queried_at" not in history[0]
+
+    with pytest.raises(rg.Refused, match="no matching host acknowledgement"):
+        rg.verify_observation_receipt(ledger, SHA, legacy, NOW)
+
+    fresh = observed(keys, ledger, SHA)
+    assert fresh["sequence"] == 2
+    rg.verify_observation_receipt(ledger, SHA, fresh, NOW)
+
+    m = manifest()
+    m["evidence"]["dependencies"] = fresh
+    transact(keys, ledger, m)
+
+    assert moves(ledger) == ["bootstrap", "applied"]
+    assert rg.committed_dependency_observations(ledger) == {
+        "other==1": ["GHSA-kept"]
+    }
