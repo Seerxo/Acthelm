@@ -90,3 +90,138 @@ public source → CI runner → artifact → release gateway → production host
   observation re-blocks the pair and a correction cannot help: replace the dependency.
 - **Model review is not a proof.** Independent review lowers, but does not remove, the risk of a
   harmful change in a scoped path.
+- **B5 handoff: an external write that has already started can outlive its authority.** Authority means a current
+  handoff lease, no withdrawal and no revocation. It is re-checked immediately before each external write for an
+  import: the push and PR creation (`stage_c_runner.publish`, `before_publish`) and the GitHub merge call
+  (`scripts/merge-pr` re-authorizes after the typed confirmation).
+  - *Merge bound:*
+    - The merge gate passes only while the lease has MERGE_LEASE_MARGIN left: CLOCK_SKEW 60 s + MERGE_RECHECK_TIMEOUT
+      20 s + MERGE_CALL_TIMEOUT 30 s + 2 x MERGE_KILL_GRACE 2 s + 6 s = 120 s. At the last check, production's last
+      signed "open" is therefore at most 180 s old by Stage C's clock, and at most 240 s by production's.
+    - `scripts/merge-pr` runs that check last, after the prompt and every GitHub read. Both the re-check and the merge
+      call run under `timeout -k 2`: the re-check's answer arrives within 22 s and the merge call ends within 32 s,
+      and only a local receipt comparison separates them. The local call ends at most 294 s after that "open".
+      Production applies a close only after 360 s (OPEN_WINDOW + CLOCK_SKEW), which leaves at least 66 s.
+    - Remaining case: GitHub completes a merge it accepted although merge-pr did not see it succeed. That covers a call
+      that timed out, and any other failure after GitHub accepted the request (an error exit, a dropped connection).
+      This is detected and resolved, not prevented:
+      - After any failed or timed-out merge call, merge-pr re-reads the PR state a bounded number of times. If it is
+        still not merged, or the state cannot be read, it exits UNKNOWN (code 3) and records nothing either way.
+      - An unreadable state before the merge call refuses the merge.
+      - The Stage C reconcile reads GitHub's PR state on every pass and records the merge when GitHub shows it, whatever
+        merge-pr saw.
+      - Recording a merge needs no current authority, only the immutable binding: the merged head is the delivery
+        evidence commit (`merge_denial(recording=True)` in `complete`, `ingest` and the MERGE_NOT_RECORDED recovery).
+        A withdrawal, close or lease lapse after the merge never leaves it unrecorded.
+      - A re-run never merges a PR GitHub already merged; it only verifies and records it.
+      - Acthelm does NOT attribute a merge to a specific invocation. GitHub cannot tell a merge-pr merge from a UI
+        merge by the same founder account.
+        - The control is preventive: authorize before the merge, merge-pr's re-check right before the bounded merge
+          call (the receipt must match, else no merge call), the lease margin, head == delivery evidence commit,
+          founder-only merge, bounded calls and UNKNOWN handling.
+        - The record is a fact log plus a detective flag.
+      - Stage C records each import merge once, at its first observation (`stage_c_handoff.merge_observation`). merge-pr's
+        merge-complete and the reconcile both use that same function, so there is no ordering race between them.
+        - The record holds the head, the authorization issued for it (`authorization_issued`, if any), and
+          `observed_with_authority_standing`.
+        - That last field is Stage C's own current state at that moment: not withdrawn, no revocation after the
+          evidence, lease current. No GitHub timestamp is compared with any clock.
+      - Observed with the authority not standing, the merge is recorded with the durable MERGE_AFTER_AUTHORITY flag
+        and needs-founder ("observed after the authority ended"). False positives are possible and fail-safe: a merge
+        made in time but observed only after the end is flagged, and a founder look clears it. Detection latency is the
+        reconcile interval.
+      - A UI merge inside a short lease lapse that a renewal covers before the next reconcile is not flagged. The
+        preventive gates still refuse any Stage C or merge-pr merge during a lapse. A merge in GitHub's UI by the
+        founder is outside Acthelm's authority control by nature, so the flag is informational.
+      - The flag:
+        - It gets an `improvement.merge_after_authority` audit.
+        - Stage C's Desk shows MERGE_AFTER_AUTHORITY and needs-founder. Both derive from the durable record (the MERGED
+          evidence, else the append-only audit), never from `task.error`, so a later error such as a main-CI failure
+          cannot hide it.
+        - Production's Desk does not see the flag once the task is closed there: production stops reading Stage C's
+          report after the close. That visibility comes with #109/#110.
+        - merge-pr reports it.
+      - Where it ends depends on whether the task was ever ready to merge:
+        - Observed at READY_TO_MERGE: recorded as MERGED, flagged.
+        - Earlier: no READY_TO_MERGE is written after the fact. It stays BLOCKED
+          (`Merge not recorded: merged outside the handoff's authority, before READY_TO_MERGE`) for the founder.
+  - *Push and PR-creation bound:*
+    - The authority check runs last, after the privacy re-checks and the remote-head lookup, immediately before the
+      push. It runs again immediately before the PR creation.
+    - A write starts only with PUBLISH_LEASE_MARGIN of the lease left (`publication_denial`, the same lease facts as
+      the merge gate):
+      - push: CLOCK_SKEW 60 s + the push's hard bound 120 s (`_git` subprocess timeout) + 10 s = 190 s;
+      - PR creation: 60 s + 60 s (`gh_pr_opener` timeout) + 10 s = 130 s.
+    - The local call therefore ends at least 10 s before production's earliest close (OPEN_WINDOW + CLOCK_SKEW after
+      its last "open"). The subprocess timeouts kill the process, so a hung process cannot overrun that.
+    - A lease too short refuses the write, and the task is retried under a fresh lease.
+    - The remote write is not bounded the same way: GitHub may complete an accepted push or PR creation after the
+      local timeout.
+    - That late completion is detected and resolved, not prevented. The next publication attempt's recovery path finds
+      the remote branch at the recorded commit and looks the PR up (`find_pr`, `pr_absent`); an unresolved state stays
+      BLOCKED with PR_FAILED for the founder. A PR created without authority cannot merge (merge gate).
+  - *Why it stays:* there is no atomic transaction across the Stage C database, production's clock and GitHub.
+  - *Compensating control:*
+    - Pushes go only to the fork's `task/<KEY>` branch, with a read-only upstream token.
+    - A PR without authority cannot merge: the merge gate runs at authorize, again before the merge call, and at
+      completion.
+    - Withdrawal and revocation are append-only.
+  - *Evidence:*
+    - `tests/test_b5.py::test_first_desk_chain` (`revoke_mid`, `revoke_after_push`, `recover_revoked`, `withdrawn`,
+      `revoked`; the short-lease refusal in `merge`).
+    - `tests/test_merge_pr.py` (`test_stage_c_merge_reauthorizes_right_before_the_merge_call`,
+      `test_merge_timeout_then_remote_success_is_verified_and_completed`,
+      `test_merge_timeout_with_remote_not_merged_stays_unknown`,
+      `test_unknown_merge_that_completed_later_is_never_merged_again`,
+      `test_merge_call_bound_matches_the_gate_margin`, `test_authority_recheck_immediately_precedes_the_merge_call`,
+      `test_a_slow_authority_recheck_refuses_the_merge`).
+    - `test_first_desk_chain[merged_withdrawn, blocked_withdrawn]`: a merge is recorded after the founder's close;
+      `[merge]` checks the call order (check, then push; check, then PR creation).
+- **B5 handoff: per-task revocation.** The founder (only; POST `/stage-c/tasks/{key}/revoke-authority`, never an
+  operator, admin or Desk token) records an append-only, task-scoped revocation, optionally for one delivery head.
+  - *Effect:* `merge_denial`, `run_denial`, `grant_denial` and `publication_denial` refuse that task whenever the
+    revocation is newer than its delivery evidence or grant issue. Only a NEW audited issuance or delivery after it
+    is unaffected.
+  - It is keyed by the task, never by the singleton grant row: another task's authorization never clears or shadows
+    it, and it survives restarts.
+  - *In-flight operations:* a push, PR creation or merge already in flight is never restarted. Its run is recorded
+    pending-unknown, and the reconcile reads GitHub for the delivery commit's PRs and records the facts once
+    (`investigate_revoked`).
+  - *Evidence:* `tests/test_b5.py::test_task_revocation`, `test_task_revocation_in_flight`.
+- **B5 handoff: a green import PR waits while production's lease is stale or short.**
+  - *Bound:* after a renewal outage, until the next successful renewal. Failed renewals back off up to MAX_BACKOFF
+    (15 min), so a green PR can wait about that long after the outage ends, plus one reconcile tick. While production
+    withholds its "open" (the task changed, dependencies open, project not active, gate held, or agents paused), the PR
+    waits indefinitely until the founder acts.
+  - *Why it stays:* intended and fail-safe. A stale lease may mean production closed or changed the task.
+  - *Compensating control:* `stage_c_ci.ingest` waits (`LEASE_WAIT`, which names the lease as the reason) instead of
+    blocking, and the merge gate refuses while the lease is stale or short. The specific production-side reason is on
+    production's Desk, not on Stage C.
+  - *Evidence:* `test_first_desk_chain[merge]`, the lease-lapse and short-lease steps.
+- **B5 handoff: a delivery can be sent just after a close or expiry.** `_deliver` re-checks the release under the task
+  lock (`delivery_denial`) and then sends. A close or release expiry committed after that check is linearized after
+  the send.
+  - *Bound:* the local deadline (DEADLINE_S, 15 s) stops waiting for the reply. It does not hard-bound name resolution,
+    connect or TLS setup, so the request can leave production later than 15 s after the check. It is not a strict time
+    bound; it is one request per attempt.
+  - *Why it stays:* the check and the HTTP request cannot be one transaction.
+  - *Compensating control:* the close queues a signed withdrawal, which Stage C applies to the import (it is never run
+    without a fresh grant and a current "open"), and production never sends "open" for a closed task.
+  - *Evidence:* `test_deliver_expiry_race`, `test_deliver_close_race`.
+- **B5 handoff: a CI repair of an imported task is not published.**
+  - *Bound:* a state, not a time window. The task ends BLOCKED (PR_FAILED, recovery mismatch) or waits in REVIEW, and
+    nothing is pushed.
+  - *Why it stays:* repair publication of an import is automatic publication, which is R4a-2b scope.
+  - *Compensating control:* the founder closes the PR and the task or re-releases it, and the Desk shows the block.
+  - *Evidence:* `stage_c_runner.publish` recovery path requires the remote head to equal the recorded commit.
+- **B5 handoff: privacy scan coverage.** Private task text can pass the scan if it is disguised (homoglyphs,
+  encodings, rewording, translation) or split into fragments under 8 words or 64 characters.
+  - *Bound:* the documented heuristic ceiling in `stage_c_runner`.
+  - *Compensating control:* the founder reviews the PR before merging, and the credential pattern scan also runs.
+  - *Evidence:* `tests/test_stage_c_privacy_gate.py`, `test_first_desk_chain[private]`.
+- **B5 handoff: re-delivery under a new founder coding grant.** Another founder coding grant writes new delivery
+  evidence for the same local commit; `delivery_commit` is idempotent.
+  - *Bound:* one explicit founder action per grant.
+  - *Why it is not removed:* it is a founder decision, not a bypass. `merge_denial` binds to the newest evidence and
+    refuses after any later revocation of this task's grant.
+  - *Evidence:* `test_merge_binding`, `test_first_desk_chain[revoked]`.
