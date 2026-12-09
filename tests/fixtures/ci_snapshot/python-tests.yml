@@ -52,6 +52,7 @@ jobs:
           EXTERNAL_RELEASE_TEST_DATABASE_URL: postgresql+psycopg://release_test:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/company_external_release_test
         run: |
           echo "EXTERNAL_RELEASE_TEST_DATABASE_URL=$EXTERNAL_RELEASE_TEST_DATABASE_URL" >> "$GITHUB_ENV"
+          echo "B5_PG_TEST_DROP=1" >> "$GITHUB_ENV"   # tests/test_b5_pg.py drops tables: this disposable database only
           for _attempt in $(seq 1 60); do
             if python -c "import os, psycopg; psycopg.connect(os.environ['EXTERNAL_RELEASE_TEST_DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://', 1), connect_timeout=2).close()" 2>/dev/null; then
               echo "Test PostgreSQL is ready"; exit 0

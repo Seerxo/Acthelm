@@ -141,6 +141,13 @@ def _eligibility(db: Session, task: models.Task, context: dict, facts: dict,
     if not _approval_recorded(db, task, context):
         decision.eligible = False
         decision.reasons.append("review approval does not match its task audit record")
+    from app import stage_c_handoff   # late: stage_c_handoff imports modules that import this one
+    if denial := stage_c_handoff.merge_denial(db, task, head=facts.get("head_sha") if isinstance(facts, dict) else None):
+        # B5: an import's work merges only while its handoff stands (stage_c_handoff.merge_denial): withdrawn
+        # (acknowledged or not: the lease lapses), expired, revoked, receiver off or damaged never passes the merge gate
+        # (scripts/merge-pr, stage_c_merge_gate.authorize) or READY_TO_MERGE.
+        decision.eligible = False
+        decision.reasons.append(f"the production handoff of this task does not stand: {denial}")
     return decision
 
 
