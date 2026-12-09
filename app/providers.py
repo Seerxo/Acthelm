@@ -185,6 +185,10 @@ class Provider:
                 self._version = None
         return self._version
 
+    def cached_version(self) -> str | None:
+        """Read existing CLI metadata without probing or performing I/O."""
+        return getattr(self, "_version", None)
+
     def run(self, prompt: str, schema: dict, *, cwd: str, timeout_s: int,
             max_turns: int) -> ProviderResult:
         health, why = self.health_check()
