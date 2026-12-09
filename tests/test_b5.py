@@ -1864,26 +1864,27 @@ def test_delayed_answer(w):
 
 
 def test_publication_off(w):
-    """First delivery: Stage C has no automatic GitHub publication or PR cleanup code at all (R4a-2b): nothing to turn
-    on by accident. Production issues no publication permit and its signed answer carries none, even when a stored
-    report asks for one; a Stage C report carrying a publication request or a cleanup state is invalid (never shown,
-    never acted on)."""
-    from pydantic import ValidationError
-    from app import stage_c_runner, stage_c_worker, worker
-    for module, names in ((h, ("AUTO_PUBLISH", "publication_permit", "record_publication", "cleanup_withdrawn",
-                               "_cleanup_state", "OPEN_PUBLISH_HEADER", "OPEN_CHANGE_HEADER", "_PublishRequest")),
-                          (stage_c_runner, ("gh_pr_closer",)), (stage_c_worker, ("pr_closer",))):
-        assert not [n for n in names if hasattr(module, n)], module
-    assert "cleanup_withdrawn" not in open(worker.__file__).read()
+    """R4a-2b automatic publication is OFF by default (ENABLE_STAGE_C_AUTO_PUBLISH unset): no grant can be armed for
+    it, Stage C's report carries none of its fields (byte-for-byte #105), no run asks for or gets a permit, production
+    issues none and its signed answer carries none even when a stored report asks for one, and nothing is cleaned up.
+    The close is applied at lease expiry as in #105."""
+    from app import stage_c_worker
+    assert not h.auto_publish_enabled()
     old, imp = _live(w)
+    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"],
+                      auto_publish=True).status_code == 422                       # cannot be armed while off
     assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"]).status_code == 201
     assert _claim(w, imp.key) is None
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        assert not h.auto_publish_armed(s, task, _rid(w, imp))
+        assert h.publication_permit(s, task, _rid(w, imp), "d" * 40, lambda _: pytest.fail("never waits")) == \
+            h.PUBLICATION_OFF
+        assert not {"publish_request", "cleanup"} & set(h.snapshot(s, old["id"]))
+    assert _hv(w, old["id"]).get("publish_request") is None
     with Session(w.prod) as s:   # a stored report that asks for a permit anyway
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
         snap = task.artifacts["remote_stage_c"]["snapshot"]
-        for extra in ({"publish_request": {"nonce": "b" * 32, "change": "d" * 40}}, {"cleanup": "DONE"}):
-            with pytest.raises(ValidationError):
-                h.Snapshot.model_validate({**snap, **extra})
         task.artifacts = {**task.artifacts, "remote_stage_c": {**task.artifacts["remote_stage_c"], "snapshot": {
             **snap, "publish_request": {"nonce": "b" * 32, "change": "d" * 40}}}}
         s.commit()
@@ -1895,6 +1896,10 @@ def test_publication_off(w):
     assert not {"publish_permit", "publication_permitted"} & set(remote)
     _close(w)
     assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    _hv(w, old["id"], publish_used=[{"kind": "pr", "outcome": "UNKNOWN", "change": "d" * 40}])   # as if published
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.cleanup_withdrawn(s, lambda b, c: pytest.fail("never closes a PR")) == []
+    assert stage_c_worker.pr_closer is not None
     _expire(w)
     task = w.prod_task()   # nothing published, nothing to clean up: the close is applied at lease expiry
     assert task.status == enums.TaskStatus.CANCELLED and task.context["remote_stage_c"]["close_state"] == "CLOSED"
