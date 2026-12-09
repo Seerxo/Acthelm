@@ -82,6 +82,12 @@ path or a migration, because the host re-classifies the change from its own diff
    require production to run exactly the new release, append to the history, record. A crash, a failed apply or a
    wrong post-apply identity leaves `pending`: every later release is refused until the founder reconciles.
 
+The host timer skips changes to the root `Dockerfile`, `requirements.txt`, `requirements.in` or
+`.dockerignore`. It uses the same changed paths as the gateway and host verifier, including both ends
+of renames and mode changes. Preparation of a changed recipe requires `prepare --founder`.
+On the normal chain all paths count. For the first release after a rebase, the comparison starts at the
+running commit and covers only the deployed payload, which excludes `requirements.in`.
+
 ## What the host verifier refuses (each has a test)
 
 | Attack | Refused because |

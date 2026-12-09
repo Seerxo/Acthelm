@@ -567,13 +567,9 @@ def _lock(path: Path, *, shared: bool = False):
 
 # --------------------------------------------------------------------------- prepare (pre-sign builds)
 
-def _recipe_changed(cfg: Config, running: str, sha: str) -> bool:
-    """The timer builds only when the RUN steps are the reviewed recipe production runs: Dockerfile and
-    requirements.txt byte-identical between the running release and the candidate (design §4.2)."""
-    for path in ("Dockerfile", "requirements.txt"):
-        if rg.git_blob_sha256(cfg.clone, running, path) != rg.git_blob_sha256(cfg.clone, sha, path):
-            return True
-    return False
+def _recipe_changed(cfg: Config, state: dict, sha: str) -> bool:
+    paths = rg.git_changed_paths(cfg.clone, state["last_sha"], sha, rg.diff_scope(state))
+    return rg.recipe_paths_changed(paths)
 
 
 def _bounds_line(output: str) -> dict | None:
@@ -627,9 +623,6 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
         raise rg.Refused("a release is pending: the founder must reconcile it before prepare")
     if not state.get("last_sha"):
         raise rg.Refused("host is not bootstrapped: the founder must sign the production baseline first")
-    if not founder and _recipe_changed(cfg, state["last_sha"], sha):
-        raise rg.Refused("this commit changes Dockerfile or requirements.txt: only the founder may build it "
-                         "(`python3 -m app.release_host prepare --founder <sha>`)")
     try:
         _git(cfg, "fetch", "--no-tags", "--quiet", cfg.fetch_url,
              f"+refs/heads/{cfg.branch}:refs/remotes/origin/{cfg.branch}")
@@ -642,6 +635,9 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
     if parent and subprocess.run(["git", "-C", str(cfg.clone), "merge-base", "--is-ancestor", parent, sha],
                                  capture_output=True).returncode != 0:
         raise rg.Refused("the commit does not descend from the release currently applied: nothing is built")
+    if not founder and _recipe_changed(cfg, state, sha):
+        raise rg.Refused("this commit changes the image recipe: only the founder may build it "
+                         "(`python3 -m app.release_host prepare --founder <sha>`)")
     digest = rg.verified_release(cfg.clone, sha)
     path = _build_record_path(digest)
     attempt = 1
@@ -705,7 +701,7 @@ def _auto_prepare(cfg: Config, *, now: datetime, run, docker) -> None:
         _git(cfg, "fetch", "--no-tags", "--quiet", cfg.fetch_url,
              f"+refs/heads/{cfg.branch}:refs/remotes/origin/{cfg.branch}")
         sha = _git(cfg, "rev-parse", f"refs/remotes/origin/{cfg.branch}^{{commit}}").strip()
-        if sha == rg.chain_parent(state) or _recipe_changed(cfg, state["last_sha"], sha):
+        if sha == rg.chain_parent(state) or _recipe_changed(cfg, state, sha):
             return
         _prepare_locked(cfg, sha, founder=False, retry=False, bootstrap=False, now=now, run=run, docker=docker)
     except (rg.Refused, RetryLater, OSError, subprocess.SubprocessError, ValueError):

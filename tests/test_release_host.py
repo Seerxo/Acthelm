@@ -1660,6 +1660,105 @@ def test_prepare_recipe_changes_require_the_explicit_founder_flag():
         host._prepare_args(["--bootstrap", "a" * 40])
 
 
+@pytest.mark.parametrize("before,after,mode_only,recipe", [
+    (None, "requirements.in", False, True),
+    ("requirements.txt", None, False, True),
+    ("Dockerfile", "notes", False, True),
+    ("notes", ".dockerignore", False, True),
+    ("requirements.txt", "requirements.txt", True, True),
+    ("Dockerfile", "Dockerfile", False, True),
+    ("nested/requirements.in", "nested/requirements.in", False, False),
+])
+def test_recipe_identification_uses_git_paths(tmp_path, before, after, mode_only, recipe):
+    repo = tmp_path / "repo"
+    sh(tmp_path, "git", "init", "-q", str(repo))
+    if before:
+        (repo / before).parent.mkdir(exist_ok=True)
+        (repo / before).write_text("old\n")
+    sh(repo, "git", "add", "-A")
+    base = sh(repo, "git", "write-tree")
+    if before and before != after:
+        (repo / before).unlink()
+    if after:
+        (repo / after).write_text("old\n" if mode_only or before != after else "new\n")
+    sh(repo, "git", "add", "-A")
+    if mode_only:
+        sh(repo, "git", "update-index", "--chmod=+x", after)
+    tip = sh(repo, "git", "write-tree")
+    paths = rg.git_changed_paths(repo, base, tip)
+    assert set(paths) == {p for p in (before, after) if p}
+    assert host._recipe_changed(SimpleNamespace(clone=repo), {"last_sha": base}, tip) is recipe
+    policy = {"max_changed_paths": 10, "high_risk_paths": [], "low_risk_paths": ["*"]}
+    assert rg.classify(paths, policy) == ("high" if recipe else "low")
+
+
+def test_recipe_diff_after_rebase_uses_running_tree_and_payload_scope(tmp_path):
+    cfg = SimpleNamespace(clone=tmp_path)
+    sh(tmp_path, "git", "init", "-q")
+    running = sh(tmp_path, "git", "write-tree")
+    (tmp_path / ".dockerignore").write_text("ignored\n")
+    sh(tmp_path, "git", "add", ".dockerignore")
+    base = sh(tmp_path, "git", "write-tree")
+    (tmp_path / "requirements.in").write_text("pin\n")
+    sh(tmp_path, "git", "add", "requirements.in")
+    tip = sh(tmp_path, "git", "write-tree")
+    state = {"last_sha": running, "chain_base": base}
+    assert rg.git_changed_paths(tmp_path, running, tip, rg.diff_scope(state)) == [".dockerignore"]
+    assert host._recipe_changed(cfg, state, tip)
+    sh(tmp_path, "git", "rm", "--cached", "-q", ".dockerignore")
+    restored = sh(tmp_path, "git", "write-tree")
+    assert not host._recipe_changed(cfg, state, restored)
+    assert host._recipe_changed(cfg, {"last_sha": running}, restored)
+
+
+@pytest.mark.parametrize("path,recipe", [(".dockerignore", True), ("app/main.py", False)])
+def test_only_unchanged_recipes_build_unattended(hw, monkeypatch, path, recipe):
+    monkeypatch.setattr(hw, "prepare", lambda sha: None)  # exercise host preparation instead of seeding its record
+    sha = hw.commit("candidate", **{path: "changed\n"})
+    hw.push()
+    digest = hw.inputs_of(sha)
+    record = hw.builds / f"{digest}.json"
+    calls = []
+
+    def build(env, script):
+        calls.append(env["SHA"])
+        images = " ".join(f"{name}={image}" for name, image in hw.bound.items())
+        return 0, f"BOUND inputs={digest} {images}\n"
+
+    if recipe:
+        with pytest.raises(rg.Refused, match="only the founder may build"):
+            host.prepare(hw.hcfg, sha, now=NOW, run=build, docker=hw.docker)
+    assert step(hw, spawn=build)["outcome"] == "IDLE"
+    if recipe:
+        assert not calls and not record.exists()
+        out = host.prepare(hw.hcfg, sha, founder=True, now=NOW, run=build, docker=hw.docker)
+        assert out["outcome"] == "PREPARED"
+    assert calls == [sha]
+    ready = json.loads(record.read_bytes())
+    assert ready["status"] == "ready" and ready["images"] == hw.bound
+    assert ready["recipe"] == ("founder" if recipe else "auto")
+
+
+def test_requirements_in_alone_needs_founder_even_with_unchanged_images(hw):
+    # A policy that would otherwise allow this path lets us exercise the recipe rule on both sides.
+    policy = json.loads(hw.cfg.policy.read_bytes()) | {"low_risk_paths": ["*"], "high_risk_paths": ["ops/*"]}
+    raw = rg.canonical(policy)
+    hw.cfg.policy.write_bytes(raw)
+    hw.cfg.policy_sig.write_text(rg.sign(raw, hw.keys["founder"][0], rg.NS_POLICY))
+    sha = hw.commit("dependency sources", **{"requirements.in": "pin\n"})
+    hw.push()
+    assert hw.inputs_of(sha) == hw.base_inputs
+    assert hw.tick()["outcome"] == "FOUNDER_REQUIRED"
+    draft = _draft(hw)
+    assert len(hw.review_calls) == 1 and draft["images"] == hw.bound
+    assert draft["changed_paths"] == ["requirements.in"]
+    _founder_inbox(hw, draft | {"approver": "gateway"}, signer="gateway")
+    rejected = step(hw)
+    assert rejected["outcome"] == "REJECTED" and "high-risk" in rejected["reason"]
+    _founder_inbox(hw, draft)
+    assert step(hw) == {"outcome": "APPLIED", "sha": sha, "sequence": 7, "approver": "founder"}
+
+
 def test_a_founder_signed_first_release_off_the_rebase_base_is_refused(hw, tmp_path):
     work, running, base, new, gateway, host_id = _rebase_setup(hw, tmp_path)
     _rebase(hw, tmp_path, new, host_id)

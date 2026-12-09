@@ -577,12 +577,17 @@ def load_policy(policy_bytes: bytes, policy_sig: str, founder_key: str, *, min_v
     return p
 
 
-# Whatever the signed policy lists, these are always HIGH (founder-signed): a compose change needs the host's
-# compose acknowledgement, a schema change needs migration_to, and the image recipe plus everything under
-# scripts/ (the root-side driver, the cron schedule, companyctl, the health gate, root cron jobs) and ops/ runs
-# with host privileges; alembic.ini and requirements.txt shape what runs; the gateway's own trust path is listed.
-FOUNDER_ONLY_PATHS = ("docker-compose.yml", "migrations/*", "Dockerfile", "scripts/*", "ops/*", "alembic.ini",
-                      "requirements.txt", "app/release_gateway.py", "app/review_signer.py", "app/release_host.py",
+RECIPE_PATHS = ("Dockerfile", "requirements.txt", "requirements.in", ".dockerignore")
+
+
+def recipe_paths_changed(changed_paths: list[str]) -> bool:
+    """Use the scoped Git path list so either side of a rename and mode-only changes count."""
+    return any(path in RECIPE_PATHS for path in changed_paths)
+
+
+# These paths and the build recipe always need the founder, whatever the signed policy lists.
+FOUNDER_ONLY_PATHS = ("docker-compose.yml", "migrations/*", "scripts/*", "ops/*", "alembic.ini",
+                      "app/release_gateway.py", "app/review_signer.py", "app/release_host.py",
                       "app/release_gateway_service.py")
 
 
@@ -590,6 +595,8 @@ def classify(changed_paths: list[str], policy: dict) -> str:
     """LOW only if every path is plain normalised ASCII, matches a founder-approved low-risk pattern and no
     high-risk pattern. Empty, oversized, unknown or strange change sets are HIGH (fail closed)."""
     if not changed_paths or len(changed_paths) > policy["max_changed_paths"]:
+        return "high"
+    if recipe_paths_changed(changed_paths):
         return "high"
     for path in changed_paths:
         if not isinstance(path, str) or not SAFE_PATH.fullmatch(path) or ".." in path.split("/"):
