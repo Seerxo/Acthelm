@@ -15,19 +15,46 @@ from tests.test_release_gateway import (LOW, NOW, PARENT, SHA, STATE, _keys, bou
 RECIPE = [*LOW, "requirements.txt"]
 NEW_INPUTS = "ab" * 32
 IMAGES = bound(SHA)
-LOCK = "demo==1.0\nwinonly==2.0 ; sys_platform == 'win32'\n"
+LOCK = f"demo==1.0 --hash=sha256:{'a' * 64}\nwinonly==2.0 ; sys_platform == 'win32' --hash=sha256:{'b' * 64}\n"
+PREVIOUS = "demo==0.9\n"                         # the running release's lock: the baseline's is not hash-pinned
 PACKAGES = [["demo", "1.0"], ["pip", "25.0.1"]]
+INSTALL = ("status", "recipe", "attempt", "built_at", "built_from_sha")
+
+
+def measured(osv_over=None, provenance_over=None):
+    """The gateway's own network answers, the only dependency evidence the manifest carries."""
+    return {"osv": {"source": "api.osv.dev", "queried_at": NOW.isoformat(), "response_sha256": "d" * 64,
+                    "vulnerable": {}} | (osv_over or {}),
+            "provenance": {"source": "pypi.org", "queried_at": NOW.isoformat(), "response_sha256": "c" * 64,
+                           "pins": 2, "hashes": 2} | (provenance_over or {})}
 
 
 def record(**over):
-    return {"status": "ready", "inputs_digest": NEW_INPUTS, "images": IMAGES, "recipe": "founder",
+    return {"status": "ready", "inputs_digest": NEW_INPUTS, "images": IMAGES, "recipe": "founder", "attempt": 1,
+            "built_at": NOW.isoformat(), "built_from_sha": SHA,
             "installed": {"image": IMAGES["api"], "packages": PACKAGES}} | over
 
 
+def dependencies(rec, inputs=NEW_INPUTS, measurements=None):
+    """The packet's "dependencies" written out by hand (not by rg): the host's rebuild must equal it exactly."""
+    return {"sha": SHA, "inputs_digest": inputs, "install": {k: rec.get(k) for k in INSTALL},
+            "installed": rec.get("installed"), "pins": [["demo", "1.0", ""], ["winonly", "2.0", "sys_platform == 'win32'"]],
+            "pins_changed": [["demo", "0.9", "1.0"], ["winonly", None, "2.0 ; sys_platform == 'win32'"]],
+            **(measurements or measured())}
+
+
+def evidence(rec, inputs=NEW_INPUTS, measurements=None, **review):
+    """Trusted checks, the gateway's measurements and a review of the dependency packet built from them."""
+    measurements = measurements or measured()
+    return {"trusted_checks": manifest()["evidence"]["trusted_checks"], "dependency_measurements": measurements,
+            "review": signed_review(dependencies=dependencies(rec, inputs, measurements), **review)}
+
+
 def recipe_release(keys, policy, *, rec=None, host_over=None, signer="founder", **m_over):
-    m = manifest(approver=signer, changed_paths=RECIPE, images=IMAGES) | m_over
-    host_facts = facts(changed_paths=RECIPE, inputs_digest=NEW_INPUTS, lock=LOCK,
-                       build_record=record() if rec is None else rec) | (host_over or {})
+    built = record() if rec is None else rec
+    m = manifest(approver=signer, changed_paths=RECIPE, images=IMAGES, evidence=evidence(built)) | m_over
+    host_facts = facts(changed_paths=RECIPE, inputs_digest=NEW_INPUTS, lock=LOCK, previous_lock=PREVIOUS,
+                       build_record=built) | (host_over or {})
     return release(keys, policy, m, signer, host=host_facts)
 
 
@@ -95,11 +122,13 @@ def test_an_unreadable_or_malformed_lock_fails_closed(keys, policy, lock, match)
 
 def test_reusing_the_running_images_does_not_skip_dependency_admission(keys, policy):
     """requirements.in alone: inputs and images unchanged, so _check_images returns early; the gate still runs."""
-    reuse = {"changed_paths": [*LOW, "requirements.in"], "inputs_digest": STATE["bound_inputs"], "lock": LOCK}
-    m = manifest(approver="founder", changed_paths=reuse["changed_paths"])
-    refused("ready build record", release, keys, policy, m, "founder", host=facts(**reuse, build_record=None))
+    reuse = {"changed_paths": [*LOW, "requirements.in"], "inputs_digest": STATE["bound_inputs"], "lock": LOCK,
+             "previous_lock": PREVIOUS}
     rec = record(inputs_digest=STATE["bound_inputs"], images=bound(PARENT),
                  installed={"image": bound(PARENT)["api"], "packages": PACKAGES})
+    m = manifest(approver="founder", changed_paths=reuse["changed_paths"],
+                 evidence=evidence(rec, STATE["bound_inputs"]))
+    refused("ready build record", release, keys, policy, m, "founder", host=facts(**reuse, build_record=None))
     assert release(keys, policy, m, "founder", host=facts(**reuse, build_record=rec))["sha"] == SHA
 
 
@@ -109,9 +138,8 @@ def test_existing_signature_review_and_risk_checks_still_come_first(keys, policy
             images=STATE["bound_images"], host_over={"inputs_digest": STATE["bound_inputs"]})
     refused("not signed by the founder key", recipe_release, keys, policy, signer="agent",
             approver="founder")
-    bad = signed_review(output={"verdict": "REJECT", "fingerprint": "x", "findings": []})
     refused("does not approve", recipe_release, keys, policy,
-            evidence={"trusted_checks": manifest()["evidence"]["trusted_checks"], "review": bad})
+            evidence=evidence(record(), output={"verdict": "REJECT", "fingerprint": "x", "findings": []}))
 
 
 # --------------------------------------------------------------------------- pure evidence validators (not wired)
@@ -184,3 +212,61 @@ def test_api_inventory_still_refuses_bytecode():
         return SimpleNamespace(returncode=0, stdout="c" * 64 if argv[1] == "create" else "")
 
     refused("bytecode", host.api_inventory, "sha256:" + "1" * 64, docker=docker, popen=lambda *a, **k: Proc())
+
+
+# --------------------------------------------------------------------------- V1 integration: the rebuilt packet
+
+def test_a_legacy_review_cannot_stand_in_for_a_recipe_change(keys, policy):
+    legacy = {"trusted_checks": manifest()["evidence"]["trusted_checks"], "dependency_measurements": measured(),
+              "review": signed_review()}
+    refused("review is about another diff", recipe_release, keys, policy, evidence=legacy)
+    # The packet's own instructions are signed in: a dependency packet reviewed with the legacy prompt is refused.
+    deps = dependencies(record())
+    legacy_prompt = evidence(record(), att_over={"prompt_sha256": rg.REVIEW_PROMPT_SHA256})
+    refused("review used other instructions", recipe_release, keys, policy,
+            evidence=legacy_prompt)
+    assert rg.review_prompt_sha256(rg.review_packet("seerxo/os", PARENT, SHA, "", "ab" * 16, deps)) \
+        != rg.REVIEW_PROMPT_SHA256
+
+
+@pytest.mark.parametrize("host_over,match", [
+    ({"previous_lock": "demo==0.8\n"}, "review is about another diff"),            # pins_changed is the host's own
+    ({"inputs_digest": "cd" * 32, "build_record": record(inputs_digest="cd" * 32)}, "review is about another diff"),
+    ({"lock": "demo==1.0\nwinonly==2.0 ; sys_platform == 'win32'\n"}, "without --hash"),
+    ({"build_record": record(built_from_sha=PARENT)}, "prepared for another commit"),
+    ({"build_record": record(attempt=2)}, "review is about another diff"),           # install copied from the record
+])
+def test_the_host_rebuilds_every_dependency_fact_itself(keys, policy, host_over, match):
+    refused(match, recipe_release, keys, policy, host_over=host_over)
+
+
+def test_missing_previous_lock_fact_refuses():
+    m = manifest(changed_paths=RECIPE, images=IMAGES, evidence=evidence(record()))
+    refused("running release's requirements.txt", rg._dependency_packet, m,
+            facts(changed_paths=RECIPE, inputs_digest=NEW_INPUTS, lock=LOCK, build_record=record()), NOW)
+
+
+@pytest.mark.parametrize("measurements,match", [
+    ({}, "PyPI provenance and OSV evidence"),
+    ({"osv": measured()["osv"]}, "PyPI provenance and OSV evidence"),
+    (measured(provenance_over={"hashes": 3}), "every pin and hash"),
+    (measured(provenance_over={"queried_at": (NOW - timedelta(days=2)).isoformat()}), "stale"),
+    (measured(osv_over={"vulnerable": {"evil==1": ["X-1"]}}), "did not query"),
+    (measured(osv_over={"source": "elsewhere"}), "another source"),
+])
+def test_the_gateways_measurements_are_checked_against_the_hosts_lock_and_inventory(keys, policy, measurements,
+                                                                                     match):
+    ev = evidence(record()) | {"dependency_measurements": measurements}
+    refused(match, recipe_release, keys, policy, evidence=ev)
+
+
+def test_known_vulnerabilities_use_the_measured_inventory_not_changed_from_versions(keys, policy):
+    rec = record()
+    m = manifest(changed_paths=RECIPE, images=IMAGES,
+                 evidence=evidence(rec, measurements=measured(osv_over={"vulnerable": {"demo==0.9": ["OSV-old"]}})))
+    host_facts = facts(changed_paths=RECIPE, inputs_digest=NEW_INPUTS, lock=LOCK, previous_lock=PREVIOUS,
+                       build_record=rec)
+    rg.check_known_vulnerabilities(m, host_facts, {"winonly==2.0": ["OSV-w"]})       # neither is installed
+    refused(r"demo==1.0 \(OSV-now\)", rg.check_known_vulnerabilities, m, host_facts, {"demo==1.0": ["OSV-now"]})
+    m["evidence"]["dependency_measurements"]["osv"]["vulnerable"] = {"pip==25.0.1": ["OSV-pip"]}
+    refused(r"pip==25.0.1 \(OSV-pip\)", rg.check_known_vulnerabilities, m, host_facts, None)

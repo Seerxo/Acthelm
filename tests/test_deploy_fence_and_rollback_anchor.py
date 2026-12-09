@@ -94,7 +94,7 @@ F = "/opt/company-os/ops/company-coder-pause.compose.yml"
     (f" company-api:{F}", "", False, "no", [f"company-api:{F}"]),                    # unverified: ordinary override
     (f" company-worker:{F}", "", True, "no", [f"company-worker:{F}"]),               # only company-api carries it
     ("", "", True, "no", []),
-])
+], ids=["kept", "kept-others-ack", "founder-drops", "unverified", "worker-only", "none"])
 def test_the_verified_fence_is_kept_and_everything_else_keeps_the_ack_path(overrides, ack, ok, keep, rest):
     assert decide(overrides, ack, ok) == (keep, rest)
 
@@ -346,7 +346,7 @@ def fence_before(overrides, ack):
     (f" company-api:{F}", F, "yes|no"),         # the ACK drops it forward; the old release still had it
     ("", "", "no|no"),
     (f" company-worker:{F}", "", "no|no"),
-])
+], ids=["kept", "acked", "none", "worker-only"])
 def test_the_pre_deploy_fence_state_is_recorded_apart_from_the_forward_decision(overrides, ack, expected):
     assert fence_before(overrides, ack) == expected
     assert 'write_env FENCE_BEFORE "$FENCE_BEFORE"' in REMOTE and "FENCE_BEFORE" in fn("read_env")

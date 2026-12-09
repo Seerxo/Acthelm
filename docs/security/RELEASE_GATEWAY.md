@@ -112,9 +112,31 @@ name the exact api image ID the manifest binds and must install exactly the
 failed (`installed_problem`) or mismatched inventory, or an unreadable lock,
 is refused. This also applies when a `requirements.in`-only change reuses the
 running images: the founder runs `prepare --founder --retry` to measure them.
-Recipe-neutral releases are unchanged. PyPI provenance and OSV evidence have
-validators (`check_provenance_evidence`, `check_osv_evidence`) but are not
-yet required at admission.
+Recipe-neutral releases are unchanged. A recipe change also needs a
+hash-pinned lock, and its review is of a "release+dependencies" packet the
+host rebuilds itself (`_dependency_packet`): the record's install fields and
+inventory (`built_from_sha` must be this commit), the lock's pins and their
+difference from the running lock, plus the gateway's PyPI provenance and OSV
+answers (`dependency_measurements`), checked against the host's lock and
+inventory. The packet format follows from the host's own diff, so a legacy
+review never stands in for a recipe change.
+
+Every release needs the host's acknowledgement of the gateway's signed
+observation for its commit (`evidence.dependencies`); a recipe change's OSV
+answer must be exactly that observation. Admission refuses any applicable
+dependency (the measured inventory, or for a recipe-neutral release the base
+packages and the pins whose markers hold) named in the host's cumulative
+observation record or this release's OSV answer; versions a release removes
+are not applicable. Interrupted observation writes are completed before
+admission, before a newer import and before a rebase; a rebase refuses while
+an envelope is unacknowledged, and an envelope the current gateway key cannot
+verify blocks every release until the founder resolves it. The gateway reads
+acknowledgements without the root-only ledger lock, and decides a release
+whose review request would exceed company-reasoner's body limit (for the
+signer's own provider and timeout, `rg.REVIEW_PROVIDER`/`REVIEW_TIMEOUT_S`)
+once, before any check or reviewer call. Founder observation recovery runs as
+`release_host recover-observations STATEMENT SIG` and refuses while a release
+is pending (reconcile first).
 
 After a rebase, the release review scope includes the deployed payload
 and all four recipe paths, including `requirements.in`. Recipe changes

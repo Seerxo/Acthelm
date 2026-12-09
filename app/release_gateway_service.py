@@ -36,7 +36,7 @@ from app import release_gateway as rg
 MAX_ATTEMPTS = 3                     # per candidate commit, for infrastructure failures only
 IDENTITY_MAX_AGE = timedelta(minutes=15)
 MANIFEST_LIFETIME = timedelta(hours=2)
-REVIEW_TIMEOUT_S = 900
+REVIEW_TIMEOUT_S = rg.REVIEW_TIMEOUT_S
 MAX_BUILD_RECORD = 1 << 20           # a build record is a few KiB; the gateway reads nothing bigger
 OSV_URL, OSV_TIMEOUT_S, MAX_OSV_RESPONSE, MAX_OSV_VULNS = "https://api.osv.dev/v1", 30, 4 << 20, 64
 PYPI_URL, PYPI_TIMEOUT_S, MAX_PYPI_RESPONSE = "https://pypi.org/pypi", 30, 8 << 20
@@ -241,7 +241,7 @@ def publish_dependency_observations(cfg: Config, observations: dict, *, candidat
     if pending:
         raise rg.Refused("an authenticated dependency observation is still awaiting host acknowledgement")
     imports = rg.observation_imports(cfg.ledger)
-    sequence = (imports[-1]["sequence"] if imports else 0) + 1
+    sequence = (imports[-1]["observation_sequence"] if imports else 0) + 1
     statement = rg.observation_envelope(
         observations, host_id=host_id, repository=cfg.repository, branch=cfg.branch,
         candidate_sha=candidate_sha, sequence=sequence, issued_at=now,
@@ -254,6 +254,9 @@ def publish_dependency_observations(cfg: Config, observations: dict, *, candidat
 
 
 def _acknowledged_observation(cfg: Config, path: Path) -> dict | None:
+    """The host's acknowledgement of this exact envelope, verified read-only: the gateway reads the root-owned history
+    and record but never takes the ledger lock or finalizes a write (it owns neither). None while not acknowledged or
+    while the host's write is unfinished; Refused when an acknowledgement disagrees with the committed record."""
     raw = path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     statement, _ = rg._observation_envelope_file(raw)
@@ -261,15 +264,18 @@ def _acknowledged_observation(cfg: Config, path: Path) -> dict | None:
     event = next((e for e in rg.observation_imports(cfg.ledger) if e["envelope_sha256"] == digest), None)
     if event is None:
         return None
-    current = rg.read_dependency_observations(cfg.ledger)
+    committed, pending = rg._observation_history_state(cfg.ledger)
+    if pending is not None:
+        return None                                    # the host completes it on its next step
+    current = rg.committed_dependency_observations(cfg.ledger)
     record_sha = hashlib.sha256(rg.dependency_observation_path(cfg.ledger).read_bytes()).hexdigest()
     if (current is None or event["candidate_sha"] != envelope.get("candidate_sha")
-            or event["sequence"] != envelope.get("sequence")
+            or event["observation_sequence"] != envelope.get("sequence")
             or event["record_sha256"] != record_sha
             or event["observations_sha256"] != rg.observation_digest(current)):
         raise rg.Refused("host acknowledgement does not match its committed root observation record")
     return {"candidate_sha": event["candidate_sha"], "envelope_sha256": digest,
-            "sequence": event["sequence"], "record_sha256": event["record_sha256"],
+            "sequence": event["observation_sequence"], "record_sha256": event["record_sha256"],
             "observations": envelope["observations"], "observations_sha256": event["observations_sha256"]}
 
 
@@ -284,20 +290,39 @@ def _host_id(cfg: Config) -> str:
     return value
 
 
-def collect_dependency_observations(cfg: Config, sha: str, running: str, ledger: dict, now: datetime) -> dict:
+def _pins_at(cfg: Config, sha: str, *, hashed: bool) -> list | None:
+    lock = rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES)
+    return None if lock is None else rg.parse_pins(lock, hashed=hashed)
+
+
+def collect_dependency_observations(cfg: Config, sha: str, running: str, installed: list | None,
+                                    now: datetime) -> dict:
+    """The OSV evidence (osv_evidence) observed for one candidate: its pins, the versions they replace, and what its
+    api image installs (`installed`, the founder-measured inventory for a recipe change; otherwise the base packages).
+    Only name==version is needed here, so an unhashed lock (the production baseline's) is observed too; hashes are
+    required where they are evidence, at recipe-change admission."""
+    pins = _pins_at(cfg, sha, hashed=False)
+    if pins is None:
+        raise rg.Refused("release has no dependency lock for observation")
+    previous = _pins_at(cfg, running, hashed=False) or []
+    if installed is None:
+        installed = sorted([name, version] for name, version in rg._base_packages(pins).items())
+    return osv_evidence({"installed": {"packages": installed}, "pins": pins,
+                         "pins_changed": rg.pins_changed(previous, pins)}, now)
+
+
+def dependency_evidence(cfg: Config, sha: str, running: str, inputs: str, build: dict, osv: dict,
+                        now: datetime) -> dict:
+    """The packet's "dependencies" for a recipe change (rg.valid_dependencies), exactly as the host rebuilds it
+    (rg._dependency_packet): the founder build record's inventory, the hash-pinned lock, and fresh PyPI provenance."""
     lock = rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES)
     if lock is None:
-        raise rg.Refused("release has no dependency lock for observation")
+        raise rg.Refused("a recipe change has no requirements.txt")
     pins = rg.parse_pins(lock, hashed=True)
-    previous_lock = rg.git_blob_text(cfg.clone, running, "requirements.txt", rg.MAX_LOCK_BYTES)
-    previous = rg.parse_pins(previous_lock, hashed=True) if previous_lock is not None else pins
-    installed = dict(rg.BASE_PACKAGES)
-    if ["pip", rg.APPROVED_PIP_UPGRADE, ""] in pins:
-        installed["pip"] = rg.APPROVED_PIP_UPGRADE
-    facts = {"installed": {"packages": sorted([name, version] for name, version in installed.items())}, "pins": pins,
-             "pins_changed": rg.pins_changed(previous, pins)}
-    observed = osv_evidence(facts, now)
-    return observed["vulnerable"]
+    return {"sha": sha, "inputs_digest": inputs, "install": {k: build.get(k) for k in rg.INSTALL_FIELDS},
+            "installed": build["installed"], "pins": pins,
+            "pins_changed": rg.pins_changed(_pins_at(cfg, running, hashed=False) or [], pins), "osv": osv,
+            "provenance": provenance_evidence(lock, now)}
 
 
 def _read_state(path: Path) -> dict:
@@ -464,7 +489,10 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
         raise rg.Refused("multiple unpublished dependency observation envelopes")
     if observation_files:
         path = observation_files[0]
-        observed_candidate = _acknowledged_observation(cfg, path)
+        try:
+            observed_candidate = _acknowledged_observation(cfg, path)
+        except rg.Refused as refused:
+            return record("WAITING", reason=f"dependency observation acknowledgement: {refused}", observation=path.name)
         if observed_candidate is None:
             return record("WAITING", reason="host has not acknowledged the dependency observation envelope",
                           observation=path.name)
@@ -495,18 +523,6 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
     attempts = state.get("attempts", {}).get(sha, 0)
     if attempts >= MAX_ATTEMPTS:
         return record("GIVEN_UP", sha=sha, reason=f"{attempts} infrastructure failures; the founder decides")
-    observed_candidate = state.get("observed_candidate")
-    if not isinstance(observed_candidate, dict) or observed_candidate.get("candidate_sha") != sha:
-        collector = collect_observations or collect_dependency_observations
-        try:
-            observations = collector(cfg, sha, running, ledger, now)
-            path = publish_dependency_observations(cfg, observations, candidate_sha=sha,
-                                                   host_id=_host_id(cfg), now=now)
-        except Exception as error:
-            return _infra(cfg, state, sha, attempts,
-                          f"dependency observation failed: {type(error).__name__}: {str(error)[:200]}", now)
-        return record("WAITING", sha=sha, reason="dependency observations published; awaiting host acknowledgement",
-                      observation=path.name)
     try:
         subprocess.run(["git", "-C", str(cfg.clone), "merge-base", "--is-ancestor", parent, sha], check=True,
                        capture_output=True)
@@ -547,6 +563,63 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
         if images is None:
             return record("WAITING", sha=sha, reason=wait)
 
+    # A recipe change is reviewed with dependency evidence the host rebuilds (rg._dependency_packet): it needs the
+    # founder's build record for this exact commit with the measured api inventory. Until then: wait, uncounted.
+    recipe = rg.recipe_paths_changed(paths)
+    build = None
+    if recipe:
+        build, problem = read_build_record(cfg.builds, inputs)
+        if (problem or not isinstance(build, dict) or build.get("recipe") != "founder"
+                or build.get("built_from_sha") != sha or not rg.installed_ok(build.get("installed"))
+                or build["installed"]["image"] != images["api"]):
+            return record("WAITING", sha=sha, reason="a recipe change needs the founder's build record for this commit "
+                          "with the measured api inventory: the founder must run prepare --founder (or --retry)")
+
+    # Every candidate is observed (OSV) and acknowledged by the host before any decision; the OSV answer is kept so a
+    # recipe change's review packet carries exactly the observation the host acknowledged.
+    # A re-prepared build (another measured inventory) is observed again: OSV must cover exactly what it installs.
+    installed = build["installed"]["packages"] if recipe else None
+    observed_candidate, observed_osv = state.get("observed_candidate"), state.get("observed_osv")
+    if (not isinstance(observed_candidate, dict) or observed_candidate.get("candidate_sha") != sha
+            or not isinstance(observed_osv, dict) or observed_osv.get("candidate_sha") != sha
+            or observed_osv.get("installed") != installed):
+        collector = collect_observations or collect_dependency_observations
+        try:
+            osv = collector(cfg, sha, running, installed, now)
+            state = {**state, "observed_osv": {"candidate_sha": sha, "installed": installed, "osv": osv}}
+            _write_json(cfg.state, state)
+            path = publish_dependency_observations(cfg, osv["vulnerable"], candidate_sha=sha,
+                                                   host_id=_host_id(cfg), now=now)
+        except Exception as error:
+            return _infra(cfg, state, sha, attempts,
+                          f"dependency observation failed: {type(error).__name__}: {str(error)[:200]}", now)
+        return record("WAITING", sha=sha, reason="dependency observations published; awaiting host acknowledgement",
+                      observation=path.name)
+
+    dependencies = None
+    if recipe:
+        osv = observed_osv.get("osv")
+        if not isinstance(osv, dict) or rg.merge_vulnerability_observations(osv.get("vulnerable") or {}) \
+                != observed_candidate["observations"]:
+            return _infra(cfg, state, sha, attempts, "the acknowledged observation's OSV evidence is not in the state", now)
+        try:
+            dependencies = dependency_evidence(cfg, sha, running, inputs, build, osv, now)
+        except rg.Refused as refused:          # an unhashed lock, or a hash PyPI does not publish: a verdict
+            return _decide(cfg, state, sha, "REFUSED", str(refused), now)
+        except Exception as error:             # PyPI unreachable or unusable: no evidence, retried, bounded
+            return _infra(cfg, state, sha, attempts, f"dependency evidence failed: {type(error).__name__}", now)
+        if not rg.valid_dependencies(dependencies, sha):
+            return _decide(cfg, state, sha, "REFUSED", "the dependency evidence is malformed or oversized", now)
+
+    # Preflight, before any attempt, check or reviewer call: the exact packet the signer would send must be a valid
+    # packet and fit company-reasoner's request limit for the signer's own provider and timeout. If it does not, no
+    # retry can make it fit: decided once, never a reviewer rejection.
+    nonce = secrets.token_hex(16)
+    packet = rg.review_packet(cfg.repository, running, sha, diff, nonce, dependencies)   # base: what runs
+    if not rg.valid_packet(packet) or not rg.reasoner_request_fits(packet, rg.REVIEW_PROVIDER, rg.REVIEW_TIMEOUT_S):
+        return _decide(cfg, state, sha, "REFUSED", "the review request for this release exceeds the reviewer's "
+                       "request limit or is not a valid review packet", now)
+
     # The attempt is recorded durably BEFORE the checks and the reviewer run: whatever fails afterwards (the
     # founder-queue or outbox write, signing, a crash) has already been counted, so the model is asked at most
     # MAX_ATTEMPTS times per commit. A final decision (_decide) supersedes the count; _infra writes the same count.
@@ -559,8 +632,6 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
     passed = isinstance(result, dict) and result.get("passed") is True
     if not passed:
         return _decide(cfg, state, sha, "CHECKS_FAILED", str((result or {}).get("summary", ""))[:200], now)
-    nonce = secrets.token_hex(16)
-    packet = rg.review_packet(cfg.repository, running, sha, diff, nonce)   # the diff's own base: what runs
     try:
         answer = review(packet)
     except ReviewNotAsked as error:
@@ -580,6 +651,8 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
                                  "record_sha256": observed_candidate["record_sha256"],
                                  "observations_sha256": observed_candidate["observations_sha256"],
                                  "vulnerable": observed_candidate["observations"]},
+                **({rg.MEASUREMENTS: {"osv": dependencies["osv"], "provenance": dependencies["provenance"]}}
+                   if dependencies else {}),
                 "review": {"nonce": nonce, "attestation": answer["attestation"], "signature": answer.get("signature")}}
     try:
         rg.verify_review(evidence["review"], packet, policy, now)
@@ -626,6 +699,8 @@ def production_identity(cfg: Config, last_sha: str, now: datetime) -> str | None
         return "production identity is not verified by the host"
     if not isinstance(report, dict) or checked.tzinfo is None:
         return "production identity report is malformed"
+    if not isinstance(report.get("host_id"), str) or not report["host_id"]:
+        return "production identity report names no host"     # waits here: publication needs it, never an attempt
     if not (timedelta(minutes=-1) <= now - checked <= IDENTITY_MAX_AGE):
         return "production identity report is stale"
     if report.get("ok") is not True or report.get("pending") is not False or report.get("last_sha") != last_sha:

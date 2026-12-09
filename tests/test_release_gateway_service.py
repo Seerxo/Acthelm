@@ -29,6 +29,12 @@ def bound(sha: str) -> dict:
     return {c: "sha256:" + hashlib.sha256(f"{sha}:{c}".encode()).hexdigest() for c in rg.BOUND}
 
 
+def osv_answer(vulnerable: dict) -> dict:
+    """What svc.osv_evidence returns: the gateway's OSV answer for one candidate."""
+    return {"source": rg.OSV_SOURCE, "queried_at": NOW.isoformat(), "response_sha256": "d" * 64,
+            "vulnerable": vulnerable}
+
+
 def keypair(d: Path, name: str):
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(d / name)], check=True)
     return d / name, (d / f"{name}.pub").read_text().strip()
@@ -145,7 +151,7 @@ class World:
     def tick(self, clock=None, checks=None):
         def tick_once():
             return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=checks or self.checks, review=self.review,
-                            collect_observations=lambda *args: {"demo==1": ["GHSA-observed"]})
+                            collect_observations=lambda *args: osv_answer({"demo==1": ["GHSA-observed"]}))
         result = tick_once()
         if result.get("reason", "").startswith("dependency observations published"):
             path = self.cfg.outbox / result["observation"]
@@ -204,11 +210,33 @@ def test_dependency_observation_collection_uses_current_pins_and_base_image_pack
         return {"vulnerable": {"demo==1": ["GHSA-a"]}}
 
     monkeypatch.setattr(svc, "osv_evidence", collect)
-    assert svc.collect_dependency_observations(w.cfg, "candidate", "running", {}, NOW) == {
-        "demo==1": ["GHSA-a"]}
+    assert svc.collect_dependency_observations(w.cfg, "candidate", "running", None, NOW) == {
+        "vulnerable": {"demo==1": ["GHSA-a"]}}
     assert seen["installed"]["packages"] == [["pip", rg.APPROVED_PIP_UPGRADE]]
     assert seen["pins"] == [["pip", rg.APPROVED_PIP_UPGRADE, ""], ["demo", "1", ""]]
     assert seen["pins_changed"] == [["demo", "0.9", "1"], ["pip", None, rg.APPROVED_PIP_UPGRADE]]
+    # A recipe change observes what its founder-prepared api image measurably installs.
+    svc.collect_dependency_observations(w.cfg, "candidate", "running", [["demo", "1"], ["pip", "26.3"]], NOW)
+    assert seen["installed"]["packages"] == [["demo", "1"], ["pip", "26.3"]]
+
+
+def test_the_unhashed_production_lock_is_observed_through_the_real_osv_query(w, monkeypatch):
+    """The baseline's requirements.txt has no hashes: observing it (and E12 against it) must not need them."""
+    locks = {"candidate": "demo==1.0\nwinonly==2 ; sys_platform == 'win32'\n", "running": "demo==0.9\n"}
+    monkeypatch.setattr(rg, "git_blob_text", lambda _repo, sha, _path, _cap: locks[sha])
+    asked = []
+
+    def fetch(path, body):
+        asked.append(body)
+        return json.dumps({"results": [{"vulns": [{"id": "GHSA-x", "modified": "m"}]} if q["version"] == "0.9"
+                                       else {} for q in body["queries"]]}).encode()
+
+    real = svc.osv_evidence                       # its fetch is a bound default: pass the fake, never the network
+    monkeypatch.setattr(svc, "osv_evidence", lambda facts, now: real(facts, now, fetch=fetch))
+    out = svc.collect_dependency_observations(w.cfg, "candidate", "running", None, NOW)
+    assert out["vulnerable"] == {"demo==0.9": ["GHSA-x"]} and out["source"] == rg.OSV_SOURCE
+    assert sorted((q["package"]["name"], q["version"]) for q in asked[0]["queries"]) == [
+        ("demo", "0.9"), ("demo", "1.0"), ("pip", "25.0.1"), ("winonly", "2")]
 
 
 def test_the_same_commit_is_never_checked_or_reviewed_twice(w):
@@ -369,6 +397,7 @@ def test_ticks_are_serialised_by_a_lock(w):
     (dict(at=NOW.replace(tzinfo=None)), "malformed"),                       # naive time
     ("missing", "not verified by the host"),
     ("other", "not exactly the recorded release"),
+    ("no-host", "names no host"),
 ])
 def test_the_gateway_prepares_nothing_unless_the_host_verified_production_identity(w, report, why):
     w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
@@ -377,10 +406,16 @@ def test_the_gateway_prepares_nothing_unless_the_host_verified_production_identi
         (w.tmp / "identity.json").unlink()
     elif report == "other":
         w.report("9" * 40)
+    elif report == "no-host":
+        w.report(w.base)
+        identity = json.loads((w.tmp / "identity.json").read_text())
+        (w.tmp / "identity.json").write_text(json.dumps({k: v for k, v in identity.items() if k != "host_id"}))
     else:
         w.report(w.base, **report)
     out = w.tick()
     assert out["outcome"] == "WAITING" and why in out["reason"]
+    state = w.tmp / "state.json"
+    assert not state.exists() or not json.loads(state.read_text()).get("attempts")    # no attempt consumed
     assert w.check_calls == [] and w.review_calls == []
     assert json.loads((w.tmp / "identity.json").read_text()) if report != "missing" else True   # never rewritten
 
@@ -498,3 +533,90 @@ def test_gateway_state_is_fsynced_with_its_directory(w, monkeypatch):
     w.tick()
     import stat as st
     assert any(st.S_ISREG(m) for m in synced) and any(st.S_ISDIR(m) for m in synced)
+
+
+# --------------------------------------------------------------------------- V1 integration: gateway seams
+
+def test_the_gateway_verifies_acknowledgements_without_the_root_ledger_lock(w, monkeypatch):
+    """The gateway user can neither open the root-only lock nor write the ledger: it only reads."""
+    w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+    first = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review,
+                     collect_observations=lambda *args: osv_answer({}))
+    path = w.cfg.outbox / first["observation"]
+    policy = rg.load_policy(w.cfg.policy.read_bytes(), w.cfg.policy_sig.read_text(), w.keys["founder"][1])
+    rg.import_dependency_observation_envelope(w.cfg.ledger, path.read_bytes(), gateway_key=policy["gateway_key"],
+                                              host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
+
+    def root_only(_ledger):
+        raise AssertionError("the gateway must not take the ledger lock")
+    monkeypatch.setattr(rg, "_locked", root_only)
+    out = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review)
+    assert out["outcome"] == "SIGNED" and not path.exists()
+
+
+def test_an_unfinished_host_write_makes_the_gateway_wait_not_fail(w):
+    w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+    first = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review,
+                     collect_observations=lambda *args: osv_answer({}))
+    path = w.cfg.outbox / first["observation"]
+    policy = rg.load_policy(w.cfg.policy.read_bytes(), w.cfg.policy_sig.read_text(), w.keys["founder"][1])
+    rg.import_dependency_observation_envelope(w.cfg.ledger, path.read_bytes(), gateway_key=policy["gateway_key"],
+                                              host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
+    rg._append_history(w.cfg.ledger, {"event": rg.OBSERVATION_EVENT, "phase": "prepare",
+                                      "observations_sha256": "a" * 64})      # the host stopped after `prepare`
+    out = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review)
+    assert out["outcome"] == "WAITING" and path.exists() and w.review_calls == []
+
+
+def test_an_oversized_review_request_is_decided_once_before_any_check_or_reviewer_call(w, monkeypatch):
+    w.commit("docs", **{"docs/HANDOFF.md": "new\n" * 2000})          # ~8 KB of diff
+    w.push()
+    asked, real = [], rg.reasoner_request_fits
+    monkeypatch.setattr(rg, "MAX_REASONER_BODY", 4096)        # the real measurement, against a lower limit
+    monkeypatch.setattr(rg, "reasoner_request_fits",
+                        lambda packet, provider, timeout_s: asked.append((provider, timeout_s)) or real(
+                            packet, provider, timeout_s))
+    out = w.tick()
+    assert out["outcome"] == "REFUSED" and "request limit" in out["detail"]
+    assert asked == [(rg.REVIEW_PROVIDER, rg.REVIEW_TIMEOUT_S)]
+    for _ in range(3):
+        assert w.tick()["outcome"] == "ALREADY_DECIDED"
+    assert w.review_calls == [] and w.check_calls == [] and not json.loads(w.cfg.state.read_text()).get("rejected_on")
+
+
+def test_the_gateway_preflight_measures_the_signers_own_provider_and_timeout():
+    from app import review_signer
+    assert (review_signer.REVIEW_PROVIDER, review_signer.REVIEW_TIMEOUT_S) == (rg.REVIEW_PROVIDER, rg.REVIEW_TIMEOUT_S)
+    assert svc.REVIEW_TIMEOUT_S == rg.REVIEW_TIMEOUT_S
+
+
+def test_a_re_prepared_recipe_build_is_observed_again_before_review(w):
+    sha = w.commit("lock", **{"requirements.txt": f"demo==1.0 --hash=sha256:{'a' * 64}\n"})
+    w.push()
+    digest = w.inputs_of(sha)
+    path = w.builds / f"{digest}.json"
+
+    def founder_record(packages):
+        record = json.loads(path.read_text()) | {"recipe": "founder", "installed": {
+            "image": bound(digest)["api"], "packages": packages}}
+        path.write_text(json.dumps(record))
+    founder_record([["demo", "1.0"], ["pip", "25.0.1"]])
+    observed = []
+
+    def tick():
+        return svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review,
+                        collect_observations=lambda cfg, sha, running, installed, now: observed.append(installed)
+                        or osv_answer({}))
+
+    def acknowledge(out):
+        policy = rg.load_policy(w.cfg.policy.read_bytes(), w.cfg.policy_sig.read_text(), w.keys["founder"][1])
+        rg.import_dependency_observation_envelope(
+            w.cfg.ledger, (w.cfg.outbox / out["observation"]).read_bytes(), gateway_key=policy["gateway_key"],
+            host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
+    acknowledge(tick())
+    founder_record([["demo", "1.0"], ["extra", "2"], ["pip", "25.0.1"]])     # the founder ran prepare --retry
+    again = tick()
+    assert again["reason"].startswith("dependency observations published") and w.review_calls == []
+    assert observed == [[["demo", "1.0"], ["pip", "25.0.1"]], [["demo", "1.0"], ["extra", "2"], ["pip", "25.0.1"]]]

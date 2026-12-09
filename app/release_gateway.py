@@ -101,8 +101,9 @@ def _missing_required(present: list[str], paths: tuple[str, ...]) -> list[str]:
 BUILD_TARGETS = {"api": "api", "worker": "worker", "reasoner": "reasoner", "egress": "egress"}
 
 # Dependency evidence. The host admits a recipe-changing release only when the founder-prepared api image's measured
-# inventory is exactly the lock at that commit (_check_dependencies). PyPI provenance and OSV evidence are checked
-# by pure validators below; they are not yet required at admission (no manifest evidence slot carries them).
+# inventory is exactly the lock at that commit (_check_dependencies). PyPI provenance and OSV evidence, measured by the
+# gateway and carried in the manifest's "dependency_measurements", are checked by the validators below and bound into
+# the dependency review packet the host rebuilds (_dependency_packet).
 BASE_PACKAGES = {"pip": "25.0.1"}
 APPROVED_PIP_UPGRADE = "26.3"
 OSV_SOURCE = "api.osv.dev"
@@ -241,17 +242,30 @@ def parse_pins(text: str, hashed: bool = False) -> list[list[str]]:
     return [row for row, _ in parse_lock(text, hashed)]
 
 
-def inventory_problem(packages: list, pins: list) -> str | None:
+def _base_packages(pins: list) -> dict:
     base_packages = dict(BASE_PACKAGES)
     if ["pip", APPROVED_PIP_UPGRADE, ""] in pins:
         base_packages["pip"] = APPROVED_PIP_UPGRADE
-    for n, v, marker in pins:
-        if n in base_packages and v != base_packages[n] and marker_holds(marker):
-            return f"lock pins base package {n}=={v}; the base image fixes {n}=={base_packages[n]}"
+    return base_packages
+
+
+def applicable_packages(pins: list) -> dict:
+    """{name: version} an image built from this lock installs on the target: the base packages plus every pin whose
+    marker holds there."""
+    base_packages = _base_packages(pins)
     want = {**base_packages, **{n: v for n, v, marker in pins if marker_holds(marker)}}
     for n, _, marker in pins:
         if not marker_holds(marker) and n not in base_packages:
             want.pop(n, None)
+    return want
+
+
+def inventory_problem(packages: list, pins: list) -> str | None:
+    base_packages = _base_packages(pins)
+    for n, v, marker in pins:
+        if n in base_packages and v != base_packages[n] and marker_holds(marker):
+            return f"lock pins base package {n}=={v}; the base image fixes {n}=={base_packages[n]}"
+    want = applicable_packages(pins)
     got = dict(packages)
     wrong = sorted(f"{n}=={v}" for n, v in got.items() if want.get(n) != v)
     missing = sorted(n for n in want if n not in got)
@@ -283,7 +297,7 @@ def _fresh(evidence: dict, now: datetime, what: str) -> None:
 
 def check_provenance_evidence(evidence, lock_text: str, now: datetime) -> None:
     """Fail closed unless `evidence` is exactly a fresh provenance_evidence result for every pin and hash of this
-    hash-pinned lock. Not yet required at admission (integration point: the manifest evidence slot)."""
+    hash-pinned lock. Required at admission for a recipe change (_dependency_packet)."""
     if not isinstance(evidence, dict) or set(evidence) != {"source", "queried_at", "response_sha256", "pins", "hashes"}:
         raise Refused("PyPI provenance evidence is missing or malformed")
     if evidence["source"] != PROVENANCE_SOURCE or not digest_ok(evidence["response_sha256"]):
@@ -297,7 +311,7 @@ def check_provenance_evidence(evidence, lock_text: str, now: datetime) -> None:
 
 def check_osv_evidence(evidence, queries: list, now: datetime) -> dict:
     """Fail closed unless `evidence` is exactly a fresh osv_evidence result naming only advisories for `queries`
-    (osv_queries). Returns the vulnerable map; what an advisory means for admission is not decided here."""
+    (osv_queries). Returns the vulnerable map; admission refuses an applicable one (check_known_vulnerabilities)."""
     if not isinstance(evidence, dict) or set(evidence) != {"source", "queried_at", "response_sha256", "vulnerable"}:
         raise Refused("OSV evidence is missing or malformed")
     if evidence["source"] != OSV_SOURCE or not digest_ok(evidence["response_sha256"]):
@@ -1045,6 +1059,12 @@ def valid_review_output(output, packet: dict) -> bool:
             and isinstance(output["findings"], list) and all(isinstance(f, str) for f in output["findings"]))
 
 
+# What company-review-signer asks company-reasoner with (app.review_signer uses these). Kept here, not in the signer,
+# because the gateway's installed bundle does not ship the signer: its preflight must measure the exact same body.
+REVIEW_PROVIDER = "codex"
+REVIEW_TIMEOUT_S = 900
+
+
 def reasoner_request(packet: dict, provider: str, timeout_s: int) -> dict:
     """The exact body the review signer sends to company-reasoner /run: this packet's instructions, then the packet."""
     return {"provider": provider, "prompt": review_prompt(packet) + json.dumps(packet), "schema": RELEASE_REVIEW_SCHEMA,
@@ -1112,10 +1132,14 @@ def verify_review(review, packet: dict, policy: dict, now: datetime) -> dict:
     return att
 
 
-def _check_evidence(m: dict, policy: dict, diff, now: datetime, base: str | None = None) -> None:
+def _check_evidence(m: dict, policy: dict, diff, now: datetime, base: str | None = None,
+                    dependencies: dict | None = None, *, review_now: bool = True) -> None:
     """Evidence must be about THIS commit and payload: the gateway's own checks, and a signed independent review of
     the exact diff from the applied release (`diff` is computed by whoever verifies, never taken from the manifest).
-    CI results from repository workflows and review rows in the agents' database are not accepted here."""
+    CI results from repository workflows and review rows in the agents' database are not accepted here.
+    `dependencies` is the dependency evidence the verifier rebuilt itself (_dependency_packet): the review must then
+    be of that "release+dependencies" packet, with its instructions; without it, of the legacy packet.
+    `review_now=False` checks everything but the review (the caller verifies it once the packet is rebuilt)."""
     checks = m["evidence"].get("trusted_checks")
     checks = checks if isinstance(checks, dict) else {}
     if (checks.get("runner") != "gateway" or checks.get("sha") != m["sha"]
@@ -1129,7 +1153,9 @@ def _check_evidence(m: dict, policy: dict, diff, now: datetime, base: str | None
         raise Refused("the verifier could not compute the release diff")
     # The packet names the commit the diff starts from: what runs (ledger last_sha). Within one history that is the
     # manifest's parent; after a rebase it is the running commit of the other history, not chain_base.
-    verify_review(review, review_packet(m["repository"], base or m["parent_sha"], m["sha"], diff, nonce), policy, now)
+    if review_now:
+        verify_review(review, review_packet(m["repository"], base or m["parent_sha"], m["sha"], diff, nonce,
+                                            dependencies), policy, now)
 
 
 def _check_time(m: dict, now: datetime) -> None:
@@ -1247,6 +1273,54 @@ def _check_dependencies(m: dict, host_facts: dict) -> None:
         raise Refused(f"the api image does not install exactly the lock: {problem}"[:300])
 
 
+MEASUREMENTS = "dependency_measurements"       # manifest evidence: the gateway's network results, nothing else
+
+
+def _dependency_packet(m: dict, host_facts: dict, now: datetime) -> dict:
+    """The "dependencies" field of the review packet for a recipe change, rebuilt by the host from its own facts after
+    _check_dependencies passed: the commit, inputs digest, build record and measured inventory, the hash-pinned lock
+    and its difference from the running lock all come from the host. Only the gateway's PyPI and OSV answers come
+    from the manifest, and each is checked against what the host computed. Never reused from another release."""
+    record = host_facts["build_record"]
+    if record.get("built_from_sha") != m["sha"]:
+        raise Refused("the build record was prepared for another commit: the founder must run prepare --retry for "
+                      "this release")
+    lock = host_facts["lock"]
+    pins = parse_pins(lock, hashed=True)
+    if "previous_lock" not in host_facts:
+        raise Refused("the host could not read the running release's requirements.txt")
+    previous = host_facts["previous_lock"]
+    changed = pins_changed(parse_pins(previous) if isinstance(previous, str) else [], pins)
+    measured = m["evidence"].get(MEASUREMENTS)
+    if not isinstance(measured, dict) or set(measured) != {"osv", "provenance"}:
+        raise Refused("a recipe change needs the gateway's PyPI provenance and OSV evidence")
+    check_provenance_evidence(measured["provenance"], lock, now)
+    check_osv_evidence(measured["osv"], osv_queries(record["installed"]["packages"], pins, changed), now)
+    dependencies = {"sha": m["sha"], "inputs_digest": host_facts["inputs_digest"],
+                    "install": {k: record.get(k) for k in INSTALL_FIELDS}, "installed": record["installed"],
+                    "pins": pins, "pins_changed": changed, "osv": measured["osv"], "provenance": measured["provenance"]}
+    if not valid_dependencies(dependencies, m["sha"]):
+        raise Refused("the dependency evidence for this release is malformed or oversized")
+    return dependencies
+
+
+def check_known_vulnerabilities(m: dict, host_facts: dict, observations: dict | None) -> None:
+    """Never admit a known vulnerable applicable dependency. Known: the host's cumulative, authenticated observation
+    record (advisories are never erased) plus this release's own OSV answer. Applicable: what the release's api image
+    installs (the measured inventory for a recipe change; otherwise the base packages and the pins whose markers hold,
+    which the running images already install). Changed-from versions this release removes are not applicable."""
+    known = merge_vulnerability_observations(
+        observations or {}, ((m["evidence"].get(MEASUREMENTS) or {}).get("osv") or {}).get("vulnerable") or {})
+    if recipe_paths_changed(host_facts.get("changed_paths") or []):
+        packages = dict(host_facts["build_record"]["installed"]["packages"])
+    else:
+        lock = host_facts.get("lock")
+        packages = applicable_packages(parse_pins(lock) if isinstance(lock, str) else [])
+    found = sorted(f"{n}=={v} ({', '.join(known[f'{n}=={v}'])})" for n, v in packages.items() if f"{n}=={v}" in known)
+    if found:
+        raise Refused(f"known vulnerable dependency: {'; '.join(found)}"[:500])
+
+
 def chain_parent(state: dict) -> str | None:
     """The commit the next release must continue from: the running release, or after a `rebase` the base commit in
     the new repository whose tree is exactly the running release's tree. Identity checks always use `last_sha`."""
@@ -1311,7 +1385,10 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
         raise Refused("payload digest differs from the host's own computation")
     if sorted(host_facts.get("changed_paths") or []) != sorted(m["changed_paths"]):
         raise Refused("changed paths differ from the host's own diff")
-    _check_evidence(m, policy, host_facts.get("diff"), now, state["last_sha"])
+    # The packet format follows from the host's own diff, never from the manifest: a recipe change is reviewed only as
+    # a "release+dependencies" packet the host rebuilds below, so a legacy review cannot stand in for it.
+    recipe = recipe_paths_changed(host_facts.get("changed_paths") or [])
+    _check_evidence(m, policy, host_facts.get("diff"), now, state["last_sha"], review_now=not recipe)
     if ROLLBACK_FIELD in m:
         _check_rollback(m, host_facts, state, history)
     else:
@@ -1324,8 +1401,9 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
             raise Refused("high-risk change signed by the gateway: founder signature required")
         if not policy["auto_release"]:
             raise Refused("automatic release is switched off by policy")
-    if recipe_paths_changed(host_facts.get("changed_paths") or []):
+    if recipe:
         _check_dependencies(m, host_facts)        # never inside _check_images: its bound-set early return would skip it
+        _check_evidence(m, policy, host_facts["diff"], now, state["last_sha"], _dependency_packet(m, host_facts, now))
     return m
 
 
@@ -1787,6 +1865,12 @@ def finalize_pending_dependency_observations(ledger: Path) -> bool:
         return _finalize_pending_dependency_observations(ledger)
 
 
+def committed_dependency_observations(ledger: Path) -> dict | None:
+    """Read-only and lock-free, for a reader that does not own the ledger (the gateway, which can neither open the
+    root-only lock nor write): the latest committed record, never finalizing. Refused while a write is unfinished."""
+    return _read_committed_dependency_observations(ledger)
+
+
 def read_dependency_observations(ledger: Path) -> dict | None:
     """Read the latest committed record; never infer an empty record after one has been anchored."""
     with _locked(ledger):
@@ -1818,9 +1902,9 @@ def _write_dependency_observations_locked(ledger: Path, incoming: dict) -> dict:
 def observation_imports(ledger: Path) -> list[dict]:
     imports = [event for event in read_history(ledger) if event.get("event") == OBSERVATION_IMPORTED]
     for sequence, event in enumerate(imports, 1):
-        if (set(event) != {"event", "sequence", "candidate_sha", "envelope_sha256", "envelope_observations_sha256",
+        if (set(event) != {"event", "observation_sequence", "candidate_sha", "envelope_sha256", "envelope_observations_sha256",
                            "observations_sha256", "record_sha256"}
-                or event.get("sequence") != sequence
+                or event.get("observation_sequence") != sequence
                 or not isinstance(event.get("candidate_sha"), str) or not SHA.fullmatch(event["candidate_sha"])
                 or not all(digest_ok(event.get(key)) for key in
                            ("envelope_sha256", "envelope_observations_sha256", "observations_sha256", "record_sha256"))):
@@ -1833,6 +1917,7 @@ def import_dependency_observation_envelope(ledger: Path, raw: bytes, *, gateway_
     """Import only a signed envelope and acknowledge it only after its root-owned record is committed."""
     statement, signature = _observation_envelope_file(raw)
     with _locked(ledger):
+        _finalize_pending_dependency_observations(ledger)   # an interrupted earlier import completes first
         imports = observation_imports(ledger)
         digest = hashlib.sha256(raw).hexdigest()
         previous = next((event for event in imports if event.get("envelope_sha256") == digest), None)
@@ -1842,13 +1927,15 @@ def import_dependency_observation_envelope(ledger: Path, raw: bytes, *, gateway_
             if current is None or pending is not None or observation_digest(current) != committed:
                 raise Refused("acknowledged dependency observation record no longer verifies")
             return previous | {"acknowledged": True}
-        sequence = imports[-1].get("sequence", 0) if imports else 0
+        sequence = imports[-1].get("observation_sequence", 0) if imports else 0
         data, _ = verify_observation_envelope(raw, gateway_key=gateway_key, host_id=host_id,
                                                repository=repository, branch=branch, now=now,
                                                last_sequence=sequence)
         observations = _write_dependency_observations_locked(ledger, data["observations"])
         record_sha = hashlib.sha256(dependency_observation_path(ledger).read_bytes()).hexdigest()
-        event = {"event": OBSERVATION_IMPORTED, "sequence": data["sequence"], "candidate_sha": data["candidate_sha"],
+        # Never "sequence": every history reader (the baseline's included) takes max(sequence) as the release floor.
+        event = {"event": OBSERVATION_IMPORTED, "observation_sequence": data["sequence"],
+                 "candidate_sha": data["candidate_sha"],
                  "envelope_sha256": digest,
                  "envelope_observations_sha256": observation_digest(data["observations"]),
                  "observations_sha256": observation_digest(observations), "record_sha256": record_sha}
@@ -1860,7 +1947,7 @@ def verify_observation_receipt(ledger: Path, candidate_sha: str, evidence: dict)
     imports = observation_imports(ledger)
     receipt = next((event for event in imports if event.get("envelope_sha256") == evidence.get("envelope_sha256")), None)
     if (receipt is None or receipt.get("candidate_sha") != candidate_sha
-            or receipt.get("sequence") != evidence.get("sequence")
+            or receipt.get("observation_sequence") != evidence.get("sequence")
             or receipt.get("record_sha256") != evidence.get("record_sha256")
             or receipt.get("observations_sha256") != evidence.get("observations_sha256")
             or receipt.get("envelope_observations_sha256") != observation_digest(evidence.get("vulnerable"))):
@@ -1912,6 +1999,9 @@ def recover_dependency_observations(ledger: Path, statement: bytes, signature: s
                                     host_id: str, repository: str, branch: str, now: datetime) -> dict:
     """Restore only the exact observation digest and history snapshot named by a fresh founder signature."""
     with _locked(ledger):
+        if read_ledger(ledger).get("pending"):
+            # The pending release's archive authority is bound to the history before it; the founder reconciles first.
+            raise Refused("a release is pending: the founder must reconcile it before recovering observations")
         committed, pending = _observation_history_state(ledger)
         authorized = pending or committed
         if authorized is None:
@@ -1987,7 +2077,9 @@ def history_problem(state: dict, history: list[dict]) -> str | None:
     # (restored history copy) disagree on the floors or on what runs; either way nothing is released.
     if state.get("min_policy_version", 1) != max(e.get("policy_version", 1) for e in history):
         return "the ledger's policy floor differs from its history"
-    if state.get("last_sequence", 0) != max(e.get("sequence", 0) for e in history):
+    # Only release moves carry the release sequence; observation imports record theirs as "observation_sequence".
+    if state.get("last_sequence", 0) != max((e.get("sequence", 0) for e in history if e.get("event") in MOVES),
+                                            default=0):
         return "the ledger's sequence floor differs from its history"
     seen = set(state.get("seen", []))
     recorded = {d for e in history for d in (e.get("digest"), e.get("pending_digest")) if isinstance(d, str)}
@@ -2028,15 +2120,22 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         m = verify_release(manifest_bytes, signature, policy=policy, founder_key=founder_key,
                            host_facts=host_facts, state=state, now=now, history=lambda: read_history(ledger))
         digest = hashlib.sha256(manifest_bytes).hexdigest()
-        archive_authority = None
+        # An interrupted observation write is completed (exact prepared digest only) before anything is admitted.
+        _finalize_pending_dependency_observations(ledger)
         dependency_evidence = m["evidence"].get("dependencies")
-        if dependency_evidence is not None:
-            receipt = verify_observation_receipt(ledger, m["sha"], dependency_evidence)
-            history_bytes = history_path(ledger).read_bytes() if history_path(ledger).exists() else b""
-            archive_authority = dependency_archive_authority(
-                policy, founder_key, manifest_sha256=digest, release_sha=m["sha"], sequence=m["sequence"],
-                history_sha256=hashlib.sha256(history_bytes).hexdigest(), receipt=receipt,
-            )
+        if not isinstance(dependency_evidence, dict):
+            raise Refused("no authenticated dependency observation receipt for this release")
+        receipt = verify_observation_receipt(ledger, m["sha"], dependency_evidence)
+        measured = m["evidence"].get(MEASUREMENTS)
+        if isinstance(measured, dict) and merge_vulnerability_observations(
+                (measured.get("osv") or {}).get("vulnerable") or {}) != dependency_evidence.get("vulnerable"):
+            raise Refused("the release's OSV evidence is not the observation the host acknowledged")
+        check_known_vulnerabilities(m, host_facts, _read_committed_dependency_observations(ledger))
+        history_bytes = history_path(ledger).read_bytes() if history_path(ledger).exists() else b""
+        archive_authority = dependency_archive_authority(
+            policy, founder_key, manifest_sha256=digest, release_sha=m["sha"], sequence=m["sequence"],
+            history_sha256=hashlib.sha256(history_bytes).hexdigest(), receipt=receipt,
+        )
         driver_sha = host_facts.get("driver_sha256") if digest_ok(host_facts.get("driver_sha256")) else None
         # pending_release_dir: the one staged directory the deploy driver will accept for this transaction (B6 step 8);
         # chosen by release_host before this write, so no other upload can claim the pending SHA.
@@ -2174,7 +2273,7 @@ def recover(ledger: Path, statement: bytes, signature: str, *, founder_key: str,
         seen = [d for e in history for d in (e.get("digest"), e.get("pending_digest")) if isinstance(d, str)]
         if digest in seen:
             raise Refused("replay: this recovery statement was already used")
-        floor = max(e.get("sequence", 0) for e in history)
+        floor = max((e.get("sequence", 0) for e in history if e.get("event") in MOVES), default=0)
         if not _int(st["last_sequence"]) or st["last_sequence"] < floor:
             raise Refused("recovery cannot lower the release sequence below the history")
         if not isinstance(st["last_sha"], str) or not SHA.fullmatch(st["last_sha"]):
@@ -2327,6 +2426,8 @@ def rebase(ledger: Path, statement: bytes, signature: str, *, founder_key: str, 
             raise Refused("host is not bootstrapped: there is no release chain to rebase")
         if state.get("pending"):
             raise Refused("a release is pending: the founder must reconcile it before a rebase")
+        # A policy change completes any interrupted observation write first (exact prepared digest only).
+        _finalize_pending_dependency_observations(ledger)
         policy = load_policy(policy_bytes, policy_sig, founder_key,
                              min_version=state.get("min_policy_version", 1) + 1)
         st = _statement(statement, signature, founder_key, NS_REBASE, REBASE_FIELDS, "rebase", host_id, policy, now)

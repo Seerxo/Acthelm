@@ -200,7 +200,8 @@ def test_missing_checks_command_proof_is_unknown(tmp_path, proof):
 
 
 @pytest.mark.parametrize("fingerprint", [123, "not-a-hash", [], False, {},
-    "A" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n"])
+    "A" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n"],
+    ids=["int", "not-hex", "list", "false", "dict", "upper", "short", "long", "newline"])
 def test_malformed_checks_command_fingerprint_is_unknown(tmp_path, fingerprint):
     report = pf.evaluate(**world(tmp_path, host={**HOST, "checks_command_fingerprints": {
         "sez-company": fingerprint}}))

@@ -42,8 +42,8 @@ from pathlib import Path
 from app import release_gateway as rg
 
 MAX_BODY = 4_000_000
-REVIEW_TIMEOUT_S = 900
-REVIEW_PROVIDER = "codex"              # the model CLI company-reasoner runs for the review
+REVIEW_TIMEOUT_S = rg.REVIEW_TIMEOUT_S     # shared with the gateway's preflight (rg.reasoner_request_fits)
+REVIEW_PROVIDER = rg.REVIEW_PROVIDER       # the model CLI company-reasoner runs for the review
 REVIEWER_ID = "codex"                  # the identity signed into the attestation; never a coder identity
 MAX_FINDINGS, MAX_FINDING_CHARS = 50, 4000
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer

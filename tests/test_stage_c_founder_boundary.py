@@ -92,7 +92,7 @@ def test_coder_sandbox_environments_never_inherit_the_github_token():
     "subprocess.run(['gh', 'pr', 'merge', '1'])",
     'subprocess.run(["gh", "pr", "merge", "1"])',
     "subprocess.run(['gh',\n 'pr',\n 'review', '--approve'])",
-])
+], ids=["single-quotes", "double-quotes", "multiline-approve"])
 @pytest.mark.parametrize("rel", ["merge.py", "app/latest.py", "app/docs.py", ".github/workflows/test.yml"])
 def test_merge_inventory_detects_literal_argv_with_either_quote_style(tmp_path, monkeypatch, command, rel):
     path = tmp_path / rel

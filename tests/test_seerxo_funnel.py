@@ -309,7 +309,7 @@ def test_goal_evidence_never_calls_a_rejected_funnel_metric_verified():
 
 
 # --- final hardening: oversized integers and the CLI exit status ---------------------------
-@pytest.mark.parametrize("big", [10**400, -10**400, 10**13])
+@pytest.mark.parametrize("big", [10**400, -10**400, 10**13], ids=["1e400", "-1e400", "1e13"])
 def test_an_oversized_integer_is_rejected_not_a_crash(big):
     db = _db()
     # Break caught: math.isfinite(10**400) raises OverflowError and kills the collector.

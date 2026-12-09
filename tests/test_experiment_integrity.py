@@ -303,7 +303,8 @@ def test_founder_identity_is_exactly_the_verified_principal_id(actor, ok):
     assert ex.is_founder(actor) is ok
 
 
-@pytest.mark.parametrize("actor", ["", " ", " ceo", "ceo ", "a\nb", "x" * 101, None])
+@pytest.mark.parametrize("actor", ["", " ", " ceo", "ceo ", "a\nb", "x" * 101, None],
+                         ids=["empty", "space", "lead-space", "trail-space", "newline", "too-long", "none"])
 def test_actors_must_be_clean_identities_that_fit_the_column(actor):
     db = _db()
     with pytest.raises(ex.ExperimentError, match="actor"):

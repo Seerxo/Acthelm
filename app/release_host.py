@@ -577,7 +577,7 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
              "parent_migration_heads": sorted(rg.alembic_heads(cfg.clone, running)),
              "nonregular_paths": rg.git_nonregular_paths(cfg.clone, running, sha, scope),
              "inputs_digest": digest, "build_record": record, "build_record_problem": record_problem,
-             "lock": _lock_text(cfg, sha),
+             "lock": _lock_text(cfg, sha), "previous_lock": _lock_text(cfg, running),
              "driver_bound": bound, "driver_sha256": rg.git_blob_sha256(cfg.clone, sha, "scripts/deploy-company-os.sh"),
              "images_present": images_present(wanted, docker) if rg.images_ok(wanted) else False,
              "anchored_images": images_anchored(wanted, docker) if rg.images_ok(wanted) else False}
@@ -1010,6 +1010,8 @@ def _step(cfg: Config, *, now: datetime, run, observe, docker, spawn) -> dict:
         except rg.LockBusy as error:
             return {"outcome": "RETRY_LATER", "observation": path.name, "reason": str(error)}
         except Exception as error:
+            # Never dropped: an envelope the current policy's gateway key cannot verify (a key rotated before its
+            # import completed) blocks every release until the founder resolves it.
             return {"outcome": "BLOCKED", "observation": path.name,
                     "reason": f"{type(error).__name__}: {error}"[:500]}
         if ack.get("acknowledged") is not True:
@@ -1150,6 +1152,26 @@ def founder_statement(cfg: Config, kind: str, statement: Path, signature: Path, 
     return {"outcome": kind.upper() + "_DONE", "last_sha": state["last_sha"]}
 
 
+def unacknowledged_observations(cfg: Config) -> list[str]:
+    """Observation envelopes waiting in an inbox that the host has not acknowledged (imports still pending)."""
+    done = {e["envelope_sha256"] for e in rg.observation_imports(cfg.ledger)}
+    return sorted(p.name for box in cfg.inboxes if box.is_dir() for p in box.glob("*.observation.json")
+                  if _regular(p) and hashlib.sha256(_read_inbox(p)).hexdigest() not in done)
+
+
+def recover_observations(cfg: Config, statement: Path, signature: Path, *, now=None, machine_id=None) -> dict:
+    """`recover-observations STATEMENT SIG`: the founder restores the exact anchored observation digest
+    (rg.recover_dependency_observations). Run by root like every ledger write, never by a timer."""
+    now = now or datetime.now(timezone.utc)
+    with _lock(INSTALL_LOCK, shared=True):
+        _founder_common(cfg)
+        observations = rg.recover_dependency_observations(
+            cfg.ledger, statement.read_bytes(), signature.read_text(), founder_key=cfg.founder_key.read_text().strip(),
+            host_id=host_id() if machine_id is None else machine_id, repository=cfg.repository, branch=cfg.branch,
+            now=now)
+    return {"outcome": "RECOVER_OBSERVATIONS_DONE", "observations_sha256": rg.observation_digest(observations)}
+
+
 def rebase_provenance(cfg: Config, old: Config):
     """The host's own git evidence for a rebase: the new clone (this config, freshly fetched) holds the base commit on
     its branch and the running commit's objects; the old clone (the previous config) recomputes the running payload."""
@@ -1190,6 +1212,10 @@ def rebase_statement(cfg: Config, old: Config, statement: Path, signature: Path,
             raise rg.Refused(problem)
         if old.ledger != cfg.ledger:
             raise rg.Refused("the old and new host configs must name the same ledger")
+        waiting = unacknowledged_observations(cfg)
+        if waiting:
+            raise rg.Refused(f"dependency observation imports are pending ({', '.join(waiting)[:200]}): they complete "
+                             "under the current policy before a rebase")
         state = rg.rebase(cfg.ledger, statement.read_bytes(), signature.read_text(),
                           founder_key=cfg.founder_key.read_text().strip(), policy_bytes=cfg.policy.read_bytes(),
                           policy_sig=cfg.policy_sig.read_text(), host_id=host_id() if machine_id is None else machine_id,
@@ -1224,6 +1250,9 @@ def main() -> int:
         if len(sys.argv) == 5 and sys.argv[1] == "rebase":
             old = Config(json.loads(Path(sys.argv[4]).read_text()))
             print(json.dumps(rebase_statement(cfg, old, Path(sys.argv[2]), Path(sys.argv[3])), sort_keys=True))
+            return 0
+        if len(sys.argv) == 4 and sys.argv[1] == "recover-observations":
+            print(json.dumps(recover_observations(cfg, Path(sys.argv[2]), Path(sys.argv[3])), sort_keys=True))
             return 0
         if len(sys.argv) == 4 and sys.argv[1] in ("bootstrap", "recover", "reconcile"):
             out = founder_statement(cfg, sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]))
