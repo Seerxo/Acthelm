@@ -85,8 +85,13 @@ path or a migration, because the host re-classifies the change from its own diff
 The host timer skips changes to the root `Dockerfile`, `requirements.txt`, `requirements.in` or
 `.dockerignore`. It uses the same changed paths as the gateway and host verifier, including both ends
 of renames and mode changes. Preparation of a changed recipe requires `prepare --founder`.
+
+After a rebase, the release review scope includes the deployed payload
+and all four recipe paths, including `requirements.in`. Recipe changes
+outside the deployed payload are therefore still independently reviewed
+and require founder authorization.
 On the normal chain all paths count. For the first release after a rebase, the comparison starts at the
-running commit and covers only the deployed payload, which excludes `requirements.in`.
+running commit and covers the deployed payload plus all recipe paths.
 
 ## What the host verifier refuses (each has a test)
 

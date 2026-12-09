@@ -1703,12 +1703,28 @@ def test_recipe_diff_after_rebase_uses_running_tree_and_payload_scope(tmp_path):
     sh(tmp_path, "git", "add", "requirements.in")
     tip = sh(tmp_path, "git", "write-tree")
     state = {"last_sha": running, "chain_base": base}
-    assert rg.git_changed_paths(tmp_path, running, tip, rg.diff_scope(state)) == [".dockerignore"]
+    assert rg.git_changed_paths(tmp_path, running, tip, rg.diff_scope(state)) == [
+        ".dockerignore", "requirements.in"
+    ]
     assert host._recipe_changed(cfg, state, tip)
     sh(tmp_path, "git", "rm", "--cached", "-q", ".dockerignore")
     restored = sh(tmp_path, "git", "write-tree")
-    assert not host._recipe_changed(cfg, state, restored)
+    paths = rg.git_changed_paths(tmp_path, running, restored, rg.diff_scope(state))
+    assert paths == ["requirements.in"]
+    assert host._recipe_changed(cfg, state, restored)
     assert host._recipe_changed(cfg, {"last_sha": running}, restored)
+
+    policy = {"max_changed_paths": 10, "high_risk_paths": [], "low_risk_paths": ["*"]}
+    assert rg.classify(paths, policy) == "high"
+
+    diff = rg.git_release_diff(tmp_path, running, restored, rg.diff_scope(state))
+    assert "requirements.in" in diff
+
+    (tmp_path / "unrelated-private-notes.txt").write_text("private")
+    sh(tmp_path, "git", "add", "unrelated-private-notes.txt")
+    unrelated = sh(tmp_path, "git", "write-tree")
+    assert rg.git_changed_paths(tmp_path, running, unrelated, rg.diff_scope(state)) == paths
+    assert rg.git_release_diff(tmp_path, running, unrelated, rg.diff_scope(state)) == diff
 
 
 @pytest.mark.parametrize("path,recipe", [(".dockerignore", True), ("app/main.py", False)])

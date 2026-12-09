@@ -330,10 +330,12 @@ def git_blob_text(git_dir: Path, sha: str, path: str, cap: int) -> str | None:
 
 
 def diff_scope(state: dict) -> tuple[str, ...]:
-    """Pathspec for the release diff. Within one history: the whole tree. Across histories (after a rebase, until the
-    first new release): exactly the deployed payload, because files outside it (for example the private repository's
-    internal documents) are never shipped and are not part of what production runs."""
-    return ("--", *DEPLOY_PATHS) if state.get("chain_base") else ()
+    """Review the whole tree on the normal chain.
+    After a rebase, review the deployed payload and every recipe path,
+    including recipe inputs outside the deployed payload."""
+    if state.get("chain_base"):
+        return ("--", *dict.fromkeys((*DEPLOY_PATHS, *RECIPE_PATHS)))
+    return ()
 
 
 def git_changed_paths(git_dir: Path, parent: str, sha: str, scope: tuple[str, ...] = ()) -> list[str]:
