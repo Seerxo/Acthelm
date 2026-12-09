@@ -16,14 +16,19 @@ accepted only if it comes from the reviewer provider, matches the schema and cop
 The reviewer is fixed in this reviewed code, never chosen on the host (a root-chosen reviewer was withdrawn on
 2026-10-23): the provider asked is REVIEW_PROVIDER and the identity signed is REVIEWER_ID, which must be enrolled in
 the founder-signed policy and differ from every coder identity (release_gateway.verify_review). Each verdict's
-findings are appended to FINDINGS_LOG (0600, the signer's own volume), never the prompt, diff or any key;
+findings are credential-redacted before they are appended to FINDINGS_LOG (0600, the signer's own volume), never the
+prompt, diff or any key;
 if that record cannot be written, nothing is signed. Standard library only.
 
 Usage (container): python -m app.review_signer
 """
+import base64
 import fcntl
+import functools
 import json
+import logging
 import os
+import re
 import socketserver
 import stat
 import sys
@@ -37,11 +42,121 @@ from app import release_gateway as rg
 
 MAX_BODY = 4_000_000
 REVIEW_TIMEOUT_S = 900
-REVIEW_PROVIDER = "claude"            # the model CLI company-reasoner runs for the review
-REVIEWER_ID = "claude-reviewer"       # the identity signed into the attestation; never a coder identity
+REVIEW_PROVIDER = "codex"              # the model CLI company-reasoner runs for the review
+REVIEWER_ID = "codex"                  # the identity signed into the attestation; never a coder identity
 MAX_FINDINGS, MAX_FINDING_CHARS = 50, 4000
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer
 REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
+
+
+# Kept in this image because its Dockerfile stage copies no other redaction module.
+_CREDENTIAL_SHAPES = (r"(?-i:(?:(?<![a-z]{2})|(?=sk-ant-[a-z]{3,5}\d{2}-(?:[a-z0-9_-]{0,40}+[A-Z]){6}))"
+                      r"sk-ant-(?:oat|api|ort|sid|admin)\d{2}-[\w-]{40,}+)|"
+                      r"(?<!\w)(?:sk-ant-[\w-]{8,}|github_pat_\w{8,}|gh[pousr]_\w{16,}|sk-[\w-]{16,}|xox[abprs]-[\w-]{8,}"
+                      r"|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
+_CREDENTIAL = re.compile(_CREDENTIAL_SHAPES)
+_DOTTED = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_-]++=*+(?:\.(?:[A-Za-z0-9_-]++=*+)?+){2,}")
+_MAX_JWT_HEADER = 2048
+_LINE_JOIN = re.compile(r"(?<![ \t])[ \t]*+\\?[ \t]*+(?:\r\n?|\n)[ \t]*+")
+_LITERAL_JOIN = re.compile(r"[\"'][ \t]*+(?:\+[ \t]*+)?[rubfRUBF]{0,2}[\"']")
+_COMMENTS = re.compile(r"#[^\r\n]*")
+
+
+@functools.lru_cache(maxsize=1024)
+def _json_object_segment(segment: str) -> bool:
+    if len(segment) < 3 or len(segment) > _MAX_JWT_HEADER:
+        return False
+    segment = segment.rstrip("=")
+    try:
+        return isinstance(json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))), dict)
+    except (ValueError, UnicodeDecodeError):
+        return False
+
+
+def _jwts(text: str) -> list[tuple[int, int]]:
+    spans = []
+    for run in _DOTTED.finditer(text):
+        parts, position, i = run.group(0).split("."), run.start(), 0
+        while i < len(parts) - 2:
+            size = len(parts[i])
+            if 3 <= size <= _MAX_JWT_HEADER and parts[i + 1] and _json_object_segment(parts[i]):
+                end = position + size + len(parts[i + 1]) + len(parts[i + 2]) + 2
+                spans.append((position, end))
+                position = end + 1
+                i += 3
+            else:
+                position += size + 1
+                i += 1
+    return spans
+
+
+def _mask_jwts(text: str) -> str:
+    out, last = [], 0
+    for start, end in _jwts(text):
+        out += [text[last:start], "***"]
+        last = end
+    return "".join(out) + text[last:]
+
+
+def _joined_forms(text: str) -> set[str]:
+    return {_LITERAL_JOIN.sub("", _LINE_JOIN.sub("", t)) for t in (text, _COMMENTS.sub("", text))}
+
+
+_ENV_ASSIGN = (
+    r"\b[A-Za-z0-9_]{0,60}?(?i:secret|password|passwd|private_key|api_key|access_key|token)[A-Za-z0-9_]{0,40}+['\"]?+"
+    r"\s*+[:=]\s*+(?!['\"]?+(?i:fixture|example|dummy|placeholder|changeme|fake|xxx|redacted)\b)"
+    r"(?:\"[^\"\n]{4,}+\"|'[^'\n]{4,}+'|[^\s'\",;]{8,}+)"
+    r"|(?i:\b[a-z][a-z0-9+.-]{0,30}+)://[^@/\s:{}$<>%?#]*+:[^@/\s{}$<>%?#]++@")
+_PRIVATE_KEY = re.compile(r"PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-\d|Private-Lines: \d")
+_HEADER_CANDIDATE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{8,16384}+=*+(?=\.)")
+_WITHHELD = "[withheld: credential-shaped content]"
+
+
+def _is_jose_header(segment: str) -> bool:
+    segment = segment.rstrip("=")
+    starts = [0] + [i for i in range(1, min(64, len(segment))) if segment[i] == "e"][:8]
+    return any(_decodes_to_jose(segment[i:]) for i in starts)
+
+
+@functools.lru_cache(maxsize=4096)
+def _decodes_to_jose(segment: str) -> bool:
+    try:
+        raw = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+    except ValueError:
+        return False
+    if not raw.lstrip(b" \t\r\n").startswith(b"{"):
+        return False
+    try:
+        header = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return isinstance(header, dict) and "alg" in header
+
+
+def _must_withhold(text: str) -> bool:
+    return bool(_PRIVATE_KEY.search(text)) or any(_is_jose_header(m.group(0)) for m in _HEADER_CANDIDATE.finditer(text))
+
+
+_KV_BASE = (r"|(?:bearer|token|authorization)\s*+(?:[:=]\s*+)?[\w.~+/=-]{12,}"
+            r"|(?:api[_-]?key|secret|password|passwd|token)['\"]?\s*+[:=]\s*+['\"]?[^\s'\"]{6,}"
+            r"|(?<![\w-])(?-i:rt_)[\w.-]{32,}+")
+_SECRETS = re.compile(r"(?i)(?:" + _CREDENTIAL_SHAPES + _KV_BASE + ")")
+_ENV = re.compile(_ENV_ASSIGN)
+
+
+def redact(text: str) -> str:
+    """Redact findings as app.redact does; fail closed because this image has no app.redact module."""
+    try:
+        if len(text) > 8000:
+            return "[withheld: too large to scan]"
+        if _must_withhold(text):
+            return _WITHHELD
+        if any(joined != text and (_CREDENTIAL.search(joined) or _jwts(joined)) for joined in _joined_forms(text)):
+            return _WITHHELD
+        return _ENV.sub("***", _SECRETS.sub("***", re.sub(r"://[^@/\s]+@", "://***@", _mask_jwts(text))))
+    except Exception:
+        logging.getLogger("company.redact").error("redaction_failed")
+        return "[unavailable]"
 
 
 class Signer:
@@ -145,7 +260,7 @@ class Signer:
         prompt and keys are never written. No log configured (tests) records nothing."""
         if self.findings_log is None:
             return True
-        findings = [str(f)[:MAX_FINDING_CHARS] for f in (output.get("findings") or [])[:MAX_FINDINGS]]
+        findings = [redact(str(f))[:MAX_FINDING_CHARS] for f in (output.get("findings") or [])[:MAX_FINDINGS]]
         entry = {"at": att["issued_at"], "reviewer": att["reviewer"], "verdict": att["verdict"],
                  "base": packet["base"], "sha": packet["sha"], "nonce": packet["nonce"],
                  "fingerprint": packet["fingerprint"], "packet_sha256": att["packet_sha256"], "findings": findings,
