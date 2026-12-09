@@ -170,8 +170,14 @@ def delivery_commit(task, job, diff: bytes, worktree: Path) -> str:
     return head
 
 
+def pr_closer():
+    """R4a-2b cleanup: closes the open PRs this service opened on a withdrawn import's task branch."""
+    head = repo_guardian_github.publish_repository(repo_guardian_github.load_policy(POLICY), REPOSITORY)
+    return stage_c_runner.gh_pr_closer(REPOSITORY, "main", head)
+
+
 def pr_lister():
-    """Every PR of a task branch, any state (stage_c_handoff.investigate_revoked, R4a-2b verify_cleanup)."""
+    """R4a-2b, production: every PR of a task branch (stage_c_handoff.verify_cleanup)."""
     head = repo_guardian_github.publish_repository(repo_guardian_github.load_policy(POLICY), REPOSITORY)
     return stage_c_runner.gh_pr_lister(REPOSITORY, "main", head)
 
@@ -341,6 +347,7 @@ def execute(db, task, spec, usable):
     # B5: the delivery commit a founder publication grant names (consumed by this run), else None. Such a run only
     # publishes that commit; a run without one never publishes an import.
     publishing = stage_c_handoff.publish_grant(db, task, run.id)
+    auto = False   # R4a-2b: set when this run publishes its own delivery (auto_publish_armed), never otherwise
     attempt_base = owner_state(db, task.id)[1]  # the owner state this attempt started under
     before = audit.snapshot(task)
     def owns():
@@ -450,6 +457,48 @@ def execute(db, task, spec, usable):
                             return reviewer_call(packet)
                         out = stage_c_runner.review(db, task, diff, review, reviewer.name,
                                                     before_write=before_task_write)
+                def publish_now():
+                    """Publish the approved change (native) or the recorded delivery commit of an import (founder
+                    publication grant, or R4a-2b automatic publication), through the one publish path."""
+                    # Authoritative PR state is re-read before any push or PR update: a merge or
+                    # takeover during the review must stop the publication, never extend the PR.
+                    refusal = published_guard(db, task, expected=attempt_base)
+                    if refusal:
+                        raise PublishedPRRefused(refusal)
+                    def before_publish(kind=None):
+                        if not owns():
+                            db.commit()  # no push or PR update; the founder's change wins
+                            raise PublishedPRRefused("task_changed")
+                        # Admission trusts a preflight up to RUNTIME_READINESS_MAX_AGE old; the token's
+                        # upstream role is re-read at the moment it is used, so Write granted since then
+                        # stops the push (#192).
+                        role, _ = publication_role()
+                        if role != "PASS":
+                            db.commit()
+                            raise PublishedPRRefused("upstream_role_not_read_only")
+                        # B5: an import is published only under the founder's publication grant for exactly
+                        # its recorded delivery commit, while the handoff stands (checked again before the push).
+                        if stage_c_handoff.imported(db, task) and (denial := (
+                                stage_c_handoff.publication_denial(db, task, run.id, publishing, kind) if publishing
+                                else "stage_c_import_never_published")):
+                            db.commit()
+                            raise PublishedPRRefused(denial)
+                        # R4a-2b: an automatic publication also needs production's committed permit for exactly this
+                        # write (it waits without holding locks); the authority is re-checked after the wait.
+                        if auto and kind is not None:
+                            if denial := stage_c_handoff.publication_permit(db, task, run.id, publishing, wait, kind):
+                                db.commit()
+                                raise PublishedPRRefused(denial)
+                            if not owns() or (denial := stage_c_handoff.publication_denial(db, task, run.id, publishing,
+                                                                                         kind)):
+                                db.commit()
+                                raise PublishedPRRefused(denial or "task_changed")
+                    return stage_c_runner.publish(db, task, job, diff, worktree,
+                            f"https://github.com/{head_repository}.git",
+                            stage_c_runner.gh_pr_opener(REPOSITORY, "main", head_repository),
+                            before_publish=before_publish, existing=publishing,
+                            find_pr=stage_c_runner.gh_pr_lookup(REPOSITORY, "main", head_repository),
+                            pr_absent=stage_c_runner.gh_pr_absent(REPOSITORY, "main", head_repository))
                 if out["outcome"] == "APPROVED":
                     # Approval never survives revocation of admission or the kill switch.
                     db.expire_all()
@@ -461,10 +510,10 @@ def execute(db, task, spec, usable):
                             or task.objective != original_objective or task.success_criteria != job.success_criteria):
                         out = {"outcome": "WAITING_BEFORE_PUBLISH"}
                     elif stage_c_handoff.imported(db, task) and not publishing:
-                        # First delivery: an import is never published on Stage C's own authority. The reviewed
-                        # change, committed locally, and its evidence are the delivery; only a later founder
-                        # publication grant for exactly that commit publishes it (below). Automatic publication is
-                        # R4a-2b.
+                        # An import is never published on Stage C's own authority. The reviewed change, committed
+                        # locally, and its evidence are the delivery; a later founder publication grant for exactly
+                        # that commit publishes it, or (R4a-2b) this run does when the founder armed its grant for
+                        # automatic publication and production permits every write.
                         before_task_write()   # this run still holds the grant it consumed (run_denial)
                         imp_now = (task.context or {}).get("improvement") or {}
                         commit = delivery_commit(task, job, diff, worktree)
@@ -474,36 +523,20 @@ def execute(db, task, spec, usable):
                             "review_audit_id": (imp_now.get("approval") or {}).get("audit_id"),
                             "tests": next((h.get("evidence") for h in reversed(imp_now.get("history", []))
                                            if h.get("stage") == "TESTING"), None)}}
-                    else:
-                        # Authoritative PR state is re-read before any push or PR update: a merge or
-                        # takeover during the review must stop the publication, never extend the PR.
-                        refusal = published_guard(db, task, expected=attempt_base)
-                        if refusal:
-                            raise PublishedPRRefused(refusal)
-                        def before_publish(kind=None):
-                            if not owns():
-                                db.commit()  # no push or PR update; the founder's change wins
-                                raise PublishedPRRefused("task_changed")
-                            # Admission trusts a preflight up to RUNTIME_READINESS_MAX_AGE old; the token's
-                            # upstream role is re-read at the moment it is used, so Write granted since then
-                            # stops the push (#192).
-                            role, _ = publication_role()
-                            if role != "PASS":
-                                db.commit()
-                                raise PublishedPRRefused("upstream_role_not_read_only")
-                            # B5: an import is published only under the founder's publication grant for exactly
-                            # its recorded delivery commit, while the handoff stands (checked again before the push).
-                            if stage_c_handoff.imported(db, task) and (denial := (
-                                    stage_c_handoff.publication_denial(db, task, run.id, publishing, kind) if publishing
-                                    else "stage_c_import_never_published")):
+                        if stage_c_handoff.auto_publish_armed(db, task, run.id):
+                            # R4a-2b: the immutable delivery evidence first (the binding every later check reads),
+                            # under the task lock while this run holds its grant; then the one publish path.
+                            before_task_write()
+                            if denial := stage_c_handoff.record_delivery(db, task, run.id, commit, out["evidence"]):
                                 db.commit()
                                 raise PublishedPRRefused(denial)
-                        out = stage_c_runner.publish(db, task, job, diff, worktree,
-                                f"https://github.com/{head_repository}.git",
-                                stage_c_runner.gh_pr_opener(REPOSITORY, "main", head_repository),
-                                before_publish=before_publish, existing=publishing,
-                                find_pr=stage_c_runner.gh_pr_lookup(REPOSITORY, "main", head_repository),
-                                pr_absent=stage_c_runner.gh_pr_absent(REPOSITORY, "main", head_repository))
+                            task.artifacts = {**(task.artifacts or {}), "delivery": out["evidence"], "commit": commit,
+                                              "run_id": run.id}
+                            db.commit()
+                            publishing, auto = commit, True
+                            out = publish_now()
+                    else:
+                        out = publish_now()
     except PublishedPRRefused as refused:
         out = {"outcome": "PUBLISHED_PR_REFUSED", "reason": refused.reason}
     except Exception as error:
@@ -581,6 +614,8 @@ def execute(db, task, spec, usable):
             task.status = enums.TaskStatus.REVIEW
             task.result = "Stage C PR opened; waiting for CI and the founder"
             task.artifacts = {**(task.artifacts or {}), "pr": out["pr"], "commit": out["commit"], "run_id": run.id}
+        # R4a-2b: the PR exists (owned or not): its permit's outcome is now known, for any later withdrawal's cleanup.
+        stage_c_handoff.record_publication(db, task, out.get("commit"), out.get("pr"))
         run.status = enums.AgentRunStatus.SUCCEEDED
         run.supervisor_verdict = enums.SupervisorVerdict.APPROVED
     elif outcome == "PUBLISHED_PR_REFUSED":

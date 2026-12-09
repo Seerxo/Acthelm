@@ -1120,6 +1120,37 @@ def gh_pr_lister(repository: str, base_branch: str, head_repository: str | None 
     return pulls
 
 
+def gh_pr_closer(repository: str, base_branch: str,
+                 head_repository: str | None = None) -> Callable[[str, set], dict | None]:
+    """R4a-2b cleanup of a withdrawn import: close the OPEN PRs of its task branch that this service opened (head
+    commit one it was permitted to publish, from the publish fork), then re-read ALL the branch's PRs (all pages).
+    Returns those owned PRs (number -> state) once none is open; None when GitHub could not be read, a close failed or
+    an owned PR is still open. A PR of the branch this service did not open is never touched. Closes with the PR-only
+    token (GH_PR_TOKEN, Pull requests: write on the upstream) that creates them, when configured: no broader rights."""
+    repository = repo_guardian.repository_name(repository)
+    head_repository = repo_guardian.repository_name(head_repository or repository)
+    if not repository or not head_repository or not repo_guardian_github.BRANCH.fullmatch(base_branch):
+        raise ValueError("PR cleanup requires a repository and tracked base branch")
+
+    def close(branch: str, changes: set) -> dict | None:
+        env = {**os.environ, "GH_TOKEN": os.environ["GH_PR_TOKEN"]} if os.environ.get("GH_PR_TOKEN") else None
+        try:
+            owned = [p for p in _branch_pulls(repository, base_branch, head_repository, branch)
+                     if p.get("head_sha") in changes]
+            for pr in owned:
+                if pr["state"] == "open":
+                    done = subprocess.run(["gh", "api", "--method", "PATCH", f"repos/{repository}/pulls/{pr['number']}",
+                                           "-f", "state=closed"], capture_output=True, text=True, timeout=30, env=env)
+                    if done.returncode:
+                        return None
+            left = {p["number"]: p["state"] for p in _branch_pulls(repository, base_branch, head_repository, branch)
+                    if p.get("head_sha") in changes}
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, json.JSONDecodeError):
+            return None
+        return None if any(state == "open" for state in left.values()) else left
+    return close
+
+
 def _validate_pr_identity(branch: str, commit: str) -> None:
     if (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit)
             or not isinstance(branch, str) or not branch.startswith("task/")
