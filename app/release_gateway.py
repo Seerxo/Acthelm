@@ -1622,8 +1622,9 @@ OBSERVATION_EVENT = "dependency_observations"
 OBSERVATION_RESTORE_PREPARE = "dependency_observations_restore_prepare"
 OBSERVATION_RESTORED = "dependency_observations_restored"
 OBSERVATION_IMPORTED = "dependency_observations_imported"
+# queried_at and response_sha256 are the OSV answer's own (osv_evidence): admission bounds a receipt's age by them.
 OBSERVATION_ENVELOPE_FIELDS = {"kind", "host_id", "repository", "branch", "candidate_sha", "sequence", "nonce", "issued_at",
-                               "observations"}
+                               "queried_at", "response_sha256", "observations"}
 OBSERVATION_RECOVERY_FIELDS = {"kind", "host_id", "repository", "branch", "nonce", "issued_at", "expires_at",
                                "history_sha256", "observations_sha256", "observations"}
 
@@ -1641,13 +1642,14 @@ def observation_digest(observations: dict) -> str:
 
 
 def observation_envelope(observations: dict, *, host_id: str, repository: str, branch: str, candidate_sha: str,
-                         sequence: int,
-                         issued_at: datetime, nonce: str | None = None) -> bytes:
+                         sequence: int, issued_at: datetime, queried_at: str, response_sha256: str,
+                         nonce: str | None = None) -> bytes:
     if not SHA.fullmatch(candidate_sha):
         raise Refused("dependency observation envelope needs a release commit")
     body = {"kind": "dependency-observation", "host_id": host_id, "repository": repository, "branch": branch,
             "candidate_sha": candidate_sha,
             "sequence": sequence, "nonce": nonce or secrets.token_hex(16), "issued_at": issued_at.isoformat(),
+            "queried_at": queried_at, "response_sha256": response_sha256,
             "observations": merge_vulnerability_observations(observations)}
     return canonical(body)
 
@@ -1696,10 +1698,13 @@ def verify_observation_envelope(raw: bytes, *, signature: str | None = None, gat
         raise Refused("dependency observation envelope sequence is stale or has a gap")
     if not isinstance(data["nonce"], str) or not re.fullmatch(r"[0-9a-f]{32,64}", data["nonce"]):
         raise Refused("dependency observation envelope needs a random nonce")
-    # A prepared envelope stays valid until acknowledgement; its sequence makes later replay stale.
+    # A prepared envelope stays valid until acknowledgement; its sequence makes later replay stale. A stale query is
+    # still imported (its advisories join the union); admission refuses its receipt (verify_observation_receipt).
     issued = _ts(data["issued_at"])
     if issued.timestamp() > now.timestamp() + CLOCK_SKEW_S:
         raise Refused("dependency observation envelope is future-dated")
+    if not digest_ok(data["response_sha256"]) or _ts(data["queried_at"]) > issued:
+        raise Refused("dependency observation envelope names no OSV query made before it was issued")
     observations = merge_vulnerability_observations(data["observations"])
     return data | {"observations": observations}, transport_digest
 
@@ -1903,8 +1908,9 @@ def observation_imports(ledger: Path) -> list[dict]:
     imports = [event for event in read_history(ledger) if event.get("event") == OBSERVATION_IMPORTED]
     for sequence, event in enumerate(imports, 1):
         if (set(event) != {"event", "observation_sequence", "candidate_sha", "envelope_sha256", "envelope_observations_sha256",
-                           "observations_sha256", "record_sha256"}
-                or event.get("observation_sequence") != sequence
+                           "observations_sha256", "record_sha256", "queried_at", "response_sha256"}
+                or event.get("observation_sequence") != sequence or not _aware(event.get("queried_at"))
+                or not digest_ok(event.get("response_sha256"))
                 or not isinstance(event.get("candidate_sha"), str) or not SHA.fullmatch(event["candidate_sha"])
                 or not all(digest_ok(event.get(key)) for key in
                            ("envelope_sha256", "envelope_observations_sha256", "observations_sha256", "record_sha256"))):
@@ -1935,7 +1941,8 @@ def import_dependency_observation_envelope(ledger: Path, raw: bytes, *, gateway_
         record_sha = hashlib.sha256(dependency_observation_path(ledger).read_bytes()).hexdigest()
         # Never "sequence": every history reader (the baseline's included) takes max(sequence) as the release floor.
         event = {"event": OBSERVATION_IMPORTED, "observation_sequence": data["sequence"],
-                 "candidate_sha": data["candidate_sha"],
+                 "candidate_sha": data["candidate_sha"], "queried_at": data["queried_at"],
+                 "response_sha256": data["response_sha256"],
                  "envelope_sha256": digest,
                  "envelope_observations_sha256": observation_digest(data["observations"]),
                  "observations_sha256": observation_digest(observations), "record_sha256": record_sha}
@@ -1943,10 +1950,14 @@ def import_dependency_observation_envelope(ledger: Path, raw: bytes, *, gateway_
         return event | {"acknowledged": True}
 
 
-def verify_observation_receipt(ledger: Path, candidate_sha: str, evidence: dict) -> dict:
+def verify_observation_receipt(ledger: Path, candidate_sha: str, evidence: dict, now: datetime) -> dict:
+    """The host's acknowledgement of exactly this evidence, for every release (recipe-neutral ones included), and its
+    OSV query, as the signed envelope recorded it, still inside the freshness window at `now`."""
     imports = observation_imports(ledger)
     receipt = next((event for event in imports if event.get("envelope_sha256") == evidence.get("envelope_sha256")), None)
     if (receipt is None or receipt.get("candidate_sha") != candidate_sha
+            or receipt.get("queried_at") != evidence.get("queried_at")
+            or receipt.get("response_sha256") != evidence.get("response_sha256")
             or receipt.get("observation_sequence") != evidence.get("sequence")
             or receipt.get("record_sha256") != evidence.get("record_sha256")
             or receipt.get("observations_sha256") != evidence.get("observations_sha256")
@@ -1956,6 +1967,7 @@ def verify_observation_receipt(ledger: Path, candidate_sha: str, evidence: dict)
     record_sha = hashlib.sha256(dependency_observation_path(ledger).read_bytes()).hexdigest()
     if current is None or record_sha != receipt["record_sha256"]:
         raise Refused("dependency observation acknowledgement no longer matches the committed root record")
+    _fresh(receipt, now, "dependency observation")
     return receipt
 
 
@@ -2125,10 +2137,13 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         dependency_evidence = m["evidence"].get("dependencies")
         if not isinstance(dependency_evidence, dict):
             raise Refused("no authenticated dependency observation receipt for this release")
-        receipt = verify_observation_receipt(ledger, m["sha"], dependency_evidence)
+        receipt = verify_observation_receipt(ledger, m["sha"], dependency_evidence, now)
         measured = m["evidence"].get(MEASUREMENTS)
-        if isinstance(measured, dict) and merge_vulnerability_observations(
-                (measured.get("osv") or {}).get("vulnerable") or {}) != dependency_evidence.get("vulnerable"):
+        osv = (measured.get("osv") or {}) if isinstance(measured, dict) else None
+        if osv is not None and (merge_vulnerability_observations(osv.get("vulnerable") or {})
+                                != dependency_evidence.get("vulnerable")
+                                or (osv.get("queried_at"), osv.get("response_sha256"))
+                                != (receipt["queried_at"], receipt["response_sha256"])):
             raise Refused("the release's OSV evidence is not the observation the host acknowledged")
         check_known_vulnerabilities(m, host_facts, _read_committed_dependency_observations(ledger))
         history_bytes = history_path(ledger).read_bytes() if history_path(ledger).exists() else b""

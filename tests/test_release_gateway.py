@@ -154,20 +154,22 @@ def moves(ledger) -> list[str]:
     return [e["event"] for e in rg.read_history(ledger) if e["event"] in rg.MOVES]
 
 
-def observed(keys, ledger, sha, vulnerable=None) -> dict:
-    """The gateway's signed observation for `sha`, imported by the host, as a manifest's evidence["dependencies"]."""
+def observed(keys, ledger, sha, vulnerable=None, *, at=NOW) -> dict:
+    """The gateway's signed observation for `sha` (its OSV query made `at`), imported by the host, as a manifest's
+    evidence["dependencies"]."""
     statement = rg.observation_envelope(vulnerable or {}, host_id="host-1", repository="seerxo/os", branch="main",
                                         candidate_sha=sha, sequence=len(rg.observation_imports(ledger)) + 1,
-                                        issued_at=NOW)
+                                        issued_at=at, queried_at=at.isoformat(), response_sha256="d" * 64)
     raw = rg.observation_envelope_file(statement, rg.sign(statement, keys["gateway"][0], rg.NS_OBSERVATION))
     ack = rg.import_dependency_observation_envelope(ledger, raw, gateway_key=keys["gateway"][1], host_id="host-1",
-                                                    repository="seerxo/os", branch="main", now=NOW)
-    return {k: ack[k] for k in ("envelope_sha256", "record_sha256", "observations_sha256")} | {
+                                                    repository="seerxo/os", branch="main", now=at)
+    return {k: ack[k] for k in ("envelope_sha256", "record_sha256", "observations_sha256", "queried_at",
+                                "response_sha256")} | {
         "sequence": ack["observation_sequence"], "vulnerable": rg.merge_vulnerability_observations(vulnerable or {})}
 
 
 def transact(keys, ledger, m, signer="gateway", *, policy_over=None, min_version=None, apply=lambda m: None,
-             host=None, prod=None):
+             host=None, prod=None, now=NOW):
     if "dependencies" not in m["evidence"] and ledger.exists() and rg.history_path(ledger).exists():
         # In place, as the gateway attaches it before signing: callers hash `m` themselves (pending, seen, replay).
         m["evidence"]["dependencies"] = observed(keys, ledger, m["sha"])
@@ -181,7 +183,7 @@ def transact(keys, ledger, m, signer="gateway", *, policy_over=None, min_version
         prod.deploy(manifest["sha"], manifest["images"])
     return rg.release_transaction(ledger, raw, rg.sign(raw, keys[signer][0], rg.NS_RELEASE), policy_bytes=praw,
                                   policy_sig=psig, founder_key=keys["founder"][1], host_facts=host or facts(),
-                                  now=NOW, apply=deploy, observe=prod.observe)
+                                  now=now, apply=deploy, observe=prod.observe)
 
 
 def release(keys, policy, m, signer="gateway", *, host=None, state=None, namespace=rg.NS_RELEASE, raw=None):
@@ -1802,7 +1804,8 @@ def test_founder_recovery_cannot_shrink_an_intact_prior_committed_union(keys, tm
 def _observation_envelope(keys, observations, *, sequence=1, candidate=SHA):
     statement = rg.observation_envelope(
         observations, host_id="host-1", repository="seerxo/os", branch="main", candidate_sha=candidate,
-        sequence=sequence, issued_at=NOW, nonce=f"{sequence:032x}",
+        sequence=sequence, issued_at=NOW, queried_at=NOW.isoformat(), response_sha256="d" * 64,
+        nonce=f"{sequence:032x}",
     )
     return rg.observation_envelope_file(statement, rg.sign(statement, keys["gateway"][0], rg.NS_OBSERVATION))
 
@@ -1935,6 +1938,30 @@ def test_an_interrupted_observation_write_is_completed_before_admission(keys, tm
     refused("no longer matches the committed root record", transact, keys, ledger, m)
     assert rg._observation_history_state(ledger)[1] is None        # completed, exactly the prepared digest
     assert rg.committed_dependency_observations(ledger) == {"other==1": ["GHSA-a", "GHSA-b"]}
+
+
+@pytest.mark.parametrize("queried", [NOW - timedelta(seconds=rg.MAX_LIFETIME_S + 60),
+                                     NOW + timedelta(seconds=rg.CLOCK_SKEW_S + 60)], ids=["expired", "future"])
+@pytest.mark.parametrize("signer", ["gateway", "founder"])   # founder: an approval signed long after the gateway queued it
+def test_a_recipe_neutral_release_needs_a_fresh_observation_receipt(keys, tmp_path, queried, signer):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+    m = manifest(approver=signer)                    # issued and reviewed at NOW: only the OSV query is out of window
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, {"other==1": ["GHSA-kept"]}, at=queried)
+    refused("dependency observation evidence is stale or future-dated", transact, keys, ledger, m, signer)
+    assert moves(ledger) == ["bootstrap"] and "pending" not in json.loads(ledger.read_text())
+    # The stale envelope still imported: its advisory stays in the cumulative record.
+    assert rg.committed_dependency_observations(ledger) == {"other==1": ["GHSA-kept"]}
+    # A receipt cannot be rebound to another query time.
+    m = manifest(approver=signer)
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA) | {"queried_at": (NOW - timedelta(hours=1)).isoformat()}
+    refused("no matching host acknowledgement", transact, keys, ledger, m, signer)
+    # Refreshed through a new signed envelope: admitted, and the earlier advisory is never erased.
+    m = manifest(approver=signer)
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA)
+    transact(keys, ledger, m, signer)
+    assert moves(ledger) == ["bootstrap", "applied"]
+    assert rg.committed_dependency_observations(ledger) == {"other==1": ["GHSA-kept"]}
 
 
 def test_observation_sequences_never_count_as_release_sequences(keys, tmp_path):

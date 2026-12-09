@@ -235,16 +235,18 @@ def _write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def publish_dependency_observations(cfg: Config, observations: dict, *, candidate_sha: str, host_id: str,
+def publish_dependency_observations(cfg: Config, osv: dict, *, candidate_sha: str, host_id: str,
                                     now: datetime) -> Path:
+    """Sign one candidate's OSV answer (osv_evidence): its advisories, and the query's time and response digest."""
     pending = sorted(cfg.outbox.glob("*.observation.json")) if cfg.outbox.is_dir() else []
     if pending:
         raise rg.Refused("an authenticated dependency observation is still awaiting host acknowledgement")
     imports = rg.observation_imports(cfg.ledger)
     sequence = (imports[-1]["observation_sequence"] if imports else 0) + 1
     statement = rg.observation_envelope(
-        observations, host_id=host_id, repository=cfg.repository, branch=cfg.branch,
-        candidate_sha=candidate_sha, sequence=sequence, issued_at=now,
+        osv["vulnerable"], host_id=host_id, repository=cfg.repository, branch=cfg.branch,
+        candidate_sha=candidate_sha, sequence=sequence, issued_at=now, queried_at=osv["queried_at"],
+        response_sha256=osv["response_sha256"],
     )
     raw = rg.observation_envelope_file(statement, rg.sign(statement, cfg.gateway_key, rg.NS_OBSERVATION))
     digest = hashlib.sha256(raw).hexdigest()
@@ -275,6 +277,7 @@ def _acknowledged_observation(cfg: Config, path: Path) -> dict | None:
             or event["observations_sha256"] != rg.observation_digest(current)):
         raise rg.Refused("host acknowledgement does not match its committed root observation record")
     return {"candidate_sha": event["candidate_sha"], "envelope_sha256": digest,
+            "queried_at": event["queried_at"], "response_sha256": event["response_sha256"],
             "sequence": event["observation_sequence"], "record_sha256": event["record_sha256"],
             "observations": envelope["observations"], "observations_sha256": event["observations_sha256"]}
 
@@ -578,18 +581,20 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
     # Every candidate is observed (OSV) and acknowledged by the host before any decision; the OSV answer is kept so a
     # recipe change's review packet carries exactly the observation the host acknowledged.
     # A re-prepared build (another measured inventory) is observed again: OSV must cover exactly what it installs.
+    # So is one whose acknowledged query is outside the freshness window the host enforces at admission, or whose
+    # receipt is not of the kept OSV answer: a new signed envelope; the host's record keeps every earlier advisory.
     installed = build["installed"]["packages"] if recipe else None
     observed_candidate, observed_osv = state.get("observed_candidate"), state.get("observed_osv")
     if (not isinstance(observed_candidate, dict) or observed_candidate.get("candidate_sha") != sha
             or not isinstance(observed_osv, dict) or observed_osv.get("candidate_sha") != sha
-            or observed_osv.get("installed") != installed):
+            or observed_osv.get("installed") != installed
+            or not _observation_current(observed_candidate, observed_osv, now)):
         collector = collect_observations or collect_dependency_observations
         try:
             osv = collector(cfg, sha, running, installed, now)
             state = {**state, "observed_osv": {"candidate_sha": sha, "installed": installed, "osv": osv}}
             _write_json(cfg.state, state)
-            path = publish_dependency_observations(cfg, osv["vulnerable"], candidate_sha=sha,
-                                                   host_id=_host_id(cfg), now=now)
+            path = publish_dependency_observations(cfg, osv, candidate_sha=sha, host_id=_host_id(cfg), now=now)
         except Exception as error:
             return _infra(cfg, state, sha, attempts,
                           f"dependency observation failed: {type(error).__name__}: {str(error)[:200]}", now)
@@ -645,8 +650,13 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
         state = {**state, "rejected_on": {**state.get("rejected_on", {}), parent: state.get("rejected_on", {}).get(parent, 0) + 1}}
         return _decide(cfg, state, sha, "REVIEW_UNKNOWN", unknown, now)
     now = clock()   # the review may take many minutes: freshness and the manifest's lifetime start now
+    if not _observation_current(observed_candidate, observed_osv, now):
+        # Expired during the checks and review: never signed or queued; the next tick refreshes it (bounded attempts).
+        return _infra(cfg, state, sha, attempts, "the dependency observation expired before signing", now)
     evidence = {"trusted_checks": {"runner": "gateway", "sha": sha, "payload_digest": digest, "passed": True},
                 "dependencies": {"envelope_sha256": observed_candidate["envelope_sha256"],
+                                 "queried_at": observed_candidate["queried_at"],
+                                 "response_sha256": observed_candidate["response_sha256"],
                                  "sequence": observed_candidate["sequence"],
                                  "record_sha256": observed_candidate["record_sha256"],
                                  "observations_sha256": observed_candidate["observations_sha256"],
@@ -687,6 +697,19 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
     os.replace(cfg.outbox / f".{name}.sig", cfg.outbox / f"{name}.sig")
     os.replace(cfg.outbox / f".{name}.json", cfg.outbox / f"{name}.json")   # the host picks up .json last
     return _decide(cfg, state, sha, "SIGNED", name, now)
+
+
+def _observation_current(receipt: dict, observed: dict, now: datetime) -> bool:
+    """The acknowledged receipt is of exactly the kept OSV answer, and its query is inside rg's freshness window."""
+    osv = observed.get("osv")
+    if not isinstance(osv, dict) or (receipt.get("queried_at"), receipt.get("response_sha256")) \
+            != (osv.get("queried_at"), osv.get("response_sha256")):
+        return False
+    try:
+        rg._fresh(receipt, now, "dependency observation")
+    except rg.Refused:
+        return False
+    return True
 
 
 def production_identity(cfg: Config, last_sha: str, now: datetime) -> str | None:

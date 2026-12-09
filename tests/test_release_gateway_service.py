@@ -620,3 +620,44 @@ def test_a_re_prepared_recipe_build_is_observed_again_before_review(w):
     again = tick()
     assert again["reason"].startswith("dependency observations published") and w.review_calls == []
     assert observed == [[["demo", "1.0"], ["pip", "25.0.1"]], [["demo", "1.0"], ["extra", "2"], ["pip", "25.0.1"]]]
+
+
+def test_an_expired_cached_observation_is_refreshed_before_any_check_or_review(w):
+    """A recipe-neutral candidate's acknowledged OSV answer is reused only inside the freshness window: past it, the
+    gateway publishes a new signed envelope instead of checking, reviewing or signing, and signs the refreshed one."""
+    sha = w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+    policy = rg.load_policy(w.cfg.policy.read_bytes(), w.cfg.policy_sig.read_text(), w.keys["founder"][1])
+
+    def observe(cfg, sha, running, installed, now):
+        return {"source": rg.OSV_SOURCE, "queried_at": now.isoformat(), "response_sha256": "d" * 64,
+                "vulnerable": {"old==1": ["GHSA-old"]} if now == NOW else {}}
+
+    def step(at):
+        def review(packet):
+            out = {"verdict": "APPROVE", "fingerprint": packet["fingerprint"], "findings": []}
+            att = rg.attestation("codex", packet, out, at.isoformat())
+            w.review_calls.append(packet["nonce"])
+            return {"attestation": att, "signature": rg.sign(rg.canonical(att), w.keys["reviewer"][0], rg.NS_REVIEW)}
+        return svc.tick(w.cfg, now=at, clock=lambda: at, checks=w.checks, review=review, collect_observations=observe)
+
+    def acknowledge(out, at):
+        rg.import_dependency_observation_envelope(
+            w.cfg.ledger, (w.cfg.outbox / out["observation"]).read_bytes(), gateway_key=policy["gateway_key"],
+            host_id="host-1", repository=w.cfg.repository, branch=w.cfg.branch, now=at)
+
+    acknowledge(step(NOW), NOW)                       # observed and acknowledged, then nothing ran for a day
+    later = NOW + timedelta(seconds=rg.MAX_LIFETIME_S + 60)
+    w.report(w.base, at=later)
+    out = step(later)
+    assert out["reason"].startswith("dependency observations published")
+    assert w.check_calls == [] and w.review_calls == []
+    acknowledge(out, later)
+    signed = step(later)
+    assert signed["outcome"] == "SIGNED" and len(w.review_calls) == 1
+    evidence = json.loads((w.cfg.outbox / f"{signed['detail']}.json").read_text())["evidence"]["dependencies"]
+    assert evidence["queried_at"] == later.isoformat()
+    assert rg.verify_observation_receipt(w.cfg.ledger, sha, evidence, later)["queried_at"] == later.isoformat()
+    assert rg.committed_dependency_observations(w.cfg.ledger) == {"old==1": ["GHSA-old"]}   # cumulative
+    with pytest.raises(rg.Refused, match="stale or future-dated"):
+        rg.verify_observation_receipt(w.cfg.ledger, sha, evidence, later + timedelta(seconds=rg.MAX_LIFETIME_S + 60))
