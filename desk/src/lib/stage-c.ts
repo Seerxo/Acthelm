@@ -70,6 +70,8 @@ export interface StageCState {
   authorizations: { one_task: OneTask | null | undefined; standing: Standing | null | undefined }
   tasks: Task[] | null
   metrics: Metrics
+  /** The files a new code task may change (POST /stage-c/tasks re-checks); null = not reported. */
+  code_task_paths: string[] | null
 }
 
 // --------------------------------------------------------------------------- primitives
@@ -157,6 +159,7 @@ export function parseStageC(raw: unknown): StageCState {
       model_calls: count(calls), minutes: num(m.minutes), tokens: count(m.tokens), usd_recorded: num(m.usd_recorded),
       quota_stops: count(m.quota_stops), truncated: bool(m.truncated),
     },
+    code_task_paths: Array.isArray(r.code_task_paths) ? r.code_task_paths.map(path).filter((p): p is string => p !== null) : null,
   }
 }
 
@@ -331,3 +334,29 @@ export function loadError(e: unknown): LoadError {
   if (e.signIn || e.status === 401) return "signed_out"
   return e.status === 403 ? "forbidden" : e.status === 404 ? "unavailable" : "error"
 }
+
+/** POST /stage-c/authorization body. An imported task (B5 handoff) names its exact handoff id and payload digest and
+ *  the deployed source SHA the founder was shown, as the API requires; a native task sends the plain body. Nothing is
+ *  sent without the binding or a 40-hex SHA to bind (null): the API would refuse it. */
+export function authorizeBody(taskKey: string, minutes: number,
+                              handoff?: { id: string | null; payload_sha256: string | null; denial?: string | null } | null,
+                              sha?: string | null):
+  { task_key: string; minutes: number; handoff_id?: string; payload_sha256?: string; expected_source_sha?: string } | null {
+  if (!handoff) return { task_key: taskKey, minutes }
+  if (handoff.denial || !handoff.id || !handoff.payload_sha256 || !sha || !/^[0-9a-f]{40}$/.test(sha))
+    return null
+  return { task_key: taskKey, minutes, handoff_id: handoff.id, payload_sha256: handoff.payload_sha256, expected_source_sha: sha }
+}
+
+/** What an authorization is bound to, as one comparable value: the confirm dialog freezes it when it opens and
+ *  closes if the live value differs (the founder confirms exactly the binding that was on screen). */
+export const bindingKey = (handoff: { id: string | null; payload_sha256: string | null; denial?: string | null } | null | undefined,
+                           sha: string | null | undefined): string =>
+  JSON.stringify(handoff ? [handoff.id, handoff.payload_sha256, handoff.denial ?? null, sha ?? null] : null)
+
+/** Why Stage C refuses an imported task's authorization, in the founder's words. */
+export const importDenial = (code: string | null | undefined): string | null =>
+  !code ? null
+    : code === "stage_c_handoff_withdrawn" ? "Production closed this task and withdrew the handoff."
+    : code === "stage_c_handoff_open_stale" ? "Production confirmation stale: production has not confirmed recently that this task is still open."
+    : `Stage C refuses it now (${code}).`
