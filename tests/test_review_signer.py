@@ -221,6 +221,144 @@ def test_concurrent_requests_with_one_nonce_get_one_review(k):
     assert sorted(results).count(200) == 1 and len(reasoner.calls) == 1
 
 
+# --------------------------------------------------------------------------- nonces outlive the process
+
+SKEW2 = timedelta(seconds=2 * rg.CLOCK_SKEW_S)
+
+
+class Clock:
+    def __init__(self, now=NOW):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def store_at(d: Path, created=NOW - timedelta(days=1), lines=()) -> Path:
+    """A store begun long ago, past the transition fence."""
+    path = d / "nonces.jsonl"
+    path.write_text("".join(json.dumps(x) + "\n" for x in [{"created": created.timestamp()}, *lines]))
+    path.chmod(0o600)
+    return path
+
+
+def durable(k, reasoner, store, clock=None):
+    return rs.Signer(str(k["reviewer"][0]), k["gateway"][1], reasoner, clock=clock or Clock(), nonce_store=str(store))
+
+
+def test_a_used_nonce_is_refused_after_a_restart(k, tmp_path):
+    store, reasoner = store_at(tmp_path), Reasoner()
+    assert durable(k, reasoner, store).handle(request(k))[0] == 200
+    assert durable(k, reasoner, store).handle(request(k))[0] == 409          # a new process, the same store
+    assert len(reasoner.calls) == 1
+    assert durable(k, reasoner, store).handle(request(k, packet(nonce="cd" * 16)))[0] == 200
+
+
+def test_a_nonce_is_durable_before_the_reviewer_is_asked_and_stays_used_if_the_signer_dies(k, tmp_path):
+    store = store_at(tmp_path)
+
+    def dies(body):
+        assert packet()["nonce"] in store.read_text()                      # on disk before the model is asked
+        raise SystemExit("killed mid-review")
+    with pytest.raises(SystemExit):
+        durable(k, dies, store).handle(request(k))
+    reasoner = Reasoner()
+    assert durable(k, reasoner, store).handle(request(k))[0] == 409 and reasoner.calls == []
+
+
+def test_expired_nonces_follow_the_existing_window_across_restarts(k, tmp_path):
+    store, clock, reasoner = store_at(tmp_path), Clock(), Reasoner()
+    assert durable(k, reasoner, store, clock).handle(request(k))[0] == 200
+    clock.now = NOW + SKEW2 + timedelta(seconds=1)
+    s = durable(k, reasoner, store, clock)
+    assert s.handle(request(k, packet(nonce="cd" * 16), asked=clock.now))[0] == 200
+    assert packet()["nonce"] not in s.nonces                               # evicted exactly as before
+
+
+def test_concurrent_requests_with_one_nonce_get_one_durable_review(k, tmp_path):
+    store, reasoner, results = store_at(tmp_path), Reasoner(), []
+    s = durable(k, reasoner, store)
+    assert s.key_ready() is None
+    s.nonces = SlowNonces()
+    req = request(k)
+    threads = [threading.Thread(target=lambda: results.append(s.handle(dict(req))[0])) for _ in range(8)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert sorted(results).count(200) == 1 and len(reasoner.calls) == 1
+    assert store.read_text().count(packet()["nonce"]) == 1
+
+
+@pytest.mark.parametrize("content", ['{"created": 1}\n{"nonce": "ab"}\n', '{"created": 1}\nnot json\n',
+                                     '{"nonce": "ab", "at": 1}\n', '{"created": "yesterday"}\n',
+                                     '{"created": 1}\n{"nonce": 7, "at": 1}\n', "\n", "\udcff\n", "garbage",
+                                     '{"created": 1}\n{"nonce": 7, "at": 1}\n{"at": 1', '{"created": 1}\n{"nonce": "ab'])
+def test_a_corrupt_store_refuses_every_request_and_is_never_rewritten(k, tmp_path, content):
+    store = tmp_path / "nonces.jsonl"
+    store.write_bytes(content.encode(errors="surrogateescape"))
+    store.chmod(0o600)
+    reasoner = Reasoner()
+    for _ in range(2):
+        assert durable(k, reasoner, store).handle(request(k))[0] == 503
+    assert reasoner.calls == [] and store.read_bytes() == content.encode(errors="surrogateescape")
+
+
+def test_an_unsafe_or_unreachable_store_refuses_every_request(k, tmp_path):
+    for d in ("real", "loose", "unreadable"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "link.jsonl").symlink_to(store_at(tmp_path / "real"))
+    loose = store_at(tmp_path / "loose")
+    loose.chmod(0o644)
+    stores = [tmp_path / "link.jsonl", loose, tmp_path / "absent" / "nonces.jsonl"]
+    if os.getuid() != 0:                                                   # root ignores modes
+        unreadable = store_at(tmp_path / "unreadable")
+        unreadable.chmod(0o200)
+        (tmp_path / "sealed").mkdir(mode=0o500)
+        stores += [unreadable, tmp_path / "sealed" / "nonces.jsonl"]
+    reasoner = Reasoner()
+    for store in stores:
+        assert durable(k, reasoner, store).handle(request(k))[0] == 503, store
+    assert reasoner.calls == []
+
+
+def test_a_failed_reservation_asks_no_one_and_leaves_the_nonce_unused(k, tmp_path, monkeypatch):
+    store, reasoner = store_at(tmp_path), Reasoner()
+    s = durable(k, reasoner, store)
+    assert s.key_ready() is None
+    before = store.read_bytes()
+
+    def no_disk(fd):
+        raise OSError("disk full")
+    monkeypatch.setattr(rs.os, "fsync", no_disk)
+    assert s.handle(request(k))[0] == 503 and reasoner.calls == []
+    monkeypatch.undo()
+    assert store.read_bytes() == before                                    # the partial line was cut back
+    assert s.handle(request(k))[0] == 200 and len(reasoner.calls) == 1
+
+
+def test_a_torn_final_line_is_cut_off_and_the_store_kept(k, tmp_path):
+    store = store_at(tmp_path, lines=[{"nonce": packet()["nonce"], "at": NOW.timestamp()}])
+    with store.open("a") as f:
+        f.write('{"at": 1792411200.0, "nonce": "cd')                      # a crash mid-append, never fsynced
+    reasoner = Reasoner()
+    assert durable(k, reasoner, store).handle(request(k))[0] == 409        # the complete record still counts
+    assert durable(k, reasoner, store).handle(request(k, packet(nonce="cd" * 16)))[0] == 200
+    assert all(json.loads(line) for line in store.read_text().splitlines())
+
+
+def test_a_new_store_refuses_requests_until_an_in_memory_signers_nonces_have_expired(k, tmp_path):
+    store, clock, reasoner = tmp_path / "nonces.jsonl", Clock(), Reasoner()
+    s = durable(k, reasoner, store, clock)
+    status, body = s.handle(request(k))
+    assert status == 503 and body["retry_after_s"] == 2 * rg.CLOCK_SKEW_S + 1
+    assert json.loads(store.read_text()) == {"created": NOW.timestamp()} and oct(store.stat().st_mode & 0o777) == "0o600"
+    clock.now = NOW + SKEW2                                                # a restart inside the fence keeps it
+    assert durable(k, reasoner, store, clock).handle(request(k, asked=clock.now))[0] == 503
+    assert reasoner.calls == []
+    clock.now = NOW + SKEW2 + timedelta(seconds=1)
+    assert durable(k, reasoner, store, clock).handle(request(k, asked=clock.now))[0] == 200
+    assert durable(k, reasoner, store, clock).handle(request(k, asked=clock.now))[0] == 409
+
+
 # --------------------------------------------------------------------------- the key itself
 
 @pytest.mark.parametrize("mode", [0o644, 0o640, 0o604])
@@ -291,6 +429,7 @@ def test_the_signer_container_is_isolated():
     assert "/etc/review-signer:/run/review-signer:ro" in s["volumes"]      # key mounted read-only
     assert "/var/lib/review-signer:/var/lib/review-signer" in s["volumes"]  # its own findings log, nothing else
     assert rs.FINDINGS_LOG.startswith("/var/lib/review-signer/")             # fixed in code, on that volume
+    assert rs.NONCE_STORE.startswith("/var/lib/review-signer/")              # used nonces outlive the process
     assert set(s["environment"]).isdisjoint({"DATABASE_URL", "GH_TOKEN", "TELEGRAM_BOT_TOKEN", "POSTGRES_PASSWORD",
                                              "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_2",
                                              "COMPANY_API_TOKEN_DESK"})

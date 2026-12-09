@@ -21,6 +21,16 @@ findings are credential-redacted before they are appended to FINDINGS_LOG (0600,
 prompt, diff or any key;
 if that record cannot be written, nothing is signed. Standard library only.
 
+Nonces survive restarts: each authenticated nonce is appended and fsynced to NONCE_STORE (0600, the same volume)
+before the reasoner is asked, so a request interrupted by a crash stays used. A store that cannot be read or holds a
+corrupt record refuses every request (503) until an operator repairs it; it is never recreated over. A torn final
+line (a crash mid-append: never fsynced, so its reasoner was never asked) is cut off. Old-to-new transition: an
+in-memory signer's nonces died with it, so a store starts with {"created": <signer clock>} and refuses requests (503,
+retried by the gateway) while now - created <= 2 * CLOCK_SKEW_S, the window the in-memory signer kept a nonce; any
+request it accepted is stale by then. The first deploy, or a wiped volume, pauses reviews for about ten minutes. This
+assumes the old signer stopped before the store was created (compose recreates the container). The index is read
+once at start: the store serves one signer process at a time.
+
 Usage (container): python -m app.review_signer
 """
 import base64
@@ -47,6 +57,7 @@ REVIEW_PROVIDER = rg.REVIEW_PROVIDER       # the model CLI company-reasoner runs
 REVIEWER_ID = "codex"                  # the identity signed into the attestation; never a coder identity
 MAX_FINDINGS, MAX_FINDING_CHARS = 50, 4000
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer
+NONCE_STORE = "/var/lib/review-signer/nonces.jsonl"      # used nonces, on the same volume
 REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
 
 
@@ -162,13 +173,16 @@ def redact(text: str) -> str:
 
 class Signer:
     def __init__(self, key_path: str, requester_key: str | None, ask, clock=None, findings_log: str | None = None,
-                 require_findings_log: bool = False):
+                 require_findings_log: bool = False, nonce_store: str | None = None):
         self.key_path, self.requester_key, self.ask = Path(key_path), requester_key, ask
         self.require_findings_log = require_findings_log
         self.provider, self.reviewer_id = REVIEW_PROVIDER, REVIEWER_ID
         self.findings_log = Path(findings_log) if findings_log else None
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.nonce_store = Path(nonce_store) if nonce_store else None   # None (tests): nonces live in memory only
         self.nonces: dict[str, float] = {}
+        self.nonces_created: float | None = None     # the store's creation stamp: the transition fence
+        self.nonces_loaded = self.nonce_store is None
         self.lock = threading.Lock()
         self.log_lock = threading.Lock()   # one record at a time: a failed write's truncate must not cut another
 
@@ -189,15 +203,61 @@ class Signer:
             if fd is None:
                 return "the review findings log cannot be written safely (missing directory, owner, mode or link)"
             os.close(fd)
+        with self.lock:                              # never beside a reservation: a late load would drop it
+            if not self.nonces_loaded and not self._load_nonces():
+                return "the nonce store cannot be read safely (missing directory, owner, mode, link or corrupt record)"
         return None
 
-    def _open_log(self) -> int | None:
-        """The log opened for appending, or None. Never follows a link; only a regular file with one name, owned by
-        this uid and private to it, is used. A newly created file's directory entry is made durable."""
+    def _load_nonces(self) -> bool:
+        """Read the nonce store into self.nonces (under self.lock). An empty or missing store is begun with its
+        creation stamp; a torn final line is cut off; anything else malformed fails closed."""
+        fd = self._open_log(self.nonce_store, os.O_RDWR)
+        if fd is None:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            data = b""
+            while chunk := os.read(fd, 1 << 20):
+                data += chunk
+            lines = data.split(b"\n")
+            torn = lines.pop()                       # b"" when the file ends with a newline
+            if lines:
+                header = json.loads(lines[0])
+                if not (isinstance(header, dict) and set(header) == {"created"} and _stamp(header["created"])):
+                    return False
+                created, nonces = header["created"], {}
+                for line in lines[1:]:
+                    rec = json.loads(line)
+                    if not (isinstance(rec, dict) and set(rec) == {"nonce", "at"} and isinstance(rec["nonce"], str)
+                            and _stamp(rec["at"])):
+                        return False
+                    nonces[rec["nonce"]] = max(rec["at"], nonces.get(rec["nonce"], rec["at"]))
+            # Only the start of what this code appends here can be a torn write; anything else is corruption.
+            start = b'{"at": ' if lines else b'{"created": '
+            if torn[:len(start)] != start[:len(torn)]:
+                return False
+            if torn:
+                os.ftruncate(fd, len(data) - len(torn))
+                os.fsync(fd)
+            if lines:
+                self.nonces = nonces
+            else:
+                created = self.clock().timestamp()
+                _write_all(fd, (json.dumps({"created": created}) + "\n").encode())
+            self.nonces_created, self.nonces_loaded = created, True
+            return True
+        except (OSError, ValueError, UnicodeDecodeError):
+            return False
+        finally:
+            os.close(fd)
+
+    def _open_log(self, path: Path | None = None, mode: int = os.O_WRONLY) -> int | None:
+        """The log (or path) opened for appending, or None. Never follows a link; only a regular file with one name,
+        owned by this uid and private to it, is used. A newly created file's directory entry is made durable."""
+        path = path or self.findings_log
         try:
             # O_NONBLOCK: a FIFO planted at the path fails at once (ENXIO) instead of blocking the signer forever.
-            fd = os.open(self.findings_log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                         0o600)
+            fd = os.open(path, mode | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         except OSError:
             return None
         info = os.fstat(fd)
@@ -207,7 +267,7 @@ class Signer:
             return None
         if info.st_size == 0:
             try:
-                dfd = os.open(self.findings_log.parent, os.O_RDONLY)
+                dfd = os.open(path.parent, os.O_RDONLY)
                 try:
                     os.fsync(dfd)
                 finally:
@@ -239,10 +299,19 @@ class Signer:
             return 403, {"error": "review requests must be signed by the gateway and recent"}
         with self.lock:                                    # check-and-set atomically under ThreadingMixIn
             stamp = now.timestamp()
+            if self.nonces_created is not None and stamp - self.nonces_created <= 2 * rg.CLOCK_SKEW_S:
+                return 503, {"error": "the nonce store is new: requests a previous signer may have accepted are "
+                                      "still fresh; retry later", "retry_after_s": int(
+                                          2 * rg.CLOCK_SKEW_S - (stamp - self.nonces_created)) + 1}
             for old in [n for n, at in self.nonces.items() if stamp - at > 2 * rg.CLOCK_SKEW_S]:
                 del self.nonces[old]
             if packet["nonce"] in self.nonces:
                 return 409, {"error": "nonce already used"}
+            # Durable before the reviewer is asked. ponytail: append-only, expired lines are skipped on load;
+            # compact the store if reviews ever become frequent enough for its size to matter.
+            if self.nonce_store is not None and not self._append({"nonce": packet["nonce"], "at": stamp},
+                                                                 self.nonce_store):
+                return 503, {"error": "the nonce could not be recorded durably; the reviewer was not asked"}
             self.nonces[packet["nonce"]] = stamp
         try:
             result = self.ask(rg.reasoner_request(packet, self.provider, REVIEW_TIMEOUT_S))
@@ -274,18 +343,15 @@ class Signer:
         with self.log_lock:
             return self._append(entry)
 
-    def _append(self, entry: dict) -> bool:
-        fd = self._open_log()
+    def _append(self, entry: dict, path: Path | None = None) -> bool:
+        fd = self._open_log(path)
         if fd is None:
             return False
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)                    # and across processes sharing the file
             start = os.fstat(fd).st_size
             try:
-                data = (json.dumps(entry, sort_keys=True) + "\n").encode()
-                while data:                                   # a short write is retried until all of it is written
-                    data = data[os.write(fd, data):]
-                os.fsync(fd)                                  # on disk before anything is signed
+                _write_all(fd, (json.dumps(entry, sort_keys=True) + "\n").encode())   # on disk before anything else
             except OSError:
                 try:                                          # never leave a partial line for the next record
                     os.ftruncate(fd, start)
@@ -298,6 +364,16 @@ class Signer:
         except OSError:
             return False
         return True
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    while data:                                               # a short write is retried until all of it is written
+        data = data[os.write(fd, data):]
+    os.fsync(fd)
+
+
+def _stamp(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
 
 
 def reasoner_ask(url: str):
@@ -357,7 +433,7 @@ def main() -> int:
     key, requester = os.environ.get("REVIEW_SIGNING_KEY", ""), os.environ.get("REVIEW_REQUESTER_KEY", "")
     requester_key = Path(requester).read_text().strip() if requester and Path(requester).is_file() else None
     signer = Signer(key, requester_key, reasoner_ask(os.environ["REASONER_URL"]),
-                    findings_log=FINDINGS_LOG, require_findings_log=True)
+                    findings_log=FINDINGS_LOG, require_findings_log=True, nonce_store=NONCE_STORE)
     if signer.key_ready():
         print(f"review-signer: {signer.key_ready()}; requests will be refused", file=sys.stderr)
     serve(os.environ["REVIEW_SIGNER_SOCKET"], signer).serve_forever()
