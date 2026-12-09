@@ -1405,9 +1405,12 @@ def test_recovery_after_a_release_on_the_new_chain_has_no_chain_base(keys, tmp_p
     assert "chain_base" not in run()
 
 
-def test_the_diff_scope_is_the_payload_only_across_histories():
+def test_the_diff_scope_includes_payload_and_recipe_across_histories():
     assert rg.diff_scope({"last_sha": SHA}) == ()
-    assert rg.diff_scope({"last_sha": SHA, "chain_base": BASE}) == ("--", *rg.DEPLOY_PATHS)
+    scope = rg.diff_scope({"last_sha": SHA, "chain_base": BASE})
+    assert scope == ("--", *rg.DEPLOY_PATHS, "requirements.in")
+    assert set(rg.RECIPE_PATHS) <= set(scope)
+    assert "requirements.in" not in rg.DEPLOY_PATHS
 
 
 def test_a_ledger_behind_its_own_history_cannot_be_rebased(keys, tmp_path):
