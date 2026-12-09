@@ -522,6 +522,14 @@ def _unclaimed(files: dict, claimed: dict) -> str | None:
     return f"{absent[0][:80]} is recorded but absent" if absent else None
 
 
+def _lock_text(cfg: Config, sha: str) -> str | None:
+    """The lock at `sha` for dependency admission; None (refused only for a recipe change) when absent or oversized."""
+    try:
+        return rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES)
+    except rg.Refused:
+        return None
+
+
 def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run) -> dict:
     """Everything verify_release compares, computed here from the host's own clone. Also what apply needs to know
     about images before `pending`: their inputs digest, the build record for it, local presence, anchors, and the
@@ -569,6 +577,7 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
              "parent_migration_heads": sorted(rg.alembic_heads(cfg.clone, running)),
              "nonregular_paths": rg.git_nonregular_paths(cfg.clone, running, sha, scope),
              "inputs_digest": digest, "build_record": record, "build_record_problem": record_problem,
+             "lock": _lock_text(cfg, sha),
              "driver_bound": bound, "driver_sha256": rg.git_blob_sha256(cfg.clone, sha, "scripts/deploy-company-os.sh"),
              "images_present": images_present(wanted, docker) if rg.images_ok(wanted) else False,
              "anchored_images": images_anchored(wanted, docker) if rg.images_ok(wanted) else False}

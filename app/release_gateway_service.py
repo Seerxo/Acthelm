@@ -152,9 +152,7 @@ def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch, monotonic=time.mo
 
 
 def _osv_evidence(facts: dict, now: datetime, fetch, monotonic) -> dict:
-    queries = sorted({(n, v) for n, v in facts["installed"]["packages"]}
-                     | {(n, v) for n, v, _ in facts["pins"]}
-                     | {(n, old.split(" ; ")[0]) for n, old, _ in facts["pins_changed"] if old})
+    queries = rg.osv_queries(facts["installed"]["packages"], facts["pins"], facts["pins_changed"])
     deadline = monotonic() + OSV_BUDGET_S
     raw = fetch("querybatch", {"queries": [{"package": {"name": n, "ecosystem": "PyPI"}, "version": v}
                                            for n, v in queries]})

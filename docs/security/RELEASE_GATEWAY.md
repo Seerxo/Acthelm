@@ -103,6 +103,19 @@ Recipe classification covers `Dockerfile`, `requirements.txt`,
 Existing image binding, trusted checks, independent review and manifest
 verification remain mandatory.
 
+Dependency admission (E10). The host admits a recipe-changing release only
+after all existing checks pass and only with a ready, founder-prepared build
+record for the release's exact image inputs. That record's measured api
+inventory (`installed`, read from the stopped image, bytecode refused) must
+name the exact api image ID the manifest binds and must install exactly the
+`requirements.txt` the host reads at that commit. A missing, malformed,
+failed (`installed_problem`) or mismatched inventory, or an unreadable lock,
+is refused. This also applies when a `requirements.in`-only change reuses the
+running images: the founder runs `prepare --founder --retry` to measure them.
+Recipe-neutral releases are unchanged. PyPI provenance and OSV evidence have
+validators (`check_provenance_evidence`, `check_osv_evidence`) but are not
+yet required at admission.
+
 After a rebase, the release review scope includes the deployed payload
 and all four recipe paths, including `requirements.in`. Recipe changes
 outside the deployed payload are therefore still independently reviewed

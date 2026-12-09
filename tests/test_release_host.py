@@ -88,7 +88,7 @@ def hw(tmp_path, monkeypatch):
     # The deploy driver ships with the code; the base release already contains it.
     # Every path the driver packs exists in a real release (git archive refuses a missing one, as the driver does).
     shipped = {"scripts/deploy-company-os.sh": DRIVER, "migrations/env.py": "\n", "agents/registry.yaml": "\n",
-               "skills/x/SKILL.md": "\n", "tests/test_x.py": "\n", "alembic.ini": "\n", "requirements.txt": "\n",
+               "skills/x/SKILL.md": "\n", "tests/test_x.py": "\n", "alembic.ini": "\n", "requirements.txt": "demo==1.0\n",
                "Dockerfile": "\n", "docker-compose.yml": "\n", "docs/PERMANENT_FACTS.md": "\n"}
     w.base = w.commit("driver", **shipped)
     w.base_inputs = w.inputs_of(w.base)                  # the base image inputs are theirs, not the first commit's
@@ -1823,7 +1823,7 @@ def test_inventory_failure_is_recorded_without_gating_founder_preparation(hw, mo
     assert "installed" not in record
 
 
-def test_requirements_in_alone_needs_founder_even_with_unchanged_images(hw):
+def test_requirements_in_alone_needs_founder_even_with_unchanged_images(hw, monkeypatch):
     # A policy that would otherwise allow this path lets us exercise the recipe rule on both sides.
     policy = json.loads(hw.cfg.policy.read_bytes()) | {"low_risk_paths": ["*"], "high_risk_paths": ["ops/*"]}
     raw = rg.canonical(policy)
@@ -1839,6 +1839,18 @@ def test_requirements_in_alone_needs_founder_even_with_unchanged_images(hw):
     _founder_inbox(hw, draft | {"approver": "gateway"}, signer="gateway")
     rejected = step(hw)
     assert rejected["outcome"] == "REJECTED" and "high-risk" in rejected["reason"]
+    # E10: reusing the running images does not skip dependency admission; the reused record has no founder inventory.
+    _founder_inbox(hw, draft)
+    rejected = step(hw)
+    assert rejected["outcome"] == "REJECTED" and "images the founder prepared" in rejected["reason"], rejected
+    monkeypatch.setattr(host, "api_inventory",
+                        lambda image, docker: {"image": image, "packages": [["demo", "1.0"], ["pip", "25.0.1"]]})
+
+    def build(env, script):
+        images = " ".join(f"{name}={image}" for name, image in hw.bound.items())
+        return 0, f"BOUND inputs={hw.base_inputs} {images}\n"
+
+    host.prepare(hw.hcfg, sha, founder=True, retry=True, now=NOW, run=build, docker=hw.docker)
     _founder_inbox(hw, draft)
     assert step(hw) == {"outcome": "APPLIED", "sha": sha, "sequence": 7, "approver": "founder"}
 

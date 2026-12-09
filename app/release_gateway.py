@@ -100,7 +100,9 @@ def _missing_required(present: list[str], paths: tuple[str, ...]) -> list[str]:
 # changing `inputs_digest`; prepare and the bound-mode driver both refuse a compose file that differs from this.
 BUILD_TARGETS = {"api": "api", "worker": "worker", "reasoner": "reasoner", "egress": "egress"}
 
-# Dependency evidence is collected for review only; these helpers do not admit a release.
+# Dependency evidence. The host admits a recipe-changing release only when the founder-prepared api image's measured
+# inventory is exactly the lock at that commit (_check_dependencies). PyPI provenance and OSV evidence are checked
+# by pure validators below; they are not yet required at admission (no manifest evidence slot carries them).
 BASE_PACKAGES = {"pip": "25.0.1"}
 APPROVED_PIP_UPGRADE = "26.3"
 OSV_SOURCE = "api.osv.dev"
@@ -255,6 +257,59 @@ def inventory_problem(packages: list, pins: list) -> str | None:
     missing = sorted(n for n in want if n not in got)
     return f"not in the lock: {', '.join(wrong) or '-'}; missing: {', '.join(missing) or '-'}" if wrong or missing else None
 
+
+
+def osv_queries(packages: list, pins: list, changed: list) -> list[tuple[str, str]]:
+    """The exact (name, version) pairs an OSV batch must cover: installed, pinned and changed-from versions."""
+    return sorted({(n, v) for n, v in packages} | {(n, v) for n, v, _ in pins}
+                  | {(n, old.split(" ; ")[0]) for n, old, _ in changed if old})
+
+
+def installed_ok(value) -> bool:
+    """An api_inventory result exactly: one image ID and a sorted, non-empty list of unique normalised name/version."""
+    packages = value.get("packages") if isinstance(value, dict) else None
+    return (isinstance(value, dict) and set(value) == {"image", "packages"} and isinstance(value["image"], str)
+            and IMAGE_ID.fullmatch(value["image"]) is not None and isinstance(packages, list) and bool(packages)
+            and all(isinstance(row, list) and len(row) == 2 and all(isinstance(x, str) and x for x in row)
+                    and pep503(row[0]) == row[0] for row in packages)
+            and packages == sorted(packages) and len({row[0] for row in packages}) == len(packages))
+
+
+def _fresh(evidence: dict, now: datetime, what: str) -> None:
+    queried = _ts(evidence.get("queried_at"))
+    if queried.timestamp() > now.timestamp() + CLOCK_SKEW_S or (now - queried).total_seconds() > MAX_LIFETIME_S:
+        raise Refused(f"{what} evidence is stale or future-dated")
+
+
+def check_provenance_evidence(evidence, lock_text: str, now: datetime) -> None:
+    """Fail closed unless `evidence` is exactly a fresh provenance_evidence result for every pin and hash of this
+    hash-pinned lock. Not yet required at admission (integration point: the manifest evidence slot)."""
+    if not isinstance(evidence, dict) or set(evidence) != {"source", "queried_at", "response_sha256", "pins", "hashes"}:
+        raise Refused("PyPI provenance evidence is missing or malformed")
+    if evidence["source"] != PROVENANCE_SOURCE or not digest_ok(evidence["response_sha256"]):
+        raise Refused("PyPI provenance evidence is from another source or malformed")
+    _fresh(evidence, now, "PyPI provenance")
+    locked = parse_lock(lock_text, hashed=True)
+    if evidence["pins"] != len(locked) or evidence["hashes"] != sum(len(h) for _, h in locked) \
+            or not _int(evidence["pins"]) or not _int(evidence["hashes"]):
+        raise Refused("PyPI provenance evidence does not cover every pin and hash of this lock")
+
+
+def check_osv_evidence(evidence, queries: list, now: datetime) -> dict:
+    """Fail closed unless `evidence` is exactly a fresh osv_evidence result naming only advisories for `queries`
+    (osv_queries). Returns the vulnerable map; what an advisory means for admission is not decided here."""
+    if not isinstance(evidence, dict) or set(evidence) != {"source", "queried_at", "response_sha256", "vulnerable"}:
+        raise Refused("OSV evidence is missing or malformed")
+    if evidence["source"] != OSV_SOURCE or not digest_ok(evidence["response_sha256"]):
+        raise Refused("OSV evidence is from another source or malformed")
+    _fresh(evidence, now, "OSV")
+    asked, vulnerable = {f"{n}=={v}" for n, v in queries}, evidence["vulnerable"]
+    if not isinstance(vulnerable, dict) or not all(
+            key in asked and isinstance(ids, list) and ids and ids == sorted(set(ids))
+            and all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", i) for i in ids)
+            for key, ids in vulnerable.items()):
+        raise Refused("OSV evidence names advisories for versions this release did not query, or is malformed")
+    return vulnerable
 
 MAX_PAYLOAD_BYTES = 256 << 20           # transferred bytes per git stream, counted while reading (payload ~6 MB)
 MAX_PAYLOAD_ENTRIES = 20_000            # entries in the payload (it has ~700 on 2026-12-03)
@@ -1165,6 +1220,33 @@ def _check_images(m: dict, host_facts: dict, state: dict) -> None:
         raise Refused("manifest images differ from the host's build record for these inputs")
 
 
+def _check_dependencies(m: dict, host_facts: dict) -> None:
+    """E10: a release that changes the build recipe ships only images the founder prepared on this host, whose api
+    image's measured site-packages (api_inventory, read from the stopped image) is exactly the lock at this commit.
+    Everything comes from the host: the root-written build record for these inputs and the lock read from its clone."""
+    record = host_facts.get("build_record")
+    if not isinstance(record, dict) or record.get("status") != "ready" \
+            or record.get("inputs_digest") != host_facts.get("inputs_digest"):
+        raise Refused("a recipe change needs a ready build record for these image inputs: the founder must run prepare")
+    if record.get("recipe") != "founder":
+        raise Refused("a recipe change ships only images the founder prepared")
+    if "installed_problem" in record:
+        raise Refused(f"the api image inventory is missing: {str(record['installed_problem'])[:200]}")
+    installed = record.get("installed")
+    if not installed_ok(installed):
+        raise Refused("a recipe change needs the api image's measured package inventory: the founder must run "
+                      "prepare --retry")
+    api = m["images"]["api"]
+    if not images_ok(record.get("images")) or record["images"]["api"] != api or installed["image"] != api:
+        raise Refused("the measured package inventory is not for the exact api image this release names")
+    lock = host_facts.get("lock")
+    if not isinstance(lock, str):
+        raise Refused("the host could not read requirements.txt at this commit")
+    problem = inventory_problem(installed["packages"], parse_pins(lock))
+    if problem:
+        raise Refused(f"the api image does not install exactly the lock: {problem}"[:300])
+
+
 def chain_parent(state: dict) -> str | None:
     """The commit the next release must continue from: the running release, or after a `rebase` the base commit in
     the new repository whose tree is exactly the running release's tree. Identity checks always use `last_sha`."""
@@ -1242,6 +1324,8 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
             raise Refused("high-risk change signed by the gateway: founder signature required")
         if not policy["auto_release"]:
             raise Refused("automatic release is switched off by policy")
+    if recipe_paths_changed(host_facts.get("changed_paths") or []):
+        _check_dependencies(m, host_facts)        # never inside _check_images: its bound-set early return would skip it
     return m
 
 
