@@ -37,6 +37,7 @@ PUBLIC = [("GET", r"/health"), ("GET", r"/"), ("GET", r"/ui"),
           ("GET", r"/icons/(sez-192|sez-512|apple-touch-icon)\.png")]  # no operational data
 DESK = [  # the only Desk policy; tests/test_api_auth.py pins it
     ("GET", r"/desk/state"), ("GET", r"/agents/[A-Za-z0-9_-]+"), ("GET", r"/tasks/[A-Za-z0-9_-]+"),
+    ("GET", r"/tasks/[A-Za-z0-9_-]+/plan"),   # C3 read-only plan view (app/planner_api.py)
     ("GET", r"/company/brief"), ("GET", r"/desk/memory"), ("POST", r"/desk/command"),
     # Read-only trend history for the Desk charts (main.py desk_metric_series); without it every chart was 403.
     ("GET", r"/desk/metrics/series"),
@@ -52,17 +53,28 @@ YOUTUBE = [("POST", r"/webhooks/youtube-auto"), ("POST", r"/metrics/observations
            ("POST", r"/webhooks/youtube-packaging"), ("GET", r"/youtube/packaging/[^/]+")]
 # Reachable only by a verified founder principal (Access assertion), on top of its scope: closing work is the
 # founder's. The handlers re-check the principal, so log mode cannot widen these.
-FOUNDER_SCOPE = [("POST", r"/control/agents"), ("POST", r"/tasks/[A-Za-z0-9_-]+/status"),
+FOUNDER_SCOPE = [("POST", r"/tasks/[A-Za-z0-9_-]+/plan"), ("POST", r"/tasks/[A-Za-z0-9_-]+/dispatch"), ("POST", r"/tasks/TASK-[0-9]+/close-retry"),  # C3, C9, G3
+                 ("POST", r"/control/agents"), ("POST", r"/tasks/[A-Za-z0-9_-]+/status"),
                  ("POST", r"/tasks/[A-Za-z0-9_-]+/run-report"), ("POST", r"/phases/[0-9]+"),
                  ("POST", r"/learnings/[0-9]+/approve"), ("POST", r"/stage-c/authorization"),
-                 ("POST", r"/stage-c/authorization/revoke"),
+                 ("POST", r"/stage-c/authorization/revoke"), ("POST", r"/stage-c/tasks/[A-Za-z0-9_-]+/revoke-authority"),
+                 ("POST", r"/stage-c/tasks"), ("POST", r"/stage-c/reconcile-refresh"),
                  ("POST", r"/stage-c/standing"), ("POST", r"/stage-c/standing/revoke"), ("POST", r"/stage-c/acceptance"),
                  ("POST", r"/notifications/[0-9]+/retry"),
                  # Goals steer the business reconciler; the handlers require the founder (no operator path).
                  ("POST", r"/goals"), ("PATCH", r"/goals/[0-9]+")]
-SCOPES = {"desk": DESK, "youtube": YOUTUBE}
+# B5 machine namespace on Stage C (app/stage_c_handoff.py): production's handoff sender, COMPANY_API_TOKEN_HANDOFF.
+# The only bearer the Desk hostname honours, and only on these exact paths; the handlers also require exactly
+# service:handoff, so admin/local/host callers (allowed everywhere above) and founder assertions are refused there.
+_HANDOFF_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+HANDOFF = [("PUT", rf"/stage-c/handoff-api/{_HANDOFF_ID}"), ("GET", rf"/stage-c/handoff-api/{_HANDOFF_ID}")]
+FOUNDER_SCOPE += [("POST", r"/tasks/[A-Za-z0-9_-]+/handoff"), ("GET", r"/desk/handoffs"),
+                  ("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke")]   # C6
+# Read-only open-task reconciliation (app/reconciliation.py); the handler requires the verified founder.
+FOUNDER_SCOPE += [("GET", r"/desk/reconciliation")]
+SCOPES = {"desk": DESK, "youtube": YOUTUBE, "handoff": HANDOFF}
 TOKENS = {"admin": "COMPANY_API_TOKEN_ADMIN", "desk": "COMPANY_API_TOKEN_DESK",
-          "youtube": "COMPANY_API_TOKEN_YOUTUBE"}
+          "youtube": "COMPANY_API_TOKEN_YOUTUBE", "handoff": "COMPANY_API_TOKEN_HANDOFF"}
 LOOPBACK = {"127.0.0.1", "::1"}
 # A Host header is a hostname or [IPv6] literal with an optional port, nothing else. Starlette builds
 # request.url from it, so "api:8000/health?x=" once made url.path differ from the routed path
@@ -107,7 +119,9 @@ TRUSTED = ("local", "host", "admin")
 # anonymous or out-of-scope caller reach them): approval decisions and every experiment mutation. Their
 # handlers additionally require a verified founder principal where the action is the founder's
 # (app/approval_identity.py).
-ENFORCE_ALWAYS = [("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/[0-9]+/approve"),
+ENFORCE_ALWAYS = [("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke"),  # C6
+                  ("POST", r"/tasks/[A-Za-z0-9_-]+/plan"), ("POST", r"/tasks/[A-Za-z0-9_-]+/dispatch"), ("POST", r"/tasks/TASK-[0-9]+/close-retry"),  # C3, C9, G3
+                  ("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/[0-9]+/approve"),
                   # Task status and run reports change what the worker runs (READY re-queues work): never relaxed.
                   ("POST", r"/tasks/[A-Za-z0-9_-]+/status"), ("POST", r"/tasks/[A-Za-z0-9_-]+/run-report"),
                   # Creating READY work and the agent kill switch are privileged writes too (Codex review of #388).
@@ -119,9 +133,14 @@ ENFORCE_ALWAYS = [("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/
                   ("POST", r"/webhooks/youtube-auto"), ("POST", r"/incidents"), ("POST", r"/metrics/observations"),
                   ("POST", r"/goals"), ("PATCH", r"/goals/[0-9]+"), ("POST", r"/backups"),
                   ("POST", r"/stage-c/authorization"), ("POST", r"/stage-c/authorization/revoke"), ("POST", r"/experiments"),
+                  ("POST", r"/stage-c/tasks/[A-Za-z0-9_-]+/revoke-authority"),
+                  ("POST", r"/stage-c/reconcile-refresh"), ("POST", r"/stage-c/tasks"),
                   ("POST", r"/stage-c/standing"), ("POST", r"/stage-c/standing/revoke"), ("POST", r"/stage-c/acceptance"),
                   ("POST", r"/experiments/[A-Za-z0-9_-]+/[a-z-]+"),
-                  ("POST", r"/notifications/[0-9]+/retry")]
+                  ("POST", r"/notifications/[0-9]+/retry"),
+                  # B5 handoff: production's release and Desk read, Stage C's machine routes.
+                  ("POST", r"/tasks/[A-Za-z0-9_-]+/handoff"), ("GET", r"/desk/handoffs"), *HANDOFF,
+                  ("GET", r"/desk/reconciliation")]
 
 
 def _match(routes, method: str, path: str) -> bool:
@@ -203,8 +222,21 @@ async def middleware(request, call_next):
     # callers. They keep their own scopes; none can bypass founder verification on
     # the Desk hostname.
     bearer = caller(None, authorization)
-    api_bearer = bearer != "anonymous" and not is_desk_host
-    access_request = (assertion is not None and not api_bearer) or is_desk_host
+    # The handoff bearer on its own machine paths, which are OFF unless STAGE_C_HANDOFF_ACCESS_CLIENT_ID is configured
+    # and then REQUIRE that service token's valid Access assertion on every host (missing or invalid: 401). An
+    # assertion here never becomes a founder principal.
+    machine = bearer == "handoff" and _match(HANDOFF, method, path)
+    if bearer == "handoff" and not machine:
+        # Scoped strictly to its machine routes: elsewhere the handoff bearer is anonymous, so it can never stand in
+        # for an API bearer and skip verification of an Access assertion sent with it (e.g. log mode, GET /tasks).
+        bearer, authorization = "anonymous", None
+    service_id = os.environ.get("STAGE_C_HANDOFF_ACCESS_CLIENT_ID")
+    # Never relaxed by the Host header: on every host the machine routes need the handoff service token's verified
+    # Access assertion (issuer, audience, signature, expiry: cloudflare_access), and are closed when it is not set.
+    if machine and not (service_id and await cloudflare_access.verify_service(assertion or "", service_id)):
+        return JSONResponse({"detail": "the handoff service assertion did not verify"}, status_code=401)
+    api_bearer = bearer != "anonymous" and (not is_desk_host or machine)
+    access_request = not machine and ((assertion is not None and not api_bearer) or is_desk_host)
     if access_request:
         # Access always fails closed, including rollout log mode and trusted TCP peers.
         # A browser/service assertion must never inherit the Tunnel peer's admin scope.

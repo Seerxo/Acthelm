@@ -9,9 +9,10 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import approval_identity, audit, models
+from app import approval_identity, audit, enums, models
 
 log = logging.getLogger("company.control")
 
@@ -151,6 +152,8 @@ def _authorization_denial(db: Session, row, task_key: str, sha: str, now: dateti
             or not (timedelta(0) < expires - issued <= AUTH_MAX_TTL) or issued > now + timedelta(minutes=1)
             or not _issue_audited(db, value)):
         return "stage_c_authorization_invalid"
+    if value.get("revoked_at"):
+        return "stage_c_authorization_revoked"   # a revoked grant (kept for its in-flight run) never re-activates
     if value.get("consumed_at") is not None:
         return "stage_c_authorization_consumed"
     if now >= expires:
@@ -163,58 +166,146 @@ def pilot_authorization_denial(db: Session, task_key: str, sha: str, now: dateti
                                  now or datetime.now(timezone.utc))
 
 
+def after_locks(now: datetime | None) -> datetime:
+    """The decision time: callers call this only after their row locks are held, so a lock wait can never let an
+    expired grant pass under a time read before it. Production callers pass None (the clock is read here);
+    an explicit `now` is a test's simulated clock."""
+    return now if now is not None else datetime.now(timezone.utc)
+
+
 def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: timedelta = timedelta(minutes=30),
-                    now: datetime | None = None) -> dict:
+                    now: datetime | None = None, handoff_id: str | None = None,
+                    payload_sha256: str | None = None, publish_commit: str | None = None,
+                    auto_publish: bool = False, _retried: bool = False) -> dict:
     """Record the authorization for the verified founder `founder` (a Principal.id from require_founder).
     It enables nothing by itself: the flag, acceptance and readiness still apply. Anything but a founder
-    principal id raises PermissionError and writes nothing."""
+    principal id raises PermissionError and writes nothing. A task imported by the production handoff
+    (app/stage_c_handoff.py) also needs its handoff id and payload digest, which the grant then carries.
+    `publish_commit` (imports only) makes it the founder's publication grant for exactly that delivery commit: its run
+    only pushes that commit and opens its PR (stage_c_handoff.publication_denial), never codes; a grant without it never
+    publishes. Stage C never pushes on its own.
+    `auto_publish` (R4a-2b, imports only, never with publish_commit): the founder arms this coding grant so that its run
+    publishes the delivery itself, each GitHub write still needing production's committed permit
+    (stage_c_handoff.publication_permit); off unless the host enables automatic publication."""
+    from app import stage_c_handoff  # late: stage_c_handoff imports this module
     if not approval_identity.is_founder_id(founder):
         raise PermissionError("only a verified founder identity may issue a Stage C authorization")
-    now = now or datetime.now(timezone.utc)
     if not _TASK_KEY.match(task_key) or not _SHA.match(sha) or not (timedelta(0) < ttl <= AUTH_MAX_TTL):
         raise ValueError("authorization needs a task key, a 40-hex source SHA and a ttl up to one hour")
-    if db.scalar(select(models.Task.id).where(models.Task.key == task_key)) is None:
+    if publish_commit is not None and (handoff_id is None or not _SHA.match(publish_commit)):
+        raise ValueError("a publication grant names an imported task's 40-hex delivery commit")
+    if auto_publish and not stage_c_handoff.WITHDRAWN_PUBLICATION_DISCOVERY:
+        raise ValueError(stage_c_handoff.AUTO_PUBLISH_REFUSED)
+    if auto_publish and (handoff_id is None or publish_commit is not None or not stage_c_handoff.auto_publish_enabled()):
+        raise ValueError("automatic publication arms an imported task's coding grant, with the feature enabled")
+    if handoff_id is not None and ttl < stage_c_handoff.MIN_GRANT_TTL:   # claimable only after production confirms it
+        raise ValueError(f"an imported task's authorization needs at least {stage_c_handoff.MIN_GRANT_TTL} to be "
+                         "confirmed by production and claimed")
+    # Lock order task -> grant -> handoff row, the same as a claim (consume_write_authorization).
+    task = db.scalar(select(models.Task).where(models.Task.key == task_key).with_for_update()
+                     .execution_options(populate_existing=True))
+    if task is None:
         raise ValueError(f"{task_key} does not exist")
+    if publish_commit is not None and task.status == enums.TaskStatus.REVIEW \
+            and (task.artifacts or {}).get("commit") == publish_commit:
+        # Publication dispatch: a reviewed, tested delivery waits in REVIEW. The founder's grant for exactly that commit
+        # makes it READY, so the worker's publication leg picks it up (it verifies the durable bundle before pushing).
+        # Any other grant is still recorded and bound at publish time (publication_denial); it dispatches nothing.
+        task.status = enums.TaskStatus.READY
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
     before = dict(row.value) if row and isinstance(row.value, dict) else None
+    # The binding takes the last lock (an import's handoff row) and reads the decision time after it.
+    binding, now = stage_c_handoff.authorization_binding(db, task, handoff_id, payload_sha256, now)
+    run_id = (before or {}).get("consumed_by_run_id")
+    run = db.get(models.AgentRun, run_id) if type(run_id) is int else None
+    going = run is not None and run.status == enums.AgentRunStatus.STARTED
+    if (before is not None and before.get("task_key") != task_key
+            and (binding is not None or before.get("handoff_id"))):
+        # One outstanding authorized handoff at a time: never replace another task's live or in-flight grant, whether
+        # the new grant or the current one is the handoff's.
+        live = before.get("consumed_at") is None and (_utc(before.get("expires_at")) or now) > now
+        if live or going:
+            raise ValueError("another task's Stage C authorization is still live; revoke it or let it finish first")
+    if binding is not None and before is not None and before.get("task_key") == task_key and going:
+        # An import's own grant is in use by a run still STARTED: never replace it (and its run binding), however old
+        # the run. A lost run is ended by the worker's recovery (worker.recover_stale); then the founder re-authorizes.
+        raise ValueError("this task's Stage C authorization is in use by a run still going; let it finish first")
     value = {"task_key": task_key, "repository": AUTH_REPOSITORY, "source_sha": sha, "action": PILOT_ACTION,
              "issued_at": now.isoformat(), "expires_at": (now + ttl).isoformat(), "issued_by": founder,
-             "consumed_at": None, "consumed_by_run_id": None}
+             "consumed_at": None, "consumed_by_run_id": None, **(binding or {}),
+             **({"publish_commit": publish_commit} if publish_commit is not None else {}),
+             **({"auto_publish": True} if auto_publish else {})}
     if row is None:
-        row = models.ControlState(key=PILOT_AUTHORIZATION, value=value, updated_by=founder)
-        db.add(row)
+        try:
+            with db.begin_nested():   # two first authorizations: the loser retries once, against the winner's row
+                db.add(models.ControlState(key=PILOT_AUTHORIZATION, value=value, updated_by=founder))
+        except IntegrityError:
+            db.rollback()
+            if _retried:
+                raise ValueError("another Stage C authorization was issued at the same time; try again")
+            return authorize_pilot(db, task_key, sha, founder=founder, ttl=ttl, handoff_id=handoff_id,
+                                   payload_sha256=payload_sha256, publish_commit=publish_commit,
+                                   auto_publish=auto_publish, _retried=True)
     else:
         row.value, row.updated_by = value, founder
     audit.record(db, actor=founder, action="stage-c.authorization.issue", entity_type="control_state",
-                 entity_key=PILOT_AUTHORIZATION, reason=f"{task_key} @ {sha[:7]}", before=before, after=value)
+                 entity_key=PILOT_AUTHORIZATION,
+                 reason=f"{task_key} @ {sha[:7]}" + (f" publish {publish_commit[:7]}" if publish_commit else ""),
+                 before=before, after=value)
     db.commit()
     return value
 
 
 def revoke_pilot_authorization(db: Session, *, actor: str, reason: str = "revoked") -> bool:
     """Withdrawing authority is the safe direction, so a verified founder or the host operator may do it;
-    `actor` is a Principal.id (never a body string) and is what the audit row records."""
+    `actor` is a Principal.id (never a body string) and is what the audit row records. Lock order task -> grant (as
+    a claim and authorize_pilot): the grant's task is peeked, locked, then the grant is re-read under its own lock and
+    must still name that task, else this starts over once (a replacement landed in between)."""
     if not isinstance(actor, str) or not (approval_identity.is_founder_id(actor) or actor.startswith("operator:")):
         raise PermissionError("revocation needs a verified founder or operator identity")
-    row = db.get(models.ControlState, PILOT_AUTHORIZATION)
-    if row is None:
-        return False
-    before = dict(row.value) if isinstance(row.value, dict) else None
-    db.delete(row)
-    audit.record(db, actor=actor, action="stage-c.authorization.revoke", entity_type="control_state",
-                 entity_key=PILOT_AUTHORIZATION, reason=reason, before=before, after=None)
-    db.commit()
-    return True
+    for _ in range(2):
+        peek = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
+                         .execution_options(populate_existing=True))
+        if peek is None:
+            return False
+        key = peek.value.get("task_key") if isinstance(peek.value, dict) else None
+        if isinstance(key, str):
+            db.scalar(select(models.Task).where(models.Task.key == key).with_for_update())
+        row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
+                        .with_for_update().execution_options(populate_existing=True))
+        if row is None:
+            db.commit()
+            return False
+        before = dict(row.value) if isinstance(row.value, dict) else None
+        if (before or {}).get("task_key") != key:
+            db.rollback()
+            continue
+        run_id = (before or {}).get("consumed_by_run_id")
+        run = db.get(models.AgentRun, run_id) if type(run_id) is int else None
+        after = None
+        if (before or {}).get("handoff_id") and run is not None and run.status == enums.AgentRunStatus.STARTED:
+            # An import's grant whose run is still going: keep the consumed binding (authorize_pilot's in-flight guard
+            # reads it) and mark it revoked, which the import's run checks at every step (stage_c_handoff.run_denial).
+            # Consumed, it authorizes no new claim. A native grant is deleted as before.
+            row.value = after = {**before, "revoked_at": after_locks(None).isoformat(), "revoked_by": actor}
+        else:
+            db.delete(row)
+        audit.record(db, actor=actor, action="stage-c.authorization.revoke", entity_type="control_state",
+                     entity_key=PILOT_AUTHORIZATION, reason=reason, before=before, after=after)
+        db.commit()
+        return True
+    raise ValueError("the Stage C authorization changed while it was being revoked; try again")
 
 
 def consume_pilot_authorization(db: Session, task_key: str, sha: str, run_id: int,
                          now: datetime | None = None) -> str | None:
     """Spend the authorization for this attempt, or return the denial. The row is locked and re-validated in
-    the caller's transaction, so two claimants cannot both spend it. Caller commits."""
-    now = now or datetime.now(timezone.utc)
+    the caller's transaction, with the time read after the lock, so two claimants cannot both spend it. Caller
+    commits."""
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
+    now = after_locks(now)
     denial = _authorization_denial(db, row, task_key, sha, now)
     if denial:
         return denial
@@ -273,12 +364,35 @@ def _standing_denial(db: Session, row, wanted, sha: str, now: datetime) -> str |
     return None
 
 
+# Set on the Stage C worker by the host arming component (scripts/stage-c-arm): the one task that Start Pilot
+# armed it for. While it is set (even empty), this process grants no code write to any other task, by any
+# authorization, and the armed task itself writes only under its own one-task (pilot) grant: no standing fallback, so
+# once that grant is consumed or revoked the task cannot claim another run before the worker is disarmed. Unset (a
+# worker not armed for a task) leaves the authorization checks below as they are; the global
+# ENABLE_AUTONOMOUS_CODE_WRITE gate is unchanged either way.
+ARMED_TASK_ENV = "STAGE_C_ARMED_TASK"
+
+
+def armed_task_denial(task) -> str | None:
+    armed = os.environ.get(ARMED_TASK_ENV)
+    if armed is None:
+        return None
+    return None if _TASK_KEY.match(armed) and armed == getattr(task, "key", None) else "stage_c_armed_for_other_task"
+
+
 def write_authorization_denial(db: Session, task, sha: str, now: datetime | None = None) -> str | None:
     """None when this task may claim a code write: its own one-task authorization, else the standing one."""
+    from app import stage_c_handoff  # late: stage_c_handoff imports this module
     now = now or datetime.now(timezone.utc)
+    if (armed := armed_task_denial(task)) is not None:
+        return armed
     pilot = pilot_authorization_denial(db, task.key, sha, now)
-    if pilot is None:
-        return None
+    if stage_c_handoff.imported(db, task):
+        # A handed-off task: only its own handoff-bound one-task grant, never the standing fallback.
+        row = db.get(models.ControlState, PILOT_AUTHORIZATION)
+        return pilot or stage_c_handoff.grant_denial(db, task, row.value if row is not None else {}, now)
+    if pilot is None or ARMED_TASK_ENV in os.environ:
+        return pilot                     # armed: the one-task grant only, never the standing fallback
     row = db.get(models.ControlState, STANDING_AUTHORIZATION)
     standing = _standing_denial(db, row, _task_paths(task), sha, now)
     if standing is None:
@@ -298,16 +412,17 @@ def write_authorization_denial(db: Session, task, sha: str, now: datetime | None
 def issue_standing(db: Session, paths: list[str], sha: str, *, founder: str, days: int = 3, max_per_day: int = 1,
                    now: datetime | None = None) -> dict:
     """Record the standing authorization for a verified founder principal. Writes nothing unless valid."""
-    from app import stage_c_worker  # late: stage_c_worker imports this module
+    from app import stage_c_scope  # late: stage_c_scope reads the project profile
     if not approval_identity.is_founder_id(founder):
         raise PermissionError("only a verified founder identity may issue a Stage C standing authorization")
     now = now or datetime.now(timezone.utc)
     ttl = timedelta(days=days)
     if (not _SHA.match(sha) or not isinstance(paths, list) or not 1 <= len(paths) <= 20
-            or len(set(paths)) != len(paths) or not all(p in stage_c_worker.SAFE_FILES for p in paths)
+            or len(set(paths)) != len(paths)
+            or not all(stage_c_scope.path_allowed(p, stage_c_scope.allow_patterns()) for p in paths)
             or isinstance(max_per_day, bool) or not 1 <= max_per_day <= STANDING_MAX_PER_DAY
             or not timedelta(0) < ttl <= STANDING_MAX_TTL):
-        raise ValueError("a standing authorization needs 1-20 allow-listed files, a 40-hex SHA, up to "
+        raise ValueError("a standing authorization needs 1-20 files in the repository profile (none hard-denied), a 40-hex SHA, up to "
                          f"{STANDING_MAX_PER_DAY} runs a day and up to {STANDING_MAX_TTL.days} days")
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == STANDING_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
@@ -343,12 +458,28 @@ def revoke_standing(db: Session, *, actor: str, reason: str = "revoked") -> bool
 
 
 def consume_write_authorization(db: Session, task, sha: str, run_id: int, now: datetime | None = None) -> str | None:
-    """Spend the one-task authorization if it is valid, else one run of the standing one. Caller commits."""
-    now = now or datetime.now(timezone.utc)
-    if consume_pilot_authorization(db, task.key, sha, run_id, now) is None:
-        return None
+    """Spend the one-task authorization if it is valid, else one run of the standing one. Caller commits. The decision
+    time is read only after the row locks (after_locks), never before a lock wait."""
+    from app import stage_c_handoff  # late: stage_c_handoff imports this module
+    if (armed := armed_task_denial(task)) is not None:
+        return armed                     # nothing spent: the armed worker belongs to another task
+    if stage_c_handoff.imported(db, task):
+        row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
+                        .with_for_update().execution_options(populate_existing=True))
+        stage_c_handoff.import_record(db, task, lock=True)   # the last lock: task -> grant -> handoff row
+        now = after_locks(now)   # class B: every check below (grant expiry included) uses the time read after it
+        denial = (_authorization_denial(db, row, task.key, sha, now) or stage_c_handoff.grant_denial(
+            db, task, row.value if row is not None else {}, now, lock=True)
+            or consume_pilot_authorization(db, task.key, sha, run_id, now))   # no standing fallback
+        if denial is None:
+            stage_c_handoff.record_consumption(db, task, run_id)   # the merge gate's binding (merge_denial)
+        return denial
+    pilot = consume_pilot_authorization(db, task.key, sha, run_id, now)
+    if pilot is None or ARMED_TASK_ENV in os.environ:
+        return pilot                     # armed: the one-task grant only, never the standing fallback
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == STANDING_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
+    now = after_locks(now)
     denial = _standing_denial(db, row, _task_paths(task), sha, now)
     if denial:
         return write_authorization_denial(db, task, sha, now) or denial
