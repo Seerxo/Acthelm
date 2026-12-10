@@ -751,6 +751,7 @@ def _lock(path: Path, *, shared: bool = False):
 
 # --------------------------------------------------------------------------- prepare (pre-sign builds)
 
+# ponytail: no caller since prepare measures every image; kept because its rebase-scope tests pin rg.diff_scope.
 def _recipe_changed(cfg: Config, state: dict, sha: str) -> bool:
     paths = rg.git_changed_paths(cfg.clone, state["last_sha"], sha, rg.diff_scope(state))
     return rg.recipe_paths_changed(paths)
@@ -871,11 +872,12 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
         rg._write_atomic(path, {**base, "status": "failed"})
         raise rg.Refused("a built image is not present locally")
     ready = {**base, "status": "ready", "images": images}
-    if _recipe_changed(cfg, state, sha):
-        try:
-            ready["installed"] = api_inventory(images["api"], docker)
-        except Exception as error:
-            ready["installed_problem"] = f"the api image inventory failed: {error}"[:300]
+    # Every new api image is measured, recipe change or not: repository-controlled inputs can change what it installs,
+    # and admission (rg._check_dependencies) refuses any release whose image has no valid inventory.
+    try:
+        ready["installed"] = api_inventory(images["api"], docker)
+    except Exception as error:
+        ready["installed_problem"] = f"the api image inventory failed: {error}"[:300]
     rg._write_atomic(path, ready)
     return {"outcome": "PREPARED", "inputs_digest": digest, "images": images, "attempt": attempt}
 

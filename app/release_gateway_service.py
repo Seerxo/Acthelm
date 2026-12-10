@@ -236,8 +236,9 @@ def _write_bytes(path: Path, data: bytes) -> None:
 
 
 def publish_dependency_observations(cfg: Config, osv: dict, *, candidate_sha: str, host_id: str,
-                                    now: datetime) -> Path:
-    """Sign one candidate's OSV answer (osv_evidence): its advisories, and the query's time and response digest."""
+                                    now: datetime, scope: dict) -> Path:
+    """Sign one candidate's OSV answer (osv_evidence): its advisories, the query's time and response digest, and the
+    exact scope it queried (rg.observation_scope: api image, build inputs, query list digest)."""
     pending = sorted(cfg.outbox.glob("*.observation.json")) if cfg.outbox.is_dir() else []
     if pending:
         raise rg.Refused("an authenticated dependency observation is still awaiting host acknowledgement")
@@ -246,7 +247,7 @@ def publish_dependency_observations(cfg: Config, osv: dict, *, candidate_sha: st
     statement = rg.observation_envelope(
         osv["vulnerable"], host_id=host_id, repository=cfg.repository, branch=cfg.branch,
         candidate_sha=candidate_sha, sequence=sequence, issued_at=now, queried_at=osv["queried_at"],
-        response_sha256=osv["response_sha256"],
+        response_sha256=osv["response_sha256"], scope=scope,
     )
     raw = rg.observation_envelope_file(statement, rg.sign(statement, cfg.gateway_key, rg.NS_OBSERVATION))
     digest = hashlib.sha256(raw).hexdigest()
@@ -279,7 +280,8 @@ def _acknowledged_observation(cfg: Config, path: Path) -> dict | None:
     return {"candidate_sha": event["candidate_sha"], "envelope_sha256": digest,
             "queried_at": event["queried_at"], "response_sha256": event["response_sha256"],
             "sequence": event["observation_sequence"], "record_sha256": event["record_sha256"],
-            "observations": envelope["observations"], "observations_sha256": event["observations_sha256"]}
+            "observations": envelope["observations"], "observations_sha256": event["observations_sha256"],
+            "scope": {k: event.get(k) for k in rg.OBSERVATION_SCOPE_FIELDS}}
 
 
 def _host_id(cfg: Config) -> str:
@@ -337,7 +339,8 @@ def _read_state(path: Path) -> dict:
     except (OSError, ValueError):
         raise rg.Refused("gateway state is unreadable; the founder must restore it") from None
     if not isinstance(state, dict) or not all(isinstance(state.get(k, {}), dict)
-                                              for k in ("attempts", "done", "rejected_on")):
+                                              for k in ("attempts", "done", "rejected_on")) \
+            or not isinstance(state.get("awaiting", []), list):
         raise rg.Refused("gateway state is malformed; the founder must restore it")
     return state
 
@@ -526,6 +529,14 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
     attempts = state.get("attempts", {}).get(sha, 0)
     if attempts >= MAX_ATTEMPTS:
         return record("GIVEN_UP", sha=sha, reason=f"{attempts} infrastructure failures; the founder decides")
+    # An earlier release the host may still admit holds every later candidate before it is observed: a later envelope
+    # would change the record its receipt names and reject it for good. Waiting counts no attempt.
+    wait, awaiting = _outstanding(cfg, state, ledger, sha, now)
+    state = {**state, "awaiting": awaiting}
+    if wait:
+        return record("WAITING", sha=sha, reason=wait)
+    if rg.read_ledger(cfg.ledger) != ledger:     # the host moved on while the queue was read: decide on what it holds
+        return record("WAITING", sha=sha, reason="the host ledger changed during this tick")
     try:
         subprocess.run(["git", "-C", str(cfg.clone), "merge-base", "--is-ancestor", parent, sha], check=True,
                        capture_output=True)
@@ -566,35 +577,46 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
         if images is None:
             return record("WAITING", sha=sha, reason=wait)
 
-    # A recipe change is reviewed with dependency evidence the host rebuilds (rg._dependency_packet): it needs the
-    # founder's build record for this exact commit with the measured api inventory. Until then: wait, uncounted.
+    # Every release's api image needs the founder's measured inventory (rg._check_dependencies), from the record for
+    # exactly these image inputs, new or reused images alike. A recipe change is also reviewed with dependency evidence
+    # the host rebuilds (rg._dependency_packet), which needs a build of this commit. Until then: wait, uncounted.
     recipe = rg.recipe_paths_changed(paths)
-    build = None
-    if recipe:
-        build, problem = read_build_record(cfg.builds, inputs)
-        if (problem or not isinstance(build, dict) or build.get("recipe") != "founder"
-                or build.get("built_from_sha") != sha or not rg.installed_ok(build.get("installed"))
-                or build["installed"]["image"] != images["api"]):
-            return record("WAITING", sha=sha, reason="a recipe change needs the founder's build record for this commit "
-                          "with the measured api inventory: the founder must run prepare --founder (or --retry)")
+    if recipe and inputs == ledger.get("bound_inputs"):      # the host refuses the same (rg.verify_release)
+        return _decide(cfg, state, sha, "REFUSED", rg.RECIPE_REUSE, now)
+    build, problem = read_build_record(cfg.builds, inputs)
+    if (problem or not isinstance(build, dict) or build.get("status") != "ready" or build.get("recipe") != "founder"
+            or (recipe and build.get("built_from_sha") != sha)
+            or build.get("images") != images or not rg.installed_ok(build.get("installed"))
+            or build["installed"]["image"] != images["api"]):
+        return record("WAITING", sha=sha, reason="this release's api image has no founder build record for it with a "
+                      "measured inventory: the founder must run prepare --founder (or --retry)")
+    try:
+        scope = rg.observation_scope(build["installed"], inputs,
+                                     rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES),
+                                     rg.git_blob_text(cfg.clone, running, "requirements.txt", rg.MAX_LOCK_BYTES))
+    except Exception as error:
+        return _infra(cfg, state, sha, attempts, f"dependency scope failed: {type(error).__name__}: {str(error)[:200]}",
+                      now)
 
     # Every candidate is observed (OSV) and acknowledged by the host before any decision; the OSV answer is kept so a
     # recipe change's review packet carries exactly the observation the host acknowledged.
-    # A re-prepared build (another measured inventory) is observed again: OSV must cover exactly what it installs.
-    # So is one whose acknowledged query is outside the freshness window the host enforces at admission, or whose
-    # receipt is not of the kept OSV answer: a new signed envelope; the host's record keeps every earlier advisory.
-    installed = build["installed"]["packages"] if recipe else None
+    # Another scope (a re-prepared image, another inventory, lock or running lock) is observed again: OSV must cover
+    # exactly what the image installs. So is one whose acknowledged query is outside the freshness window the host
+    # enforces at admission, or whose receipt is not of the kept OSV answer: a new signed envelope; the host's record
+    # keeps every earlier advisory.
+    installed = build["installed"]["packages"]
     observed_candidate, observed_osv = state.get("observed_candidate"), state.get("observed_osv")
     if (not isinstance(observed_candidate, dict) or observed_candidate.get("candidate_sha") != sha
             or not isinstance(observed_osv, dict) or observed_osv.get("candidate_sha") != sha
-            or observed_osv.get("installed") != installed
+            or observed_osv.get("scope") != scope or observed_candidate.get("scope") != scope
             or not _observation_current(observed_candidate, observed_osv, now)):
         collector = collect_observations or collect_dependency_observations
         try:
             osv = collector(cfg, sha, running, installed, now)
-            state = {**state, "observed_osv": {"candidate_sha": sha, "installed": installed, "osv": osv}}
+            state = {**state, "observed_osv": {"candidate_sha": sha, "scope": scope, "osv": osv}}
             _write_json(cfg.state, state)
-            path = publish_dependency_observations(cfg, osv, candidate_sha=sha, host_id=_host_id(cfg), now=now)
+            path = publish_dependency_observations(cfg, osv, candidate_sha=sha, host_id=_host_id(cfg), now=now,
+                                                   scope=scope)
         except Exception as error:
             return _infra(cfg, state, sha, attempts,
                           f"dependency observation failed: {type(error).__name__}: {str(error)[:200]}", now)
@@ -677,6 +699,9 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
             "migration_to": ""}
     if risk != "low" or migration or not policy["auto_release"] or reviewer_already_rejected or ledger.get("chain_base"):
         draft = {**base, "approver": "founder", "evidence": evidence}
+        # Recorded before the draft exists: the founder may move or delete the file, never end the wait that way.
+        state = {**state, "awaiting": [*state.get("awaiting", []), _awaiting_entry(draft)]}
+        _write_json(cfg.state, state)
         _write_json(cfg.founder_queue / f"{base['sequence']:06d}-{sha}.json", draft)
         why = ("the first release after a rebase" if ledger.get("chain_base") else
                "automatic release is off" if not policy["auto_release"] else
@@ -697,6 +722,69 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
     os.replace(cfg.outbox / f".{name}.sig", cfg.outbox / f"{name}.sig")
     os.replace(cfg.outbox / f".{name}.json", cfg.outbox / f"{name}.json")   # the host picks up .json last
     return _decide(cfg, state, sha, "SIGNED", name, now)
+
+
+def _awaiting_entry(m) -> dict | None:
+    """What decides whether a queued manifest or draft can still be admitted. None when it can never be: no manifest
+    shape or no receipt the host could match (verify_observation_receipt needs both fields), as in old drafts."""
+    evidence = m.get("evidence") if isinstance(m, dict) else None
+    receipt = evidence.get("dependencies") if isinstance(evidence, dict) else None
+    if not isinstance(receipt, dict) or not {"record_sha256", "queried_at"} <= set(receipt):
+        return None
+    return {"sha": m.get("sha"), "sequence": m.get("sequence"), "parent_sha": m.get("parent_sha"),
+            "approver": m.get("approver"), "expires_at": m.get("expires_at"),
+            "record_sha256": receipt["record_sha256"], "queried_at": receipt["queried_at"]}
+
+
+def _outstanding(cfg: Config, state: dict, ledger: dict, sha: str, now: datetime) -> tuple[str | None, list]:
+    """(WAIT reason or None, the state's founder drafts still outstanding). Outstanding: a release for another commit
+    the host may still admit with the record its receipt names, from every gateway manifest in the outbox (only the
+    gateway writes it, under this tick's lock; the host only moves entries out), every founder draft recorded in the
+    state (before its file was written) and every draft in the founder queue. One is resolved once the ledger passes
+    its sequence or parent (applied, reconciled, rebased), once the record differs from its receipt's (it can never
+    verify again), or once it is too old to admit: a gateway manifest at its expiry, a founder's (who may re-date a
+    draft) when its receipt goes stale. Clock skew is added to both. Unreadable entries keep the wait."""
+    try:
+        record = hashlib.sha256(rg.dependency_observation_path(cfg.ledger).read_bytes()).hexdigest()
+    except FileNotFoundError:
+        record = None
+    entries = [(entry, "a founder draft") for entry in state.get("awaiting", [])]
+    for box, what in ((cfg.outbox, "a signed release"), (cfg.founder_queue, "a founder draft")):
+        for path in sorted(box.glob("*.json")) if box.is_dir() else []:
+            if path.name.startswith(".") or path.name.endswith(".observation.json"):
+                continue
+            try:
+                if not stat.S_ISREG(os.lstat(path).st_mode):        # as the host skips it (release_host._regular)
+                    continue
+                raw = path.read_text()
+            except FileNotFoundError:                               # the host moved it away meanwhile
+                continue
+            try:
+                entries.append((_awaiting_entry(json.loads(raw)), f"{what} ({path.name})"))
+            except (OSError, ValueError, RecursionError):           # not even JSON: it cannot be judged
+                return f"unreadable queued release {path.name} awaits the founder", state.get("awaiting", [])
+    skew = timedelta(seconds=rg.CLOCK_SKEW_S)
+
+    def until(entry):                      # when it stops being admissible; None once resolved or never admissible
+        if not isinstance(entry, dict) or entry.get("sha") == sha \
+                or entry.get("parent_sha") != rg.chain_parent(ledger) or type(entry.get("sequence")) is not int \
+                or entry["sequence"] <= ledger.get("last_sequence", 0) or entry.get("record_sha256") != record:
+            return None
+        try:                               # a receipt time the host could match is valid; an expiry it admits too
+            end = rg._ts(entry.get("queried_at")) + timedelta(seconds=rg.MAX_LIFETIME_S) + skew
+            if entry.get("approver") == "gateway":
+                end = min(end, rg._ts(entry.get("expires_at")) + skew)
+        except rg.Refused:
+            return None
+        return end if now < end else None
+
+    open_ = [(entry, what, end) for entry, what in entries if (end := until(entry))]
+    kept = [entry for entry, what, _ in open_ if what == "a founder draft"]
+    if not open_:
+        return None, kept
+    entry, what, end = open_[0]
+    return (f"{what} for {entry['sha']} awaits the host (applied, rejected, reconciled or expired) until "
+            f"{end.isoformat()} at the latest: no later candidate is observed meanwhile"), kept
 
 
 def _observation_current(receipt: dict, observed: dict, now: datetime) -> bool:

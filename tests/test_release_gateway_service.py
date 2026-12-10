@@ -49,7 +49,7 @@ def seed_required_paths(root: Path) -> None:
             continue
         if "." in target.name or target.name == "Dockerfile":
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("\n")
+            target.write_text("demo==1\n" if rel == "requirements.txt" else "\n")   # every release has a lock
         else:
             target.mkdir(parents=True)
             (target / ".keep").write_text("")
@@ -121,17 +121,32 @@ class World:
         return rg.inputs_digest(rg.release_archive(repo or self.work, sha))
 
     def prepare(self, sha, repo=None):
-        """What root's `prepare` writes: a ready build record for exactly this commit's image inputs. Image IDs are
-        addressed by those inputs, so two commits with the same tree name the same four images (as production does)."""
+        """What root's founder `prepare` writes: a ready build record for exactly this commit's image inputs, with the
+        api image's measured inventory (here: exactly what the commit's lock installs; none when it has no usable
+        lock). Image IDs are addressed by those inputs, so two commits with the same tree name the same four images
+        (as production does)."""
         try:
             digest = self.inputs_of(sha, repo)
         except (rg.Refused, subprocess.CalledProcessError):
             return None                       # an archive that would ship other bytes: no record, and no release
+        try:
+            pins = rg.parse_pins(sh(repo or self.work, "git", "show", f"{sha}:requirements.txt"))
+            measured = {"installed": {"image": bound(digest)["api"], "packages": sorted(
+                [n, v] for n, v in rg.applicable_packages(pins).items())}}
+        except (rg.Refused, subprocess.CalledProcessError):
+            measured = {}
         (self.builds / f"{digest}.json").write_text(json.dumps({
-            "inputs_digest": digest, "built_from_sha": sha, "repository": "seerxo/os", "recipe": "fixture",
+            "inputs_digest": digest, "built_from_sha": sha, "repository": "seerxo/os", "recipe": "founder",
             "bootstrap": False, "attempt": 1, "built_at": NOW.isoformat(), "status": "ready",
-            "images": bound(digest)}))
+            "images": bound(digest)} | measured))
         return digest
+
+    def scope(self, sha):
+        """The observation scope the host rebuilds for `sha` (rg.observation_scope) from the record and both locks."""
+        record, _ = svc.read_build_record(self.builds, self.inputs_of(sha))
+        running = json.loads(self.cfg.ledger.read_text())["last_sha"]
+        return rg.observation_scope(record["installed"], self.inputs_of(sha),
+                                    *(sh(self.work, "git", "show", f"{c}:requirements.txt") for c in (sha, running)))
 
     def push(self, force=False):
         sh(self.work, "git", "push", "-q", *(["--force"] if force else []), "origin", "main")
@@ -177,6 +192,7 @@ class World:
                  "changed_paths": rg.git_changed_paths(self.work, ledger["last_sha"], m["sha"]),
                  "ancestor_of_parent": True, "diff": rg.git_release_diff(self.work, ledger["last_sha"], m["sha"]),
                  "inputs_digest": digest, "build_record": record, "driver_bound": True, "driver_sha256": DRIVER,
+                 "lock": sh(self.work, "git", "show", f"{m['sha']}:requirements.txt"),
                  "images_present": True, "anchored_images": True}
         return rg.verify_release(raw, sig, policy=policy, founder_key=self.keys["founder"][1], host_facts=facts,
                                  state=ledger, now=NOW)
@@ -657,7 +673,131 @@ def test_an_expired_cached_observation_is_refreshed_before_any_check_or_review(w
     assert signed["outcome"] == "SIGNED" and len(w.review_calls) == 1
     evidence = json.loads((w.cfg.outbox / f"{signed['detail']}.json").read_text())["evidence"]["dependencies"]
     assert evidence["queried_at"] == later.isoformat()
-    assert rg.verify_observation_receipt(w.cfg.ledger, sha, evidence, later)["queried_at"] == later.isoformat()
+    assert rg.verify_observation_receipt(w.cfg.ledger, sha, evidence, later, w.scope(sha))["queried_at"] \
+        == later.isoformat()
     assert rg.committed_dependency_observations(w.cfg.ledger) == {"old==1": ["GHSA-old"]}   # cumulative
     with pytest.raises(rg.Refused, match="stale or future-dated"):
-        rg.verify_observation_receipt(w.cfg.ledger, sha, evidence, later + timedelta(seconds=rg.MAX_LIFETIME_S + 60))
+        rg.verify_observation_receipt(w.cfg.ledger, sha, evidence, later + timedelta(seconds=rg.MAX_LIFETIME_S + 60),
+                                      w.scope(sha))
+
+
+def test_osv_scope_is_measured(w, monkeypatch):
+    """E12: a recipe-neutral candidate reusing the running images is observed over what the api image measurably
+    installs (its founder record), every pin and replaced versions; the signed envelope names that exact scope."""
+    sha = w.commit("docs", **{"docs/HANDOFF.md": "new\n"})   # same image inputs: the running images are reused
+    w.push()
+    record_path = w.builds / f"{w.base_inputs}.json"
+    record = json.loads(record_path.read_text())
+    record["installed"]["packages"] = sorted([*record["installed"]["packages"], ["measured-only", "3"]])
+    record_path.write_text(json.dumps(record))
+    asked = []
+
+    def fetch(path, body):
+        asked.extend((q["package"]["name"], q["version"]) for q in body["queries"])
+        return json.dumps({"results": [{} for _ in body["queries"]]}).encode()
+    real = svc.osv_evidence
+    monkeypatch.setattr(svc, "osv_evidence", lambda facts, now: real(facts, now, fetch=fetch))
+    out = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review)
+    assert out["reason"].startswith("dependency observations published")
+    assert asked == [("demo", "1"), ("measured-only", "3"), ("pip", "25.0.1")]
+    statement, _ = rg._observation_envelope_file((w.cfg.outbox / out["observation"]).read_bytes())
+    envelope = json.loads(statement)
+    assert {k: envelope[k] for k in rg.OBSERVATION_SCOPE_FIELDS} == {
+        "image": w.bound["api"], "inputs_digest": w.base_inputs,
+        "queries_sha256": hashlib.sha256(rg.canonical(asked)).hexdigest()}
+    assert sha == envelope["candidate_sha"]
+
+
+def test_reuse_needs_inventory(w):
+    """Reused running images without the founder's measured inventory: wait, no attempt, check, review or envelope."""
+    w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+    record_path = w.builds / f"{w.base_inputs}.json"
+    record_path.write_text(json.dumps({k: v for k, v in json.loads(record_path.read_text()).items() if k != "installed"}))
+    out = w.tick()
+    assert out["outcome"] == "WAITING" and "measured inventory" in out["reason"]
+    assert w.check_calls == [] and w.review_calls == [] and not list(w.cfg.outbox.glob("*.observation.json"))
+    assert "attempts" not in json.loads(w.cfg.state.read_text())
+
+
+# --------------------------------------------------------------------------- one outstanding release at a time
+
+def test_a_signed_release_holds_later_candidates_until_the_host_can_no_longer_admit_it(w):
+    m = w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+    name = w.tick()["detail"]
+    n = w.commit("docs 2", **{"docs/HANDOFF.md": "newer\n"})
+    w.push()
+    held = w.tick()
+    assert held["outcome"] == "WAITING" and f"a signed release ({name}.json) for {m}" in held["reason"]
+    assert not list(w.cfg.outbox.glob("*.observation.json")) and n not in json.loads(w.cfg.state.read_text())["attempts"]
+    ledger, state, path = json.loads(w.cfg.ledger.read_text()), svc._read_state(w.cfg.state), w.cfg.outbox / f"{name}.json"
+
+    def wait(now=NOW, ledger=ledger, head=n):
+        return svc._outstanding(w.cfg, state, ledger, head, now)[0]
+    end = NOW + svc.MANIFEST_LIFETIME + timedelta(seconds=rg.CLOCK_SKEW_S)
+    assert wait(end - timedelta(seconds=1)) and wait(end) is None                    # expired, skew included
+    assert wait(head=m) is None                                                       # its own commit never waits
+    assert wait(ledger=ledger | {"last_sequence": 7}) is None     # applied, or reconciled (every outcome lifts the floor)
+    assert wait(ledger=ledger | {"last_sha": "f" * 40}) is None                       # recovered or rebased elsewhere
+    raw = path.read_bytes()
+    path.unlink()                                                                     # rejected: moved out of the outbox
+    assert wait() is None
+    path.write_bytes(b"{")
+    assert "unreadable queued release" in wait()                                    # fail closed, the file named
+    path.write_bytes(raw)
+    assert wait()
+    rg.write_dependency_observations(w.cfg.ledger, {"other==9": ["GHSA-x"]})        # its receipt can never verify again
+    assert wait() is None
+
+
+def test_a_founder_draft_holds_later_candidates_until_its_receipt_goes_stale(w):
+    m = w.commit("risky", **{"app/main.py": "x = 2\n"})
+    w.push()
+    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"
+    state = svc._read_state(w.cfg.state)
+    entry, = state["awaiting"]
+    assert entry["sha"] == m and entry["approver"] == "founder"
+    n = w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+    ledger, draft = json.loads(w.cfg.ledger.read_text()), next(w.cfg.founder_queue.iterdir())
+    end = rg._ts(entry["queried_at"]) + timedelta(seconds=rg.MAX_LIFETIME_S + rg.CLOCK_SKEW_S)
+    assert rg._ts(json.loads(draft.read_text())["expires_at"]) < end    # a re-dated founder copy still cannot outlive it
+    raw = draft.read_bytes()
+    draft.unlink()
+    assert "a founder draft for" in svc._outstanding(w.cfg, state, ledger, n, end - timedelta(seconds=1))[0]
+    assert svc._outstanding(w.cfg, state, ledger, n, end) == (None, [])              # stale: resolved and pruned
+    draft.write_bytes(raw)                                                            # state written before this change
+    assert "a founder draft (" in svc._outstanding(w.cfg, {}, ledger, n, NOW)[0]
+    assert svc._outstanding(w.cfg, state | {"awaiting": [{"sha": n}]}, ledger, m, NOW) == (None, [])  # inadmissible
+    reviews, held = len(w.review_calls), w.tick()
+    assert held["outcome"] == "WAITING" and "a founder draft" in held["reason"] and len(w.review_calls) == reviews
+
+
+def test_a_recipe_change_that_cannot_change_the_images_is_refused_before_it_is_observed(w):
+    sha = w.commit("in only", **{"requirements.in": "demo\n"})
+    w.push()
+    out = w.tick()
+    assert out["outcome"] == "REFUSED" and out["detail"] == rg.RECIPE_REUSE
+    assert w.check_calls == w.review_calls == [] and not list(w.cfg.outbox.glob("*.observation.json"))
+    assert "attempts" not in json.loads(w.cfg.state.read_text()) and w.tick()["outcome"] == "ALREADY_DECIDED"
+    assert w.inputs_of(sha) == w.base_inputs
+
+
+def test_old_or_vanished_queue_entries_never_wedge_the_gateway(w, monkeypatch):
+    """Drafts are never deleted: one of an older shape, or one with no usable receipt, can never be admitted and does
+    not hold N. An entry the host moves away while the gateway scans is skipped, as the host skips it."""
+    n = w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+    ledger = json.loads(w.cfg.ledger.read_text())
+    w.cfg.founder_queue.mkdir()
+    old = {"sha": "a" * 40, "parent_sha": "b" * 40, "sequence": 3, "approver": "founder",
+           "evidence": {"dependencies": {"envelope_sha256": "c" * 64}}}
+    (w.cfg.founder_queue / "000003-old.json").write_text(json.dumps(old))
+    (w.cfg.founder_queue / "000007-noreceipt.json").write_text(json.dumps(
+        old | {"sequence": 7, "parent_sha": w.base, "expires_at": "x"}))
+    assert svc._outstanding(w.cfg, {}, ledger, n, NOW) == (None, [])
+    real = os.lstat
+    monkeypatch.setattr(svc.os, "lstat", lambda p, *a: (_ for _ in ()).throw(FileNotFoundError(p))
+                        if str(p).endswith("old.json") else real(p, *a))
+    assert svc._outstanding(w.cfg, {}, ledger, n, NOW) == (None, [])

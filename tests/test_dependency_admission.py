@@ -2,6 +2,7 @@
 inventory is exactly the lock; recipe-neutral releases are unchanged. Plus the pure provenance/OSV validators."""
 import itertools
 import io
+import json
 import tarfile
 from datetime import timedelta
 from types import SimpleNamespace
@@ -10,8 +11,9 @@ import pytest
 
 from app import release_gateway as rg, release_gateway_service as svc, release_host as host
 from tests.test_dependency_inventory import _inventory_tar
-from tests.test_release_gateway import (LOW, NOW, PARENT, SHA, STATE, _keys, bound, facts, keys,  # noqa: F401
-                                        manifest, policy, refused, release, signed_review)
+from tests.test_release_gateway import (LOW, NOW, PARENT, RUNNING_RECORD, SHA, STATE, _keys, bound,  # noqa: F401
+                                        facts, keys, manifest, observed, policy, refused, release, scope_of, seed,
+                                        signed_review, transact)
 
 RECIPE = [*LOW, "requirements.txt"]
 NEW_INPUTS = "ab" * 32
@@ -59,13 +61,45 @@ def recipe_release(keys, policy, *, rec=None, host_over=None, signer="founder", 
     return release(keys, policy, m, signer, host=host_facts)
 
 
-# --------------------------------------------------------------------------- recipe-neutral compatibility
+# --------------------------------------------------------------------------- E12: every release, new or reused images
 
-def test_recipe_neutral_releases_need_no_inventory(keys, policy):
-    assert release(keys, policy, manifest())["sha"] == SHA                       # gateway, running images
-    neutral = {"status": "ready", "inputs_digest": NEW_INPUTS, "images": IMAGES}  # no recipe, no installed
-    assert release(keys, policy, manifest(approver="founder", images=IMAGES), "founder",
-                   host=facts(inputs_digest=NEW_INPUTS, build_record=neutral))["sha"] == SHA
+NEUTRAL_LOCK = "demo==1.0\n"                     # what record()'s PACKAGES install, without a recipe change
+REUSED = [  # (record override, refusal) for the running images' own record, as a gateway release reuses them
+    ({}, None),                                                            # measured for PARENT: never restamped
+    ({"installed": None}, "measured package inventory"),
+    ({"installed_problem": "boom"}, "inventory is missing"),
+    ({"recipe": "auto"}, "founder prepared"),
+    ({"status": "failed"}, "ready build record"),
+    ({"images": IMAGES}, "not for the exact api image"),                   # re-prepared to other images since
+    ({"installed": {"image": IMAGES["api"], "packages": PACKAGES}}, "not for the exact api image"),
+]
+NEW = [  # (record override, refusal) for new images a recipe-neutral founder release names
+    ({}, None),
+    ({"built_from_sha": PARENT}, None),                                    # same inputs, honest provenance kept
+    ({"installed": None}, "measured package inventory"),
+    ({"installed_problem": "boom"}, "inventory is missing"),
+    ({"installed": {"image": IMAGES["api"], "packages": [["demo", "1.1"], ["pip", "25.0.1"]]}},
+     "does not install exactly the lock"),
+]
+
+
+@pytest.mark.parametrize("over,match", REUSED, ids=itertools.count())
+def test_reused_images(keys, policy, over, match):
+    host = facts(build_record={**RUNNING_RECORD, **over})
+    if match:
+        refused(match, release, keys, policy, manifest(), host=host)
+    else:
+        assert release(keys, policy, manifest(), host=host)["sha"] == SHA
+
+
+@pytest.mark.parametrize("over,match", NEW, ids=itertools.count())
+def test_new_images(keys, policy, over, match):
+    host = facts(inputs_digest=NEW_INPUTS, lock=NEUTRAL_LOCK, build_record=record(**over))
+    m = manifest(approver="founder", images=IMAGES)
+    if match:
+        refused(match, release, keys, policy, m, "founder", host=host)
+    else:
+        assert release(keys, policy, m, "founder", host=host)["sha"] == SHA
 
 
 # --------------------------------------------------------------------------- recipe-changing releases
@@ -122,7 +156,9 @@ def test_an_unreadable_or_malformed_lock_fails_closed(keys, policy, lock, match)
 
 
 def test_reusing_the_running_images_does_not_skip_dependency_admission(keys, policy):
-    """requirements.in alone: inputs and images unchanged, so _check_images returns early; the gate still runs."""
+    """requirements.in alone: inputs and images unchanged, so _check_images returns early; the gate still runs. A
+    record restamped as built from this commit for the running images is the misleading reuse: refused, as is an
+    honest one (built_from_sha PARENT), whose packet could not be of this commit's build."""
     reuse = {"changed_paths": [*LOW, "requirements.in"], "inputs_digest": STATE["bound_inputs"], "lock": LOCK,
              "previous_lock": PREVIOUS}
     rec = record(inputs_digest=STATE["bound_inputs"], images=bound(PARENT),
@@ -130,7 +166,10 @@ def test_reusing_the_running_images_does_not_skip_dependency_admission(keys, pol
     m = manifest(approver="founder", changed_paths=reuse["changed_paths"],
                  evidence=evidence(rec, STATE["bound_inputs"]))
     refused("ready build record", release, keys, policy, m, "founder", host=facts(**reuse, build_record=None))
-    assert release(keys, policy, m, "founder", host=facts(**reuse, build_record=rec))["sha"] == SHA
+    for built in (rec, {**rec, "built_from_sha": PARENT}):
+        refused("leaves the image inputs unchanged", release, keys, policy, m, "founder",
+                host=facts(**reuse, build_record=built))
+    assert recipe_release(keys, policy)["sha"] == SHA          # a recipe change with its own new images still passes
 
 
 def test_existing_signature_review_and_risk_checks_still_come_first(keys, policy):
@@ -232,7 +271,7 @@ def test_a_legacy_review_cannot_stand_in_for_a_recipe_change(keys, policy):
 
 @pytest.mark.parametrize("host_over,match", [
     ({"previous_lock": "demo==0.8\n"}, "review is about another diff"),            # pins_changed is the host's own
-    ({"inputs_digest": "cd" * 32, "build_record": record(inputs_digest="cd" * 32)}, "review is about another diff"),
+    ({"inputs_digest": "ce" * 32, "build_record": record(inputs_digest="ce" * 32)}, "review is about another diff"),
     ({"lock": "demo==1.0\nwinonly==2.0 ; sys_platform == 'win32'\n"}, "without --hash"),
     ({"build_record": record(built_from_sha=PARENT)}, "prepared for another commit"),
     ({"build_record": record(attempt=2)}, "review is about another diff"),           # install copied from the record
@@ -288,3 +327,52 @@ def test_missing_dependency_lock_fails_closed(host_facts):
         rg.check_known_vulnerabilities(
             {"evidence": {}}, host_facts, {}
         )
+
+
+# --------------------------------------------------------------------------- E12: the observation is the host's scope
+
+def _new_images_host():
+    return facts(inputs_digest=NEW_INPUTS, lock=NEUTRAL_LOCK, build_record=record())
+
+
+@pytest.mark.parametrize("scope_over,host", [
+    ({"image": IMAGES["api"]}, None),                       # another api image than the one the release starts
+    ({"inputs_digest": NEW_INPUTS}, None),                  # other build inputs
+    ({"queries_sha256": "9" * 64}, None),                   # another query list
+    ({}, facts(previous_lock="fixture-dependency==0.9\n")),  # the host's own pins_changed adds a replaced version
+    ({}, "new"),                                            # observed the running image; the release starts new ones
+], ids=itertools.count())
+def test_observation_scope(keys, tmp_path, scope_over, host):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+    m = manifest(approver="founder", images=IMAGES) if host == "new" else manifest()
+    host = _new_images_host() if host == "new" else host or facts()
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, scope=scope_of(facts()) | scope_over)
+    refused("does not cover this release's measured api image", transact, keys, ledger, m,
+            "founder" if m["approver"] == "founder" else "gateway", host=host)
+    assert "pending" not in json.loads(ledger.read_text())
+
+
+def test_new_images_observed_in_scope(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+    m = manifest(approver="founder", images=IMAGES)
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, scope=scope_of(_new_images_host()))
+    assert transact(keys, ledger, m, "founder", host=_new_images_host())["sha"] == SHA
+
+
+def test_unscoped_receipt(keys, tmp_path, monkeypatch):
+    """An acknowledgement in the earlier (pre-scope) shape stays readable history but never authorizes a release."""
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+    append = rg._append_history
+    with monkeypatch.context() as patch:
+        patch.setattr(rg, "_append_history", lambda path, event: append(path, {
+            k: v for k, v in event.items() if k not in rg.OBSERVATION_SCOPE_FIELDS}))
+        old = observed(keys, ledger, SHA)
+    assert "queried_at" in rg.observation_imports(ledger)[0] and "image" not in rg.observation_imports(ledger)[0]
+    m = manifest()
+    m["evidence"]["dependencies"] = old
+    refused("no matching host acknowledgement", transact, keys, ledger, m)
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA)              # a fresh scoped one: admitted
+    assert transact(keys, ledger, m)["sha"] == SHA

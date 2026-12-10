@@ -279,6 +279,24 @@ def osv_queries(packages: list, pins: list, changed: list) -> list[tuple[str, st
                   | {(n, old.split(" ; ")[0]) for n, old, _ in changed if old})
 
 
+OBSERVATION_SCOPE_FIELDS = ("image", "inputs_digest", "queries_sha256")
+
+
+def observation_scope(installed, inputs_digest: str, lock, previous) -> dict:
+    """What one OSV observation must cover, as gateway and host each derive it from their own facts: the api image
+    and build inputs whose measured inventory was queried, and the digest of the exact osv_queries list (measured
+    packages, every pin, the versions the pins replace). An unreadable lock or inventory refuses."""
+    if not installed_ok(installed) or not digest_ok(inputs_digest):
+        raise Refused("no measured package inventory to scope a dependency observation")
+    if not isinstance(lock, str):
+        raise Refused("missing dependency lock")
+    pins = parse_pins(lock)
+    queries = osv_queries(installed["packages"], pins,
+                          pins_changed(parse_pins(previous) if isinstance(previous, str) else [], pins))
+    return {"image": installed["image"], "inputs_digest": inputs_digest,
+            "queries_sha256": hashlib.sha256(canonical(queries)).hexdigest()}
+
+
 def installed_ok(value) -> bool:
     """An api_inventory result exactly: one image ID and a sorted, non-empty list of unique normalised name/version."""
     packages = value.get("packages") if isinstance(value, dict) else None
@@ -815,6 +833,13 @@ def recipe_paths_changed(changed_paths: list[str]) -> bool:
     return any(path in RECIPE_PATHS for path in changed_paths)
 
 
+# A recipe change is reviewed as a build of its own commit (_dependency_packet). One whose image inputs are the running
+# release's (requirements.in is not shipped) can only reuse, or rebuild and restamp, images measured for another
+# commit: refused at the gateway and the host. Recipe-neutral releases keep reusing the running images.
+RECIPE_REUSE = ("a recipe change that leaves the image inputs unchanged (requirements.in alone) would reuse images "
+                "built from another commit: ship it with the requirements.txt it produces")
+
+
 # These paths and the build recipe always need the founder, whatever the signed policy lists.
 FOUNDER_ONLY_PATHS = ("docker-compose.yml", "migrations/*", "scripts/*", "ops/*", "alembic.ini",
                       "app/release_gateway.py", "app/review_signer.py", "app/release_host.py",
@@ -1246,24 +1271,26 @@ def _check_images(m: dict, host_facts: dict, state: dict) -> None:
         raise Refused("manifest images differ from the host's build record for these inputs")
 
 
-def _check_dependencies(m: dict, host_facts: dict) -> None:
-    """E10: a release that changes the build recipe ships only images the founder prepared on this host, whose api
-    image's measured site-packages (api_inventory, read from the stopped image) is exactly the lock at this commit.
-    Everything comes from the host: the root-written build record for these inputs and the lock read from its clone."""
+def _check_dependencies(m: dict, host_facts: dict) -> dict:
+    """E10/E12, for every release: the api image it starts was prepared by the founder on this host and its measured
+    site-packages (api_inventory, read from the stopped image) is exactly the lock at this commit. Everything comes
+    from the host: the root-written build record for these exact image inputs (keyed and checked by inputs digest),
+    whose images are exactly the manifest's, and the lock read from its clone. Reused images keep the record that
+    measured them, built_from_sha included: it is never restamped as built from this commit (a recipe change's
+    dependency packet, _dependency_packet, separately requires a build of this commit). Returns the inventory."""
     record = host_facts.get("build_record")
     if not isinstance(record, dict) or record.get("status") != "ready" \
             or record.get("inputs_digest") != host_facts.get("inputs_digest"):
-        raise Refused("a recipe change needs a ready build record for these image inputs: the founder must run prepare")
+        raise Refused("every release needs a ready build record for its image inputs: the founder must run prepare")
     if record.get("recipe") != "founder":
-        raise Refused("a recipe change ships only images the founder prepared")
+        raise Refused("a release ships only images the founder prepared")
     if "installed_problem" in record:
         raise Refused(f"the api image inventory is missing: {str(record['installed_problem'])[:200]}")
     installed = record.get("installed")
     if not installed_ok(installed):
-        raise Refused("a recipe change needs the api image's measured package inventory: the founder must run "
-                      "prepare --retry")
-    api = m["images"]["api"]
-    if not images_ok(record.get("images")) or record["images"]["api"] != api or installed["image"] != api:
+        raise Refused("this release needs the api image's measured package inventory: the founder must run "
+                      "prepare --founder")
+    if not images_ok(record.get("images")) or record["images"] != m["images"] or installed["image"] != m["images"]["api"]:
         raise Refused("the measured package inventory is not for the exact api image this release names")
     lock = host_facts.get("lock")
     if not isinstance(lock, str):
@@ -1271,6 +1298,7 @@ def _check_dependencies(m: dict, host_facts: dict) -> None:
     problem = inventory_problem(installed["packages"], parse_pins(lock))
     if problem:
         raise Refused(f"the api image does not install exactly the lock: {problem}"[:300])
+    return installed
 
 
 MEASUREMENTS = "dependency_measurements"       # manifest evidence: the gateway's network results, nothing else
@@ -1307,20 +1335,18 @@ def _dependency_packet(m: dict, host_facts: dict, now: datetime) -> dict:
 def check_known_vulnerabilities(m: dict, host_facts: dict, observations: dict | None) -> None:
     """Never admit a known vulnerable applicable dependency. Known: the host's cumulative, authenticated observation
     record (advisories are never erased) plus this release's own OSV answer. Applicable: what the release's api image
-    installs (the measured inventory for a recipe change; otherwise the base packages and the pins whose markers hold,
-    which the running images already install). Changed-from versions this release removes are not applicable."""
+    measurably installs (its build record's inventory, which _check_dependencies has matched to the lock), new or
+    reused images alike. Changed-from versions this release removes are not applicable."""
     known = merge_vulnerability_observations(
         observations or {}, ((m["evidence"].get(MEASUREMENTS) or {}).get("osv") or {}).get("vulnerable") or {})
-    if recipe_paths_changed(host_facts.get("changed_paths") or []):
-        packages = dict(host_facts["build_record"]["installed"]["packages"])
-    else:
-        lock = host_facts.get("lock")
-        if not isinstance(lock, str) or not lock.strip():
-            raise Refused("missing or empty dependency lock")
-        pins = parse_pins(lock)
-        if not pins:
-            raise Refused("dependency lock has no pins")
-        packages = applicable_packages(pins)
+    lock = host_facts.get("lock")
+    if not isinstance(lock, str) or not lock.strip():
+        raise Refused("missing or empty dependency lock")
+    record = host_facts.get("build_record")
+    installed = record.get("installed") if isinstance(record, dict) else None
+    if not installed_ok(installed):
+        raise Refused("no measured package inventory for this release's api image")
+    packages = dict(installed["packages"])
     found = sorted(f"{n}=={v} ({', '.join(known[f'{n}=={v}'])})" for n, v in packages.items() if f"{n}=={v}" in known)
     if found:
         raise Refused(f"known vulnerable dependency: {'; '.join(found)}"[:500])
@@ -1406,8 +1432,10 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
             raise Refused("high-risk change signed by the gateway: founder signature required")
         if not policy["auto_release"]:
             raise Refused("automatic release is switched off by policy")
+    _check_dependencies(m, host_facts)            # every release; never inside _check_images (bound-set early return)
     if recipe:
-        _check_dependencies(m, host_facts)        # never inside _check_images: its bound-set early return would skip it
+        if host_facts.get("inputs_digest") == state.get("bound_inputs"):
+            raise Refused(RECIPE_REUSE)
         _check_evidence(m, policy, host_facts["diff"], now, state["last_sha"], _dependency_packet(m, host_facts, now))
     return m
 
@@ -1628,8 +1656,9 @@ OBSERVATION_RESTORE_PREPARE = "dependency_observations_restore_prepare"
 OBSERVATION_RESTORED = "dependency_observations_restored"
 OBSERVATION_IMPORTED = "dependency_observations_imported"
 # queried_at and response_sha256 are the OSV answer's own (osv_evidence): admission bounds a receipt's age by them.
+# image, inputs_digest and queries_sha256 (observation_scope) name exactly what was queried; admission rebuilds them.
 OBSERVATION_ENVELOPE_FIELDS = {"kind", "host_id", "repository", "branch", "candidate_sha", "sequence", "nonce", "issued_at",
-                               "queried_at", "response_sha256", "observations"}
+                               "queried_at", "response_sha256", "observations", *OBSERVATION_SCOPE_FIELDS}
 OBSERVATION_RECOVERY_FIELDS = {"kind", "host_id", "repository", "branch", "nonce", "issued_at", "expires_at",
                                "history_sha256", "observations_sha256", "observations"}
 
@@ -1647,16 +1676,24 @@ def observation_digest(observations: dict) -> str:
 
 
 def observation_envelope(observations: dict, *, host_id: str, repository: str, branch: str, candidate_sha: str,
-                         sequence: int, issued_at: datetime, queried_at: str, response_sha256: str,
+                         sequence: int, issued_at: datetime, queried_at: str, response_sha256: str, scope: dict,
                          nonce: str | None = None) -> bytes:
     if not SHA.fullmatch(candidate_sha):
         raise Refused("dependency observation envelope needs a release commit")
+    if not _scope_ok(scope):
+        raise Refused("dependency observation envelope needs the scope it queried")
     body = {"kind": "dependency-observation", "host_id": host_id, "repository": repository, "branch": branch,
             "candidate_sha": candidate_sha,
             "sequence": sequence, "nonce": nonce or secrets.token_hex(16), "issued_at": issued_at.isoformat(),
             "queried_at": queried_at, "response_sha256": response_sha256,
-            "observations": merge_vulnerability_observations(observations)}
+            "observations": merge_vulnerability_observations(observations)} | {k: scope[k] for k in OBSERVATION_SCOPE_FIELDS}
     return canonical(body)
+
+
+def _scope_ok(scope) -> bool:
+    return (isinstance(scope, dict) and set(scope) == set(OBSERVATION_SCOPE_FIELDS)
+            and isinstance(scope["image"], str) and IMAGE_ID.fullmatch(scope["image"]) is not None
+            and digest_ok(scope["inputs_digest"]) and digest_ok(scope["queries_sha256"]))
 
 
 def observation_envelope_file(statement: bytes, signature: str) -> bytes:
@@ -1710,6 +1747,8 @@ def verify_observation_envelope(raw: bytes, *, signature: str | None = None, gat
         raise Refused("dependency observation envelope is future-dated")
     if not digest_ok(data["response_sha256"]) or _ts(data["queried_at"]) > issued:
         raise Refused("dependency observation envelope names no OSV query made before it was issued")
+    if not _scope_ok({k: data[k] for k in OBSERVATION_SCOPE_FIELDS}):
+        raise Refused("dependency observation envelope names no exact query scope")
     observations = merge_vulnerability_observations(data["observations"])
     return data | {"observations": observations}, transport_digest
 
@@ -1918,11 +1957,13 @@ def observation_imports(ledger: Path) -> list[dict]:
         "envelope_sha256", "envelope_observations_sha256",
         "observations_sha256", "record_sha256",
     }
-    bound_fields = legacy_fields | {"queried_at", "response_sha256"}
+    # Earlier formats stay readable (authenticated history is never rewritten); only the exact scoped shape
+    # authorizes a release (verify_observation_receipt).
+    scoped_fields = legacy_fields | {"queried_at", "response_sha256", *OBSERVATION_SCOPE_FIELDS}
 
     for sequence, event in enumerate(imports, 1):
         fields = set(event)
-        if (fields not in (legacy_fields, bound_fields)
+        if (not legacy_fields <= fields <= scoped_fields
                 or event.get("observation_sequence") != sequence
                 or not isinstance(event.get("candidate_sha"), str)
                 or not SHA.fullmatch(event["candidate_sha"])
@@ -1932,9 +1973,10 @@ def observation_imports(ledger: Path) -> list[dict]:
                 ))):
             raise Refused("dependency observation acknowledgement history is malformed")
 
-        if fields == bound_fields and (
-                not _aware(event.get("queried_at"))
-                or not digest_ok(event.get("response_sha256"))):
+        if (("queried_at" in fields and not _aware(event["queried_at"]))
+                or ("response_sha256" in fields and not digest_ok(event["response_sha256"]))
+                or ("image" in fields and not (isinstance(event["image"], str) and IMAGE_ID.fullmatch(event["image"])))
+                or any(k in fields and not digest_ok(event[k]) for k in ("inputs_digest", "queries_sha256"))):
             raise Refused("dependency observation acknowledgement history is malformed")
 
     return imports
@@ -1966,6 +2008,7 @@ def import_dependency_observation_envelope(ledger: Path, raw: bytes, *, gateway_
         event = {"event": OBSERVATION_IMPORTED, "observation_sequence": data["sequence"],
                  "candidate_sha": data["candidate_sha"], "queried_at": data["queried_at"],
                  "response_sha256": data["response_sha256"],
+                 **{k: data[k] for k in OBSERVATION_SCOPE_FIELDS},
                  "envelope_sha256": digest,
                  "envelope_observations_sha256": observation_digest(data["observations"]),
                  "observations_sha256": observation_digest(observations), "record_sha256": record_sha}
@@ -1973,12 +2016,17 @@ def import_dependency_observation_envelope(ledger: Path, raw: bytes, *, gateway_
         return event | {"acknowledged": True}
 
 
-def verify_observation_receipt(ledger: Path, candidate_sha: str, evidence: dict, now: datetime) -> dict:
+def verify_observation_receipt(ledger: Path, candidate_sha: str, evidence: dict, now: datetime, scope: dict) -> dict:
     """The host's acknowledgement of exactly this evidence, for every release (recipe-neutral ones included), and its
-    OSV query, as the signed envelope recorded it, still inside the freshness window at `now`."""
+    OSV query, as the signed envelope recorded it, still inside the freshness window at `now`, and of exactly `scope`:
+    the api image, build inputs and query list the host derived itself (observation_scope). Earlier receipt shapes,
+    which name no scope, never authorize."""
     imports = observation_imports(ledger)
     receipt = next((event for event in imports if event.get("envelope_sha256") == evidence.get("envelope_sha256")), None)
-    if (receipt is None
+    scoped = receipt is not None and all(k in receipt for k in OBSERVATION_SCOPE_FIELDS)
+    if scoped and (not _scope_ok(scope) or any(receipt[k] != scope[k] for k in OBSERVATION_SCOPE_FIELDS)):
+        raise Refused("dependency observation does not cover this release's measured api image, inputs and queries")
+    if (not scoped
             or "queried_at" not in receipt
             or "response_sha256" not in receipt
             or receipt.get("candidate_sha") != candidate_sha
@@ -2161,7 +2209,11 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         dependency_evidence = m["evidence"].get("dependencies")
         if not isinstance(dependency_evidence, dict):
             raise Refused("no authenticated dependency observation receipt for this release")
-        receipt = verify_observation_receipt(ledger, m["sha"], dependency_evidence, now)
+        # The host rebuilds what the observation must have covered from its own facts: the measured inventory of the
+        # api image verify_release admitted, its build inputs, this commit's lock and the running release's lock.
+        scope = observation_scope(host_facts["build_record"]["installed"], host_facts["inputs_digest"],
+                                  host_facts.get("lock"), host_facts.get("previous_lock"))
+        receipt = verify_observation_receipt(ledger, m["sha"], dependency_evidence, now, scope)
         measured = m["evidence"].get(MEASUREMENTS)
         osv = (measured.get("osv") or {}) if isinstance(measured, dict) else None
         if osv is not None and (merge_vulnerability_observations(osv.get("vulnerable") or {})

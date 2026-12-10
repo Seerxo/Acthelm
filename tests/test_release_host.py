@@ -235,6 +235,61 @@ def test_host_imports_signed_observations_before_manifest_and_ack_authorizes_exa
     assert authority["release_sha"] == sha and authority["sequence"] == 7
 
 
+def _later(w, **files):
+    """A later commit N whose OSV answer names an advisory the record lacks, on a package M does not install: were it
+    imported before M, the record M's receipt names would change and M would be rejected for good."""
+    sha = w.commit("later", **(files or {"docs/HANDOFF.md": "newer\n"}))
+    w.push()
+    out = svc.tick(w.cfg, now=NOW, checks=w.checks, review=w.review,
+                   collect_observations=lambda *a: osv_answer({"other==9": ["GHSA-later"]}))
+    return sha, out
+
+
+def _observations(w):
+    return sorted(p.name for p in w.cfg.outbox.glob("*.observation.json"))
+
+
+def test_a_later_observation_waits_until_the_gateway_signed_release_is_resolved(hw):
+    m_sha, _ = signed_docs_release(hw)
+    n_sha, out = _later(hw)
+    applied = step(hw)                           # the host imports any envelope before it admits M
+    assert applied["outcome"] == "APPLIED" and applied["sha"] == m_sha, applied
+    assert out["outcome"] == "WAITING" and "awaits the host" in out["reason"] and _observations(hw) == []
+    assert n_sha not in json.loads(hw.cfg.state.read_text()).get("attempts", {})      # waiting is not an attempt
+    # M resolved: N is observed (its advisory joins the record, never dropped), signed and applied.
+    later = lambda *a: osv_answer({"other==9": ["GHSA-later"]})
+    assert svc.tick(hw.cfg, now=NOW, clock=lambda: NOW, checks=hw.checks, review=hw.review,
+                      collect_observations=later)["reason"] \
+        .startswith("dependency observations published")
+    assert step(hw) == {"outcome": "IDLE"}
+    assert rg.read_dependency_observations(hw.hcfg.ledger)["other==9"] == ["GHSA-later"]
+    signed = svc.tick(hw.cfg, now=NOW, clock=lambda: NOW, checks=hw.checks, review=hw.review,
+                      collect_observations=later)
+    assert signed["outcome"] \
+        == "SIGNED", signed
+    assert step(hw) == {"outcome": "APPLIED", "sha": n_sha, "sequence": 8, "approver": "gateway"}
+
+
+def test_a_later_observation_waits_for_a_founder_draft_even_once_it_left_the_queue(hw):
+    m_sha = hw.commit("risky", **{"app/main.py": "x = 2\n"})
+    hw.push()
+    assert hw.tick()["outcome"] == "FOUNDER_REQUIRED"
+    draft = next(hw.cfg.founder_queue.iterdir())
+    raw = rg.canonical(json.loads(draft.read_text()))
+    draft.unlink()                                       # the founder moved it away to sign it: still outstanding
+    _, out = _later(hw)
+    assert out["outcome"] == "WAITING" and "founder" in out["reason"] and _observations(hw) == []
+    restarted = svc.Config(json.loads(json.dumps(vars(hw.cfg), default=str)))   # a fresh process, same state file
+    assert svc.tick(restarted, now=NOW, checks=hw.checks, review=hw.review)["outcome"] == "WAITING"
+    inbox = hw.tmp / "founder-inbox"
+    inbox.mkdir()
+    (inbox / "000007.json").write_bytes(raw)
+    (inbox / "000007.sig").write_text(rg.sign(raw, hw.keys["founder"][0], rg.NS_RELEASE))
+    applied = step(hw)
+    assert applied["outcome"] == "APPLIED" and applied["sha"] == m_sha, applied
+    assert hw.tick()["outcome"] == "SIGNED"                # N observed (the harness imports it), then signed
+
+
 def test_a_tampered_manifest_is_rejected_and_nothing_runs(hw):
     sha, name = signed_docs_release(hw)
     path = hw.cfg.outbox / f"{name}.json"
@@ -1793,10 +1848,8 @@ def test_all_new_image_builds_require_founder(hw, monkeypatch, path):
     assert ready["images"] == hw.bound
     assert ready["recipe"] == "founder"
     assert ready["inputs_digest"] == digest and ready["built_from_sha"] == sha
-    if path == ".dockerignore":
-        assert ready["installed"] == {"image": hw.bound["api"], "packages": []}
-    else:
-        assert "installed" not in ready
+    # E12: every new api image is measured, whether or not the recipe changed (was: only for .dockerignore).
+    assert ready["installed"] == {"image": hw.bound["api"], "packages": []}
 
 
 def test_inventory_failure_is_recorded_without_gating_founder_preparation(hw, monkeypatch):
@@ -1825,14 +1878,16 @@ def test_inventory_failure_is_recorded_without_gating_founder_preparation(hw, mo
     assert "installed" not in record
 
 
-def test_requirements_in_alone_needs_founder_even_with_unchanged_images(hw, monkeypatch):
-    """End to end: a recipe change waits for the founder's measured build record, is observed and acknowledged, is
-    reviewed as a dependency packet the host rebuilds, and ships only founder-signed."""
+def test_requirements_in_alone_is_refused_even_with_unchanged_images(hw, monkeypatch):
+    """End to end: a recipe change whose image inputs are the running release's (requirements.in alone) could only
+    reuse the running images, or have the founder rebuild and restamp them as built from this commit. The gateway
+    decides it once, before any observation, check or review, and a founder rebuild does not reopen it."""
     # A policy that would otherwise allow this path lets us exercise the recipe rule on both sides.
     policy = json.loads(hw.cfg.policy.read_bytes()) | {"low_risk_paths": ["*"], "high_risk_paths": ["ops/*"]}
     raw = rg.canonical(policy)
     hw.cfg.policy.write_bytes(raw)
     hw.cfg.policy_sig.write_text(rg.sign(raw, hw.keys["founder"][0], rg.NS_POLICY))
+    monkeypatch.setattr(hw, "prepare", lambda sha: None)    # the founder has not built this commit (yet)
     sha = hw.commit("dependency sources", **{"requirements.in": "pin\n"})
     hw.push()
     assert hw.inputs_of(sha) == hw.base_inputs
@@ -1840,10 +1895,10 @@ def test_requirements_in_alone_needs_founder_even_with_unchanged_images(hw, monk
     def tick():
         return svc.tick(hw.cfg, now=NOW, clock=lambda: NOW, checks=hw.checks, review=hw.review,
                         collect_observations=lambda *args: osv_answer({}))
-    # E10: reusing the running images does not skip dependency admission; the reused record has no founder inventory.
-    waiting = tick()
-    assert waiting["outcome"] == "WAITING" and "prepare --founder" in waiting["reason"]
+    refused = tick()
+    assert refused["outcome"] == "REFUSED" and refused["detail"] == rg.RECIPE_REUSE
     assert hw.check_calls == [] and hw.review_calls == [] and "attempts" not in json.loads(hw.cfg.state.read_text())
+    assert not list(hw.cfg.outbox.glob("*.observation.json"))         # never observed
     monkeypatch.setattr(host, "api_inventory",
                         lambda image, docker: {"image": image, "packages": [["demo", "1.0"], ["pip", "25.0.1"]]})
 
@@ -1851,25 +1906,9 @@ def test_requirements_in_alone_needs_founder_even_with_unchanged_images(hw, monk
         images = " ".join(f"{name}={image}" for name, image in hw.bound.items())
         return 0, f"BOUND inputs={hw.base_inputs} {images}\n"
 
-    host.prepare(hw.hcfg, sha, founder=True, retry=True, now=NOW, run=build, docker=hw.docker)
-    pypi = json.dumps({"info": {"name": "demo", "version": "1.0"},
-                       "urls": [{"digests": {"sha256": "a" * 64}}]}).encode()
-    real = svc.provenance_evidence
-    monkeypatch.setattr(svc, "provenance_evidence", lambda lock, now: real(lock, now, fetch=lambda n, v: pypi))
-    assert tick()["reason"].startswith("dependency observations published")
-    assert step(hw) == {"outcome": "IDLE"}                        # the host acknowledges before any manifest
-    assert tick()["outcome"] == "FOUNDER_REQUIRED"
-    draft = _draft(hw)
-    assert len(hw.review_calls) == 1 and draft["images"] == hw.bound
-    assert draft["changed_paths"] == ["requirements.in"]
-    assert set(draft["evidence"][rg.MEASUREMENTS]) == {"osv", "provenance"}
-    _founder_inbox(hw, draft | {"approver": "gateway"}, signer="gateway")
-    rejected = step(hw)
-    assert rejected["outcome"] == "REJECTED" and "high-risk" in rejected["reason"]
-    _founder_inbox(hw, draft)
-    assert step(hw) == {"outcome": "APPLIED", "sha": sha, "sequence": 7, "approver": "founder"}
-    applied = next(e for e in rg.read_history(hw.hcfg.ledger) if e.get("event") == "applied")
-    assert rg.applied_dependency_archive_authority(applied, history=rg.read_history(hw.hcfg.ledger))
+    host.prepare(hw.hcfg, sha, founder=True, retry=True, now=NOW, run=build, docker=hw.docker)   # the restamp
+    assert tick()["outcome"] == "ALREADY_DECIDED" and hw.review_calls == []
+    assert step(hw) == {"outcome": "IDLE"}
 
 
 def _running(hw, sha):
@@ -1912,12 +1951,14 @@ def test_the_unhashed_baseline_ships_recipe_neutral_releases_then_e12_passes_eve
     assert step(hw) == {"outcome": "APPLIED", "sha": docs, "sequence": 7, "approver": "gateway"}
     hw.report(docs)
 
+    monkeypatch.setattr(hw, "prepare", lambda sha: None)    # the founder has not built E12 (yet)
     e12 = hw.commit("hash-pinned lock", **{"requirements.txt": f"demo==1.1 --hash=sha256:{'b' * 64}\n"
                                                                 f"pip==26.3 --hash=sha256:{'c' * 64}\n"})
     hw.push()
     inputs = hw.inputs_of(e12)
     waiting = tick()
-    assert waiting["outcome"] == "WAITING" and "prepare --founder" in waiting["reason"] and len(hw.review_calls) == 1
+    assert waiting["outcome"] == "WAITING" and "founder must run prepare" in waiting["reason"] \
+        and len(hw.review_calls) == 1
     monkeypatch.setattr(host, "api_inventory",
                         lambda image, docker: {"image": image, "packages": [["demo", "1.1"], ["pip", "26.3"]]})
 

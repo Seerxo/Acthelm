@@ -83,8 +83,21 @@ def facts(**over):
     return {"repository": "seerxo/os", "branch": "main", "sha": SHA, "payload_digest": DIGEST, "changed_paths": LOW,
             "ancestor_of_parent": True, "diff": DIFF, "inputs_digest": INPUTS, "driver_bound": True,
             "driver_sha256": DRIVER, "images_present": True, "anchored_images": True,
-            "lock": "fixture-dependency==1.0\n",
+            "lock": "fixture-dependency==1.0\n", "build_record": RUNNING_RECORD,
             "migration_heads": {"abc123def456"}, "parent_migration_heads": {"abc123def456"}} | over
+
+
+def locked(lock: str) -> dict:
+    """Host facts for a release reusing the running images, whose founder record measured exactly what `lock` installs."""
+    packages = sorted([n, v] for n, v in rg.applicable_packages(rg.parse_pins(lock)).items())
+    return facts(lock=lock, build_record=RUNNING_RECORD | {"installed": {"image": bound(PARENT)["api"],
+                                                                         "packages": packages}})
+
+
+def scope_of(host: dict) -> dict:
+    """What an observation must cover for these host facts (rg.observation_scope), as the host rebuilds it."""
+    return rg.observation_scope(host["build_record"]["installed"], host["inputs_digest"], host.get("lock"),
+                                host.get("previous_lock"))
 
 
 def image(component: str, sha: str) -> str:
@@ -139,6 +152,12 @@ class Production:
 
 STATE = {"last_sequence": 6, "last_sha": PARENT, "seen": [], "images": images(PARENT), "configs": configs(),
          "bound_images": bound(PARENT), "bound_inputs": INPUTS, "bound_driver_sha256": DRIVER}
+# The founder's build record for the running images: prepared (and measured) for the running release, PARENT; a
+# release that reuses them keeps this record as it is.
+RUNNING_RECORD = {"status": "ready", "inputs_digest": INPUTS, "images": bound(PARENT), "recipe": "founder",
+                  "attempt": 1, "built_at": NOW.isoformat(), "built_from_sha": PARENT,
+                  "installed": {"image": bound(PARENT)["api"],
+                                "packages": [["fixture-dependency", "1.0"], ["pip", "25.0.1"]]}}
 
 
 def seed(ledger: Path, state: dict) -> None:
@@ -156,12 +175,13 @@ def moves(ledger) -> list[str]:
     return [e["event"] for e in rg.read_history(ledger) if e["event"] in rg.MOVES]
 
 
-def observed(keys, ledger, sha, vulnerable=None, *, at=NOW) -> dict:
-    """The gateway's signed observation for `sha` (its OSV query made `at`), imported by the host, as a manifest's
-    evidence["dependencies"]."""
+def observed(keys, ledger, sha, vulnerable=None, *, at=NOW, scope=None) -> dict:
+    """The gateway's signed observation for `sha` (its OSV query made `at`, over `scope`: by default what facts()
+    needs), imported by the host, as a manifest's evidence["dependencies"]."""
     statement = rg.observation_envelope(vulnerable or {}, host_id="host-1", repository="seerxo/os", branch="main",
                                         candidate_sha=sha, sequence=len(rg.observation_imports(ledger)) + 1,
-                                        issued_at=at, queried_at=at.isoformat(), response_sha256="d" * 64)
+                                        issued_at=at, queried_at=at.isoformat(), response_sha256="d" * 64,
+                                        scope=scope or scope_of(facts()))
     raw = rg.observation_envelope_file(statement, rg.sign(statement, keys["gateway"][0], rg.NS_OBSERVATION))
     ack = rg.import_dependency_observation_envelope(ledger, raw, gateway_key=keys["gateway"][1], host_id="host-1",
                                                     repository="seerxo/os", branch="main", now=at)
@@ -174,7 +194,7 @@ def transact(keys, ledger, m, signer="gateway", *, policy_over=None, min_version
              host=None, prod=None, now=NOW):
     if "dependencies" not in m["evidence"] and ledger.exists() and rg.history_path(ledger).exists():
         # In place, as the gateway attaches it before signing: callers hash `m` themselves (pending, seen, replay).
-        m["evidence"]["dependencies"] = observed(keys, ledger, m["sha"])
+        m["evidence"]["dependencies"] = observed(keys, ledger, m["sha"], scope=scope_of(host or facts()))
     raw = rg.canonical(m)
     praw, psig = signed_policy(keys, **(policy_over or {}))
     prod = prod or Production.from_state(
@@ -624,7 +644,7 @@ def test_a_founder_signed_bootstrap_matching_production_establishes_the_baseline
     assert "bound_images" not in state                                   # the old verifier never bound an image
     assert moves(ledger) == ["bootstrap"]
     refused("no bound release runs on this host", transact, keys, ledger, manifest(sequence=1))
-    record = {"status": "ready", "inputs_digest": INPUTS, "images": bound(PARENT)}
+    record = RUNNING_RECORD | {"built_from_sha": SHA}      # new images: prepared and measured for this commit
     assert transact(keys, ledger, manifest(sequence=1, approver="founder"), "founder",
                     host=facts(build_record=record))["sha"] == SHA      # the first release binds the images
     after = manifest(sequence=2, parent_sha=SHA,
@@ -676,7 +696,7 @@ def lose_ledger_after_one_release(keys, tmp_path):
     do_bootstrap(keys, ledger, statement(keys))
     m = manifest(sequence=1, approver="founder")
     prod = Production(PARENT)
-    record = {"status": "ready", "inputs_digest": INPUTS, "images": bound(PARENT)}
+    record = RUNNING_RECORD | {"built_from_sha": SHA}      # new images: prepared and measured for this commit
     transact(keys, ledger, m, "founder", host=facts(build_record=record), prod=prod)
     ledger.unlink()
     return ledger, m, prod
@@ -1227,7 +1247,7 @@ def applied_once(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     do_bootstrap(keys, ledger, statement(keys))
     prod = Production(PARENT)
-    record = {"status": "ready", "inputs_digest": INPUTS, "images": bound(PARENT)}
+    record = RUNNING_RECORD | {"built_from_sha": SHA}      # new images: prepared and measured for this commit
     transact(keys, ledger, manifest(sequence=1, approver="founder"), "founder", host=facts(build_record=record),
              prod=prod)                                          # production runs SHA (payload DIGEST), sequence 1
     return ledger, prod
@@ -1807,7 +1827,7 @@ def _observation_envelope(keys, observations, *, sequence=1, candidate=SHA):
     statement = rg.observation_envelope(
         observations, host_id="host-1", repository="seerxo/os", branch="main", candidate_sha=candidate,
         sequence=sequence, issued_at=NOW, queried_at=NOW.isoformat(), response_sha256="d" * 64,
-        nonce=f"{sequence:032x}",
+        scope=scope_of(facts()), nonce=f"{sequence:032x}",
     )
     return rg.observation_envelope_file(statement, rg.sign(statement, keys["gateway"][0], rg.NS_OBSERVATION))
 
@@ -1897,18 +1917,19 @@ def test_an_advisory_observed_for_an_earlier_candidate_still_refuses_an_applicab
     """Cumulative: this candidate's own observation is clean, but the host's record already knows demo==1.0."""
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
+    host = locked("demo==1.0\nwinonly==1 ; sys_platform == 'win32'\n")
     observed(keys, ledger, OTHER, {"demo==1.0": ["GHSA-earlier"]})
     m = manifest()
-    m["evidence"]["dependencies"] = observed(keys, ledger, SHA)
-    refused(r"known vulnerable dependency: demo==1.0 \(GHSA-earlier\)", transact, keys, ledger, m,
-            host=facts(lock="demo==1.0\nwinonly==1 ; sys_platform == 'win32'\n"))
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, scope=scope_of(host))
+    refused(r"known vulnerable dependency: demo==1.0 \(GHSA-earlier\)", transact, keys, ledger, m, host=host)
     assert moves(ledger) == ["bootstrap"] and "pending" not in json.loads(ledger.read_text())
     # Not applicable: a pin whose marker does not hold, and a version the lock does not install.
     seed(ledger, STATE)                              # a fresh host for the second half
     rg.dependency_observation_path(ledger).unlink()
     m = manifest()
-    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, {"winonly==1": ["GHSA-w"], "demo==0.9": ["GHSA-old"]})
-    transact(keys, ledger, m, host=facts(lock="demo==1.0\nwinonly==1 ; sys_platform == 'win32'\n"))
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, {"winonly==1": ["GHSA-w"], "demo==0.9": ["GHSA-old"]},
+                                             scope=scope_of(host))
+    transact(keys, ledger, m, host=host)
     assert moves(ledger) == ["bootstrap", "applied"]
 
 
@@ -1916,8 +1937,10 @@ def test_the_base_image_pip_is_an_applicable_dependency_of_a_recipe_neutral_rele
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
     m = manifest()
-    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, {f"pip=={rg.BASE_PACKAGES['pip']}": ["GHSA-pip"]})
-    refused("known vulnerable dependency: pip==", transact, keys, ledger, m, host=facts(lock="demo==1.0\n"))
+    host = locked("demo==1.0\n")
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, {f"pip=={rg.BASE_PACKAGES['pip']}": ["GHSA-pip"]},
+                                             scope=scope_of(host))
+    refused("known vulnerable dependency: pip==", transact, keys, ledger, m, host=host)
 
 
 def test_an_interrupted_observation_write_is_completed_before_admission(keys, tmp_path, monkeypatch):
@@ -2032,11 +2055,11 @@ def test_legacy_observation_history_allows_fresh_import(keys, tmp_path, monkeypa
     assert "queried_at" not in history[0]
 
     with pytest.raises(rg.Refused, match="no matching host acknowledgement"):
-        rg.verify_observation_receipt(ledger, SHA, legacy, NOW)
+        rg.verify_observation_receipt(ledger, SHA, legacy, NOW, scope_of(facts()))
 
     fresh = observed(keys, ledger, SHA)
     assert fresh["sequence"] == 2
-    rg.verify_observation_receipt(ledger, SHA, fresh, NOW)
+    rg.verify_observation_receipt(ledger, SHA, fresh, NOW, scope_of(facts()))
 
     m = manifest()
     m["evidence"]["dependencies"] = fresh

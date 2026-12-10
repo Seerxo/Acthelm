@@ -110,9 +110,15 @@ inventory (`installed`, read from the stopped image, bytecode refused) must
 name the exact api image ID the manifest binds and must install exactly the
 `requirements.txt` the host reads at that commit. A missing, malformed,
 failed (`installed_problem`) or mismatched inventory, or an unreadable lock,
-is refused. This also applies when a `requirements.in`-only change reuses the
-running images: the founder runs `prepare --founder --retry` to measure them.
-Recipe-neutral releases are unchanged. A recipe change also needs a
+is refused. Since E12 this holds for every release, recipe-neutral ones
+included: `prepare` measures every api image it builds, and a release that
+reuses the running images uses the record that measured them, whose
+`built_from_sha` stays the commit it was built from (never restamped). A
+recipe change whose image inputs are the running release's (`requirements.in`
+alone, which no image copies) could only reuse, or rebuild and restamp, images
+measured for another commit: the gateway decides it REFUSED before observing
+it and the host refuses it (`RECIPE_REUSE`); ship it with the
+`requirements.txt` it produces. A recipe change also needs a
 hash-pinned lock, and its review is of a "release+dependencies" packet the
 host rebuilds itself (`_dependency_packet`): the record's install fields and
 inventory (`built_from_sha` must be this commit), the lock's pins and their
@@ -123,9 +129,14 @@ review never stands in for a recipe change.
 
 Every release needs the host's acknowledgement of the gateway's signed
 observation for its commit (`evidence.dependencies`); a recipe change's OSV
-answer must be exactly that observation. Admission refuses any applicable
-dependency (the measured inventory, or for a recipe-neutral release the base
-packages and the pins whose markers hold) named in the host's cumulative
+answer must be exactly that observation. The envelope and its acknowledgement
+also bind the observation's scope (`observation_scope`): the api image ID, the
+image inputs digest and the digest of the exact OSV query list (measured
+packages, every pin, the versions the pins replace). The host rebuilds that
+scope from its own build record and locks and refuses any other; earlier
+acknowledgement shapes without a scope stay readable history but never
+authorize. Admission refuses any applicable dependency (the measured
+inventory of the api image the release starts) named in the host's cumulative
 observation record or this release's OSV answer; versions a release removes
 are not applicable. Interrupted observation writes are completed before
 admission, before a newer import and before a rebase; a rebase refuses while
@@ -137,6 +148,26 @@ signer's own provider and timeout, `rg.REVIEW_PROVIDER`/`REVIEW_TIMEOUT_S`)
 once, before any check or reviewer call. Founder observation recovery runs as
 `release_host recover-observations STATEMENT SIG` and refuses while a release
 is pending (reconcile first).
+
+One outstanding release at a time. Importing a later candidate's envelope can
+change the cumulative record an earlier signed release's receipt names, and
+that release would then be refused for good. So the gateway observes no later
+candidate while an earlier release may still be admitted with its receipt: a
+gateway manifest in its outbox, or a founder draft. Drafts are recorded in the
+gateway state before the draft file is written, so moving or deleting the file
+never ends the wait; the founder queue is scanned too. The wait ends once the
+ledger passes the release's sequence or parent (applied, or reconciled with
+any outcome, recovered or rebased), once the record differs from its receipt's,
+or once it can no longer be admitted in time: a gateway manifest's
+`expires_at`, or for a founder release (whose copy may be re-dated) its
+receipt's freshness, `queried_at` plus `MAX_LIFETIME_S`. Clock skew is added
+to both. Waiting is recorded as WAITING, never as an attempt; the reason
+names the release and the latest time the wait ends. A queue entry that is not
+JSON keeps the wait; one that can never be admitted (an older draft shape, no
+matchable receipt) or that the host moved away meanwhile does not. The host
+still imports every envelope before it admits a manifest, so no authenticated
+observation is skipped or deferred. An ignored founder draft holds every later
+candidate, gateway release or founder draft alike, for up to a day.
 
 After a rebase, the release review scope includes the deployed payload
 and all four recipe paths, including `requirements.in`. Recipe changes
