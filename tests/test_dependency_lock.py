@@ -14,8 +14,14 @@ def test_running_unhashed_lock_and_future_hashed_lock_share_parser():
     assert rg.parse_lock(lock, hashed=True) == [(["demo-pkg", "1.2", ""], [HASH_A])]
     with pytest.raises(rg.Refused, match="without --hash"):
         rg.parse_lock("demo-pkg==1.2\n", hashed=True)
-    baseline = rg.parse_lock((Path(__file__).parents[1] / "requirements.txt").read_text())
-    assert len(baseline) == 51 and all(not hashes for _, hashes in baseline)
+    lock_text = (Path(__file__).parents[1] / "requirements.txt").read_text()
+    locked = rg.parse_lock(lock_text, hashed=True)
+    pins = rg.parse_pins(lock_text, hashed=True)
+    assert len(pins) == 52
+    assert all(hashes for _, hashes in locked)
+    assert pins == rg.parse_pins(lock_text)
+    assert ["pip", "26.3", ""] in pins
+    assert ["opentelemetry-api", "1.45.2", ""] in pins
 
 
 def test_marker_evaluation_and_marker_only_pin_change():
