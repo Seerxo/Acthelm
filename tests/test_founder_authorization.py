@@ -1,5 +1,6 @@
 """Founder-only memory and Stage C authority: every path that writes LearningStatus.APPROVED, the Stage C
 pilot authorization boundary, and the legacy-string records that must no longer count."""
+import itertools
 import ast
 import os
 import re
@@ -79,8 +80,8 @@ def _mem(engine):
 
 # ---------------------------------------------------------------- learning memory
 
-@pytest.mark.parametrize("mode", ["enforce", "log"])
-@pytest.mark.parametrize("label,headers,host", CALLERS)
+@pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
+@pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
 def test_nobody_but_the_verified_founder_can_approve_a_learning(env, monkeypatch, mode, label, headers, host):
     engine, _ = env
     monkeypatch.setenv("API_AUTH_MODE", mode)
@@ -176,8 +177,8 @@ def _auth_state(engine):
         return (dict(row.value), row.updated_by) if row else None, s.scalar(select(func.count()).select_from(models.AuditLog))
 
 
-@pytest.mark.parametrize("mode", ["enforce", "log"])
-@pytest.mark.parametrize("label,headers,host", CALLERS)
+@pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
+@pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
 def test_only_the_verified_founder_can_issue_a_stage_c_authorization(env, monkeypatch, mode, label, headers, host):
     engine, _ = env
     monkeypatch.setenv("API_AUTH_MODE", mode)
@@ -396,8 +397,8 @@ def _paused(engine):
 RESUME = {"paused": False, "actor": "founder", "reason": "all clear"}
 
 
-@pytest.mark.parametrize("mode", ["enforce", "log"])
-@pytest.mark.parametrize("label,headers,host", CALLERS)
+@pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
+@pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
 def test_only_the_verified_founder_can_resume_agents(env, monkeypatch, mode, label, headers, host):
     engine, _ = env
     with Session(engine) as s:
@@ -446,8 +447,8 @@ def _goal_state(engine):
                 s.scalar(select(func.count()).select_from(models.AuditLog)))
 
 
-@pytest.mark.parametrize("mode", ["enforce", "log"])
-@pytest.mark.parametrize("label,headers,host", CALLERS)
+@pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
+@pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
 def test_only_the_verified_founder_can_create_or_edit_a_goal(env, monkeypatch, mode, label, headers, host):
     # Break caught: an operator, the admin token or an agent on the host network steering business planning.
     engine, _ = env

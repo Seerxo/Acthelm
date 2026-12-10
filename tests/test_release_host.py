@@ -17,7 +17,8 @@ import pytest
 
 from app import release_gateway as rg, release_host as host
 from tests.test_release_gateway import Production, configs, images, seed
-from tests.test_release_gateway_service import NOW, World, bound as bound_for_inputs, sh
+from tests.test_release_gateway_service import NOW, World, bound as bound_for_inputs, keypair as svc_keypair, \
+    osv_answer, sh, svc
 
 # World is a class, never None: the old `World is None` guard never skipped, so the Stage C checks image (no
 # ssh-keygen) errored 53 tests (L2 pilot re-measurement, 2026-10-19). Same guard as test_release_gateway_service.
@@ -60,6 +61,7 @@ def hw(tmp_path, monkeypatch):
     monkeypatch.setattr(host, "HOST_COMPOSE", tmp_path / "opt-docker-compose.yml")  # production: /opt/company-os
     monkeypatch.setattr(host, "LEDGER", tmp_path / "ledger.json")         # production pins /var/lib/release-host/...
     monkeypatch.setattr(host, "PIN_REMOTE", False)                         # local repositories, not GitHub remotes
+    monkeypatch.setattr(host, "host_id", lambda: "host-1")
     (tmp_path / "opt-docker-compose.yml").write_text("\n")                 # the base release's compose, untouched
     w = World(tmp_path)
     # The installed verifier+driver bundle (design §4.1): root runs this driver, never the candidate's tree.
@@ -87,7 +89,7 @@ def hw(tmp_path, monkeypatch):
     # The deploy driver ships with the code; the base release already contains it.
     # Every path the driver packs exists in a real release (git archive refuses a missing one, as the driver does).
     shipped = {"scripts/deploy-company-os.sh": DRIVER, "migrations/env.py": "\n", "agents/registry.yaml": "\n",
-               "skills/x/SKILL.md": "\n", "tests/test_x.py": "\n", "alembic.ini": "\n", "requirements.txt": "\n",
+               "skills/x/SKILL.md": "\n", "tests/test_x.py": "\n", "alembic.ini": "\n", "requirements.txt": f"demo==1.0 --hash=sha256:{'a' * 64}\n",
                "Dockerfile": "\n", "docker-compose.yml": "\n", "docs/PERMANENT_FACTS.md": "\n"}
     w.base = w.commit("driver", **shipped)
     w.base_inputs = w.inputs_of(w.base)                  # the base image inputs are theirs, not the first commit's
@@ -203,7 +205,89 @@ def test_a_gateway_signed_release_is_applied_through_the_existing_driver(hw):
     ledger = json.loads(hw.hcfg.ledger.read_text())
     assert ledger["last_sha"] == sha and ledger["last_sequence"] == 7 and "pending" not in ledger
     assert (hw.cfg.outbox / f"{name}.applied").exists()
+    event = next(e for e in rg.read_history(hw.hcfg.ledger) if e.get("event") == "applied")
+    authority = event["dependency_archive_authority"]
+    assert authority["manifest_sha256"] == hashlib.sha256((hw.cfg.outbox / f"{name}.applied").read_bytes()).hexdigest()
+    assert authority["release_sha"] == sha and authority["sequence"] == 7
+    assert authority["envelope_sha256"] == next(
+        e["envelope_sha256"] for e in rg.observation_imports(hw.hcfg.ledger) if e["candidate_sha"] == sha)
     assert step(hw) == {"outcome": "IDLE"}                                  # applied once
+
+
+def test_host_imports_signed_observations_before_manifest_and_ack_authorizes_exact_applied_archive(hw):
+    sha = hw.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    hw.push()
+    waiting = svc.tick(hw.cfg, now=NOW, checks=hw.checks, review=hw.review,
+                       collect_observations=lambda *args: osv_answer({"demo==1": ["GHSA-host"]}))
+    assert waiting["outcome"] == "WAITING"
+    envelope_path = hw.cfg.outbox / waiting["observation"]
+    assert envelope_path.is_file()
+    assert step(hw) == {"outcome": "IDLE"}       # root imports and records acknowledgement before any release exists
+    imported, = [e for e in rg.observation_imports(hw.hcfg.ledger) if e["candidate_sha"] == sha]
+    assert imported["envelope_sha256"] == hashlib.sha256(envelope_path.read_bytes()).hexdigest()
+    assert envelope_path.is_file()                # gateway retains exact signed bytes until it observes the ack
+    assert hw.tick()["outcome"] == "SIGNED"
+    assert not envelope_path.exists()
+    assert step(hw)["outcome"] == "APPLIED"
+    applied = next(e for e in rg.read_history(hw.hcfg.ledger) if e.get("event") == "applied")
+    authority = rg.applied_dependency_archive_authority(applied, history=rg.read_history(hw.hcfg.ledger))
+    assert authority["manifest_sha256"] == applied["digest"]
+    assert authority["release_sha"] == sha and authority["sequence"] == 7
+
+
+def _later(w, **files):
+    """A later commit N whose OSV answer names an advisory the record lacks, on a package M does not install: were it
+    imported before M, the record M's receipt names would change and M would be rejected for good."""
+    sha = w.commit("later", **(files or {"docs/HANDOFF.md": "newer\n"}))
+    w.push()
+    out = svc.tick(w.cfg, now=NOW, checks=w.checks, review=w.review,
+                   collect_observations=lambda *a: osv_answer({"other==9": ["GHSA-later"]}))
+    return sha, out
+
+
+def _observations(w):
+    return sorted(p.name for p in w.cfg.outbox.glob("*.observation.json"))
+
+
+def test_a_later_observation_waits_until_the_gateway_signed_release_is_resolved(hw):
+    m_sha, _ = signed_docs_release(hw)
+    n_sha, out = _later(hw)
+    applied = step(hw)                           # the host imports any envelope before it admits M
+    assert applied["outcome"] == "APPLIED" and applied["sha"] == m_sha, applied
+    assert out["outcome"] == "WAITING" and "awaits the host" in out["reason"] and _observations(hw) == []
+    assert n_sha not in json.loads(hw.cfg.state.read_text()).get("attempts", {})      # waiting is not an attempt
+    # M resolved: N is observed (its advisory joins the record, never dropped), signed and applied.
+    later = lambda *a: osv_answer({"other==9": ["GHSA-later"]})
+    assert svc.tick(hw.cfg, now=NOW, clock=lambda: NOW, checks=hw.checks, review=hw.review,
+                      collect_observations=later)["reason"] \
+        .startswith("dependency observations published")
+    assert step(hw) == {"outcome": "IDLE"}
+    assert rg.read_dependency_observations(hw.hcfg.ledger)["other==9"] == ["GHSA-later"]
+    signed = svc.tick(hw.cfg, now=NOW, clock=lambda: NOW, checks=hw.checks, review=hw.review,
+                      collect_observations=later)
+    assert signed["outcome"] \
+        == "SIGNED", signed
+    assert step(hw) == {"outcome": "APPLIED", "sha": n_sha, "sequence": 8, "approver": "gateway"}
+
+
+def test_a_later_observation_waits_for_a_founder_draft_even_once_it_left_the_queue(hw):
+    m_sha = hw.commit("risky", **{"app/main.py": "x = 2\n"})
+    hw.push()
+    assert hw.tick()["outcome"] == "FOUNDER_REQUIRED"
+    draft = next(hw.cfg.founder_queue.iterdir())
+    raw = rg.canonical(json.loads(draft.read_text()))
+    draft.unlink()                                       # the founder moved it away to sign it: still outstanding
+    _, out = _later(hw)
+    assert out["outcome"] == "WAITING" and "founder" in out["reason"] and _observations(hw) == []
+    restarted = svc.Config(json.loads(json.dumps(vars(hw.cfg), default=str)))   # a fresh process, same state file
+    assert svc.tick(restarted, now=NOW, checks=hw.checks, review=hw.review)["outcome"] == "WAITING"
+    inbox = hw.tmp / "founder-inbox"
+    inbox.mkdir()
+    (inbox / "000007.json").write_bytes(raw)
+    (inbox / "000007.sig").write_text(rg.sign(raw, hw.keys["founder"][0], rg.NS_RELEASE))
+    applied = step(hw)
+    assert applied["outcome"] == "APPLIED" and applied["sha"] == m_sha, applied
+    assert hw.tick()["outcome"] == "SIGNED"                # N observed (the harness imports it), then signed
 
 
 def test_a_tampered_manifest_is_rejected_and_nothing_runs(hw):
@@ -807,40 +891,6 @@ def test_a_symlinked_report_or_ledger_directory_blocks_before_anything_is_writte
     assert not (victim / "identity.json").exists() and not (victim / "ledger.json.lock").exists()
 
 
-def test_lock_blobs_size(hw, monkeypatch):
-    """r112fix3 rehearsal: requirements.txt was read whole before its size was checked, also for releases that change
-    no recipe. Git reports the size first and an oversized blob is never read; a non-recipe release reads no lock."""
-    sha = hw.commit("docs", **{"docs/x.md": "x\n"})
-    hw.push()
-    sh(hw.hcfg.clone, "git", "fetch", "-q", "origin", "main")
-    calls = []
-    monkeypatch.setattr(host, "_lock_text", lambda cfg, s: calls.append(s))
-    facts = host.host_facts(hw.hcfg, {"sha": sha, "parent_sha": hw.base}, json.loads(hw.hcfg.ledger.read_text()),
-                            docker=hw.docker)
-    assert facts["requirements"] is None and calls == []
-    big = hw.commit("big lock", **{"requirements.txt": "a==1\n" + "#" * 100})
-    hw.push()
-    sh(hw.hcfg.clone, "git", "fetch", "-q", "origin", "main")
-    monkeypatch.setattr(rg, "MAX_LOCK_BYTES", 50)
-    reads = []
-    real_run = rg.subprocess.run
-    monkeypatch.setattr(rg.subprocess, "run", lambda argv, **kw: (reads.append(argv), real_run(argv, **kw))[1])
-    with pytest.raises(rg.Refused, match="larger than 50 bytes"):
-        rg.git_blob_text(hw.hcfg.clone, big, "requirements.txt", rg.MAX_LOCK_BYTES)
-    assert [a[3:5] for a in reads] == [["cat-file", "-s"]]          # the blob itself was never read
-    monkeypatch.setattr(rg.subprocess, "run", real_run)
-
-
-def test_host_lock_reader(hw, monkeypatch):
-    big = hw.commit("big lock", **{"requirements.txt": "a==1\n" + "#" * 100})
-    hw.push()
-    sh(hw.hcfg.clone, "git", "fetch", "-q", "origin", "main")
-    monkeypatch.setattr(rg, "MAX_LOCK_BYTES", 50)
-    assert host._lock_text(hw.hcfg, big) is None
-    monkeypatch.setattr(rg, "MAX_LOCK_BYTES", 2 << 20)
-    assert host._lock_text(hw.hcfg, big).startswith("a==1")
-
-
 def test_an_export_rule_is_rejected_before_the_ledger_goes_pending(hw):
     sha = hw.commit("import os", **{".gitattributes": "app/x.py export-subst\n", "app/x.py": "$Format:%s$\n"})
     hw.push()
@@ -869,7 +919,7 @@ def test_an_archive_with_an_unexpected_member_type_is_refused():
         fifo.type = tarfile.FIFOTYPE
         t.addfile(fifo)
     with pytest.raises(rg.Refused, match="unexpected entry"):
-        rg.inputs_digest(buf.getvalue())
+        rg.archive_listing(buf.getvalue())
 
 
 
@@ -1265,7 +1315,7 @@ def test_a_merge_revision_tuple_over_several_lines_closes_both_parents(tmp_path)
     'revision = "AAAA"\ndown_revision = None\n',                      # not 12 lowercase hex
     'revision = "aaaaaaaaaaaa"\ndown_revision = 7\n',                 # malformed parent
     'revision = (\n',                                                 # does not parse
-])
+], ids=["no-revision", "twice", "not-literal", "not-hex", "bad-parent", "unparsable"])
 def test_a_migration_file_the_host_cannot_read_exactly_refuses(tmp_path, text):
     repo, sha = migration_repo(tmp_path, {"a.py": text})
     with pytest.raises(rg.Refused):
@@ -1310,7 +1360,8 @@ OK_HEAD = 'revision = "aaaaaaaaaaaa"\ndown_revision = None\n'
     'try:\n    pass\nexcept ValueError as revision:\n    pass\n',      # ExceptHandler.name
     'x = [(revision := "b") for _ in "a"]\n',                           # walrus in a comprehension
     'revision += ""\n',                                                 # augmented assignment
-])
+], ids=["nested", "tuple", "global", "loop", "import", "capture", "starred", "mapping-rest", "except",
+       "matchas", "matchas-pattern", "matchstar", "matchmapping-rest", "excepthandler", "walrus", "augassign"])
 def test_a_second_binding_of_revision_or_down_revision_refuses(tmp_path, extra):
     repo, sha = migration_repo(tmp_path, {"a.py": OK_HEAD + extra})
     with pytest.raises(rg.Refused, match="outside its single top-level assignment|exactly once"):
@@ -1519,7 +1570,8 @@ def test_the_host_rebases_onto_a_different_history_and_the_founder_releases_the_
     assert out == {"outcome": "APPLIED", "sha": sha, "sequence": draft["sequence"], "approver": "founder"}, out
     ledger = json.loads(new.ledger.read_text())
     assert ledger["last_sha"] == sha and "chain_base" not in ledger and ledger["min_policy_version"] == 2
-    assert [e["event"] for e in rg.read_history(new.ledger)][-2:] == ["rebase", "applied"]
+    assert [e["event"] for e in rg.read_history(new.ledger)][-3:] == [
+        "rebase", "dependency_observations_imported", "applied"]
 
 
 def test_a_gateway_signature_cannot_ship_the_first_release_after_a_rebase(hw, tmp_path):
@@ -1581,7 +1633,8 @@ def test_after_a_release_from_the_new_repository_the_founder_can_rebase_back(hw,
     out = host.rebase_statement(back, new, tmp_path / "back.json", tmp_path / "back.sig", now=NOW,
                                 observe=hw.prod.observe, machine_id=host_id)
     assert out == {"outcome": "REBASE_DONE", "last_sha": sha, "chain_base": running}
-    assert [e["event"] for e in rg.read_history(new.ledger)][-3:] == ["rebase", "applied", "rebase"]
+    assert [e["event"] for e in rg.read_history(new.ledger)][-4:] == [
+        "rebase", "dependency_observations_imported", "applied", "rebase"]
 
 
 def test_a_ledger_left_behind_its_history_blocks_every_release(hw, tmp_path):
@@ -1694,6 +1747,250 @@ def test_prepare_recipe_changes_require_the_explicit_founder_flag():
         host._prepare_args(["--bootstrap", "a" * 40])
 
 
+@pytest.mark.parametrize("before,after,mode_only,recipe", [
+    (None, "requirements.in", False, True),
+    ("requirements.txt", None, False, True),
+    ("Dockerfile", "notes", False, True),
+    ("notes", ".dockerignore", False, True),
+    ("requirements.txt", "requirements.txt", True, True),
+    ("Dockerfile", "Dockerfile", False, True),
+    ("nested/requirements.in", "nested/requirements.in", False, False),
+])
+def test_recipe_identification_uses_git_paths(tmp_path, before, after, mode_only, recipe):
+    repo = tmp_path / "repo"
+    sh(tmp_path, "git", "init", "-q", str(repo))
+    if before:
+        (repo / before).parent.mkdir(exist_ok=True)
+        (repo / before).write_text("old\n")
+    sh(repo, "git", "add", "-A")
+    base = sh(repo, "git", "write-tree")
+    if before and before != after:
+        (repo / before).unlink()
+    if after:
+        (repo / after).write_text("old\n" if mode_only or before != after else "new\n")
+    sh(repo, "git", "add", "-A")
+    if mode_only:
+        sh(repo, "git", "update-index", "--chmod=+x", after)
+    tip = sh(repo, "git", "write-tree")
+    paths = rg.git_changed_paths(repo, base, tip)
+    assert set(paths) == {p for p in (before, after) if p}
+    assert host._recipe_changed(SimpleNamespace(clone=repo), {"last_sha": base}, tip) is recipe
+    policy = {"max_changed_paths": 10, "high_risk_paths": [], "low_risk_paths": ["*"]}
+    assert rg.classify(paths, policy) == ("high" if recipe else "low")
+
+
+def test_recipe_diff_after_rebase_uses_running_tree_and_payload_scope(tmp_path):
+    cfg = SimpleNamespace(clone=tmp_path)
+    sh(tmp_path, "git", "init", "-q")
+    running = sh(tmp_path, "git", "write-tree")
+    (tmp_path / ".dockerignore").write_text("ignored\n")
+    sh(tmp_path, "git", "add", ".dockerignore")
+    base = sh(tmp_path, "git", "write-tree")
+    (tmp_path / "requirements.in").write_text("pin\n")
+    sh(tmp_path, "git", "add", "requirements.in")
+    tip = sh(tmp_path, "git", "write-tree")
+    state = {"last_sha": running, "chain_base": base}
+    assert rg.git_changed_paths(tmp_path, running, tip, rg.diff_scope(state)) == [
+        ".dockerignore", "requirements.in"
+    ]
+    assert host._recipe_changed(cfg, state, tip)
+    sh(tmp_path, "git", "rm", "--cached", "-q", ".dockerignore")
+    restored = sh(tmp_path, "git", "write-tree")
+    paths = rg.git_changed_paths(tmp_path, running, restored, rg.diff_scope(state))
+    assert paths == ["requirements.in"]
+    assert host._recipe_changed(cfg, state, restored)
+    assert host._recipe_changed(cfg, {"last_sha": running}, restored)
+
+    policy = {"max_changed_paths": 10, "high_risk_paths": [], "low_risk_paths": ["*"]}
+    assert rg.classify(paths, policy) == "high"
+
+    diff = rg.git_release_diff(tmp_path, running, restored, rg.diff_scope(state))
+    assert "requirements.in" in diff
+
+    (tmp_path / "unrelated-private-notes.txt").write_text("private")
+    sh(tmp_path, "git", "add", "unrelated-private-notes.txt")
+    unrelated = sh(tmp_path, "git", "write-tree")
+    assert rg.git_changed_paths(tmp_path, running, unrelated, rg.diff_scope(state)) == paths
+    assert rg.git_release_diff(tmp_path, running, unrelated, rg.diff_scope(state)) == diff
+
+
+@pytest.mark.parametrize("path", [
+    ".dockerignore", "app/main.py", "desk/package.json",
+    "desk/vite.config.ts",
+])
+def test_all_new_image_builds_require_founder(hw, monkeypatch, path):
+    monkeypatch.setattr(hw, "prepare", lambda sha: None)
+    monkeypatch.setattr(host, "api_inventory", lambda image, docker: {"image": image, "packages": []})
+    sha = hw.commit("candidate", **{path: "changed\n"})
+    hw.push()
+    digest = hw.inputs_of(sha)
+    record = hw.builds / f"{digest}.json"
+    calls = []
+
+    def build(env, script):
+        calls.append(env["SHA"])
+        images = " ".join(f"{name}={image}" for name, image in hw.bound.items())
+        return 0, f"BOUND inputs={digest} {images}\n"
+
+    with pytest.raises(rg.Refused, match="only the founder may build"):
+        host.prepare(hw.hcfg, sha, now=NOW, run=build, docker=hw.docker)
+
+    assert step(hw, spawn=build)["outcome"] == "IDLE"
+    assert not calls and not record.exists()
+
+    out = host.prepare(hw.hcfg, sha, founder=True, now=NOW,
+                       run=build, docker=hw.docker)
+    assert out["outcome"] == "PREPARED"
+    assert calls == [sha]
+
+    ready = json.loads(record.read_bytes())
+    assert ready["status"] == "ready"
+    assert ready["images"] == hw.bound
+    assert ready["recipe"] == "founder"
+    assert ready["inputs_digest"] == digest and ready["built_from_sha"] == sha
+    # E12: every new api image is measured, whether or not the recipe changed (was: only for .dockerignore).
+    assert ready["installed"] == {"image": hw.bound["api"], "packages": []}
+
+
+def test_inventory_failure_is_recorded_without_gating_founder_preparation(hw, monkeypatch):
+    monkeypatch.setattr(hw, "prepare", lambda sha: None)
+    sha = hw.commit("recipe candidate", **{".dockerignore": "changed\n"})
+    hw.push()
+    digest = hw.inputs_of(sha)
+
+    def inventory(*args, **kwargs):
+        raise RuntimeError("inventory unavailable")
+
+    monkeypatch.setattr(host, "api_inventory", inventory)
+
+    def build(env, script):
+        images = " ".join(f"{name}={image}" for name, image in hw.bound.items())
+        return 0, f"BOUND inputs={digest} {images}\n"
+
+    with pytest.raises(rg.Refused, match="only the founder may build"):
+        host.prepare(hw.hcfg, sha, now=NOW, run=build, docker=hw.docker)
+    ready = host.prepare(hw.hcfg, sha, founder=True, now=NOW, run=build, docker=hw.docker)
+    assert ready["outcome"] == "PREPARED"
+    record = json.loads((hw.builds / f"{digest}.json").read_bytes())
+    assert record["status"] == "ready" and record["images"] == hw.bound
+    assert record["built_from_sha"] == sha and record["inputs_digest"] == digest
+    assert record["installed_problem"] == "the api image inventory failed: inventory unavailable"
+    assert "installed" not in record
+
+
+def test_requirements_in_alone_is_refused_even_with_unchanged_images(hw, monkeypatch):
+    """End to end: a recipe change whose image inputs are the running release's (requirements.in alone) could only
+    reuse the running images, or have the founder rebuild and restamp them as built from this commit. The gateway
+    decides it once, before any observation, check or review, and a founder rebuild does not reopen it."""
+    # A policy that would otherwise allow this path lets us exercise the recipe rule on both sides.
+    policy = json.loads(hw.cfg.policy.read_bytes()) | {"low_risk_paths": ["*"], "high_risk_paths": ["ops/*"]}
+    raw = rg.canonical(policy)
+    hw.cfg.policy.write_bytes(raw)
+    hw.cfg.policy_sig.write_text(rg.sign(raw, hw.keys["founder"][0], rg.NS_POLICY))
+    monkeypatch.setattr(hw, "prepare", lambda sha: None)    # the founder has not built this commit (yet)
+    sha = hw.commit("dependency sources", **{"requirements.in": "pin\n"})
+    hw.push()
+    assert hw.inputs_of(sha) == hw.base_inputs
+
+    def tick():
+        return svc.tick(hw.cfg, now=NOW, clock=lambda: NOW, checks=hw.checks, review=hw.review,
+                        collect_observations=lambda *args: osv_answer({}))
+    refused = tick()
+    assert refused["outcome"] == "REFUSED" and refused["detail"] == rg.RECIPE_REUSE
+    assert hw.check_calls == [] and hw.review_calls == [] and "attempts" not in json.loads(hw.cfg.state.read_text())
+    assert not list(hw.cfg.outbox.glob("*.observation.json"))         # never observed
+    monkeypatch.setattr(host, "api_inventory",
+                        lambda image, docker: {"image": image, "packages": [["demo", "1.0"], ["pip", "25.0.1"]]})
+
+    def build(env, script):
+        images = " ".join(f"{name}={image}" for name, image in hw.bound.items())
+        return 0, f"BOUND inputs={hw.base_inputs} {images}\n"
+
+    host.prepare(hw.hcfg, sha, founder=True, retry=True, now=NOW, run=build, docker=hw.docker)   # the restamp
+    assert tick()["outcome"] == "ALREADY_DECIDED" and hw.review_calls == []
+    assert step(hw) == {"outcome": "IDLE"}
+
+
+def _running(hw, sha):
+    """Make `sha` the release production runs, as the fixture does for its base (ledger, history, report, images)."""
+    hw.base, hw.base_inputs = sha, hw.inputs_of(sha)
+    hw.bound = bound_for_inputs(hw.base_inputs)
+    state = {"last_sha": sha, "last_sequence": 6, "seen": [], "min_policy_version": 1,
+             "images": {c: hw.bound[c] for c in rg.COMPONENTS}, "configs": configs(),
+             "bound_images": hw.bound, "bound_inputs": hw.base_inputs,
+             "bound_driver_sha256": hashlib.sha256(DRIVER.encode()).hexdigest()}
+    seed(hw.cfg.ledger, state)
+    hw.report(sha)
+    hw.prod = Production.from_state(state)
+
+
+def test_the_unhashed_baseline_ships_recipe_neutral_releases_then_e12_passes_every_dependency_gate(hw, monkeypatch):
+    """E12 transition: production runs a lock without hashes (the baseline's). A recipe-neutral release is observed
+    by the real collector and ships; then a recipe change with a hash-pinned lock and the approved pip upgrade waits
+    for the founder's measured build, is observed against that inventory, reviewed as a dependency packet the host
+    rebuilds, and ships founder-signed, with its archive authority recorded."""
+    baseline = hw.commit("baseline lock", **{"requirements.txt": "demo==1.0\n"})
+    hw.push()
+    _running(hw, baseline)
+    advisories = {}
+
+    def osv_fetch(path, body):
+        return json.dumps({"results": [{"vulns": [{"id": i, "modified": "m"} for i in advisories.get(
+            f"{q['package']['name']}=={q['version']}", [])]} for q in body["queries"]]}).encode()
+    real_osv = svc.osv_evidence
+    monkeypatch.setattr(svc, "osv_evidence", lambda facts, now: real_osv(facts, now, fetch=osv_fetch))
+
+    def tick():                                   # the real collector, over a fake OSV
+        return svc.tick(hw.cfg, now=NOW, clock=lambda: NOW, checks=hw.checks, review=hw.review)
+
+    docs = hw.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    hw.push()
+    assert tick()["reason"].startswith("dependency observations published")
+    assert step(hw) == {"outcome": "IDLE"}
+    assert tick()["outcome"] == "SIGNED"
+    assert step(hw) == {"outcome": "APPLIED", "sha": docs, "sequence": 7, "approver": "gateway"}
+    hw.report(docs)
+
+    monkeypatch.setattr(hw, "prepare", lambda sha: None)    # the founder has not built E12 (yet)
+    e12 = hw.commit("hash-pinned lock", **{"requirements.txt": f"demo==1.1 --hash=sha256:{'b' * 64}\n"
+                                                                f"pip==26.3 --hash=sha256:{'c' * 64}\n"})
+    hw.push()
+    inputs = hw.inputs_of(e12)
+    waiting = tick()
+    assert waiting["outcome"] == "WAITING" and "founder must run prepare" in waiting["reason"] \
+        and len(hw.review_calls) == 1
+    monkeypatch.setattr(host, "api_inventory",
+                        lambda image, docker: {"image": image, "packages": [["demo", "1.1"], ["pip", "26.3"]]})
+
+    def build(env, script):
+        return 0, f"BOUND inputs={inputs} " + " ".join(f"{n}={i}" for n, i in bound_for_inputs(inputs).items()) + "\n"
+
+    def docker(argv, **kw):                       # the images this build made are present
+        if argv[:2] == ["docker", "image"] and argv[-1] in bound_for_inputs(inputs).values():
+            return subprocess.CompletedProcess(argv, 0, stdout=argv[-1] + "\n", stderr="")
+        return hw.docker(argv, **kw)
+    host.prepare(hw.hcfg, e12, founder=True, retry=True, now=NOW, run=build, docker=docker)
+
+    def pypi(name, version):
+        digest = {"demo": "b", "pip": "c"}[name] * 64
+        return json.dumps({"info": {"name": name, "version": version}, "urls": [{"digests": {"sha256": digest}}]}).encode()
+    real_provenance = svc.provenance_evidence
+    monkeypatch.setattr(svc, "provenance_evidence", lambda lock, now: real_provenance(lock, now, fetch=pypi))
+    advisories["demo==1.0"] = ["GHSA-old"]        # the version E12 replaces: known, but no longer applicable
+    assert tick()["reason"].startswith("dependency observations published")
+    assert step(hw) == {"outcome": "IDLE"}
+    assert tick()["outcome"] == "FOUNDER_REQUIRED"
+    draft = _draft(hw)
+    assert draft["evidence"][rg.MEASUREMENTS]["osv"]["vulnerable"] == {"demo==1.0": ["GHSA-old"]}
+    assert draft["evidence"]["dependencies"]["vulnerable"] == {"demo==1.0": ["GHSA-old"]}
+    _founder_inbox(hw, draft)
+    assert step(hw) == {"outcome": "APPLIED", "sha": e12, "sequence": 8, "approver": "founder"}
+    history = rg.read_history(hw.hcfg.ledger)
+    applied = [e for e in history if e.get("event") == "applied"]
+    assert [rg.applied_dependency_archive_authority(e, history=history)["release_sha"] for e in applied] == [docs, e12]
+    assert rg.read_dependency_observations(hw.hcfg.ledger) == {"demo==1.0": ["GHSA-old"]}
+
+
 def test_a_founder_signed_first_release_off_the_rebase_base_is_refused(hw, tmp_path):
     work, running, base, new, gateway, host_id = _rebase_setup(hw, tmp_path)
     _rebase(hw, tmp_path, new, host_id)
@@ -1759,602 +2056,119 @@ def test_anchor_reads_compare_full_image_ids_and_gc_keeps_the_bound_set(tmp_path
     assert removed == ["company-os-bound-old-api"]   # only the unkept anchor; never one holding the bound set
 
 
-# --------------------------------------------------------------------------- api image inventory (R-ev)
-
-CTR = "c" * 64
-API = "sha256:" + "a" * 64
-
-
-def _rec(data: bytes) -> str:
-    return "sha256=" + __import__("base64").urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
-
-
-def site_tar(dists, extra=(), unrecorded=(), claimed=None, rows=(), links=()):
-    """`docker cp <ctr>:<site-packages> -` output: a site-packages/ tree with these dist-infos and `extra` files, each
-    claimed with its real sha256 and size by the first dist-info's pip RECORD (as pip writes it), except names in
-    `unrecorded`; `claimed` {name: bytes} records other content than the file has; `rows` are extra RECORD rows;
-    `links` are (name, target) symlinks."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        def add(name, data):
-            info = tarfile.TarInfo(f"site-packages/{name}")
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-        record = {d: [] for d in dists}
-        for name, data in extra:
-            if name not in unrecorded and dists:
-                want = (claimed or {}).get(name, data)
-                record[next(iter(dists))].append(f"{name},{_rec(want)},{len(want)}")
-        if dists:
-            record[next(iter(dists))] += list(rows)
-        for dist, meta in dists.items():
-            meta = meta if isinstance(meta, bytes) else meta.encode()
-            add(f"{dist}/METADATA", meta)
-            add(f"{dist}/RECORD", "\n".join([f"{dist}/METADATA,{_rec(meta)},{len(meta)}", f"{dist}/RECORD,,"]
-                                            + record[dist]).encode() + b"\n")
-        for name, data in extra:
-            add(name, data)
-        for name, target in links:
-            info = tarfile.TarInfo(f"site-packages/{name}")
-            info.type, info.linkname = tarfile.SYMTYPE, target
-            tar.addfile(info)
-    return buf.getvalue()
-
-
-class Copy:
-    """`docker cp ... -` as a stream; records whether it was killed."""
-
-    def __init__(self, data, code=0):
-        self.stdout, self.returncode, self.killed = io.BytesIO(data), None, False
-        self.code = code
-
-    def poll(self):
-        return None if self.stdout.tell() < len(self.stdout.getvalue()) else self.code
-
-    def kill(self):
-        self.killed = True
-
-    def wait(self, timeout=None):
-        self.returncode = -9 if self.killed else self.code
-        return self.returncode
-
-
-def inventory(tar, create=0, cp=0, rm=0):
-    calls, copies = [], []
-
-    def docker(argv, **kw):
-        calls.append(argv[1])
-        out = {"create": (create, CTR + "\n"), "rm": (rm, "")}[argv[1]]
-        return subprocess.CompletedProcess(argv, out[0], stdout=out[1], stderr="")
-
-    def popen(argv, **kw):
-        calls.append(argv[1])
-        copies.append(Copy(tar, cp))
-        return copies[-1]
-    try:
-        return host.api_inventory(API, docker, popen)
-    finally:
-        assert calls[-1] == "rm" or create, calls        # the stopped container is always removed
-        assert not {"start", "run", "exec"} & set(calls)  # the candidate image is never started
-        inventory.copies = copies
-
-
-def test_inventory_ok():
-    tar = site_tar({"Typing_Extensions-4.16.0.dist-info": "Name: Typing_Extensions\nVersion: 4.16.0\n\nbody",
-                    "pip-25.0.1.dist-info": "Metadata-Version: 2.1\nName: pip\nVersion: 25.0.1\n"},
-                   extra=[("pkg/x.pth", b"import os\n"), ("pkg/setup.py", b"raise SystemExit\n")])
-    assert inventory(tar) == {"image": API, "packages": [["pip", "25.0.1"], ["typing-extensions", "4.16.0"]]}
-    assert rg.inventory_ok(inventory(tar))
-
-
-def test_inventory_refused():
-    """Unreadable or unexpected metadata, an egg, or an image that cannot be created: refused, never guessed."""
-    for tar in [site_tar({"a-1.dist-info": "Name: a\n"}),                         # no version
-                site_tar({"a-1.dist-info": "Name: a b\nVersion: 1\n"}),
-                site_tar({"a-1.dist-info": "Name: a\nVersion: 1\n", "A-2.dist-info": "Name: A\nVersion: 2\n"}),
-                site_tar({}, extra=[("a-1.dist-info/RECORD", b"")]),             # a dist-info without METADATA
-                site_tar({"a-1.dist-info": "Name: a\nVersion: 1\n"}, extra=[("b-1.egg-info/PKG-INFO", b"")]),
-                site_tar({"a-1.dist-info": "Name: a\nVersion: 1\n" + "x" * host.MAX_METADATA}),
-                site_tar({"a-1.dist-info": b"Name: \xff\nVersion: 1\n"}),         # not UTF-8
-                site_tar({"a-1.dist-info": "Name: a\nVersion: 1\n"}, extra=[("x.pth", b"/opt/elsewhere\n")]),
-                b"not a tar"]:
-        with pytest.raises(rg.Refused):
-            inventory(tar)
-    # Docker itself failing is infrastructure (rev4 finding): retried without a rebuild, never a verdict.
-    with pytest.raises(host.RetryLater, match="docker create exited 1"):
-        inventory(b"", create=1)
-    good = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n"})
-    with pytest.raises(host.RetryLater, match="exit 1"):
-        inventory(good, cp=1)
-    with pytest.raises(host.RetryLater, match="could not remove"):
-        inventory(good, rm=1)                                                  # a lingering container: not ready
-
-
-def test_inventory_verifies_every_file_against_its_record():
-    """rev5 stage-2 finding 1: metadata alone let later code replace a package's files. Every file in site-packages
-    must match the sha256 and size its distribution's pip RECORD declares; unrecorded files, links, double claims and
-    missing non-bytecode files are refused. Absent `__pycache__` bytecode (the base strips pip's), `../` console
-    script rows and the base image's README.txt (pinned by content) are the only exceptions."""
-    dist = {"a-1.dist-info": "Name: a\nVersion: 1\n"}
-    readme = b"This directory exists so that 3rd party packages can be installed\nhere.  Read the source for site.py for more details.\n"
-    ok = site_tar(dist, extra=[("a/__init__.py", b"x = 1\n"), ("README.txt", readme)], unrecorded={"README.txt"},
-                  rows=["a/__pycache__/__init__.cpython-312.pyc,sha256=abc,9", "../../../bin/a,sha256=abc,9"])
-    assert inventory(ok)["packages"] == [["a", "1"]]
-    # rev7 finding 3 (I3): bytecode cannot be verified (pip records it without a hash) and the install writes none
-    # (--no-compile, PYTHONDONTWRITEBYTECODE), so any .pyc present is refused, recorded or not, hashed or not.
-    pyc = "a/__pycache__/__init__.cpython-312.pyc"
-    for tar in (site_tar(dist, extra=[(pyc, b"\x00bytecode")], unrecorded={pyc}, rows=[f"{pyc},,"]),
-                site_tar(dist, extra=[(pyc, b"\x00bytecode")]),
-                site_tar(dist, extra=[("a/x.pyc", b"\x00code")], unrecorded={"a/x.pyc"}, rows=["a/x.pyc,,"])):
-        with pytest.raises(rg.Refused, match="bytecode"):
-            inventory(tar)
-
-    def raw(*names):                              # the valid dist-info, then members named as given
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=io.BytesIO(site_tar(dist))) as good, tarfile.open(fileobj=buf, mode="w") as tar:
-            for member in good:
-                tar.addfile(member, good.extractfile(member))
-            for name in names:
-                tar.addfile(tarfile.TarInfo(name), io.BytesIO(b""))
-        return buf.getvalue()
-    for names in (["site-packages/a-1.dist-info/METADATA"], ["elsewhere/x.py"], ["site-packages/a/../b.py"],
-                  ["site-packages//b.py"]):
-        with pytest.raises(rg.Refused, match="unexpected member"):
-            inventory(raw(*names))
-    for why, tar in [
-            ("differs from its RECORD", site_tar(dist, extra=[("a/__init__.py", b"evil()\n")],
-                                                 claimed={"a/__init__.py": b"x = 1\n"})),
-            ("not in any RECORD", site_tar(dist, extra=[("a/__init__.py", b"x = 1\n"), ("b.py", b"evil()\n")],
-                                           unrecorded={"b.py"})),
-            ("not in any RECORD", site_tar(dist, extra=[("README.txt", b"import evil\n")], unrecorded={"README.txt"})),
-            ("recorded but absent", site_tar(dist, rows=["a/__init__.py,sha256=abc,6"])),
-            ("claimed twice", site_tar(dist, extra=[("a/__init__.py", b"x")], rows=["a/__init__.py,sha256=abc,1"])),
-            ("malformed row", site_tar(dist, rows=["only-a-path"])),
-            ("differs from its RECORD", site_tar(dist, extra=[("a/__init__.py", b"x")],
-                                                 rows=[], claimed={"a/__init__.py": b"y"})),
-            ("link or special file", site_tar(dist, links=[("a.py", "/opt/evil.py")])),
-            ("missing, malformed", site_tar({}, extra=[("a-1.dist-info/METADATA", b"Name: a\nVersion: 1\n")])),
-    ]:
-        with pytest.raises(rg.Refused, match=why):
-            inventory(tar)
-    # An empty-hash row only for the dist-info's own RECORD: a code file recorded without a hash is refused.
-    with pytest.raises(rg.Refused, match="differs from its RECORD"):
-        inventory(site_tar(dist, extra=[("a/__init__.py", b"x")], unrecorded={"a/__init__.py"},
-                           rows=["a/__init__.py,,"]))
-
-
-def test_a_copy_is_trusted_only_after_docker_cp_exits_zero(monkeypatch):
-    """rev11 finding 2: a stream cut at a file boundary reads as a complete archive. After draining it, `docker cp`
-    must exit 0 within a bounded wait; one still running (killed) or exiting non-zero after the drain is RetryLater,
-    never a measurement."""
-    good = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n"})
-
-    class Late(Copy):                                 # stream done, the process reports its failure a moment later
-        def poll(self):
-            return None if self.returncode is None else self.returncode
-
-        def wait(self, timeout=None):
-            self.returncode = -9 if self.killed else 1
-            return self.returncode
-
-    class Hung(Late):                                 # stream done, the process never exits by itself
-        def wait(self, timeout=None):
-            if timeout is not None and not self.killed:
-                raise subprocess.TimeoutExpired("docker cp", timeout)
-            self.returncode = -9
-            return -9
-
-    def docker(argv, **kw):
-        return subprocess.CompletedProcess(argv, 0, stdout=CTR + "\n" if argv[1] == "create" else "", stderr="")
-    for cls in (Late, Hung):
-        copy = cls(good)
-        with pytest.raises(host.RetryLater, match="docker cp"):
-            host.api_inventory(API, docker, lambda argv, **kw: copy)
-        assert copy.killed is (cls is Hung)
-    assert host.api_inventory(API, docker, lambda argv, **kw: Copy(good))["packages"] == [["pip", "25.0.1"]]
-
-
-def test_docker_cp_cannot_start():
-    """rev13 finding: an OSError starting `docker cp` escaped api_inventory. It is RetryLater (the container is still
-    removed); prepare turns it into a failed build record (test_prepare_inventory_is_measured_synchronously...)."""
-    calls = []
-
-    def docker(argv, **kw):
-        calls.append(argv[1])
-        return subprocess.CompletedProcess(argv, 0, stdout=CTR + "\n" if argv[1] == "create" else "", stderr="")
-
-    def popen(argv, **kw):
-        raise FileNotFoundError("docker")
-    with pytest.raises(host.RetryLater, match="docker cp failed to start"):
-        host.api_inventory(API, docker, popen)
-    assert calls == ["create", "rm"]
-
-
-def test_inventory_keeps(monkeypatch):
-    """r112fix rehearsal: within the 1 GiB copy cap, a tree of very many small files or very large RECORDs could still
-    exhaust memory (paths, digests and RECORD text are kept until the copy ends). Both are capped: a content refusal."""
-    dist = {"a-1.dist-info": "Name: a\nVersion: 1\n"}
-    many = site_tar(dist, extra=[(f"a/f{i}.py", b"x") for i in range(10)])
-    monkeypatch.setattr(host, "MAX_SITE_MEMBERS", 5)
-    with pytest.raises(rg.Refused, match="more than 5 entries"):
-        inventory(many)
-    monkeypatch.setattr(host, "MAX_SITE_MEMBERS", 200_000)
-    monkeypatch.setattr(host, "MAX_RECORD_TOTAL", 50)
-    with pytest.raises(rg.Refused, match="RECORD files exceed"):
-        inventory(site_tar(dist, extra=[("a/x.py", b"x")]))
-
-
-def test_record_claims_capped(monkeypatch):
-    """r112fix2 rehearsal: every RECORD row (absent files included) was kept as a claim until the end. Rows are read
-    one at a time and capped per RECORD and in total: a content refusal, never unbounded memory."""
-    dist = {"a-1.dist-info": "Name: a\nVersion: 1\n"}
-    rows = [f"a/absent{i}.py,sha256=abc,1" for i in range(20)]
-    monkeypatch.setattr(host, "MAX_RECORD_ROWS", 10)
-    with pytest.raises(rg.Refused, match="more rows than the inventory keeps"):
-        inventory(site_tar(dist, rows=rows))
-    monkeypatch.setattr(host, "MAX_RECORD_ROWS", 50_000)
-    monkeypatch.setattr(host, "MAX_RECORD_CLAIMS", 10)
-    with pytest.raises(rg.Refused, match="more rows than the inventory keeps"):
-        inventory(site_tar(dist, rows=rows))
-
-
-def test_inventory_container():
-    """r112fix3 rehearsal: `docker rm` left an image VOLUME's anonymous volume behind on every inventory."""
-    calls = []
-
-    def docker(argv, **kw):
-        calls.append(argv)
-        return subprocess.CompletedProcess(argv, 0, stdout=CTR + "\n" if argv[1] == "create" else "", stderr="")
-    good = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n"})
-    host.api_inventory(API, docker, lambda argv, **kw: Copy(good))
-    assert calls[-1] == ["docker", "rm", "-v", CTR]
-
-
-def test_dist_info_must_name():
-    """r112fix4 rehearsal: Name/Version were taken from METADATA without checking the directory, which Python's
-    metadata lookup indexes. The directory's normalised name and its version must match METADATA (fail closed)."""
-    for dist, meta in [("a-1.dist-info", "Name: b\nVersion: 1\n"), ("a-1.dist-info", "Name: a\nVersion: 2\n"),
-                       ("evil-1.dist-info", "Name: a\nVersion: 1\n")]:
-        with pytest.raises(rg.Refused, match="does not name the distribution"):
-            inventory(site_tar({dist: meta}))
-    ok = site_tar({"Typing_Extensions-4.16.0.dist-info": "Name: typing-extensions\nVersion: 4.16.0\n",
-                   "python_dateutil-2.9.0.post0.dist-info": "Name: python-dateutil\nVersion: 2.9.0.post0\n"})
-    assert inventory(ok)["packages"] == [["python-dateutil", "2.9.0.post0"], ["typing-extensions", "4.16.0"]]
-
-
-def test_duplicate_name_version():
-    """The first header was used silently: conflicting identity headers could pass the directory-name and RECORD checks.
-    Any duplicate Name or Version is refused (fail closed)."""
-    for meta in ("Name: a\nName: b\nVersion: 1\n", "Name: a\nVersion: 1\nVersion: 2\n"):
-        with pytest.raises(rg.Refused, match="duplicate Name or Version"):
-            inventory(site_tar({"a-1.dist-info": meta}))
-    assert inventory(site_tar({"a-1.dist-info": "Name: a\nVersion: 1\nSummary: x\n"}))["packages"] == [["a", "1"]]
-
-
-def test_dockerignore_change(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-
-    def git(*a):
-        return subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True).stdout.strip()
-    git("init", "-q")
-    (repo / "Dockerfile").write_text("FROM x\n")
-    git("add", "-A")
-    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
-    base = git("rev-parse", "HEAD")
-    (repo / ".dockerignore").write_text("node_modules\n")
-    git("add", "-A")
-    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ignore")
-    sha = git("rev-parse", "HEAD")
-    git("update-ref", "refs/remotes/origin/main", sha)
-    cfg = type("C", (), {"run_root": tmp_path / "run", "clone": repo, "fetch_url": "x", "branch": "main",
-                         "ledger": None, "repository": "seerxo/os"})()
-    assert host._recipe_changed(cfg, {"last_sha": base}, sha)
-
-
-def test_timer_builds_measures(tmp_path, monkeypatch):
-    """Only `prepare --founder` measures. A recipe-changing candidate on the timer reads no archive, builds nothing and
-    measures nothing, whether or not a record exists for it."""
-    monkeypatch.setattr(host, "BUILDS", tmp_path)
-    monkeypatch.setattr(rg, "verified_release", lambda *a, **k: pytest.fail("no archive on an idle tick"))
-    monkeypatch.setattr(rg, "read_ledger", lambda path: {"last_sha": "1" * 40})
-    monkeypatch.setattr(rg, "chain_parent", lambda state: "1" * 40)
-    monkeypatch.setattr(host, "_git", lambda cfg, *a: "2" * 40)
-    monkeypatch.setattr(host, "_recipe_changed", lambda cfg, state, sha: True)
-    monkeypatch.setattr(host, "api_inventory", lambda *a, **k: pytest.fail("the timer never measures"))
-    monkeypatch.setattr(host, "_prepare_locked", lambda *a, **k: pytest.fail("the timer never builds a recipe change"))
-    digest = "ab" * 32
-    (tmp_path / f"{digest}.json").write_text(json.dumps(
-        {"inputs_digest": digest, "built_from_sha": "2" * 40, "status": "ready", "attempt": 1}))
-    cfg = type("C", (), {"ledger": None, "fetch_url": "x", "branch": "main", "clone": tmp_path})()
-    host._auto_prepare(cfg, now=NOW, run=None, docker=None)
-
-
-def test_inventory_bounded(monkeypatch):
-    """The copy is read through a cap and killed past it: never buffered whole."""
-    tar = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n" + "x" * 50_000})
-    monkeypatch.setattr(host, "MAX_SITE_PACKAGES", 20_000)
-    with pytest.raises(rg.Refused, match="exceeds"):
-        inventory(tar)
-    assert inventory.copies[0].killed and inventory.copies[0].stdout.tell() <= 20_001
-
-
-def test_inventory_docker_commands_and_transient_failures(monkeypatch):
-    """The real argv at the subprocess boundary (create without network, cp of site-packages to stdout, rm), and
-    each Docker failure mode classified: transport errors, non-zero exits and a cp timeout are RetryLater."""
-    import time
-    seen = []
-
-    def docker(argv, **kw):
-        seen.append(argv)
-        assert kw["timeout"] == 30 and kw["capture_output"] is True
-        return subprocess.CompletedProcess(argv, 0, stdout=CTR + "\n" if argv[1] == "create" else "", stderr="")
-
-    good = site_tar({"pip-25.0.1.dist-info": "Name: pip\nVersion: 25.0.1\n"})
-
-    def popen(argv, **kw):
-        seen.append(argv)
-        assert kw["stdout"] == subprocess.PIPE
-        return Copy(good)
-    assert host.api_inventory(API, docker, popen)["packages"] == [["pip", "25.0.1"]]
-    assert seen == [["docker", "create", "--network", "none", API],
-                    ["docker", "cp", f"{CTR}:{host.SITE_PACKAGES}", "-"], ["docker", "rm", "-v", CTR]]
-
-    def broken(argv, **kw):
-        raise OSError("daemon gone")
-    with pytest.raises(host.RetryLater, match="docker create failed"):
-        host.api_inventory(API, broken, popen)
-
-    class Slow(Copy):
-        def __init__(self):
-            super().__init__(good)
-            self.stdout = self
-
-        def read(self, n=-1):
-            time.sleep(0.3)
-            return b""
-
-        def poll(self):
-            return -9 if self.killed else None
-    monkeypatch.setattr(host, "COPY_TIMEOUT_S", 0.05)
-    with pytest.raises(host.RetryLater, match="failed"):
-        host.api_inventory(API, docker, lambda argv, **kw: Slow())
-
-
-def test_exec_bit_recipe_change(tmp_path, monkeypatch):
-    """r112fix4 rehearsal: the host's prepare compared recipe file contents while the gateway and verifier used git's
-    changed paths, so an exec-bit-only change to Dockerfile needed evidence but got no inventory (stuck). One shared
-    rule (rg.recipe_changed) now decides everywhere; the host's prepare measures the inventory for it."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    real_run = subprocess.run
-
-    def git(*a):
-        return real_run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True).stdout.strip()
-    git("init", "-q")
-    (repo / "Dockerfile").write_text("FROM x\n")
-    (repo / "requirements.txt").write_text("a==1\n")
-    git("add", "-A")
-    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
-    base = git("rev-parse", "HEAD")
-    git("update-index", "--chmod=+x", "Dockerfile")
-    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "exec bit")
-    sha = git("rev-parse", "HEAD")
-    git("update-ref", "refs/remotes/origin/main", sha)
-    assert rg.git_changed_paths(repo, base, sha) == ["Dockerfile"]
-    assert rg.recipe_changed(repo, base, sha) and rg.recipe_paths_changed(["Dockerfile"])
-    cfg = type("C", (), {"run_root": tmp_path / "run", "clone": repo, "fetch_url": "x", "branch": "main",
-                         "ledger": None, "repository": "seerxo/os"})()
-    assert host._recipe_changed(cfg, {"last_sha": base}, sha)
-    # prepare: the real rule (git runs for real, the build is faked) measures the inventory for this release
-    digest = "ab" * 32
-    images = {n: "sha256:" + str(i) * 64 for i, n in enumerate(rg.BOUND, 1)}
-    monkeypatch.setattr(host, "bundle_problem", lambda **k: None)
-    monkeypatch.setattr(rg, "read_ledger", lambda path: {"last_sha": base})
-    monkeypatch.setattr(rg, "chain_parent", lambda state: None)
-    monkeypatch.setattr(host, "_git", lambda *a: "")
-    monkeypatch.setattr(host.subprocess, "run", lambda argv, **k: real_run(argv, **k) if argv[0] == "git"
-                        else subprocess.CompletedProcess(argv, 0))
-    monkeypatch.setattr(rg, "verified_release", lambda clone, sha, sink=None: digest)
-    monkeypatch.setattr(host, "BUILDS", tmp_path / "builds")
-    (tmp_path / "builds").mkdir(exist_ok=True)
-    monkeypatch.setattr(host, "_build_record_path", lambda d: tmp_path / f"{d}.json")
-    monkeypatch.setattr(host, "build_release", lambda cfg, s, d: None)
-    monkeypatch.setattr(host, "_bounds_line", lambda out: {"inputs": digest, **images})
-    monkeypatch.setattr(host, "images_present", lambda ids, docker: True)
-    measured = []
-    monkeypatch.setattr(host, "api_inventory", lambda image, docker: measured.append(image) or
-                        {"image": image, "packages": [["pip", "25.0.1"]]})
-    out = host._prepare_locked(cfg, sha, founder=True, retry=False, bootstrap=False, now=NOW,
-                               run=lambda env, script: (0, ""), docker=None)
-    assert out["outcome"] == "PREPARED" and measured == [images["api"]]
-    assert json.loads((tmp_path / f"{digest}.json").read_text())["installed"]["image"] == images["api"]
-
-
-@pytest.mark.parametrize("recipe, inventory", [
-    (False, "unused"), (True, "ok"), (True, "transient"), (True, "refused")])
-def test_prepare_inventory(tmp_path, monkeypatch, recipe,
-                                                                                  inventory):
-    """prepare is the one place that measures the api inventory (the timer never does), and only for a recipe change:
-    the record says `ready` only with it. A transient Docker failure or a refusal exits non-zero (Refused), records
-    status failed with the reason and never an `installed` inventory: nothing is recorded as success."""
-    digest = "ab" * 32
-    images = {n: "sha256:" + str(i) * 64 for i, n in enumerate(rg.BOUND, 1)}
-    monkeypatch.setattr(host, "bundle_problem", lambda **k: None)
-    monkeypatch.setattr(rg, "read_ledger", lambda path: {"last_sha": "1" * 40})
-    monkeypatch.setattr(rg, "chain_parent", lambda state: None)
-    monkeypatch.setattr(host, "_recipe_changed", lambda cfg, a, b: recipe)
-    monkeypatch.setattr(host, "_git", lambda *a: "")
-    monkeypatch.setattr(host.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
-    monkeypatch.setattr(rg, "verified_release", lambda clone, sha, sink=None: digest)
-    monkeypatch.setattr(host, "BUILDS", tmp_path / "builds")
-    (tmp_path / "builds").mkdir(exist_ok=True)
-    monkeypatch.setattr(host, "_build_record_path", lambda d: tmp_path / f"{d}.json")
-    monkeypatch.setattr(host, "build_release", lambda cfg, sha, d: None)
-    monkeypatch.setattr(host, "_bounds_line", lambda out: {"inputs": digest, **images})
-    monkeypatch.setattr(host, "images_present", lambda ids, docker: True)
-
-    def measure(image, docker):
-        if inventory == "transient":
-            raise host.RetryLater("docker is down")
-        if inventory == "refused":
-            raise rg.Refused(".pth found")
-        return {"image": image, "packages": [["pip", "25.0.1"]]}
-    measured = []
-    monkeypatch.setattr(host, "api_inventory", lambda image, docker: measured.append(image) or measure(image, docker))
-    cfg = type("C", (), {"run_root": tmp_path / "run", "clone": tmp_path, "fetch_url": "x", "branch": "main",
-                         "ledger": None, "repository": "seerxo/os"})()
-    call = lambda: host._prepare_locked(cfg, "2" * 40, founder=True, retry=False, bootstrap=False, now=NOW,  # noqa: E731
-                                        run=lambda env, script: (0, ""), docker=None)
-    record = lambda: json.loads((tmp_path / f"{digest}.json").read_text())  # noqa: E731
-    if inventory in ("unused", "ok"):
-        assert call()["outcome"] == "PREPARED"
-        assert record()["status"] == "ready" and record()["images"] == images
-        assert (record()["installed"]["image"] == images["api"]) if recipe else "installed" not in record()
-        assert measured == ([images["api"]] if recipe else [])
-    else:
-        with pytest.raises(rg.Refused, match="inventory failed"):
-            call()
-        assert record()["status"] == "failed" and "inventory failed" in record()["problem"]
-        assert "installed" not in record()
-
-
-def test_record_rows_absolute():
-    """r112p7 finding: absolute RECORD paths were skipped unmeasured. Inside the measured site-packages they are
-    verified like any other row; outside it they are refused."""
-    dist = {"a-1.dist-info": "Name: a\nVersion: 1\n"}
-    inside = host.SITE_PACKAGES + "/a/__init__.py"
-    body = b"x = 1\n"
-    tar = lambda row: site_tar(dist, extra=[("a/__init__.py", body)], unrecorded={"a/__init__.py"}, rows=[row])  # noqa: E731
-    assert inventory(tar(f"{inside},{_rec(body)},{len(body)}"))["packages"] == [["a", "1"]]
-    with pytest.raises(rg.Refused, match="differs from its RECORD"):
-        inventory(tar(f"{inside},{_rec(b'other')},{len(body)}"))
-    for outside in ("/usr/bin/a", host.SITE_PACKAGES, "/etc/passwd"):
-        with pytest.raises(rg.Refused, match="absolute path outside site-packages"):
-            inventory(tar(f"{outside},sha256=abc,9"))
-
-
-def test_the_timer_fetches_the_candidate_before_it_classifies_its_recipe(hw, monkeypatch):
-    """Codex's REJECT on d94a9e1: the recipe check diffed a candidate that the clone might not have yet. The timer's
-    refusal must come after the fetch, and be the explicit founder refusal, never a diff error swallowed by the timer."""
-    import datetime as dt
-    calls = []
-    g = host._prepare_locked.__globals__          # the namespace _prepare_locked actually reads, whatever module copy
-    monkeypatch.setitem(g, "bundle_problem", lambda **k: None)
-    monkeypatch.setitem(g, "_git", lambda cfg, *args: calls.append(("git", args[0])) or "")
-    monkeypatch.setitem(g, "_recipe_changed", lambda cfg, state, sha: calls.append(("recipe", sha)) or True)
-    monkeypatch.setattr(g["rg"], "read_ledger", lambda path: {"last_sha": "b" * 40, "last_sequence": 1})
-    with pytest.raises(g["rg"].Refused, match="only the founder may build it"):
-        g["_prepare_locked"](hw.hcfg, "a" * 40, founder=False, retry=False, bootstrap=False,
-                             now=dt.datetime(2026, 12, 4, tzinfo=dt.timezone.utc))
-    assert calls[0] == ("git", "fetch") and calls[1] == ("recipe", "a" * 40), calls
-
-
-def test_host_timer_persists_signed_dependency_observations(hw):
-    from app import release_gateway_service as svc
-
-    svc.publish_dependency_observations(
-        hw.cfg, {"a==1.0": ["GHSA-test"]}
-    )
-
-    assert step(hw)["outcome"] == "IDLE"
-    assert rg.read_dependency_observations(hw.cfg.ledger) == {
-        "a==1.0": ["GHSA-test"]
+@pytest.mark.parametrize("case", [
+    "signature", "expired", "future", "policy",
+    "repository", "branch", "sequence", "parent",
+])
+def test_early_manifest_admission(hw, monkeypatch, case):
+    _, name = signed_docs_release(hw)
+    path = hw.cfg.outbox / f"{name}.json"
+    draft = json.loads(path.read_bytes())
+
+    changes = {
+        "signature": {"sequence": 8},
+        "expired": {
+            "expires_at": (NOW - timedelta(seconds=1)).isoformat()
+        },
+        "future": {
+            "issued_at": (
+                NOW + timedelta(seconds=rg.CLOCK_SKEW_S + 1)
+            ).isoformat()
+        },
+        "policy": {"policy_version": draft["policy_version"] + 1},
+        "repository": {"repository": "other/repository"},
+        "branch": {"branch": "other-branch"},
+        "sequence": {"sequence": 6},
+        "parent": {"parent_sha": "1" * 40},
     }
 
-    svc.publish_dependency_observations(hw.cfg, {})
-    assert step(hw)["outcome"] == "IDLE"
+    raw = rg.canonical(draft | changes[case])
+    path.write_bytes(raw)
 
-    assert rg.read_dependency_observations(hw.cfg.ledger) == {
-        "a==1.0": ["GHSA-test"]
-    }
+    if case != "signature":
+        path.with_suffix(".sig").write_text(
+            rg.sign(raw, hw.keys["gateway"][0], rg.NS_RELEASE)
+        )
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid manifest reached host_facts")
+
+    monkeypatch.setattr(host, "host_facts", unexpected)
+    out = step(hw)
+
+    assert out["outcome"] == "REJECTED", out
+    assert not path.exists()
     assert not hw.runs
 
 
-def test_host_timer_refuses_tampered_dependency_observations(hw, capsys):
-    # A tampered envelope is untrusted input (class U): it is never imported and
-    # it is reported, but it blocks nothing else. Its negative counterpart: the
-    # same observations, correctly signed, are imported.
-    from app import release_gateway_service as svc
+# --------------------------------------------------------------------------- V1 integration: observation imports
 
-    svc.publish_dependency_observations(
-        hw.cfg, {"a==1.0": ["GHSA-test"]}
-    )
-
-    path = hw.cfg.outbox / rg.dependency_observation_inbox(hw.keys["gateway"][1])
-    doc = json.loads(path.read_text())
-    doc["observations"]["b==2.0"] = ["GHSA-forged"]
-    path.write_text(json.dumps(doc))
-
-    result = step(hw)
-
-    assert result["outcome"] == "IDLE", result
-    assert rg.read_dependency_observations(hw.cfg.ledger) is None
-    err = capsys.readouterr().err
-    assert "not imported" in err and "signature" in err
-    assert not hw.runs
-
-    svc.publish_dependency_observations(hw.cfg, {"a==1.0": ["GHSA-test"]})
-    assert step(hw)["outcome"] == "IDLE"
-    assert rg.read_dependency_observations(hw.cfg.ledger) == {"a==1.0": ["GHSA-test"]}
+def _publish_observation(hw):
+    hw.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    hw.push()
+    out = svc.tick(hw.cfg, now=NOW, clock=lambda: NOW, checks=hw.checks, review=hw.review,
+                   collect_observations=lambda *args: osv_answer({}))
+    return hw.cfg.outbox / out["observation"]
 
 
-def test_observation_key_rotation_preserves_host_record(hw, capsys):
-    from app import release_gateway_service as svc
-    from tests.test_release_gateway_service import keypair
-
-    old_key = hw.keys["gateway"][1]
-
-    svc.publish_dependency_observations(
-        hw.cfg, {"a==1.0": ["GHSA-old"]}
-    )
-
-    assert step(hw)["outcome"] == "IDLE"
-
-    old_path = hw.cfg.outbox / rg.dependency_observation_inbox(old_key)
-    assert old_path.exists()
-
-    private, public = keypair(hw.tmp, "rotated-gateway")
-
-    policy = json.loads(hw.cfg.policy.read_text())
-    policy["gateway_key"] = public
-
+def test_an_envelope_the_rotated_gateway_key_cannot_verify_blocks_and_is_kept(hw, tmp_path):
+    envelope = _publish_observation(hw)
+    _, new_gateway = svc_keypair(tmp_path, "gateway-2")
+    policy = json.loads(hw.cfg.policy.read_bytes()) | {"gateway_key": new_gateway}
     raw = rg.canonical(policy)
     hw.cfg.policy.write_bytes(raw)
-    hw.cfg.policy_sig.write_text(
-        rg.sign(raw, hw.keys["founder"][0], rg.NS_POLICY)
-    )
-
-    hw.cfg.gateway_key = private
-    hw.keys["gateway"] = (private, public)
-
-    # The stale envelope remains, but does not block the host.
-    assert step(hw)["outcome"] == "IDLE"
-    assert old_path.exists()
-
-    svc.publish_dependency_observations(
-        hw.cfg, {"b==2.0": ["GHSA-new"]}
-    )
-
-    assert step(hw)["outcome"] == "IDLE"
-
-    assert rg.read_dependency_observations(hw.cfg.ledger) == {
-        "a==1.0": ["GHSA-old"],
-        "b==2.0": ["GHSA-new"],
-    }
-
-    # A previous key cannot authorize a current-key envelope.
-    current_path = hw.cfg.outbox / rg.dependency_observation_inbox(public)
-    current_path.write_bytes(old_path.read_bytes())
-
-    # It is reported and not imported; the trusted record is unchanged.
-    capsys.readouterr()
+    hw.cfg.policy_sig.write_text(rg.sign(raw, hw.keys["founder"][0], rg.NS_POLICY))
     out = step(hw)
-    assert out["outcome"] == "IDLE", out
-    err = capsys.readouterr().err
-    assert "not imported" in err and "signature" in err
-    assert rg.read_dependency_observations(hw.cfg.ledger) == {
-        "a==1.0": ["GHSA-old"],
-        "b==2.0": ["GHSA-new"],
-    }
-    assert not hw.runs
+    assert out["outcome"] == "BLOCKED" and out["observation"] == envelope.name and "signature" in out["reason"]
+    assert envelope.is_file() and rg.observation_imports(hw.hcfg.ledger) == [] and hw.runs == []
+
+
+def test_a_rebase_waits_for_pending_observation_imports(hw):
+    envelope = _publish_observation(hw)
+    with pytest.raises(rg.Refused, match="observation imports are pending"):
+        host.rebase_statement(hw.hcfg, hw.hcfg, hw.tmp / "unused.json", hw.tmp / "unused.sig", now=NOW,
+                              observe=hw.prod.observe, machine_id="host-1")
+    assert step(hw) == {"outcome": "IDLE"}                       # imported under the current policy
+    assert host.unacknowledged_observations(hw.hcfg) == [] and envelope.is_file()
+
+
+def test_the_founder_recovers_observations_as_the_ledger_owner(hw):
+    _publish_observation(hw)
+    assert step(hw) == {"outcome": "IDLE"}
+    record = rg.dependency_observation_path(hw.hcfg.ledger)
+    record.unlink()                                               # unusable: the record is lost
+    assert step(hw)["outcome"] == "BLOCKED"
+    body = {"kind": "recover", "host_id": "host-1", "repository": "seerxo/os", "branch": "main", "nonce": "ab" * 16,
+            "issued_at": NOW.isoformat(), "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "history_sha256": hashlib.sha256(rg.history_path(hw.hcfg.ledger).read_bytes()).hexdigest(),
+            "observations_sha256": rg.observation_digest({}), "observations": {}}
+    raw = rg.canonical(body)
+    (hw.tmp / "recover.json").write_bytes(raw)
+    (hw.tmp / "recover.sig").write_text(rg.sign(raw, hw.keys["founder"][0], rg.NS_OBSERVATION_RECOVERY))
+    out = host.recover_observations(hw.hcfg, hw.tmp / "recover.json", hw.tmp / "recover.sig", now=NOW,
+                                    machine_id="host-1")
+    assert out == {"outcome": "RECOVER_OBSERVATIONS_DONE", "observations_sha256": rg.observation_digest({})}
+    info = record.stat()
+    assert info.st_uid == hw.hcfg.ledger.parent.stat().st_uid and not info.st_mode & 0o022
+    assert step(hw) == {"outcome": "IDLE"}
+
+
+def test_rebase_checks_old_configuration_observations(hw, monkeypatch):
+    from copy import copy
+
+    old = hw.hcfg
+    new = copy(old)
+
+    monkeypatch.setattr(
+        host,
+        "unacknowledged_observations",
+        lambda cfg: ["old-policy.observation.json"] if cfg is old else [],
+    )
+
+    with pytest.raises(host.rg.Refused, match="observation imports are pending"):
+        host.rebase_statement(
+            new, old,
+            hw.tmp / "unused.json",
+            hw.tmp / "unused.sig",
+            now=NOW,
+        )

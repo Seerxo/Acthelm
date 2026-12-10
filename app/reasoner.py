@@ -46,7 +46,10 @@ def run(local: dict[str, providers.Provider], body: dict) -> tuple[int, dict]:
     # Same as the worker did before: an empty scratch directory, nothing to read in it.
     with tempfile.TemporaryDirectory(prefix="reasoner-") as scratch:
         result = prov.run(prompt, schema, cwd=scratch, timeout_s=timeout_s, max_turns=max_turns)
-    return 200, {**asdict(result), "health": result.health.value}
+    # Cache-only diagnostic metadata: no CLI probe on the run path.
+    # Unknown until populated by an existing version lookup.
+    return 200, {**asdict(result), "health": result.health.value,
+                 "cli_version": prov.cached_version()}
 
 
 def health(local: dict[str, providers.Provider]) -> dict:

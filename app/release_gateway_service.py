@@ -10,14 +10,10 @@ Each tick, at most one candidate (origin/main):
 
 Never trusted: GitHub workflow results, merge identities, PostgreSQL rows. Every refusal is recorded with its
 reason. Attempts per commit are bounded (MAX_ATTEMPTS); a commit that was checked, reviewed and failed is not
-retried, so a model call is never repeated for the same content. A review signer that declines before asking the
-model (unreachable, rebuilding, or an older signer refusing the packet shape) does not spend those attempts: the
-commit waits for it on its own bound (SIGNER_RETRY_INTERVAL, SIGNER_WAIT_WINDOW). The host verifier re-checks
-everything.
+retried, so a model call is never repeated for the same content. The host verifier re-checks everything.
 """
 import fcntl
 import hashlib
-import io
 import http.client
 import json
 import re
@@ -26,12 +22,11 @@ import os
 import secrets
 import signal
 import stat
-import threading
 import subprocess
 import sys
-import contextvars
+import threading
 import time
-import urllib.error
+import tempfile
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -39,60 +34,22 @@ from pathlib import Path
 from app import release_gateway as rg
 
 MAX_ATTEMPTS = 3                     # per candidate commit, for infrastructure failures only
-# The review signer is unavailable (SignerUnavailable: unreachable, 503) or predates the packet (SignerLagging: an
-# explicit, checkable signal, see the class). The model was not asked, so the attempt is refunded and the commit
-# waits for the signer: asked again at most every SIGNER_RETRY_INTERVAL (each try re-runs the checks), for at most
-# SIGNER_WAIT_WINDOW from the first decline, then GIVEN_UP for the founder. A signer rebuilt within the window lets
-# the same commit proceed. Every other decline (a 400 from a signer stating its packet_formats, 403, 409) is a
-# malformed or refused request: counted toward MAX_ATTEMPTS as before.
-SIGNER_RETRY_INTERVAL = timedelta(hours=1)
-SIGNER_WAIT_WINDOW = timedelta(hours=72)
-# An OSV or PyPI outage is a transient infrastructure failure: it does not spend an attempt (so it can never make a
-# commit GIVEN_UP, which would block a rollback during an incident), is retried at most every EVIDENCE_RETRY_INTERVAL,
-# and after EVIDENCE_ESCALATE_AFTER the state carries founder_attention so the founder can intervene. The evidence is
-# still mandatory: nothing is reviewed or released without it, and a real refusal (_decide) is unchanged.
-EVIDENCE_RETRY_INTERVAL = timedelta(hours=1)
-EVIDENCE_ESCALATE_AFTER = timedelta(hours=72)
 IDENTITY_MAX_AGE = timedelta(minutes=15)
 MANIFEST_LIFETIME = timedelta(hours=2)
-REVIEW_TIMEOUT_S = 900
+REVIEW_TIMEOUT_S = rg.REVIEW_TIMEOUT_S
 MAX_BUILD_RECORD = 1 << 20           # a build record is a few KiB; the gateway reads nothing bigger
-OSV_URL = "https://api.osv.dev/v1"
-OSV_TIMEOUT_S = 30
-MAX_OSV_RESPONSE = 4 << 20
-MAX_OSV_VULNS = 64                   # advisory IDs one release may report; more is an infrastructure failure
-PYPI_URL = "https://pypi.org/pypi"
-PYPI_TIMEOUT_S = 30
-MAX_PYPI_RESPONSE = 8 << 20
-EXPORT_TIMEOUT_S = 120               # wall clock of the whole git archive export of one commit
-MAX_EXPORT_BYTES = rg.MAX_PAYLOAD_BYTES   # tar bytes read from git (what lands on disk)
-MAX_EXPORT_ENTRIES = 100_000         # tar entries (the whole tree, not only the shipped paths)
-MAX_PROVENANCE_PINS = 512            # PyPI requests per release; a bigger lock is refused
-# Wall-clock budget for all of one release's PyPI (resp. OSV) requests together, checked before each request: the
-# tick holds the gateway lock, so a slow but responsive service may not hold it for hours. Exceeded: a TimeoutError,
-# never a pass; while querying it is a transient outage (WAITING_FOR_EVIDENCE, uncounted, transient_evidence_error).
-# Each request still has its own timeout, so the overshoot is at most one timeout.
-PROVENANCE_BUDGET_S, OSV_BUDGET_S = 600, 300
-FOUNDER_ACTION = "founder action: "   # dependency_facts' marker for FOUNDER_ACTION_REQUIRED (never a silent wait)
-# A hard wall-clock bound on the whole evidence phase (PyPI provenance + OSV): a SIGALRM timer in the gateway's main
-# thread interrupts even a blocking socket read, so the tick lock is never held longer than this by outbound queries.
-EVIDENCE_HARD_DEADLINE_S = PROVENANCE_BUDGET_S + OSV_BUDGET_S + 60
-class EvidenceTimeout(TimeoutError):
-    """The evidence phase ran past EVIDENCE_HARD_DEADLINE_S (interrupted by the alarm): a transient access timeout, so it
-    is an outage like any other (_evidence_wait), never a counted attempt."""
+OSV_URL, OSV_TIMEOUT_S, MAX_OSV_RESPONSE, MAX_OSV_VULNS = "https://api.osv.dev/v1", 30, 4 << 20, 64
+PYPI_URL, PYPI_TIMEOUT_S, MAX_PYPI_RESPONSE = "https://pypi.org/pypi", 30, 8 << 20
+MAX_PROVENANCE_PINS, PROVENANCE_BUDGET_S, OSV_BUDGET_S = 512, 600, 300
 
 
 class _hard_deadline:
-    """`with _hard_deadline(s):` raises EvidenceTimeout in the main thread after `s` seconds, interrupting a blocking
-    read (signal.setitimer, SIGALRM). Outside the main thread no signal can be used: the per-request and per-read
-    budgets still apply (ponytail: the gateway runs single-threaded from its timer; a thread pool would need another
-    mechanism)."""
-
-    def __init__(self, seconds: float):
+    """Bound the complete evidence collection even if a response drips data within its socket timeout."""
+    def __init__(self, seconds: int):
         self.seconds, self.armed = seconds, False
 
     def _fire(self, signum, frame):
-        raise EvidenceTimeout(f"the dependency evidence took longer than {self.seconds} s")
+        raise TimeoutError(f"dependency evidence exceeded {self.seconds} seconds")
 
     def __enter__(self):
         if threading.current_thread() is threading.main_thread():
@@ -105,7 +62,114 @@ class _hard_deadline:
         if self.armed:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, self.previous)
-        return False   # never suppresses the exception
+        return False
+
+
+def _unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _fetch(url: str, body: dict | None, timeout: int, cap: int, what: str) -> bytes:
+    request = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"content-type": "application/json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        if response.status != 200 or response.geturl() != url:
+            raise RuntimeError(f"{what} answered HTTP {response.status} from another URL")
+        raw = response.read(cap + 1)
+        if len(raw) > cap:
+            raise RuntimeError(f"{what} answered more than {cap} bytes")
+        declared = response.getheader("Content-Length")
+        if declared is not None and (not declared.isdigit() or int(declared) != len(raw)):
+            raise RuntimeError(f"{what} answered a truncated or malformed body")
+        return raw
+
+
+def _pypi_fetch(name: str, version: str) -> bytes:
+    return _fetch(f"{PYPI_URL}/{name}/{version}/json", None, PYPI_TIMEOUT_S, MAX_PYPI_RESPONSE, "PyPI")
+
+
+def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch, monotonic=time.monotonic) -> dict:
+    """Check every lock hash against the exact PyPI project release; errors never count as evidence."""
+    with _hard_deadline(PROVENANCE_BUDGET_S):
+        return _provenance_evidence(lock_text, now, fetch, monotonic)
+
+
+def _provenance_evidence(lock_text: str, now: datetime, fetch, monotonic) -> dict:
+    locked = rg.parse_lock(lock_text, hashed=True)
+    if len(locked) > MAX_PROVENANCE_PINS:
+        raise rg.Refused(f"the lock has {len(locked)} pins, more than {MAX_PROVENANCE_PINS}")
+    deadline, seen = monotonic() + PROVENANCE_BUDGET_S, []
+    for (name, version, _), hashes in locked:
+        if monotonic() > deadline:
+            raise TimeoutError("the PyPI provenance check exceeded its time budget")
+        raw = fetch(name, version)
+        if monotonic() > deadline:
+            raise TimeoutError("the PyPI provenance check exceeded its time budget")
+        seen.append(hashlib.sha256(raw).hexdigest())
+        answer = json.loads(raw, object_pairs_hook=_unique_keys)
+        files = answer.get("urls") if isinstance(answer, dict) else None
+        info = answer.get("info") if isinstance(answer, dict) else None
+        if not isinstance(info, dict) or info.get("version") != version \
+                or not isinstance(info.get("name"), str) or rg.pep503(info["name"]) != name \
+                or not isinstance(files, list) or not files:
+            raise ValueError(f"PyPI answered another project or version, or no files, for {name}=={version}")
+        published = set()
+        for item in files:
+            digest = (item.get("digests") or {}).get("sha256") if isinstance(item, dict) else None
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(f"PyPI answered a malformed digest for {name}=={version}")
+            published.add(digest)
+        unknown = sorted(set(hashes) - published)
+        if unknown:
+            raise rg.Refused(f"the lock's hash sha256:{unknown[0]} for {name}=={version} is not published by PyPI")
+    return {"source": rg.PROVENANCE_SOURCE, "queried_at": now.isoformat(),
+            "response_sha256": hashlib.sha256(rg.canonical(seen)).hexdigest(),
+            "pins": len(locked), "hashes": sum(len(hashes) for _, hashes in locked)}
+
+
+def _osv_fetch(path: str, body: dict) -> bytes:
+    return _fetch(f"{OSV_URL}/{path}", body, OSV_TIMEOUT_S, MAX_OSV_RESPONSE, "OSV")
+
+
+def _osv_result_ok(result) -> bool:
+    if not isinstance(result, dict) or set(result) - {"vulns"}:
+        return False
+    vulns = result.get("vulns", [])
+    return isinstance(vulns, list) and all(isinstance(v, dict) and set(v) == {"id", "modified"}
+                                           and isinstance(v["id"], str) and isinstance(v["modified"], str)
+                                           for v in vulns)
+
+
+def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch, monotonic=time.monotonic) -> dict:
+    """Query exact installed, pinned and changed-from versions; reject partial or malformed OSV batches."""
+    with _hard_deadline(OSV_BUDGET_S):
+        return _osv_evidence(facts, now, fetch, monotonic)
+
+
+def _osv_evidence(facts: dict, now: datetime, fetch, monotonic) -> dict:
+    queries = rg.osv_queries(facts["installed"]["packages"], facts["pins"], facts["pins_changed"])
+    deadline = monotonic() + OSV_BUDGET_S
+    raw = fetch("querybatch", {"queries": [{"package": {"name": n, "ecosystem": "PyPI"}, "version": v}
+                                           for n, v in queries]})
+    if monotonic() > deadline:
+        raise TimeoutError("the OSV queries exceeded their time budget")
+    digest = hashlib.sha256(raw).hexdigest()
+    answer = json.loads(raw, object_pairs_hook=_unique_keys)
+    results = answer.get("results") if isinstance(answer, dict) and set(answer) == {"results"} else None
+    if not isinstance(results, list) or len(results) != len(queries) or not all(map(_osv_result_ok, results)):
+        raise ValueError("OSV answered a malformed, partial or paginated batch")
+    vulnerable = {f"{name}=={version}": sorted({item["id"] for item in result["vulns"]})
+                  for (name, version), result in zip(queries, results) if result.get("vulns")}
+    ids = sorted({item for found in vulnerable.values() for item in found})
+    if len(ids) > MAX_OSV_VULNS or not all(re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", item) for item in ids):
+        raise ValueError("OSV named too many or malformed advisories")
+    return {"source": rg.OSV_SOURCE, "queried_at": now.isoformat(), "response_sha256": digest,
+            "vulnerable": vulnerable}
 
 
 class Config:
@@ -149,27 +213,121 @@ def _write_json(path: Path, obj) -> None:
         os.close(dfd)
 
 
-def publish_dependency_observations(cfg, known):
-    payload = rg.merge_vulnerability_observations(known)
+def _write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        dfd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+        raise
 
-    signature = rg.sign(
-        rg.canonical(payload),
-        cfg.gateway_key,
-        rg.NS_DEPENDENCY_OBSERVATIONS,
+
+def publish_dependency_observations(cfg: Config, osv: dict, *, candidate_sha: str, host_id: str,
+                                    now: datetime, scope: dict) -> Path:
+    """Sign one candidate's OSV answer (osv_evidence): its advisories, the query's time and response digest, and the
+    exact scope it queried (rg.observation_scope: api image, build inputs, query list digest)."""
+    pending = sorted(cfg.outbox.glob("*.observation.json")) if cfg.outbox.is_dir() else []
+    if pending:
+        raise rg.Refused("an authenticated dependency observation is still awaiting host acknowledgement")
+    imports = rg.observation_imports(cfg.ledger)
+    sequence = (imports[-1]["observation_sequence"] if imports else 0) + 1
+    statement = rg.observation_envelope(
+        osv["vulnerable"], host_id=host_id, repository=cfg.repository, branch=cfg.branch,
+        candidate_sha=candidate_sha, sequence=sequence, issued_at=now, queried_at=osv["queried_at"],
+        response_sha256=osv["response_sha256"], scope=scope,
     )
+    raw = rg.observation_envelope_file(statement, rg.sign(statement, cfg.gateway_key, rg.NS_OBSERVATION))
+    digest = hashlib.sha256(raw).hexdigest()
+    path = cfg.outbox / f"{sequence:06d}-{digest}.observation.json"
+    _write_bytes(path, raw)
+    return path
 
-    public_key = subprocess.run(
-        ["ssh-keygen", "-y", "-f", str(cfg.gateway_key)],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    ).stdout.strip()
 
-    _write_json(
-        cfg.outbox / rg.dependency_observation_inbox(public_key),
-        {"observations": payload, "signature": signature},
-    )
+def _acknowledged_observation(cfg: Config, path: Path) -> dict | None:
+    """The host's acknowledgement of this exact envelope, verified read-only: the gateway reads the root-owned history
+    and record but never takes the ledger lock or finalizes a write (it owns neither). None while not acknowledged or
+    while the host's write is unfinished; Refused when an acknowledgement disagrees with the committed record."""
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    statement, _ = rg._observation_envelope_file(raw)
+    envelope = json.loads(statement)
+    event = next((e for e in rg.observation_imports(cfg.ledger) if e["envelope_sha256"] == digest), None)
+    if event is None:
+        return None
+    committed, pending = rg._observation_history_state(cfg.ledger)
+    if pending is not None:
+        return None                                    # the host completes it on its next step
+    current = rg.committed_dependency_observations(cfg.ledger)
+    record_sha = hashlib.sha256(rg.dependency_observation_path(cfg.ledger).read_bytes()).hexdigest()
+    if (current is None or event["candidate_sha"] != envelope.get("candidate_sha")
+            or event["observation_sequence"] != envelope.get("sequence")
+            or event["record_sha256"] != record_sha
+            or event["observations_sha256"] != rg.observation_digest(current)):
+        raise rg.Refused("host acknowledgement does not match its committed root observation record")
+    return {"candidate_sha": event["candidate_sha"], "envelope_sha256": digest,
+            "queried_at": event["queried_at"], "response_sha256": event["response_sha256"],
+            "sequence": event["observation_sequence"], "record_sha256": event["record_sha256"],
+            "observations": envelope["observations"], "observations_sha256": event["observations_sha256"],
+            "scope": {k: event.get(k) for k in rg.OBSERVATION_SCOPE_FIELDS}}
+
+
+def _host_id(cfg: Config) -> str:
+    try:
+        report = json.loads(cfg.identity_report.read_text())
+        value = report.get("host_id") if isinstance(report, dict) else None
+    except (OSError, ValueError):
+        value = None
+    if not isinstance(value, str) or not value:
+        raise rg.Refused("host identity is unavailable for dependency observation publication")
+    return value
+
+
+def _pins_at(cfg: Config, sha: str, *, hashed: bool) -> list | None:
+    lock = rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES)
+    return None if lock is None else rg.parse_pins(lock, hashed=hashed)
+
+
+def collect_dependency_observations(cfg: Config, sha: str, running: str, installed: list | None,
+                                    now: datetime) -> dict:
+    """The OSV evidence (osv_evidence) observed for one candidate: its pins, the versions they replace, and what its
+    api image installs (`installed`, the founder-measured inventory for a recipe change; otherwise the base packages).
+    Only name==version is needed here, so an unhashed lock (the production baseline's) is observed too; hashes are
+    required where they are evidence, at recipe-change admission."""
+    pins = _pins_at(cfg, sha, hashed=False)
+    if pins is None:
+        raise rg.Refused("release has no dependency lock for observation")
+    previous = _pins_at(cfg, running, hashed=False) or []
+    if installed is None:
+        installed = sorted([name, version] for name, version in rg._base_packages(pins).items())
+    return osv_evidence({"installed": {"packages": installed}, "pins": pins,
+                         "pins_changed": rg.pins_changed(previous, pins)}, now)
+
+
+def dependency_evidence(cfg: Config, sha: str, running: str, inputs: str, build: dict, osv: dict,
+                        now: datetime) -> dict:
+    """The packet's "dependencies" for a recipe change (rg.valid_dependencies), exactly as the host rebuilds it
+    (rg._dependency_packet): the founder build record's inventory, the hash-pinned lock, and fresh PyPI provenance."""
+    lock = rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES)
+    if lock is None:
+        raise rg.Refused("a recipe change has no requirements.txt")
+    pins = rg.parse_pins(lock, hashed=True)
+    return {"sha": sha, "inputs_digest": inputs, "install": {k: build.get(k) for k in rg.INSTALL_FIELDS},
+            "installed": build["installed"], "pins": pins,
+            "pins_changed": rg.pins_changed(_pins_at(cfg, running, hashed=False) or [], pins), "osv": osv,
+            "provenance": provenance_evidence(lock, now)}
 
 
 def _read_state(path: Path) -> dict:
@@ -181,7 +339,8 @@ def _read_state(path: Path) -> dict:
     except (OSError, ValueError):
         raise rg.Refused("gateway state is unreadable; the founder must restore it") from None
     if not isinstance(state, dict) or not all(isinstance(state.get(k, {}), dict)
-                                              for k in ("attempts", "done", "rejected_on", "signer_wait")):
+                                              for k in ("attempts", "done", "rejected_on")) \
+            or not isinstance(state.get("awaiting", []), list):
         raise rg.Refused("gateway state is malformed; the founder must restore it")
     return state
 
@@ -232,9 +391,6 @@ def release_images(cfg: Config, ledger: dict, digest: str) -> tuple[dict | None,
         return None, f"the build record cannot be trusted: {problem}"
     if not isinstance(record, dict):
         return None, "images not prepared by this host: the founder must run prepare"
-    if record.get("status") == "failed":    # the founder's, with the host's reason: never "still preparing"
-        return None, (f"{FOUNDER_ACTION}the build record failed: "
-                      f"{str(record.get('problem') or 'no reason recorded')[:300]}; the founder runs prepare --retry")
     if record.get("status") != "ready":
         return None, f"the host is still preparing these images (build record status {record.get('status')!r})"
     if not rg.images_ok(record.get("images")):
@@ -242,331 +398,14 @@ def release_images(cfg: Config, ledger: dict, digest: str) -> tuple[dict | None,
     return record["images"], None
 
 
-def _blob(cfg: Config, sha: str, path: str) -> str:
-    """A recipe file at `sha`, size-checked by Git before any byte is read (rg.git_blob_text, rg.MAX_LOCK_BYTES):
-    Refused when too large, CalledProcessError when missing (as before)."""
-    text = rg.git_blob_text(cfg.clone, sha, path, rg.MAX_LOCK_BYTES)
-    if text is None:
-        raise subprocess.CalledProcessError(128, ["git", "cat-file", "blob", f"{sha}:{path}"])
-    return text
-
-
-def dependency_facts(cfg: Config, running: str, sha: str, inputs: str) -> tuple[dict | None, str | None]:
-    """For a release that changes the image recipe, before the attempt is counted: everything of the dependency
-    evidence except OSV (rg.valid_dependencies), or a reason to WAIT. Raises Refused when this commit can never be
-    evidenced: the lock is not all `==` pins, or the host-measured image inventory is not exactly the lock plus the
-    base image's own packages. The Dockerfile is not read: what is evidenced is measured in the built api image."""
-    pins = rg.parse_pins(_blob(cfg, sha, "requirements.txt"), hashed=True)
-    old = rg.parse_pins(_blob(cfg, running, "requirements.txt"))
-    record, problem = read_build_record(cfg.builds, inputs)
-    if not problem and isinstance(record, dict) and record.get("status") == "failed":
-        # A failed build or a refused inventory is the founder's (prepare --retry after fixing it): never "preparing".
-        return None, (f"{FOUNDER_ACTION}the build record failed: "
-                      f"{str(record.get('problem') or 'no reason recorded')[:300]}; the founder runs prepare --retry")
-    run = f"the founder runs `prepare --founder {sha}` (or `--retry`)"
-    if problem or not isinstance(record, dict) or record.get("status") != "ready" \
-            or record.get("built_from_sha") != sha:
-        return None, (f"{FOUNDER_ACTION}no ready build record written by prepare for exactly this commit and image "
-                      f"inputs ({problem or 'missing, not ready or built from another commit'}); {run}")
-    installed = record.get("installed")
-    if not rg.inventory_ok(installed) or not rg.images_ok(record.get("images")) \
-            or installed["image"] != record["images"]["api"]:
-        return None, f"{FOUNDER_ACTION}the build record has no successful api image inventory; {run}"
-    problem = rg.inventory_problem(installed["packages"], pins)
-    if problem:
-        raise rg.Refused(f"the built api image is not exactly the lock: {problem}")
-    install = {k: record.get(k) for k in ("status", "recipe", "attempt", "built_at", "built_from_sha")}
-    return {"sha": sha, "inputs_digest": inputs, "install": install,
-            "installed": installed, "pins": pins, "pins_changed": rg.pins_changed(old, pins)}, None
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Every outbound evidence request goes to exactly the URL asked for: a redirect is refused before it is followed
-    (an error, never a pass), so no answer can come from another origin."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
-
-
-def _budget(per_call: float, what: str = "evidence") -> float:
-    """The timeout for the next blocking call: at most `per_call`, at most what is left of the current deadline."""
-    deadline = _DEADLINE.get()
-    if deadline is None:
-        return per_call
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError(f"the {what} queries ran out of time")
-    return min(per_call, remaining)
-
-
-class _DeadlineReader(io.RawIOBase):
-    """Every receive of the response (status line, headers, chunk framing, body) sets the socket timeout from the
-    remaining budget first, so a peer drip-feeding any part of the answer cannot outlast the deadline."""
-
-    def __init__(self, sock, per_call: float):
-        super().__init__()
-        self.sock, self.per_call = sock, per_call
-        self.raw = sock.makefile("rb", buffering=0)    # the socket's own file object keeps its close accounting
-
-    def readable(self):
-        return True
-
-    def readinto(self, buffer):
-        self.sock.settimeout(_budget(self.per_call))
-        return self.raw.readinto(buffer)
-
-    def close(self):
-        self.raw.close()
-        super().close()
-
-
-class _DeadlineSocket:
-    """The connection's socket as http.client sees it: reads go through _DeadlineReader, everything else passes."""
-
-    def __init__(self, sock, per_call: float):
-        self._sock, self._per_call = sock, per_call
-
-    def makefile(self, mode="r", *args, **kwargs):
-        return io.BufferedReader(_DeadlineReader(self._sock, self._per_call), 1 << 16)
-
-    def sendall(self, data):
-        self._sock.settimeout(_budget(self._per_call))
-        return self._sock.sendall(data)
-
-    def __getattr__(self, name):
-        return getattr(self._sock, name)
-
-
-class _DeadlineConnection:
-    """Mixin for http.client connections: the connect uses the timeout urllib was given (`_fetch` computes it from the
-    remaining budget), then the socket is wrapped so that no later blocking call can exceed the deadline."""
-
-    def connect(self):
-        super().connect()
-        self.sock = _DeadlineSocket(self.sock, self.timeout)
-
-
-class _HTTP(_DeadlineConnection, http.client.HTTPConnection):
-    pass
-
-
-class _HTTPS(_DeadlineConnection, http.client.HTTPSConnection):
-    pass
-
-
-class _HTTPHandler(urllib.request.HTTPHandler):
-    def http_open(self, req):
-        return self.do_open(_HTTP, req)
-
-
-class _HTTPSHandler(urllib.request.HTTPSHandler):
-    def https_open(self, req):
-        return self.do_open(_HTTPS, req, context=self._context)
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect, _HTTPHandler, _HTTPSHandler)
-# The deadline of the evidence check in progress (provenance_evidence, osv_evidence): every read of every answer is
-# bounded by it, and an answer that completes after it is rejected.
-_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("evidence_deadline", default=None)
-
-
-def transient_evidence_error(error: Exception) -> bool:
-    """Only genuine transient transport failures refund evidence attempts: HTTP 408, 429 and 5xx; a connection closed
-    or cut short (ssl.SSLEOFError, ssl.SSLZeroReturnError, http.client.IncompleteRead or RemoteDisconnected: the answer
-    is incomplete, so it is never used); refused, reset, unreachable or timed-out connections and EAI_AGAIN. Counted:
-    every other HTTP status, every other TLS error (certificate verification included), a malformed answer."""
-    import ssl
-
-    if isinstance(error, urllib.error.HTTPError):
-        return error.code in (408, 429, 500, 502, 503, 504)
-
-    if isinstance(error, (ssl.SSLEOFError, ssl.SSLZeroReturnError, http.client.IncompleteRead)):
-        return True
-
-    if isinstance(error, ssl.SSLError):
-        return False
-
-    if isinstance(error, urllib.error.URLError):
-        return (
-            isinstance(error.reason, Exception)
-            and transient_evidence_error(error.reason)
-        )
-
-    if isinstance(error, PermissionError):
-        return False
-
-    import errno
-
-    if isinstance(error, socket.gaierror):
-        return error.errno == socket.EAI_AGAIN
-
-    if isinstance(error, (ConnectionError, TimeoutError)):
-        return True
-
-    return isinstance(error, OSError) and error.errno in (
-        errno.ENETUNREACH,
-        errno.EHOSTUNREACH,
-        errno.ENETDOWN,
-        errno.ETIMEDOUT,
-    )
-
-
-def _fetch(request, timeout_s: float, cap: int, what: str) -> bytes:
-    """One answer under the current deadline: the connect, the header wait, the chunk framing and every body receive
-    each wait at most what is left of it (and at most `timeout_s`); the final URL must be the requested one; at most
-    `cap` bytes."""
-    url = request.full_url if isinstance(request, urllib.request.Request) else request
-    with _OPENER.open(request, timeout=_budget(timeout_s, what)) as response:
-        if response.status != 200 or response.geturl() != url:
-            raise RuntimeError(f"{what} answered HTTP {response.status} from another URL or with an error")
-        read = getattr(response, "read1", None) or response.read   # one receive at a time, never a 64 KiB drip
-        chunks, size = [], 0
-        while True:
-            _budget(timeout_s, what)                 # the receive itself is bounded in _DeadlineReader
-            chunk = read(1 << 16)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > cap:
-                raise RuntimeError(f"{what} answered more than {cap} bytes")
-            chunks.append(chunk)
-        # read1 ends a body closed short of its Content-Length like a complete one (a chunked body cut before its
-        # terminating chunk raises IncompleteRead by itself): what was received must be what was declared.
-        declared = response.getheader("Content-Length")
-        if declared is not None and (not declared.isdigit() or int(declared) != size):
-            raise RuntimeError(f"{what} answered a truncated or malformed body")
-    _budget(timeout_s, what)                         # an answer that completed after the deadline is not used
-    return b"".join(chunks)
-
-
-def _pypi_fetch(name: str, version: str) -> bytes:
-    return _fetch(f"{PYPI_URL}/{name}/{version}/json", PYPI_TIMEOUT_S, MAX_PYPI_RESPONSE, "PyPI")
-
-
-def provenance_evidence(lock_text: str, now: datetime, fetch=_pypi_fetch, monotonic=time.monotonic) -> dict:
-    """The gateway's check that every --hash in the lock is a sha256 PyPI publishes for that exact pinned release
-    (one bounded JSON request per pin). Raises rg.Refused when a pin has no hash or a hash is not published: the lock
-    names an artifact that is not PyPI's. Any other failure (network, HTTP, size, an answer for another version, no
-    files, a malformed digest) raises another error; it is never a pass. The caller waits uncounted when
-    transient_evidence_error says so and counts it as infrastructure otherwise.
-    response_sha256 covers every raw answer in lock order."""
-    locked = rg.parse_lock(lock_text, hashed=True)
-    if len(locked) > MAX_PROVENANCE_PINS:
-        raise rg.Refused(f"the lock has {len(locked)} pins, more than {MAX_PROVENANCE_PINS}")
-    deadline = monotonic() + PROVENANCE_BUDGET_S
-    token = _DEADLINE.set(time.monotonic() + PROVENANCE_BUDGET_S)       # bounds every read of the default fetcher
-    try:
-        return _provenance(locked, now, fetch, monotonic, deadline)
-    finally:
-        _DEADLINE.reset(token)
-
-
-def _provenance(locked, now, fetch, monotonic, deadline) -> dict:
-    seen = []                                  # each answer's sha256 only: raw bytes are never kept (memory bound)
-    for (name, version, _), hashes in locked:
-        if monotonic() > deadline:
-            raise TimeoutError(f"the PyPI provenance check exceeded {PROVENANCE_BUDGET_S} s")
-        raw = fetch(name, version)
-        if monotonic() > deadline:             # an answer that completed late is not used
-            raise TimeoutError(f"the PyPI provenance check exceeded {PROVENANCE_BUDGET_S} s")
-        seen.append(hashlib.sha256(raw).hexdigest())
-        answer = json.loads(raw, object_pairs_hook=_unique_keys)
-        del raw
-        files = answer.get("urls") if isinstance(answer, dict) else None
-        if not isinstance(answer.get("info"), dict) or answer["info"].get("version") != version \
-                or not isinstance(answer["info"].get("name"), str) or rg.pep503(answer["info"]["name"]) != name \
-                or not isinstance(files, list) or not files:
-            raise ValueError(f"PyPI answered another project or version, or no files, for {name}=={version}")
-        published = set()
-        for f in files:
-            digest = (f.get("digests") or {}).get("sha256") if isinstance(f, dict) else None
-            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-                raise ValueError(f"PyPI answered a malformed digest for {name}=={version}")
-            published.add(digest)
-        unknown = sorted(set(hashes) - published)
-        if unknown:
-            raise rg.Refused(f"the lock's hash sha256:{unknown[0]} for {name}=={version} is not published by PyPI")
-    digest = hashlib.sha256(rg.canonical(seen)).hexdigest()
-    return {"source": rg.PROVENANCE_SOURCE, "queried_at": now.isoformat(), "response_sha256": digest,
-            "pins": len(locked), "hashes": sum(len(h) for _, h in locked)}
-
-
-def _osv_fetch(path: str, body: dict | None = None) -> bytes:
-    request = urllib.request.Request(f"{OSV_URL}/{path}", data=None if body is None else json.dumps(body).encode(),
-                                     headers={"content-type": "application/json"})
-    return _fetch(request, OSV_TIMEOUT_S, MAX_OSV_RESPONSE, "OSV")
-
-
-def _osv_result_ok(r) -> bool:
-    """One querybatch result, exactly as api.osv.dev documents it: `{}` when nothing affects the version (the API
-    omits an empty list), or `{"vulns": [...]}` of `{"id", "modified"}` entries (both strings). Anything else (an error, another
-    field, a page token, a non-list or an entry without a string id) is not a clean answer."""
-    if not isinstance(r, dict) or set(r) - {"vulns"}:
-        return False
-    vulns = r.get("vulns", [])
-    return isinstance(vulns, list) and all(isinstance(v, dict) and set(v) == {"id", "modified"}
-                                           and isinstance(v["id"], str) and isinstance(v["modified"], str)
-                                           for v in vulns)
-
-
-def osv_evidence(facts: dict, now: datetime, fetch=_osv_fetch, monotonic=time.monotonic) -> dict:
-    """The gateway's own OSV answer for every installed and pinned version and each changed pin's old version:
-    which advisory IDs affect which name==version (one batch request; no advisory detail, no fixed versions are
-    fetched or stated). Any error raises and the reviewer is not asked: the caller waits uncounted when
-    transient_evidence_error says so and counts it as infrastructure otherwise. response_sha256 is the batch
-    answer's digest.
-    The request runs within OSV_BUDGET_S, every read included (_DEADLINE)."""
-    token = _DEADLINE.set(time.monotonic() + OSV_BUDGET_S)
-    try:
-        return _osv(facts, now, fetch, monotonic)
-    finally:
-        _DEADLINE.reset(token)
-
-
-def _osv(facts: dict, now: datetime, fetch, monotonic) -> dict:
-    queries = sorted({(n, v) for n, v in facts["installed"]["packages"]} | {(n, v) for n, v, _ in facts["pins"]}
-                     | {(n, o.split(" ; ")[0]) for n, o, _ in facts["pins_changed"] if o})
-    deadline = monotonic() + OSV_BUDGET_S
-    raw = fetch("querybatch", {"queries": [{"package": {"name": n, "ecosystem": "PyPI"}, "version": v}
-                                           for n, v in queries]})
-    if monotonic() > deadline:                 # an answer that completed late is not used
-        raise TimeoutError(f"the OSV queries exceeded {OSV_BUDGET_S} s")
-    digest = hashlib.sha256(raw).hexdigest()   # the answer's sha256 only: raw bytes are never kept
-    answer = json.loads(raw, object_pairs_hook=_unique_keys)
-    del raw
-    results = answer.get("results") if isinstance(answer, dict) and set(answer) == {"results"} else None
-    if not isinstance(results, list) or len(results) != len(queries) or not all(map(_osv_result_ok, results)):
-        # Fail closed: an error, a malformed or paginated result, an unexpected field or a missing entry is missing
-        # evidence (counted infrastructure), never "no vulnerabilities".
-        raise ValueError("OSV answered a malformed, partial or paginated batch")
-    vulnerable = {f"{n}=={v}": sorted({x["id"] for x in r["vulns"]}) for (n, v), r in zip(queries, results)
-                  if r.get("vulns")}
-    ids = sorted({i for found in vulnerable.values() for i in found})
-    if len(ids) > MAX_OSV_VULNS or not all(re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", i) for i in ids):
-        raise ValueError("OSV named too many or malformed advisories")
-    return {"source": rg.OSV_SOURCE, "queried_at": now.isoformat(), "response_sha256": digest,
-            "vulnerable": vulnerable}
-
-
 def default_checks(cfg: Config, sha: str) -> dict:
     """The gateway's own checks: the commit's tree exported by git, run by the founder-approved checks command
-    (an offline, read-only container, H5). Exit 0 is the only pass. Output is summarised, never stored raw.
-    The export is bounded three ways (bytes, entries, wall clock) and git is always killed and reaped."""
-    import tarfile
+    (an offline, read-only container, H5). Exit 0 is the only pass. Output is summarised, never stored raw."""
     import tempfile
     with tempfile.TemporaryDirectory(prefix="gateway-checks-") as d:
-        with rg._GitStream(cfg.clone, ["archive", "--format=tar", sha], time.monotonic() + EXPORT_TIMEOUT_S,
-                           MAX_EXPORT_BYTES) as git:
-            try:
-                with tarfile.open(fileobj=git, mode="r|") as tar:
-                    for n, member in enumerate(tar, 1):
-                        if n > MAX_EXPORT_ENTRIES:
-                            raise rg.Refused(f"the commit has more than {MAX_EXPORT_ENTRIES} entries")
-                        tar.extract(member, d, filter="data")
-            except tarfile.TarError:
-                git.finish()                         # a failing git is the error, not its truncated tar
-                raise
-            git.finish()
+        archive = subprocess.run(["git", "-C", str(cfg.clone), "archive", "--format=tar", sha], check=True,
+                                 capture_output=True).stdout
+        subprocess.run(["tar", "-x", "-C", d], input=archive, check=True, capture_output=True)
         try:
             r = subprocess.run([*cfg.checks_command, d], capture_output=True, text=True, timeout=1800)
         except subprocess.TimeoutExpired:
@@ -574,38 +413,9 @@ def default_checks(cfg: Config, sha: str) -> dict:
         return {"passed": r.returncode == 0, "summary": f"exit {r.returncode}"}
 
 
-class ObservationPersistenceError(RuntimeError):
-    """A fresh OSV answer could not be added to the gateway's observation record (e.g. MAX_OBSERVATION_BYTES):
-    local persistence, counted toward MAX_ATTEMPTS, never a final decision."""
-
-
 class ReviewNotAsked(RuntimeError):
     """The signer certainly did not ask the reviewer model (no socket, refused connection, or it declined the request
-    before review: 400/403/409/503). Only this is retried as infrastructure; any other failure is an unknown outcome.
-    Counted toward MAX_ATTEMPTS, except its two subclasses below."""
-
-
-class SignerUnavailable(ReviewNotAsked):
-    """No signer to ask: the socket is missing or refuses the connection, or the signer answers 503 (its key is not
-    ready). Typical while the signer is rebuilt; an uncounted wait (SIGNER_WAIT_WINDOW)."""
-
-
-class SignerLagging(ReviewNotAsked):
-    """The signer predates this packet's shape: it answered 400 with exactly the older signer's refusal
-    (OLD_SIGNER_REFUSAL, no `packet_formats`), the packet carries dependency evidence, and this gateway's own
-    rg.valid_packet accepts the packet. An uncounted wait until the signer is rebuilt (SIGNER_WAIT_WINDOW). A 400
-    from a signer that states its `packet_formats`, or for a packet rg.valid_packet refuses, is a malformed request:
-    counted."""
-
-
-class PacketTooLarge(ReviewNotAsked):
-    """The review request is larger than company-reasoner accepts (rg.REASONER_MAX_BODY): measured by the gateway
-    before asking, or answered 413 by the signer or reasoner before any model was asked. A final PACKET_TOO_LARGE
-    decision for the founder; never a REVIEW_UNKNOWN (which would count against later candidates on the same base)."""
-
-
-# What the signer before packet_formats (b90b008) answers to any packet its rg.valid_packet refuses, byte for byte.
-OLD_SIGNER_REFUSAL = {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed"}
+    before review: 400/403/409/503). Only this is retried as infrastructure; any other failure is an unknown outcome."""
 
 
 NOT_ASKED_STATUSES = {400, 403, 409, 503}
@@ -622,22 +432,6 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.socket_path)
 
 
-def _unique_keys(pairs):
-    """json object_pairs_hook: a duplicate key silently keeps the last value, so an OSV or PyPI answer with one is
-    not understood (ValueError: counted infrastructure), never read."""
-    keys = [k for k, _ in pairs]
-    if len(set(keys)) != len(keys):
-        raise ValueError("a duplicate key in an external answer")
-    return dict(pairs)
-
-
-def _json_or_none(data: bytes):
-    try:
-        return json.loads(data)
-    except (ValueError, UnicodeError):
-        return None
-
-
 def default_review(cfg: Config, packet: dict) -> dict:
     """POST /review to company-review-signer over its Unix socket, signed with the gateway key so no one else can
     obtain a signed verdict. The signer asks the reviewer itself. Any transport or HTTP error is an infrastructure
@@ -650,20 +444,12 @@ def default_review(cfg: Config, packet: dict) -> dict:
         try:
             conn.connect()
         except OSError as error:                       # nothing was sent: the model was not asked
-            raise SignerUnavailable(f"review signer unreachable: {type(error).__name__}") from None
+            raise ReviewNotAsked(f"review signer unreachable: {type(error).__name__}") from None
         conn.request("POST", "/review", body=body, headers={"content-type": "application/json"})
         resp = conn.getresponse()
         data = resp.read()
     finally:
         conn.close()
-    if resp.status == 413:
-        raise PacketTooLarge("the review signer or reasoner refused the request as too large (HTTP 413)")
-    if resp.status == 503:
-        raise SignerUnavailable("review signer declined before review: HTTP 503 (not ready)")
-    if (resp.status == 400 and "dependencies" in packet and rg.valid_packet(packet)
-            and _json_or_none(data) == OLD_SIGNER_REFUSAL):
-        raise SignerLagging("review signer declined before review: HTTP 400 from a signer that predates dependency "
-                            "evidence (rebuild the signer)")
     if resp.status in NOT_ASKED_STATUSES:
         raise ReviewNotAsked(f"review signer declined before review: HTTP {resp.status}")
     if resp.status != 200:
@@ -672,26 +458,24 @@ def default_review(cfg: Config, packet: dict) -> dict:
 
 
 def tick(cfg: Config, *, now: datetime | None = None, clock=None, checks=None, review=None, fetch=True,
-         osv=None, provenance=None) -> dict:
+         collect_observations=None) -> dict:
     """One gateway step under an exclusive lock (two overlapping ticks would lose each other's decisions).
     Returns {"outcome": ..., ...}; every outcome is also kept in the gateway state file."""
     cfg.state.parent.mkdir(parents=True, exist_ok=True)
     with open(cfg.state.with_name(cfg.state.name + ".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            return _tick(cfg, now=now, clock=clock, checks=checks, review=review, fetch=fetch, osv=osv,
-                         provenance=provenance)
+            return _tick(cfg, now=now, clock=clock, checks=checks, review=review, fetch=fetch,
+                         collect_observations=collect_observations)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) -> dict:
+def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observations=None) -> dict:
     clock = clock or (lambda: datetime.now(timezone.utc))
     now = now or clock()
     checks = checks or (lambda sha: default_checks(cfg, sha))
     review = review or (lambda packet: default_review(cfg, packet))
-    osv = osv or osv_evidence
-    provenance = provenance or provenance_evidence
     founder_key = cfg.founder_key.read_text().strip()
     ledger = rg.read_ledger(cfg.ledger)
     policy = rg.load_policy(cfg.policy.read_bytes(), cfg.policy_sig.read_text(), founder_key,
@@ -705,103 +489,27 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         _write_json(cfg.state, {**state, "last": entry})
         return entry
 
-    def remember_osv(observation):
-        """Merge one fresh OSV answer into the gateway's own monotonic copy (durable before anything else), then
-        publish the signed envelope for the host. Any failure here is local persistence: counted (_infra), never a
-        final decision, and the answer is not used."""
-        nonlocal state
-
-        if (
-            not isinstance(observation, dict)
-            or set(observation) != rg.OSV_FIELDS
-            or observation["source"] != rg.OSV_SOURCE
-            or not rg.digest_ok(observation["response_sha256"])
-            or not isinstance(observation["queried_at"], str)
-            or not isinstance(observation["vulnerable"], dict)
-        ):
-            raise ValueError("invalid OSV observation")
-
+    observation_files = sorted(cfg.outbox.glob("*.observation.json")) if cfg.outbox.is_dir() else []
+    observed_candidate = None
+    if len(observation_files) > 1:
+        raise rg.Refused("multiple unpublished dependency observation envelopes")
+    if observation_files:
+        path = observation_files[0]
         try:
-            known = rg.merge_vulnerability_observations(
-                state.get("known_vulnerable", {}),
-                observation["vulnerable"],
-            )
-        except rg.Refused as error:     # e.g. over MAX_OBSERVATION_BYTES: nothing is recorded or acknowledged
-            raise ObservationPersistenceError(str(error)) from None
-
-        state = {**state, "known_vulnerable": known}
+            observed_candidate = _acknowledged_observation(cfg, path)
+        except rg.Refused as refused:
+            return record("WAITING", reason=f"dependency observation acknowledgement: {refused}", observation=path.name)
+        if observed_candidate is None:
+            return record("WAITING", reason="host has not acknowledged the dependency observation envelope",
+                          observation=path.name)
+        path.unlink()
+        dfd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+        state = {**state, "observed_candidate": observed_candidate}
         _write_json(cfg.state, state)
-        publish_dependency_observations(cfg, known)
-
-    def observations_ready():
-        """True only when the host's root record holds every observation this gateway knows (it never shrinks).
-        Otherwise the envelope is (re)published and False. Raises rg.Refused when the record cannot be trusted."""
-        nonlocal state
-
-        protected = rg.read_dependency_observations(cfg.ledger)
-        local = state.get("known_vulnerable", {})
-
-        known = rg.merge_vulnerability_observations(
-            protected if protected is not None else {},
-            local,
-        )
-
-        if known != local:
-            state = {**state, "known_vulnerable": known}
-            _write_json(cfg.state, state)
-
-        if protected == known:
-            return True
-
-        publish_dependency_observations(cfg, known)
-        return False
-
-    def founder_action(sha, reason):
-        """Host state (S) or preparation state (R), never a property of the commit: uncounted, not decided."""
-        return record("FOUNDER_ACTION_REQUIRED", sha=sha, reason=reason.removeprefix("BLOCKED: "))
-
-    def observation_wait(sha, why):
-        """Before anything expensive or counted: re-checked every tick, escalated like an evidence outage."""
-        nonlocal state
-        since = state.get("observation_wait", {}).get(sha) or now.isoformat()
-        state = {**state, "observation_wait": {**state.get("observation_wait", {}), sha: since}}
-        return record("WAITING_FOR_OBSERVATIONS", sha=sha, reason=why, since=since,
-                      founder_attention=now - datetime.fromisoformat(since) > EVIDENCE_ESCALATE_AFTER)
-
-    def rollback_safeguards(sha, deps, waiting):
-        """A rollback proceeds only with every known observation acknowledged by the host, no target that is a known
-        vulnerable name==version (P: final), and every applied archive verified (S: founder action)."""
-        try:
-            ready, why = observations_ready(), "waiting for the host to persist dependency observations"
-        except rg.Refused as error:
-            return founder_action(sha, f"the host observation record cannot be used: {error}")
-        except (OSError, subprocess.SubprocessError) as error:
-            ready, why = False, f"could not publish dependency observations: {type(error).__name__}"
-        if not ready:
-            return waiting(why)
-        targets = ({f"{n}=={v}" for n, v in deps["installed"]["packages"]}
-                   | {f"{n}=={v}" for n, v, _ in deps["pins"]})
-        affected = targets & set(state.get("known_vulnerable", {}))
-        if affected:
-            return _decide(cfg, state, sha, "REFUSED", "rollback target has known vulnerable dependencies: "
-                           + ", ".join(sorted(affected)), now)
-        try:
-            rg.check_archived_vulnerabilities(cfg.ledger, ledger, None, deps, policy=policy, founder_key=founder_key)
-        except rg.Refused as error:
-            if str(error).startswith("BLOCKED"):
-                return founder_action(sha, str(error))
-            return _decide(cfg, state, sha, "REFUSED", str(error), now)
-        return None
-
-    # Observations not yet acknowledged survive a crash in the gateway's durable state; they are republished here
-    # on every tick, best effort. Nothing waits on it: only a rollback consumes the record (see `rollback` below).
-    try:
-        local = state.get("known_vulnerable", {})
-        protected = rg.read_dependency_observations(cfg.ledger) or {}
-        if local and rg.merge_vulnerability_observations(protected, local) != protected:
-            publish_dependency_observations(cfg, local)
-    except (rg.Refused, OSError, subprocess.SubprocessError):
-        pass   # ponytail: retried next tick; a rollback reports the same failure itself and waits
 
     if ledger.get("pending"):
         return record("WAITING", reason="host has an unreconciled pending release")
@@ -818,30 +526,17 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
         return record("IDLE", sha=sha)
     if sha in state.get("done", {}):
         return record("ALREADY_DECIDED", sha=sha, decision=state["done"][sha])
-    waiting_evidence = state.get("evidence_wait", {}).get(sha)
-    if waiting_evidence is not None:
-        try:
-            since, last = datetime.fromisoformat(waiting_evidence["first"]), datetime.fromisoformat(waiting_evidence["last"])
-        except (KeyError, TypeError, ValueError):
-            raise rg.Refused("gateway state is malformed; the founder must restore it") from None
-        if now - last < EVIDENCE_RETRY_INTERVAL:
-            return record("WAITING_FOR_EVIDENCE", sha=sha, reason=waiting_evidence.get("detail"),
-                          since=waiting_evidence["first"], founder_attention=now - since > EVIDENCE_ESCALATE_AFTER)
     attempts = state.get("attempts", {}).get(sha, 0)
     if attempts >= MAX_ATTEMPTS:
         return record("GIVEN_UP", sha=sha, reason=f"{attempts} infrastructure failures; the founder decides")
-    waiting = state.get("signer_wait", {}).get(sha)
-    if waiting is not None:
-        try:
-            first, last = datetime.fromisoformat(waiting["first"]), datetime.fromisoformat(waiting["last"])
-        except (KeyError, TypeError, ValueError):
-            raise rg.Refused("gateway state is malformed; the founder must restore it") from None
-        if now - first > SIGNER_WAIT_WINDOW:
-            return record("GIVEN_UP", sha=sha, reason=f"the review signer declined for {SIGNER_WAIT_WINDOW} "
-                          f"({waiting.get('declines')} times, last: {waiting.get('detail')}); the founder decides")
-        if now - last < SIGNER_RETRY_INTERVAL:
-            return record("WAITING_FOR_SIGNER", sha=sha, reason=waiting.get("detail"),
-                          declines=waiting.get("declines"), since=waiting["first"])
+    # An earlier release the host may still admit holds every later candidate before it is observed: a later envelope
+    # would change the record its receipt names and reject it for good. Waiting counts no attempt.
+    wait, awaiting = _outstanding(cfg, state, ledger, sha, now)
+    state = {**state, "awaiting": awaiting}
+    if wait:
+        return record("WAITING", sha=sha, reason=wait)
+    if rg.read_ledger(cfg.ledger) != ledger:     # the host moved on while the queue was read: decide on what it holds
+        return record("WAITING", sha=sha, reason="the host ledger changed during this tick")
     try:
         subprocess.run(["git", "-C", str(cfg.clone), "merge-base", "--is-ancestor", parent, sha], check=True,
                        capture_output=True)
@@ -856,7 +551,7 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
     except subprocess.CalledProcessError:      # e.g. a submodule entry: counted, bounded, never silent
         return _infra(cfg, state, sha, attempts, "could not compute the release content", now)
     try:
-        inputs = rg.verified_release(cfg.clone, sha)  # never sign bytes that would ship differently from reviewed
+        inputs = rg.verified_release(cfg.clone, sha)  # never sign bytes that would ship differently from those reviewed
     except rg.Refused as refused:
         return _decide(cfg, state, sha, "REFUSED", str(refused), now)
     except subprocess.CalledProcessError:
@@ -880,72 +575,77 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
     else:
         images, wait = release_images(cfg, ledger, inputs)
         if images is None:
-            return record("FOUNDER_ACTION_REQUIRED" if wait.startswith(FOUNDER_ACTION) else "WAITING",
-                          sha=sha, reason=wait.removeprefix(FOUNDER_ACTION))
-    facts = None
-    historical = None
-    rollback = False
+            return record("WAITING", sha=sha, reason=wait)
 
-    if rg.recipe_paths_changed(paths):
+    # Every release's api image needs the founder's measured inventory (rg._check_dependencies), from the record for
+    # exactly these image inputs, new or reused images alike. A recipe change is also reviewed with dependency evidence
+    # the host rebuilds (rg._dependency_packet), which needs a build of this commit. Until then: wait, uncounted.
+    recipe = rg.recipe_paths_changed(paths)
+    if recipe and inputs == ledger.get("bound_inputs"):      # the host refuses the same (rg.verify_release)
+        return _decide(cfg, state, sha, "REFUSED", rg.RECIPE_REUSE, now)
+    build, problem = read_build_record(cfg.builds, inputs)
+    if (problem or not isinstance(build, dict) or build.get("status") != "ready" or build.get("recipe") != "founder"
+            or (recipe and build.get("built_from_sha") != sha)
+            or build.get("images") != images or not rg.installed_ok(build.get("installed"))
+            or build["installed"]["image"] != images["api"]):
+        return record("WAITING", sha=sha, reason="this release's api image has no founder build record for it with a "
+                      "measured inventory: the founder must run prepare --founder (or --retry)")
+    try:
+        scope = rg.observation_scope(build["installed"], inputs,
+                                     rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES),
+                                     rg.git_blob_text(cfg.clone, running, "requirements.txt", rg.MAX_LOCK_BYTES))
+    except Exception as error:
+        return _infra(cfg, state, sha, attempts, f"dependency scope failed: {type(error).__name__}: {str(error)[:200]}",
+                      now)
+
+    # Every candidate is observed (OSV) and acknowledged by the host before any decision; the OSV answer is kept so a
+    # recipe change's review packet carries exactly the observation the host acknowledged.
+    # Another scope (a re-prepared image, another inventory, lock or running lock) is observed again: OSV must cover
+    # exactly what the image installs. So is one whose acknowledged query is outside the freshness window the host
+    # enforces at admission, or whose receipt is not of the kept OSV answer: a new signed envelope; the host's record
+    # keeps every earlier advisory.
+    installed = build["installed"]["packages"]
+    observed_candidate, observed_osv = state.get("observed_candidate"), state.get("observed_osv")
+    if (not isinstance(observed_candidate, dict) or observed_candidate.get("candidate_sha") != sha
+            or not isinstance(observed_osv, dict) or observed_osv.get("candidate_sha") != sha
+            or observed_osv.get("scope") != scope or observed_candidate.get("scope") != scope
+            or not _observation_current(observed_candidate, observed_osv, now)):
+        collector = collect_observations or collect_dependency_observations
         try:
-            build_record, problem = read_build_record(cfg.builds, inputs)
-            # A recipe change back to the exact build inputs of an applied release is a rollback whichever evidence
-            # path it takes below (archived evidence or a fresh preparation): the rollback safeguards apply to both.
-            rollback = rg.applied_release_with_inputs(cfg.ledger, ledger, inputs)
+            osv = collector(cfg, sha, running, installed, now)
+            state = {**state, "observed_osv": {"candidate_sha": sha, "scope": scope, "osv": osv}}
+            _write_json(cfg.state, state)
+            path = publish_dependency_observations(cfg, osv, candidate_sha=sha, host_id=_host_id(cfg), now=now,
+                                                   scope=scope)
+        except Exception as error:
+            return _infra(cfg, state, sha, attempts,
+                          f"dependency observation failed: {type(error).__name__}: {str(error)[:200]}", now)
+        return record("WAITING", sha=sha, reason="dependency observations published; awaiting host acknowledgement",
+                      observation=path.name)
 
-            if (
-                not problem
-                and isinstance(build_record, dict)
-                and build_record.get("status") == "ready"
-                and build_record.get("built_from_sha") != sha
-            ):
-                historical = rg.find_applied_dependency_evidence(
-                    cfg.ledger, ledger,
-                    inputs=inputs, images=images,
-                    policy=policy, founder_key=founder_key,
-                )
-
-            if historical is None:
-                facts, wait = dependency_facts(
-                    cfg, running, sha, inputs
-                )
-            else:
-                event, source = historical
-
-                if (
-                    build_record.get("built_from_sha") != event["sha"]
-                    or build_record.get("images") != images
-                    or build_record.get("installed") != source["installed"]
-                    or any(
-                        build_record.get(k) != v
-                        for k, v in source["install"].items()
-                    )
-                ):
-                    raise rg.Refused(        # preparation state (R), not this commit: the founder prepares it
-                        "BLOCKED: historical build record identity mismatch: the ready record for these inputs "
-                        f"is not the applied release's; the founder runs `prepare --founder {sha} --retry`"
-                    )
-
-                facts = rg.historical_dependency_facts(
-                    event, source,
-                    sha=sha,
-                    lock_text=_blob(cfg, sha, "requirements.txt"),
-                    running_lock=_blob(cfg, running, "requirements.txt"),
-                )
-                wait = None
-        except rg.Refused as refused:
-            if str(refused).startswith("BLOCKED"):      # host or preparation state: nothing decided or counted
-                return founder_action(sha, str(refused))
+    dependencies = None
+    if recipe:
+        osv = observed_osv.get("osv")
+        if not isinstance(osv, dict) or rg.merge_vulnerability_observations(osv.get("vulnerable") or {}) \
+                != observed_candidate["observations"]:
+            return _infra(cfg, state, sha, attempts, "the acknowledged observation's OSV evidence is not in the state", now)
+        try:
+            dependencies = dependency_evidence(cfg, sha, running, inputs, build, osv, now)
+        except rg.Refused as refused:          # an unhashed lock, or a hash PyPI does not publish: a verdict
             return _decide(cfg, state, sha, "REFUSED", str(refused), now)
-        except subprocess.CalledProcessError:
-            return _infra(cfg, state, sha, attempts, "could not read the recipe files", now)
-        if facts is None:      # an exhausted inventory is the founder's (explicit status, never a silent wait)
-            return record("FOUNDER_ACTION_REQUIRED" if wait.startswith(FOUNDER_ACTION) else "WAITING",
-                          sha=sha, reason=wait.removeprefix(FOUNDER_ACTION))
-        if rollback:           # cheap, before the attempt is counted and before checks, OSV and PyPI
-            stop = rollback_safeguards(sha, facts, lambda why: observation_wait(sha, why))
-            if stop:
-                return stop
+        except Exception as error:             # PyPI unreachable or unusable: no evidence, retried, bounded
+            return _infra(cfg, state, sha, attempts, f"dependency evidence failed: {type(error).__name__}", now)
+        if not rg.valid_dependencies(dependencies, sha):
+            return _decide(cfg, state, sha, "REFUSED", "the dependency evidence is malformed or oversized", now)
+
+    # Preflight, before any attempt, check or reviewer call: the exact packet the signer would send must be a valid
+    # packet and fit company-reasoner's request limit for the signer's own provider and timeout. If it does not, no
+    # retry can make it fit: decided once, never a reviewer rejection.
+    nonce = secrets.token_hex(16)
+    packet = rg.review_packet(cfg.repository, running, sha, diff, nonce, dependencies)   # base: what runs
+    if not rg.valid_packet(packet) or not rg.reasoner_request_fits(packet, rg.REVIEW_PROVIDER, rg.REVIEW_TIMEOUT_S):
+        return _decide(cfg, state, sha, "REFUSED", "the review request for this release exceeds the reviewer's "
+                       "request limit or is not a valid review packet", now)
 
     # The attempt is recorded durably BEFORE the checks and the reviewer run: whatever fails afterwards (the
     # founder-queue or outbox write, signing, a crash) has already been counted, so the model is asked at most
@@ -959,113 +659,33 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
     passed = isinstance(result, dict) and result.get("passed") is True
     if not passed:
         return _decide(cfg, state, sha, "CHECKS_FAILED", str((result or {}).get("summary", ""))[:200], now)
-    dependencies = None
-
-    if facts is not None:
-        querying = False
-
-        try:
-            lock_text = _blob(cfg, sha, "requirements.txt")
-
-            with _hard_deadline(EVIDENCE_HARD_DEADLINE_S):
-                querying = True
-                observation = osv(facts, clock())
-
-                querying = False
-                remember_osv(observation)
-
-                querying = True
-                live_provenance = provenance(lock_text, clock())
-
-                querying = False
-
-            dependencies = {
-                **facts,
-                "osv": observation,
-                "provenance": live_provenance,
-            }
-
-        except rg.Refused as error:
-            return _decide(cfg, state, sha, "REFUSED", str(error), now)
-
-        except Exception as error:
-            detail = f"dependency verification failed: {type(error).__name__}"
-
-            if querying and transient_evidence_error(error):
-                return _evidence_wait(
-                    cfg, state, sha, attempts, detail, now
-                )
-
-            return _infra(
-                cfg, state, sha, attempts, detail, now
-            )
-
-        if not rg.valid_dependencies(dependencies, sha):
-            return _decide(
-                cfg, state, sha, "REFUSED",
-                "the dependency evidence is malformed or too large", now,
-            )
-
-    if historical is not None:
-        event, source = historical
-
-        try:
-            dependencies = rg.rebind_applied_dependencies(
-                event, source,
-                sha=sha,
-                lock_text=lock_text,
-                running_lock=_blob(cfg, running, "requirements.txt"),
-                osv=observation,
-                provenance=live_provenance,
-            )
-        except rg.Refused as error:
-            return _decide(cfg, state, sha, "REFUSED", str(error), now)
-
-    if rollback:   # again with this tick's fresh OSV answer; an unacknowledged one waits like an evidence outage
-        stop = rollback_safeguards(sha, dependencies,
-                                   lambda why: _evidence_wait(cfg, state, sha, attempts, why, now))
-        if stop:
-            return stop
-
-    nonce = secrets.token_hex(16)
-    packet = rg.review_packet(cfg.repository, running, sha, diff, nonce, dependencies)   # base: what runs
-    size = rg.reasoner_request_bytes(packet)
-    if size > rg.REASONER_MAX_BODY - rg.REASONER_BODY_MARGIN:     # never sent: the reasoner would refuse it
-        return _decide(cfg, state, sha, "PACKET_TOO_LARGE", f"the review request would be {size} bytes; the reasoner "
-                       f"accepts {rg.REASONER_MAX_BODY}", now)
     try:
         answer = review(packet)
-    except PacketTooLarge as error:   # before any model was asked: final, but never counted as a rejection
-        return _decide(cfg, state, sha, "PACKET_TOO_LARGE", str(error), now)
-    except (SignerUnavailable, SignerLagging) as error:
-        # The model was not asked: refund the attempt and wait for the signer on its own bound (SIGNER_WAIT_WINDOW).
-        prior = state.get("signer_wait", {}).get(sha) or {}
-        detail = f"reviewer not asked: {error}"
-        declined_at = clock().isoformat()       # the decline itself, after checks and queries: spacing and window
-        wait = {"first": prior.get("first", declined_at), "last": declined_at,
-                "declines": prior.get("declines", 0) + 1, "detail": detail[:300]}
-        state = {**state, "attempts": {**state.get("attempts", {}), sha: attempts},
-                 "signer_wait": {**state.get("signer_wait", {}), sha: wait}}
-        entry = {"outcome": "WAITING_FOR_SIGNER", "sha": sha, "detail": wait["detail"], "declines": wait["declines"],
-                 "since": wait["first"], "at": declined_at}
-        _write_json(cfg.state, {**state, "last": entry})
-        return entry
-    except ReviewNotAsked as error:   # a malformed or refused request: counted, bounded by MAX_ATTEMPTS
+    except ReviewNotAsked as error:
         return _infra(cfg, state, sha, attempts, f"reviewer not asked: {error}", now)
     except Exception as error:   # the model may have answered: never buy a fresh roll, count it as a rejection
         answer = None
         unknown = f"review outcome unknown: {type(error).__name__}"
     else:
         unknown = None if isinstance(answer, dict) and "attestation" in answer else "reviewer gave no signed verdict"
-    # The signer took the request: any wait for it is over (every outcome below is written with this state).
-    state = {**state, "signer_wait": {k: v for k, v in state.get("signer_wait", {}).items() if k != sha}}
     if unknown:
         state = {**state, "rejected_on": {**state.get("rejected_on", {}), parent: state.get("rejected_on", {}).get(parent, 0) + 1}}
         return _decide(cfg, state, sha, "REVIEW_UNKNOWN", unknown, now)
     now = clock()   # the review may take many minutes: freshness and the manifest's lifetime start now
+    if not _observation_current(observed_candidate, observed_osv, now):
+        # Expired during the checks and review: never signed or queued; the next tick refreshes it (bounded attempts).
+        return _infra(cfg, state, sha, attempts, "the dependency observation expired before signing", now)
     evidence = {"trusted_checks": {"runner": "gateway", "sha": sha, "payload_digest": digest, "passed": True},
-                "review": {"nonce": nonce, "attestation": answer["attestation"], "signature": answer.get("signature")},
-                "dependencies": dependencies}
+                "dependencies": {"envelope_sha256": observed_candidate["envelope_sha256"],
+                                 "queried_at": observed_candidate["queried_at"],
+                                 "response_sha256": observed_candidate["response_sha256"],
+                                 "sequence": observed_candidate["sequence"],
+                                 "record_sha256": observed_candidate["record_sha256"],
+                                 "observations_sha256": observed_candidate["observations_sha256"],
+                                 "vulnerable": observed_candidate["observations"]},
+                **({rg.MEASUREMENTS: {"osv": dependencies["osv"], "provenance": dependencies["provenance"]}}
+                   if dependencies else {}),
+                "review": {"nonce": nonce, "attestation": answer["attestation"], "signature": answer.get("signature")}}
     try:
         rg.verify_review(evidence["review"], packet, policy, now)
     except rg.Refused as refused:
@@ -1077,12 +697,11 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
             "sequence": ledger.get("last_sequence", 0) + 1, "issued_at": now.isoformat(),
             "expires_at": (now + MANIFEST_LIFETIME).isoformat(), "policy_version": policy["version"],
             "migration_to": ""}
-    if (
-        historical is not None or risk != "low" or migration
-        or not policy["auto_release"] or reviewer_already_rejected
-        or ledger.get("chain_base")
-    ):
+    if risk != "low" or migration or not policy["auto_release"] or reviewer_already_rejected or ledger.get("chain_base"):
         draft = {**base, "approver": "founder", "evidence": evidence}
+        # Recorded before the draft exists: the founder may move or delete the file, never end the wait that way.
+        state = {**state, "awaiting": [*state.get("awaiting", []), _awaiting_entry(draft)]}
+        _write_json(cfg.state, state)
         _write_json(cfg.founder_queue / f"{base['sequence']:06d}-{sha}.json", draft)
         why = ("the first release after a rebase" if ledger.get("chain_base") else
                "automatic release is off" if not policy["auto_release"] else
@@ -1105,6 +724,82 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, osv, provenance) ->
     return _decide(cfg, state, sha, "SIGNED", name, now)
 
 
+def _awaiting_entry(m) -> dict | None:
+    """What decides whether a queued manifest or draft can still be admitted. None when it can never be: no manifest
+    shape or no receipt the host could match (verify_observation_receipt needs both fields), as in old drafts."""
+    evidence = m.get("evidence") if isinstance(m, dict) else None
+    receipt = evidence.get("dependencies") if isinstance(evidence, dict) else None
+    if not isinstance(receipt, dict) or not {"record_sha256", "queried_at"} <= set(receipt):
+        return None
+    return {"sha": m.get("sha"), "sequence": m.get("sequence"), "parent_sha": m.get("parent_sha"),
+            "approver": m.get("approver"), "expires_at": m.get("expires_at"),
+            "record_sha256": receipt["record_sha256"], "queried_at": receipt["queried_at"]}
+
+
+def _outstanding(cfg: Config, state: dict, ledger: dict, sha: str, now: datetime) -> tuple[str | None, list]:
+    """(WAIT reason or None, the state's founder drafts still outstanding). Outstanding: a release for another commit
+    the host may still admit with the record its receipt names, from every gateway manifest in the outbox (only the
+    gateway writes it, under this tick's lock; the host only moves entries out), every founder draft recorded in the
+    state (before its file was written) and every draft in the founder queue. One is resolved once the ledger passes
+    its sequence or parent (applied, reconciled, rebased), once the record differs from its receipt's (it can never
+    verify again), or once it is too old to admit: a gateway manifest at its expiry, a founder's (who may re-date a
+    draft) when its receipt goes stale. Clock skew is added to both. Unreadable entries keep the wait."""
+    try:
+        record = hashlib.sha256(rg.dependency_observation_path(cfg.ledger).read_bytes()).hexdigest()
+    except FileNotFoundError:
+        record = None
+    entries = [(entry, "a founder draft") for entry in state.get("awaiting", [])]
+    for box, what in ((cfg.outbox, "a signed release"), (cfg.founder_queue, "a founder draft")):
+        for path in sorted(box.glob("*.json")) if box.is_dir() else []:
+            if path.name.startswith(".") or path.name.endswith(".observation.json"):
+                continue
+            try:
+                if not stat.S_ISREG(os.lstat(path).st_mode):        # as the host skips it (release_host._regular)
+                    continue
+                raw = path.read_text()
+            except FileNotFoundError:                               # the host moved it away meanwhile
+                continue
+            try:
+                entries.append((_awaiting_entry(json.loads(raw)), f"{what} ({path.name})"))
+            except (OSError, ValueError, RecursionError):           # not even JSON: it cannot be judged
+                return f"unreadable queued release {path.name} awaits the founder", state.get("awaiting", [])
+    skew = timedelta(seconds=rg.CLOCK_SKEW_S)
+
+    def until(entry):                      # when it stops being admissible; None once resolved or never admissible
+        if not isinstance(entry, dict) or entry.get("sha") == sha \
+                or entry.get("parent_sha") != rg.chain_parent(ledger) or type(entry.get("sequence")) is not int \
+                or entry["sequence"] <= ledger.get("last_sequence", 0) or entry.get("record_sha256") != record:
+            return None
+        try:                               # a receipt time the host could match is valid; an expiry it admits too
+            end = rg._ts(entry.get("queried_at")) + timedelta(seconds=rg.MAX_LIFETIME_S) + skew
+            if entry.get("approver") == "gateway":
+                end = min(end, rg._ts(entry.get("expires_at")) + skew)
+        except rg.Refused:
+            return None
+        return end if now < end else None
+
+    open_ = [(entry, what, end) for entry, what in entries if (end := until(entry))]
+    kept = [entry for entry, what, _ in open_ if what == "a founder draft"]
+    if not open_:
+        return None, kept
+    entry, what, end = open_[0]
+    return (f"{what} for {entry['sha']} awaits the host (applied, rejected, reconciled or expired) until "
+            f"{end.isoformat()} at the latest: no later candidate is observed meanwhile"), kept
+
+
+def _observation_current(receipt: dict, observed: dict, now: datetime) -> bool:
+    """The acknowledged receipt is of exactly the kept OSV answer, and its query is inside rg's freshness window."""
+    osv = observed.get("osv")
+    if not isinstance(osv, dict) or (receipt.get("queried_at"), receipt.get("response_sha256")) \
+            != (osv.get("queried_at"), osv.get("response_sha256")):
+        return False
+    try:
+        rg._fresh(receipt, now, "dependency observation")
+    except rg.Refused:
+        return False
+    return True
+
+
 def production_identity(cfg: Config, last_sha: str, now: datetime) -> str | None:
     """The host (root) verifies what runs; the gateway only READS that verdict and can never repair it. Missing,
     stale, failing, pending, or about another release: no candidate is prepared."""
@@ -1115,6 +810,8 @@ def production_identity(cfg: Config, last_sha: str, now: datetime) -> str | None
         return "production identity is not verified by the host"
     if not isinstance(report, dict) or checked.tzinfo is None:
         return "production identity report is malformed"
+    if not isinstance(report.get("host_id"), str) or not report["host_id"]:
+        return "production identity report names no host"     # waits here: publication needs it, never an attempt
     if not (timedelta(minutes=-1) <= now - checked <= IDENTITY_MAX_AGE):
         return "production identity report is stale"
     if report.get("ok") is not True or report.get("pending") is not False or report.get("last_sha") != last_sha:
@@ -1126,18 +823,6 @@ def _decide(cfg, state, sha, outcome, detail, now, **extra) -> dict:
     """A final decision for this commit: recorded, never re-run (no repeated checks or model calls)."""
     entry = {"outcome": outcome, "sha": sha, "detail": detail, "at": now.isoformat(), **extra}
     _write_json(cfg.state, {**state, "last": entry, "done": {**state.get("done", {}), sha: outcome}})
-    return entry
-
-
-def _evidence_wait(cfg, state, sha, attempts, detail, now) -> dict:
-    """A dependency-evidence outage: the attempt is refunded (attempts back to the value before this tick), and the
-    commit waits, retried at most every EVIDENCE_RETRY_INTERVAL, never GIVEN_UP for an outage."""
-    since = (state.get("evidence_wait", {}).get(sha) or {}).get("first") or now.isoformat()
-    entry = {"outcome": "WAITING_FOR_EVIDENCE", "sha": sha, "reason": detail, "since": since, "at": now.isoformat(),
-             "founder_attention": now - datetime.fromisoformat(since) > EVIDENCE_ESCALATE_AFTER}
-    waits = {**state.get("evidence_wait", {}), sha: {"first": since, "last": now.isoformat(), "detail": detail}}
-    _write_json(cfg.state, {**state, "last": entry, "attempts": {**state.get("attempts", {}), sha: attempts},
-                            "evidence_wait": waits})
     return entry
 
 

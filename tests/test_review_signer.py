@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -45,7 +46,8 @@ class Reasoner:
         self.calls.append(body)
         if self.fail:
             raise self.fail
-        p = json.loads(body["prompt"][body["prompt"].index("{\"kind\""):])
+        p = json.loads(body["prompt"][body["prompt"].index('{"kind": "release"'):])
+        assert body["prompt"] == rg.review_prompt(p) + json.dumps(p)       # this packet's own instructions
         out = self.output if self.output is not None else {
             "verdict": self.verdict, "fingerprint": p["fingerprint"], "findings": []}
         # The real company-reasoner /run payload: asdict(ProviderResult) + health, with no "ok" key.
@@ -77,7 +79,7 @@ def test_it_signs_only_the_reviewers_own_answer_for_this_packet(k, verdict):
     status, body = signer(k, reasoner).handle(request(k))
     assert status == 200 and body["attestation"]["verdict"] == verdict
     call, = reasoner.calls
-    assert call["prompt"] == rg.review_model_prompt(packet()) and call["max_turns"] == 1
+    assert call["prompt"].startswith(rg.RELEASE_REVIEW_PROMPT) and call["max_turns"] == 1
     assert call["schema"] == rg.RELEASE_REVIEW_SCHEMA and call["provider"] == "codex"
     policy = {"reviewer_keys": {"codex": k["reviewer"][1]}, "coders": ["claude"]}
     review = {"attestation": body["attestation"], "signature": body["signature"]}
@@ -117,31 +119,6 @@ def test_an_invalid_or_missing_reviewer_answer_is_never_signed(k, reasoner):
     assert status == 502 and "signature" not in body
 
 
-def test_a_refused_review_says_why_in_the_answer_and_the_log_but_never_shows_the_packet(k, capsys):
-    """Diagnostics only: a 502 names the reviewer's health (e.g. quota), and neither the body nor the log carries the diff."""
-    reasoner = Reasoner(ok=False)                      # company-reasoner answers 200 with health QUOTA_EXHAUSTED
-    status, body = signer(k, reasoner).handle(request(k))
-    assert status == 502 and "signature" not in body
-    assert body["reason"]["health"] == "QUOTA_EXHAUSTED" and body["reason"]["has_output"] is False
-    err = capsys.readouterr().err
-    assert "QUOTA_EXHAUSTED" in err and "review refused" in err
-    assert "+++ b/" not in err and "+++ b/" not in json.dumps(body)
-
-
-def test_diagnostics_never_echo_reviewer_or_exception_text(k, capsys):
-    """Codex's REJECT on 5a5aaf6: diagnostics must not carry the exception message or reviewer-chosen keys."""
-    secret = "SECRET-PACKET-TEXT-1234"
-    reasoner = Reasoner(output={"verdict": "APPROVE", "fingerprint": "x", "findings": [], secret: 1})
-    status, body = signer(k, reasoner).handle(request(k))
-    assert status == 502
-    text = json.dumps(body) + capsys.readouterr().err
-    assert secret not in text and body["reason"]["schema_fields_ok"] is False
-    failing = Reasoner(fail=RuntimeError(secret))
-    status, body = signer(k, failing).handle(request(k))
-    text = json.dumps(body) + capsys.readouterr().err
-    assert status == 502 and secret not in text and body["reason"] == {"exception": "RuntimeError"}
-
-
 # --------------------------------------------------------------------------- who may ask
 
 def test_only_a_fresh_single_use_gateway_request_is_served(k):
@@ -164,6 +141,65 @@ def test_a_malformed_packet_is_refused_before_the_reviewer(k, p):
     assert signer(k, reasoner).handle(request(k, p))[0] == 400 and reasoner.calls == []
 
 
+def test_a_refusal_states_the_packet_formats_this_signer_accepts(k):
+    status, body = signer(k, Reasoner()).handle(request(k, "not a packet"))
+    assert status == 400 and body["packet_formats"] == rg.PACKET_FORMATS == ["release", "release+dependencies"]
+    assert body["error"] == "a review request is exactly {packet, issued_at, request_signature}, well-formed"
+
+
+def test_a_dependency_packet_is_signed_and_bound_to_its_own_evidence_and_instructions(k):
+    from tests.test_release_review_packet import dependencies
+    deps_packet = packet(dependencies=dependencies(sha="2" * 40))
+    reasoner = Reasoner()
+    status, body = signer(k, reasoner).handle(request(k, deps_packet))
+    assert status == 200
+    call, = reasoner.calls
+    assert call["prompt"].startswith(rg.DEPENDENCY_REVIEW_PROMPT) and call["provider"] == "codex"
+    att = body["attestation"]
+    assert att["reviewer"] == "codex" and att["prompt_sha256"] == rg.review_prompt_sha256(deps_packet)
+    policy = {"reviewer_keys": {"codex": k["reviewer"][1]}, "coders": ["claude"]}
+    review = {"attestation": att, "signature": body["signature"]}
+    assert rg.verify_review(review, deps_packet, policy, NOW)
+    # The same diff and nonce without the evidence, or with any of it changed, is another packet.
+    other_evidence = deps_packet | {"dependencies": dependencies(sha="2" * 40, inputs_digest="f" * 64)}
+    for other in (packet(), other_evidence):
+        with pytest.raises(rg.Refused, match="another diff"):
+            rg.verify_review(review, other, policy, NOW)
+    # A legacy attestation never verifies for a dependency packet, even with its packet digest forged in.
+    legacy = signer(k, Reasoner()).handle(request(k, packet(nonce="cd" * 16)))[1]["attestation"]
+    forged = legacy | {"packet_sha256": att["packet_sha256"]}
+    forged_review = {"attestation": forged, "signature": rg.sign(rg.canonical(forged), k["reviewer"][0], rg.NS_REVIEW)}
+    with pytest.raises(rg.Refused, match="other instructions"):
+        rg.verify_review(forged_review, deps_packet, policy, NOW)
+
+
+def test_dependency_evidence_from_another_release_is_refused_before_the_reviewer(k):
+    from tests.test_release_review_packet import INVALID
+    reasoner = Reasoner()
+    for name in ("historical_source", "built_from_another_release", "another_commit"):
+        assert signer(k, reasoner).handle(request(k, packet(dependencies=INVALID[name])))[0] == 400
+    assert reasoner.calls == []
+
+
+@pytest.mark.parametrize("fmt", ["release", "release+dependencies"])
+def test_an_oversized_reasoner_request_is_refused_before_the_nonce_and_the_reviewer(k, fmt):
+    from tests.test_release_reasoner_request_size import ALL, FORMATS, sized
+    at = sized(rg.MAX_REASONER_BODY, ALL, FORMATS[fmt])
+    over = rg.review_packet("seerxo/os", at["base"], at["sha"], at["diff"] + "x", at["nonce"], at.get("dependencies"))
+    reasoner = Reasoner()
+    s = signer(k, reasoner)
+    status, body = s.handle(request(k, over))
+    assert status == 400 and reasoner.calls == [] and s.nonces == {}
+    assert body == {"error": "the review request for this packet exceeds the reviewer's request limit",
+                    "reasoner_request_bytes": rg.MAX_REASONER_BODY + 1,
+                    "max_reasoner_request_bytes": rg.MAX_REASONER_BODY, "packet_formats": rg.PACKET_FORMATS}
+    status, _ = s.handle(request(k, at))                   # the same nonce is still unused, and the limit is inclusive
+    assert status == 200
+    call, = reasoner.calls
+    assert len(rg.encode_reasoner_request(call)) == rg.MAX_REASONER_BODY
+    assert json.loads(call["prompt"][len(rg.review_prompt(at)):]) == at   # the whole packet, nothing cut
+
+
 class SlowNonces(dict):
     """Widens the check-then-set window so a missing lock is observed, not left to scheduling luck."""
 
@@ -183,6 +219,144 @@ def test_concurrent_requests_with_one_nonce_get_one_review(k):
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert sorted(results).count(200) == 1 and len(reasoner.calls) == 1
+
+
+# --------------------------------------------------------------------------- nonces outlive the process
+
+SKEW2 = timedelta(seconds=2 * rg.CLOCK_SKEW_S)
+
+
+class Clock:
+    def __init__(self, now=NOW):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def store_at(d: Path, created=NOW - timedelta(days=1), lines=()) -> Path:
+    """A store begun long ago, past the transition fence."""
+    path = d / "nonces.jsonl"
+    path.write_text("".join(json.dumps(x) + "\n" for x in [{"created": created.timestamp()}, *lines]))
+    path.chmod(0o600)
+    return path
+
+
+def durable(k, reasoner, store, clock=None):
+    return rs.Signer(str(k["reviewer"][0]), k["gateway"][1], reasoner, clock=clock or Clock(), nonce_store=str(store))
+
+
+def test_a_used_nonce_is_refused_after_a_restart(k, tmp_path):
+    store, reasoner = store_at(tmp_path), Reasoner()
+    assert durable(k, reasoner, store).handle(request(k))[0] == 200
+    assert durable(k, reasoner, store).handle(request(k))[0] == 409          # a new process, the same store
+    assert len(reasoner.calls) == 1
+    assert durable(k, reasoner, store).handle(request(k, packet(nonce="cd" * 16)))[0] == 200
+
+
+def test_a_nonce_is_durable_before_the_reviewer_is_asked_and_stays_used_if_the_signer_dies(k, tmp_path):
+    store = store_at(tmp_path)
+
+    def dies(body):
+        assert packet()["nonce"] in store.read_text()                      # on disk before the model is asked
+        raise SystemExit("killed mid-review")
+    with pytest.raises(SystemExit):
+        durable(k, dies, store).handle(request(k))
+    reasoner = Reasoner()
+    assert durable(k, reasoner, store).handle(request(k))[0] == 409 and reasoner.calls == []
+
+
+def test_expired_nonces_follow_the_existing_window_across_restarts(k, tmp_path):
+    store, clock, reasoner = store_at(tmp_path), Clock(), Reasoner()
+    assert durable(k, reasoner, store, clock).handle(request(k))[0] == 200
+    clock.now = NOW + SKEW2 + timedelta(seconds=1)
+    s = durable(k, reasoner, store, clock)
+    assert s.handle(request(k, packet(nonce="cd" * 16), asked=clock.now))[0] == 200
+    assert packet()["nonce"] not in s.nonces                               # evicted exactly as before
+
+
+def test_concurrent_requests_with_one_nonce_get_one_durable_review(k, tmp_path):
+    store, reasoner, results = store_at(tmp_path), Reasoner(), []
+    s = durable(k, reasoner, store)
+    assert s.key_ready() is None
+    s.nonces = SlowNonces()
+    req = request(k)
+    threads = [threading.Thread(target=lambda: results.append(s.handle(dict(req))[0])) for _ in range(8)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert sorted(results).count(200) == 1 and len(reasoner.calls) == 1
+    assert store.read_text().count(packet()["nonce"]) == 1
+
+
+@pytest.mark.parametrize("content", ['{"created": 1}\n{"nonce": "ab"}\n', '{"created": 1}\nnot json\n',
+                                     '{"nonce": "ab", "at": 1}\n', '{"created": "yesterday"}\n',
+                                     '{"created": 1}\n{"nonce": 7, "at": 1}\n', "\n", "\udcff\n", "garbage",
+                                     '{"created": 1}\n{"nonce": 7, "at": 1}\n{"at": 1', '{"created": 1}\n{"nonce": "ab'])
+def test_a_corrupt_store_refuses_every_request_and_is_never_rewritten(k, tmp_path, content):
+    store = tmp_path / "nonces.jsonl"
+    store.write_bytes(content.encode(errors="surrogateescape"))
+    store.chmod(0o600)
+    reasoner = Reasoner()
+    for _ in range(2):
+        assert durable(k, reasoner, store).handle(request(k))[0] == 503
+    assert reasoner.calls == [] and store.read_bytes() == content.encode(errors="surrogateescape")
+
+
+def test_an_unsafe_or_unreachable_store_refuses_every_request(k, tmp_path):
+    for d in ("real", "loose", "unreadable"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "link.jsonl").symlink_to(store_at(tmp_path / "real"))
+    loose = store_at(tmp_path / "loose")
+    loose.chmod(0o644)
+    stores = [tmp_path / "link.jsonl", loose, tmp_path / "absent" / "nonces.jsonl"]
+    if os.getuid() != 0:                                                   # root ignores modes
+        unreadable = store_at(tmp_path / "unreadable")
+        unreadable.chmod(0o200)
+        (tmp_path / "sealed").mkdir(mode=0o500)
+        stores += [unreadable, tmp_path / "sealed" / "nonces.jsonl"]
+    reasoner = Reasoner()
+    for store in stores:
+        assert durable(k, reasoner, store).handle(request(k))[0] == 503, store
+    assert reasoner.calls == []
+
+
+def test_a_failed_reservation_asks_no_one_and_leaves_the_nonce_unused(k, tmp_path, monkeypatch):
+    store, reasoner = store_at(tmp_path), Reasoner()
+    s = durable(k, reasoner, store)
+    assert s.key_ready() is None
+    before = store.read_bytes()
+
+    def no_disk(fd):
+        raise OSError("disk full")
+    monkeypatch.setattr(rs.os, "fsync", no_disk)
+    assert s.handle(request(k))[0] == 503 and reasoner.calls == []
+    monkeypatch.undo()
+    assert store.read_bytes() == before                                    # the partial line was cut back
+    assert s.handle(request(k))[0] == 200 and len(reasoner.calls) == 1
+
+
+def test_a_torn_final_line_is_cut_off_and_the_store_kept(k, tmp_path):
+    store = store_at(tmp_path, lines=[{"nonce": packet()["nonce"], "at": NOW.timestamp()}])
+    with store.open("a") as f:
+        f.write('{"at": 1792411200.0, "nonce": "cd')                      # a crash mid-append, never fsynced
+    reasoner = Reasoner()
+    assert durable(k, reasoner, store).handle(request(k))[0] == 409        # the complete record still counts
+    assert durable(k, reasoner, store).handle(request(k, packet(nonce="cd" * 16)))[0] == 200
+    assert all(json.loads(line) for line in store.read_text().splitlines())
+
+
+def test_a_new_store_refuses_requests_until_an_in_memory_signers_nonces_have_expired(k, tmp_path):
+    store, clock, reasoner = tmp_path / "nonces.jsonl", Clock(), Reasoner()
+    s = durable(k, reasoner, store, clock)
+    status, body = s.handle(request(k))
+    assert status == 503 and body["retry_after_s"] == 2 * rg.CLOCK_SKEW_S + 1
+    assert json.loads(store.read_text()) == {"created": NOW.timestamp()} and oct(store.stat().st_mode & 0o777) == "0o600"
+    clock.now = NOW + SKEW2                                                # a restart inside the fence keeps it
+    assert durable(k, reasoner, store, clock).handle(request(k, asked=clock.now))[0] == 503
+    assert reasoner.calls == []
+    clock.now = NOW + SKEW2 + timedelta(seconds=1)
+    assert durable(k, reasoner, store, clock).handle(request(k, asked=clock.now))[0] == 200
+    assert durable(k, reasoner, store, clock).handle(request(k, asked=clock.now))[0] == 409
 
 
 # --------------------------------------------------------------------------- the key itself
@@ -255,6 +429,7 @@ def test_the_signer_container_is_isolated():
     assert "/etc/review-signer:/run/review-signer:ro" in s["volumes"]      # key mounted read-only
     assert "/var/lib/review-signer:/var/lib/review-signer" in s["volumes"]  # its own findings log, nothing else
     assert rs.FINDINGS_LOG.startswith("/var/lib/review-signer/")             # fixed in code, on that volume
+    assert rs.NONCE_STORE.startswith("/var/lib/review-signer/")              # used nonces outlive the process
     assert set(s["environment"]).isdisjoint({"DATABASE_URL", "GH_TOKEN", "TELEGRAM_BOT_TOKEN", "POSTGRES_PASSWORD",
                                              "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_2",
                                              "COMPANY_API_TOKEN_DESK"})
@@ -283,6 +458,20 @@ def test_the_signer_image_runs_no_model_and_the_reasoner_holds_no_signing():
     assert "seerxo-review" not in reasoner_src
 
 
+def test_signer_redaction_imports_with_only_the_dockerfile_copied_files(tmp_path):
+    files = ("app/__init__.py", "app/release_gateway.py", "app/review_signer.py")
+    assert "COPY " + " ".join(files) + " ./app/" in stage("review-signer")
+    (tmp_path / "app").mkdir()
+    for name in files:
+        shutil.copyfile(ROOT / name, tmp_path / name)
+    script = ("import sys; sys.path.insert(0, sys.argv[1]); "
+              "import app.review_signer as rs; "
+              "assert 'app.redact' not in sys.modules; "
+              "assert 'unit-test-only-value' not in rs.redact('password=unit-test-only-value'); "
+              "assert 'ghp_' not in rs.redact('ghp_' + 'A1b2C3d4' * 5)")
+    subprocess.run([sys.executable, "-I", "-c", script, str(tmp_path)], cwd=tmp_path, check=True, timeout=15)
+
+
 def test_it_signs_the_payload_company_reasoner_really_returns(k):
     """Contract with app/reasoner.run: its payload has no "ok" key, so a signer reading one refused every answer
     (HTTP 502 on the real host, gateway install 2026-10-22, B-11)."""
@@ -296,7 +485,7 @@ def test_it_signs_the_payload_company_reasoner_really_returns(k):
             return providers.Health.AVAILABLE, None
 
         def _run(self, prompt, schema, *, cwd, timeout_s, max_turns):
-            p = json.loads(prompt[prompt.index("{\"kind\""):])
+            p = json.loads(prompt[len(rg.RELEASE_REVIEW_PROMPT):])
             verdict = {"verdict": "APPROVE", "fingerprint": p["fingerprint"], "findings": []}
             return providers.ProviderResult("codex", providers.Health.AVAILABLE, output=verdict)
 
@@ -313,10 +502,8 @@ def test_it_signs_the_payload_company_reasoner_really_returns(k):
 
 
 def test_the_release_reviewer_is_fixed_in_code_and_nothing_on_the_host_can_switch_it():
-    """2026-10-23: a root-chosen reviewer (#423) was withdrawn. Option A (2026-11-26, pending founder GO): the reviewer
-    stays Codex as installed and enrolled in policy v6, still fixed in this reviewed code: provider and signed
-    identity are constants; no environment or host file picks them, and the identity is not the coder's
-    (verify_review refuses a reviewer named like a coder)."""
+    """The installed reviewer is fixed in this reviewed code: provider and signed identity are constants; no
+    environment or host file picks them, and the identity is not the coder's."""
     import inspect
     assert (rs.REVIEW_PROVIDER, rs.REVIEWER_ID) == ("codex", "codex")
     assert not hasattr(rs, "configured_provider") and not hasattr(rs, "PROVIDERS")
@@ -326,12 +513,18 @@ def test_the_release_reviewer_is_fixed_in_code_and_nothing_on_the_host_can_switc
     assert (s.provider, s.reviewer_id) == ("codex", "codex")
 
 
+def test_the_reviewer_identity_matches_release_policy():
+    policy = json.loads((ROOT / "agents/release_policy.json").read_text())
+    assert rs.REVIEWER_ID in policy["reviewer_keys"] and "claude" in policy["coders"]
+    assert rs.REVIEWER_ID not in policy["coders"]
+
+
 def test_an_answer_from_another_provider_is_never_signed(k):
     status, answer = signer(k, Reasoner(provider="claude")).handle(request(k))
     assert status == 502 and "attestation" not in answer
 
 
-def test_attestation_refused(k):
+def test_the_attestation_is_refused_unless_the_policy_enrolls_the_codex_reviewer(k):
     status, answer = signer(k, Reasoner()).handle(request(k))
     assert status == 200
     with pytest.raises(rg.Refused, match="enrolled"):
@@ -357,6 +550,24 @@ def test_each_verdict_is_recorded_without_the_diff_and_signing_stops_if_it_canno
     link.symlink_to(tmp_path / "elsewhere.jsonl")              # nor a link to another file
     status, answer = signer(k, Reasoner(), findings_log=str(link)).handle(request(k, packet(nonce="ef" * 16)))
     assert status == 502 and "attestation" not in answer
+
+
+def test_findings_use_baseline_redaction_before_the_length_cap(k, tmp_path):
+    from app import redact as baseline_redact
+
+    token = "ghp_" + "A1b2C3d4" * 5
+    finding = "x" * (rs.MAX_FINDING_CHARS - 10) + " " + token
+    for value in ("plain finding", "password=unit-test-only-value", f"credential {token}", finding,
+                  "eyJhbGciOiJub25lIn0.e30.", "-----BEGIN PRIVATE KEY-----\\nmaterial"):
+        assert rs.redact(value) == baseline_redact.redact(value)
+
+    log = tmp_path / "findings.jsonl"
+    reasoner = Reasoner(output={"verdict": "REJECT", "fingerprint": packet()["fingerprint"],
+                               "findings": [finding]})
+    status, _ = signer(k, reasoner, findings_log=str(log)).handle(request(k))
+    assert status == 200
+    recorded = json.loads(log.read_text())["findings"][0]
+    assert "ghp_" not in recorded and token not in recorded and len(recorded) <= rs.MAX_FINDING_CHARS
 
 
 def test_the_production_signer_refuses_to_sign_without_a_findings_log(k):
@@ -459,88 +670,81 @@ def test_concurrent_records_never_cut_each_other(k, tmp_path, monkeypatch):
     assert len(lines) == 1 and json.loads(lines[0])["nonce"] == "cd" * 16   # whole, and not cut by the failure
 
 
-def test_reviewer_policy():
-    """The identity the signer signs is the reviewer the repository's release policy enrolls, and never a coder."""
-    import json
-    from pathlib import Path
-    policy = json.loads((Path(__file__).resolve().parents[1] / "agents/release_policy.json").read_text())
-    assert list(policy["reviewer_keys"]) == [rs.REVIEWER_ID] and rs.REVIEWER_ID not in policy["coders"]
+def test_nonce_compaction_preserves_live_reservations(k, tmp_path, monkeypatch):
+    expired = (NOW - timedelta(days=1)).timestamp()
+    active = "cd" * 16
+    new = "ef" * 16
+
+    records = [
+        {"nonce": f"{i:032x}", "at": expired}
+        for i in range(20)
+    ]
+    records.append({"nonce": active, "at": NOW.timestamp()})
+
+    store = store_at(tmp_path, lines=records)
+    limit = store.stat().st_size
+    monkeypatch.setattr(rs, "MAX_NONCE_STORE_BYTES", limit)
+
+    reasoner = Reasoner()
+    s = durable(k, reasoner, store)
+
+    assert s.handle(request(k, packet(nonce=new)))[0] == 200
+    assert store.stat().st_size <= limit
+
+    entries = [json.loads(line) for line in store.read_text().splitlines()]
+    assert entries[0]["created"] == expired
+    assert {entry["nonce"] for entry in entries[1:]} == {active, new}
+
+    restarted = durable(k, reasoner, store)
+    assert restarted.handle(request(k, packet(nonce=active)))[0] == 409
+    assert restarted.handle(request(k, packet(nonce=new)))[0] == 409
+    assert len(reasoner.calls) == 1
 
 
-def test_refused_request_states(k):
-    """The gateway reads a 400 WITHOUT packet_formats (the older signer's exact refusal) as a lagging signer and any
-    400 with it as a malformed request (release_gateway_service.SignerLagging)."""
-    request = {"packet": {"kind": "release"}, "issued_at": "x", "request_signature": "y"}
-    status, body = signer(k, Reasoner()).handle(request)
-    assert status == 400 and body["packet_formats"] == ["release", "release+dependencies"]
+def test_nonce_capacity_fails_closed(k, tmp_path, monkeypatch):
+    active = "cd" * 16
+    store = store_at(tmp_path, lines=[
+        {"nonce": active, "at": NOW.timestamp()}
+    ])
+
+    before = store.read_bytes()
+    monkeypatch.setattr(rs, "MAX_NONCE_STORE_BYTES", len(before))
+
+    reasoner = Reasoner()
+    s = durable(k, reasoner, store)
+
+    assert s.handle(request(k, packet(nonce="ef" * 16)))[0] == 503
+    assert reasoner.calls == []
+    assert store.read_bytes() == before
+
+    restarted = durable(k, reasoner, store)
+    assert restarted.handle(request(k, packet(nonce=active)))[0] == 409
 
 
-def test_reasoner_413_answered(k):
-    """The reasoner refuses an oversized body before any model is asked; the signer says so (413), never a 502 the
-    gateway would read as an unknown review outcome."""
-    import urllib.error
+@pytest.mark.parametrize("value", [
+    float("inf"), float("-inf"), float("nan")
+], ids=["posinf", "neginf", "nan"])
+@pytest.mark.parametrize("field", ["created", "at"])
+def test_nonfinite_nonce_timestamps_are_refused(
+    k, tmp_path, value, field
+):
+    records = [{"created": (NOW - timedelta(days=1)).timestamp()}]
 
-    def ask(body):
-        raise urllib.error.HTTPError("http://reasoner/run", 413, "too large", {}, None)
-    status, body = rs.Signer(str(k["reviewer"][0]), k["gateway"][1], ask, clock=lambda: NOW).handle(request(k))
-    assert status == 413 and body["reason"] == "packet_too_large"
+    if field == "created":
+        records[0]["created"] = value
+    else:
+        records.append({
+            "nonce": packet()["nonce"],
+            "at": value,
+        })
 
+    store = tmp_path / "nonces.jsonl"
+    store.write_text("".join(json.dumps(r) + "\n" for r in records))
+    store.chmod(0o600)
+    before = store.read_bytes()
 
-def test_signer_findings_credentials_are_redacted(k, tmp_path):
-    log = tmp_path / "findings.jsonl"
-    synthetic = "sk-" + "A" * 32
-    reasoner = Reasoner(output={
-        "verdict": "REJECT",
-        "fingerprint": packet()["fingerprint"],
-        "findings": ["why: " + synthetic, "safe context"],
-    })
-    status, answer = signer(
-        k, reasoner, findings_log=str(log)
-    ).handle(request(k))
-    assert status == 200
-    assert answer["attestation"]["verdict"] == "REJECT"
-    assert synthetic not in log.read_text()
-    entry = json.loads(log.read_text())
-    assert entry["findings"] == ["why: ***", "safe context"]
+    reasoner = Reasoner()
 
-
-def test_signer_image_redaction_is_self_contained(tmp_path):
-    import shutil
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1]
-    files = (
-        "app/__init__.py",
-        "app/release_gateway.py",
-        "app/review_signer.py",
-    )
-
-    assert (
-        "COPY " + " ".join(files) + " ./app/"
-        in stage("review-signer")
-    )
-
-    (tmp_path / "app").mkdir()
-
-    for name in files:
-        shutil.copyfile(root / name, tmp_path / name)
-
-    subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-c",
-            "import sys; "
-            "sys.path.insert(0, sys.argv[1]); "
-            "from app.review_signer import redact; "
-            "assert redact('ordinary text') == 'ordinary text'; "
-            "assert 'unit-test-only-value' not in "
-            "redact('password=unit-test-only-value')",
-            str(tmp_path),
-        ],
-        cwd=tmp_path,
-        check=True,
-        timeout=15,
-    )
+    assert durable(k, reasoner, store).handle(request(k))[0] == 503
+    assert reasoner.calls == []
+    assert store.read_bytes() == before

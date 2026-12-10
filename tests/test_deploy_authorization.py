@@ -5,6 +5,7 @@ Incident (2026-10-08): a push to main auto-deployed #168 and ran `alembic upgrad
 b4f8a2d6c1e9` although automatic deploys were meant to refuse schema changes: the workflow set
 COMPANY_OS_AUTOMATIC_DEPLOY=true but the ssh/sudo hop never carried it to the host.
 """
+import itertools
 import importlib.util
 import json
 import os
@@ -135,7 +136,7 @@ def test_the_founder_dispatching_a_main_commit_is_authorized():
     ({"allow_migration_to": "head"}, "12 lowercase hex"),
     ({"allow_migration_to": "b4f8a2d6c1e9 "}, "12 lowercase hex"),
     ({"allow_migration_to": "B4F8A2D6C1E9"}, "12 lowercase hex"),
-])
+], ids=itertools.count())
 def test_anything_else_is_refused_with_a_reason(over, why):
     allowed, reason = ok(**over)
     assert allowed is False and why in reason
@@ -808,7 +809,8 @@ def test_a_missing_or_unreadable_manifest_fails_closed_and_changes_nothing(tmp_p
 
 
 @pytest.mark.parametrize("line", ["b" * 64 + "  scripts/company-os.cron.bak", "b" * 64 + "  docs/scripts/company-os.cron",
-                                  "b" * 64 + " scripts/company-os.cron", "short  scripts/company-os.cron"])
+                                  "b" * 64 + " scripts/company-os.cron", "short  scripts/company-os.cron"],
+                         ids=["bak-suffix", "other-dir", "one-space", "short-digest"])
 def test_only_the_exact_manifest_entry_counts_as_the_schedule(tmp_path, line):
     live, release, backup = cron_env(tmp_path)
     (release / "main.sha256").write_text("a" * 64 + "  app/main.py\n" + line + "\n")
@@ -836,7 +838,8 @@ def test_only_the_dispatched_main_tip_can_be_deployed_so_a_payload_is_never_hist
 
 
 @pytest.mark.parametrize("deploy_sha, github_sha, ok_", [("a" * 40, "a" * 40, True), ("a" * 40, "b" * 40, False),
-                                                        ("", "b" * 40, False), ("b" * 39, "b" * 40, False)])
+                                                        ("", "b" * 40, False), ("b" * 39, "b" * 40, False)],
+                         ids=["same", "other", "empty", "short"])
 def test_the_tip_only_check_refuses_anything_but_the_dispatched_commit(deploy_sha, github_sha, ok_):
     line = 'test "$DEPLOY_SHA" = "$GITHUB_SHA"'
     out = subprocess.run(["bash", "-c", "set -euo pipefail\n" + line], env={**os.environ, "DEPLOY_SHA": deploy_sha,

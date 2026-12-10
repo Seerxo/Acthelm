@@ -1,5 +1,6 @@
 """Caller scopes for company-api: youtube-auto's network neighbours cannot drive the company."""
 
+import itertools
 import pytest
 from fastapi.testclient import TestClient
 
@@ -64,7 +65,7 @@ def test_an_unset_or_short_token_variable_never_matches():
     ("anonymous", "POST", "/learnings", False),
     ("local", "POST", "/notes/compact", True),
     ("admin", "DELETE", "/anything", True),
-])
+], ids=itertools.count())
 def test_scopes(who, method, path, ok):
     assert api_auth.allowed(who, method, path) is ok
 

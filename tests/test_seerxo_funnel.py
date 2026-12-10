@@ -1,4 +1,5 @@
 """Seerxo funnel pull: aggregate counts in, nothing invented, internal-only source."""
+import itertools
 from datetime import datetime, timedelta, timezone
 import json
 
@@ -221,8 +222,8 @@ def test_legitimate_zeros_are_kept_and_an_undefined_rate_is_not_cross_checked():
 
 @pytest.mark.parametrize("field", ["total_users", "signups_1d", "signups_7d", "signups_30d", "activation_cohort",
                                    "activated_7d", "active_users_7d", "quota_hits_7d", "paid_users", "checkout_started_7d",
-                                   "new_signups_generated_7d", "new_signups_failed_only_7d"])
-@pytest.mark.parametrize("bad", [-1, 2.5, float("nan"), float("inf"), "12", True, 10**15, [1], {"n": 1}])
+                                   "new_signups_generated_7d", "new_signups_failed_only_7d"], ids=itertools.count())
+@pytest.mark.parametrize("bad", [-1, 2.5, float("nan"), float("inf"), "12", True, 10**15, [1], {"n": 1}], ids=itertools.count())
 def test_an_invalid_count_rejects_the_whole_snapshot(field, bad):
     db = _db()
     out = _sync(db, {"generated_at": GOOD["generated_at"], field: bad})
@@ -309,7 +310,7 @@ def test_goal_evidence_never_calls_a_rejected_funnel_metric_verified():
 
 
 # --- final hardening: oversized integers and the CLI exit status ---------------------------
-@pytest.mark.parametrize("big", [10**400, -10**400, 10**13])
+@pytest.mark.parametrize("big", [10**400, -10**400, 10**13], ids=["1e400", "-1e400", "1e13"])
 def test_an_oversized_integer_is_rejected_not_a_crash(big):
     db = _db()
     # Break caught: math.isfinite(10**400) raises OverflowError and kills the collector.

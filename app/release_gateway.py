@@ -19,6 +19,7 @@ A release is a manifest (canonical JSON) plus an SSH signature. The host recompu
 changed paths from its own fetch, so nothing the manifest claims about content is trusted.
 """
 import ast
+import base64
 import fcntl
 import fnmatch
 import hashlib
@@ -26,6 +27,7 @@ import io
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import tarfile
@@ -47,6 +49,8 @@ NS_RECOVERY = "seerxo-ledger-recovery"            # founder only: rebuild a lost
 NS_RECONCILE = "seerxo-ledger-reconcile"          # founder only: close a `pending` release (applied/failed/abandoned)
 NS_REBASE = "seerxo-ledger-rebase"                 # founder only: move the release chain to another repository
 NS_REVIEW_REQUEST = "seerxo-review-request"      # the gateway key: only the gateway may ask for a release review
+NS_OBSERVATION_RECOVERY = "seerxo-observation-recovery"  # founder only: restore one exact anchored observation digest
+NS_OBSERVATION = "seerxo-dependency-observation"       # gateway only: publish authenticated host observations
 MANIFEST_VERSION = 2
 # The verifier and the root-side driver are installed as one versioned bundle; both carry this integer and refuse
 # to run when they disagree (release_host.bundle_problem).
@@ -95,6 +99,254 @@ def _missing_required(present: list[str], paths: tuple[str, ...]) -> list[str]:
 # The component -> Dockerfile target map. Compose could otherwise re-map which target a service builds without
 # changing `inputs_digest`; prepare and the bound-mode driver both refuse a compose file that differs from this.
 BUILD_TARGETS = {"api": "api", "worker": "worker", "reasoner": "reasoner", "egress": "egress"}
+
+# Dependency evidence. The host admits a recipe-changing release only when the founder-prepared api image's measured
+# inventory is exactly the lock at that commit (_check_dependencies). PyPI provenance and OSV evidence, measured by the
+# gateway and carried in the manifest's "dependency_measurements", are checked by the validators below and bound into
+# the dependency review packet the host rebuilds (_dependency_packet).
+BASE_PACKAGES = {"pip": "25.0.1"}
+APPROVED_PIP_UPGRADE = "26.3"
+OSV_SOURCE = "api.osv.dev"
+MAX_LOCK_BYTES = 2 << 20
+PROVENANCE_SOURCE = "pypi.org"
+MARKER_TARGETS = tuple({"python_version": "3.12", "python_full_version": "3.12.15", "sys_platform": "linux",
+                        "platform_system": "Linux", "os_name": "posix", "implementation_name": "cpython",
+                        "platform_python_implementation": "CPython", "platform_machine": m}
+                       for m in ("x86_64", "aarch64"))
+_MARKER_TOKEN = re.compile(r"\s*(?:(\(|\)|==|!=|<=|>=|<|>)|'([^']*)'|\"([^\"]*)\"|([a-z_]+))")
+_PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9.!+-]+)(?:\s*;\s*(\S.*))?")
+_HASH_OPTION = re.compile(r"--hash=sha256:([0-9a-f]{64})")
+_TOKEN = re.compile(r"\S+")
+MAX_LOCK_LINE = 64 * 1024
+
+
+def pep503(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+# shortcut: no in/not in/=== marker operators, add them when the lock needs them.
+def _marker(marker: str, env: dict) -> bool:
+    tokens, pos = [], 0
+    while pos < len(marker.rstrip()):
+        m = _MARKER_TOKEN.match(marker, pos)
+        if not m:
+            raise Refused(f"unsupported environment marker: {marker[:80]}")
+        literal = m[2] if m[2] is not None else m[3]
+        tokens.append(m[1] or (("'", literal) if literal is not None else m[4]))
+        pos = m.end()
+
+    def version(value):
+        if not re.fullmatch(r"\d+(\.\d+)*", value):
+            raise Refused(f"unsupported version in marker: {value}")
+        parts = [int(x) for x in value.split(".")]
+        while len(parts) > 1 and parts[-1] == 0:
+            parts.pop()
+        return tuple(parts)
+
+    def atom(i):
+        if tokens[i] == "(":
+            value, i = expr(i + 1)
+            if tokens[i] != ")":
+                raise Refused(f"unsupported environment marker: {marker[:80]}")
+            return value, i + 1
+        var, op, lit = tokens[i:i + 3]
+        if var not in env or op not in ("==", "!=", "<", "<=", ">", ">=") or not isinstance(lit, tuple):
+            raise Refused(f"unsupported environment marker: {marker[:80]}")
+        a, b = env[var], lit[1]
+        if var in ("python_version", "python_full_version"):
+            a, b = version(a), version(b)
+        elif op not in ("==", "!="):
+            raise Refused(f"unsupported environment marker: {marker[:80]}")
+        return {"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op], i + 3
+
+    def expr(i, ops=("or", "and")):
+        if not ops:
+            return atom(i)
+        value, i = expr(i, ops[1:])
+        while i < len(tokens) and tokens[i] == ops[0]:
+            right, i = expr(i + 1, ops[1:])
+            value = value or right if ops[0] == "or" else value and right
+        return value, i
+
+    try:
+        value, end = expr(0)
+    except (IndexError, ValueError, RecursionError):
+        raise Refused(f"unsupported environment marker: {marker[:80]}") from None
+    if end != len(tokens):
+        raise Refused(f"unsupported environment marker: {marker[:80]}")
+    return value
+
+
+def marker_holds(marker: str) -> bool:
+    if not marker:
+        return True
+    answers = {_marker(marker, env) for env in MARKER_TARGETS}
+    if len(answers) != 1:
+        raise Refused(f"environment marker depends on the host machine: {marker[:80]}")
+    return answers.pop()
+
+
+def pins_changed(old: list, new: list) -> list[list]:
+    def spec(pins):
+        return {n: v + (f" ; {m}" if m else "") for n, v, m in pins}
+    a, b = spec(old), spec(new)
+    return [[n, a.get(n), b.get(n)] for n in sorted(a.keys() | b.keys()) if a.get(n) != b.get(n)]
+
+
+def _split_hashes(line: str) -> tuple[str, list[str]]:
+    tokens = [(m.end(), m.group()) for m in _TOKEN.finditer(line)]
+    n = len(tokens)
+    while n and _HASH_OPTION.fullmatch(tokens[n - 1][1]):
+        n -= 1
+    spec = line[:tokens[n - 1][0]].strip() if n else ""
+    return spec, [_HASH_OPTION.fullmatch(t)[1] for _, t in tokens[n:]]
+
+
+def parse_lock(text: str, hashed: bool = False) -> list[tuple[list[str], list[str]]]:
+    if len(text) > MAX_LOCK_BYTES:
+        raise Refused(f"requirements.txt is larger than {MAX_LOCK_BYTES} bytes")
+    pins, buf = [], None
+    for raw in text.splitlines():
+        if len(raw) > MAX_LOCK_LINE or (buf is not None and len(buf) + len(raw) > MAX_LOCK_LINE):
+            raise Refused(f"requirements.txt has a line longer than {MAX_LOCK_LINE} characters")
+        cont = raw.rstrip().endswith("\\")
+        body = raw.rstrip()[:-1] if cont else raw
+        if buf is not None:
+            if "#" in raw or not raw.strip():
+                raise Refused("requirements.txt has a comment or blank line inside a continued line")
+            buf += " " + body.strip()
+        elif cont and "#" in raw:
+            raise Refused("requirements.txt continues a line that has a comment")
+        else:
+            buf = re.split(r"(?:^|\s)#", body, maxsplit=1)[0].strip()
+        if cont:
+            continue
+        line, buf = buf, None
+        if not line:
+            continue
+        spec, hashes = _split_hashes(line)
+        m = _PIN.fullmatch(spec)
+        if not m or "--" in spec:
+            raise Refused(f"requirements.txt line is not an exact == pin: {line[:80]}")
+        if hashed and not hashes:
+            raise Refused(f"requirements.txt pins {m[1][:80]} without --hash: the lock is not hash-pinned")
+        pins.append(([pep503(m[1]), m[2], (m[3] or "").strip()], hashes))
+    if buf is not None:
+        raise Refused("requirements.txt ends inside a continued line")
+    if not pins or len({p[0][0] for p in pins}) != len(pins):
+        raise Refused("requirements.txt is empty or pins a name twice")
+    return pins
+
+
+def parse_pins(text: str, hashed: bool = False) -> list[list[str]]:
+    return [row for row, _ in parse_lock(text, hashed)]
+
+
+def _base_packages(pins: list) -> dict:
+    base_packages = dict(BASE_PACKAGES)
+    if ["pip", APPROVED_PIP_UPGRADE, ""] in pins:
+        base_packages["pip"] = APPROVED_PIP_UPGRADE
+    return base_packages
+
+
+def applicable_packages(pins: list) -> dict:
+    """{name: version} an image built from this lock installs on the target: the base packages plus every pin whose
+    marker holds there."""
+    base_packages = _base_packages(pins)
+    want = {**base_packages, **{n: v for n, v, marker in pins if marker_holds(marker)}}
+    for n, _, marker in pins:
+        if not marker_holds(marker) and n not in base_packages:
+            want.pop(n, None)
+    return want
+
+
+def inventory_problem(packages: list, pins: list) -> str | None:
+    base_packages = _base_packages(pins)
+    for n, v, marker in pins:
+        if n in base_packages and v != base_packages[n] and marker_holds(marker):
+            return f"lock pins base package {n}=={v}; the base image fixes {n}=={base_packages[n]}"
+    want = applicable_packages(pins)
+    got = dict(packages)
+    wrong = sorted(f"{n}=={v}" for n, v in got.items() if want.get(n) != v)
+    missing = sorted(n for n in want if n not in got)
+    return f"not in the lock: {', '.join(wrong) or '-'}; missing: {', '.join(missing) or '-'}" if wrong or missing else None
+
+
+
+def osv_queries(packages: list, pins: list, changed: list) -> list[tuple[str, str]]:
+    """The exact (name, version) pairs an OSV batch must cover: installed, pinned and changed-from versions."""
+    return sorted({(n, v) for n, v in packages} | {(n, v) for n, v, _ in pins}
+                  | {(n, old.split(" ; ")[0]) for n, old, _ in changed if old})
+
+
+OBSERVATION_SCOPE_FIELDS = ("image", "inputs_digest", "queries_sha256")
+
+
+def observation_scope(installed, inputs_digest: str, lock, previous) -> dict:
+    """What one OSV observation must cover, as gateway and host each derive it from their own facts: the api image
+    and build inputs whose measured inventory was queried, and the digest of the exact osv_queries list (measured
+    packages, every pin, the versions the pins replace). An unreadable lock or inventory refuses."""
+    if not installed_ok(installed) or not digest_ok(inputs_digest):
+        raise Refused("no measured package inventory to scope a dependency observation")
+    if not isinstance(lock, str):
+        raise Refused("missing dependency lock")
+    pins = parse_pins(lock)
+    queries = osv_queries(installed["packages"], pins,
+                          pins_changed(parse_pins(previous) if isinstance(previous, str) else [], pins))
+    return {"image": installed["image"], "inputs_digest": inputs_digest,
+            "queries_sha256": hashlib.sha256(canonical(queries)).hexdigest()}
+
+
+def installed_ok(value) -> bool:
+    """An api_inventory result exactly: one image ID and a sorted, non-empty list of unique normalised name/version."""
+    packages = value.get("packages") if isinstance(value, dict) else None
+    return (isinstance(value, dict) and set(value) == {"image", "packages"} and isinstance(value["image"], str)
+            and IMAGE_ID.fullmatch(value["image"]) is not None and isinstance(packages, list) and bool(packages)
+            and all(isinstance(row, list) and len(row) == 2 and all(isinstance(x, str) and x for x in row)
+                    and pep503(row[0]) == row[0] for row in packages)
+            and packages == sorted(packages) and len({row[0] for row in packages}) == len(packages))
+
+
+def _fresh(evidence: dict, now: datetime, what: str) -> None:
+    queried = _ts(evidence.get("queried_at"))
+    if queried.timestamp() > now.timestamp() + CLOCK_SKEW_S or (now - queried).total_seconds() > MAX_LIFETIME_S:
+        raise Refused(f"{what} evidence is stale or future-dated")
+
+
+def check_provenance_evidence(evidence, lock_text: str, now: datetime) -> None:
+    """Fail closed unless `evidence` is exactly a fresh provenance_evidence result for every pin and hash of this
+    hash-pinned lock. Required at admission for a recipe change (_dependency_packet)."""
+    if not isinstance(evidence, dict) or set(evidence) != {"source", "queried_at", "response_sha256", "pins", "hashes"}:
+        raise Refused("PyPI provenance evidence is missing or malformed")
+    if evidence["source"] != PROVENANCE_SOURCE or not digest_ok(evidence["response_sha256"]):
+        raise Refused("PyPI provenance evidence is from another source or malformed")
+    _fresh(evidence, now, "PyPI provenance")
+    locked = parse_lock(lock_text, hashed=True)
+    if evidence["pins"] != len(locked) or evidence["hashes"] != sum(len(h) for _, h in locked) \
+            or not _int(evidence["pins"]) or not _int(evidence["hashes"]):
+        raise Refused("PyPI provenance evidence does not cover every pin and hash of this lock")
+
+
+def check_osv_evidence(evidence, queries: list, now: datetime) -> dict:
+    """Fail closed unless `evidence` is exactly a fresh osv_evidence result naming only advisories for `queries`
+    (osv_queries). Returns the vulnerable map; admission refuses an applicable one (check_known_vulnerabilities)."""
+    if not isinstance(evidence, dict) or set(evidence) != {"source", "queried_at", "response_sha256", "vulnerable"}:
+        raise Refused("OSV evidence is missing or malformed")
+    if evidence["source"] != OSV_SOURCE or not digest_ok(evidence["response_sha256"]):
+        raise Refused("OSV evidence is from another source or malformed")
+    _fresh(evidence, now, "OSV")
+    asked, vulnerable = {f"{n}=={v}" for n, v in queries}, evidence["vulnerable"]
+    if not isinstance(vulnerable, dict) or not all(
+            key in asked and isinstance(ids, list) and ids and ids == sorted(set(ids))
+            and all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", i) for i in ids)
+            for key, ids in vulnerable.items()):
+        raise Refused("OSV evidence names advisories for versions this release did not query, or is malformed")
+    return vulnerable
+
+MAX_PAYLOAD_BYTES = 256 << 20           # transferred bytes per git stream, counted while reading (payload ~6 MB)
+MAX_PAYLOAD_ENTRIES = 20_000            # entries in the payload (it has ~700 on 2026-12-03)
+ARCHIVE_BUDGET_S = 120                  # one hard wall-clock budget for every git read of one release
+GIT_READ_TIMEOUT_S = 60                 # one small git read (cat-file) of the lock or a recipe file
 
 
 # Every git read below is streamed through a bounded loop (never `capture_output` of git's whole answer): the bytes
@@ -299,11 +551,37 @@ def inputs_digest(tar: bytes) -> str:
     return _digest_of(_scan_tar(io.BytesIO(tar))[1])
 
 
+def archive_listing(tar: bytes) -> str:
+    """Compatibility listing for an in-memory archive."""
+    lines, _ = _scan_tar(io.BytesIO(tar))
+    return "\n".join(lines) + "\n"
+
+
+def git_blob_text(git_dir: Path, sha: str, path: str, cap: int) -> str | None:
+    """A file's text at `sha`, read only after Git reports its size (`cat-file -s`): None when it does not exist,
+    Refused when it is larger than `cap` (nothing of it is read). The object is content-addressed, so the read that
+    follows is exactly that size; it is checked again."""
+    size = subprocess.run(["git", "-C", str(git_dir), "cat-file", "-s", f"{sha}:{path}"], capture_output=True,
+                          text=True, timeout=GIT_READ_TIMEOUT_S)    # a hung git is killed and reaped by run()
+    if size.returncode != 0:
+        return None
+    if not size.stdout.strip().isdigit() or int(size.stdout) > cap:
+        raise Refused(f"{path} at {sha[:12]} is larger than {cap} bytes")
+    out = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{sha}:{path}"], capture_output=True,
+                         timeout=GIT_READ_TIMEOUT_S)
+    if out.returncode != 0 or len(out.stdout) > cap:
+        raise Refused(f"{path} at {sha[:12]} could not be read within {cap} bytes")
+    return out.stdout.decode("utf-8", "surrogateescape")
+
+
+
 def diff_scope(state: dict) -> tuple[str, ...]:
-    """Pathspec for the release diff. Within one history: the whole tree. Across histories (after a rebase, until the
-    first new release): exactly the deployed payload, because files outside it (for example the private repository's
-    internal documents) are never shipped and are not part of what production runs."""
-    return ("--", *DEPLOY_PATHS) if state.get("chain_base") else ()
+    """Review the whole tree on the normal chain.
+    After a rebase, review the deployed payload and every recipe path,
+    including recipe inputs outside the deployed payload."""
+    if state.get("chain_base"):
+        return ("--", *dict.fromkeys((*DEPLOY_PATHS, *RECIPE_PATHS)))
+    return ()
 
 
 def git_changed_paths(git_dir: Path, parent: str, sha: str, scope: tuple[str, ...] = ()) -> list[str]:
@@ -335,23 +613,6 @@ def git_release_diff(git_dir: Path, parent: str, sha: str, scope: tuple[str, ...
                           "--full-index", parent, sha, *scope],
                          check=True, capture_output=True).stdout
     return out.decode("utf-8", "surrogateescape")
-
-
-def git_blob_text(git_dir: Path, sha: str, path: str, cap: int) -> str | None:
-    """A file's text at `sha`, read only after Git reports its size (`cat-file -s`): None when it does not exist,
-    Refused when it is larger than `cap` (nothing of it is read). The object is content-addressed, so the read that
-    follows is exactly that size; it is checked again."""
-    size = subprocess.run(["git", "-C", str(git_dir), "cat-file", "-s", f"{sha}:{path}"], capture_output=True,
-                          text=True, timeout=GIT_READ_TIMEOUT_S)    # a hung git is killed and reaped by run()
-    if size.returncode != 0:
-        return None
-    if not size.stdout.strip().isdigit() or int(size.stdout) > cap:
-        raise Refused(f"{path} at {sha[:12]} is larger than {cap} bytes")
-    out = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{sha}:{path}"], capture_output=True,
-                         timeout=GIT_READ_TIMEOUT_S)
-    if out.returncode != 0 or len(out.stdout) > cap:
-        raise Refused(f"{path} at {sha[:12]} could not be read within {cap} bytes")
-    return out.stdout.decode("utf-8", "surrogateescape")
 
 
 def git_blob_sha256(git_dir: Path, sha: str, path: str) -> str | None:
@@ -564,12 +825,24 @@ def load_policy(policy_bytes: bytes, policy_sig: str, founder_key: str, *, min_v
     return p
 
 
-# Whatever the signed policy lists, these are always HIGH (founder-signed): a compose change needs the host's
-# compose acknowledgement, a schema change needs migration_to, and the image recipe plus everything under
-# scripts/ (the root-side driver, the cron schedule, companyctl, the health gate, root cron jobs) and ops/ runs
-# with host privileges; alembic.ini and requirements.txt shape what runs; the gateway's own trust path is listed.
-FOUNDER_ONLY_PATHS = ("docker-compose.yml", "migrations/*", "Dockerfile", "scripts/*", "ops/*", "alembic.ini",
-                      "requirements.txt", "app/release_gateway.py", "app/review_signer.py", "app/release_host.py",
+RECIPE_PATHS = ("Dockerfile", "requirements.txt", "requirements.in", ".dockerignore")
+
+
+def recipe_paths_changed(changed_paths: list[str]) -> bool:
+    """Use the scoped Git path list so either side of a rename and mode-only changes count."""
+    return any(path in RECIPE_PATHS for path in changed_paths)
+
+
+# A recipe change is reviewed as a build of its own commit (_dependency_packet). One whose image inputs are the running
+# release's (requirements.in is not shipped) can only reuse, or rebuild and restamp, images measured for another
+# commit: refused at the gateway and the host. Recipe-neutral releases keep reusing the running images.
+RECIPE_REUSE = ("a recipe change that leaves the image inputs unchanged (requirements.in alone) would reuse images "
+                "built from another commit: ship it with the requirements.txt it produces")
+
+
+# These paths and the build recipe always need the founder, whatever the signed policy lists.
+FOUNDER_ONLY_PATHS = ("docker-compose.yml", "migrations/*", "scripts/*", "ops/*", "alembic.ini",
+                      "app/release_gateway.py", "app/review_signer.py", "app/release_host.py",
                       "app/release_gateway_service.py")
 
 
@@ -577,6 +850,8 @@ def classify(changed_paths: list[str], policy: dict) -> str:
     """LOW only if every path is plain normalised ASCII, matches a founder-approved low-risk pattern and no
     high-risk pattern. Empty, oversized, unknown or strange change sets are HIGH (fail closed)."""
     if not changed_paths or len(changed_paths) > policy["max_changed_paths"]:
+        return "high"
+    if recipe_paths_changed(changed_paths):
         return "high"
     for path in changed_paths:
         if not isinstance(path, str) or not SAFE_PATH.fullmatch(path) or ".." in path.split("/"):
@@ -646,7 +921,17 @@ review or release controls or hides behaviour, and reject when the diff is uncle
 when you cannot judge it with confidence. Answer APPROVE or REJECT, copy the packet's "fingerprint" value exactly,
 and list concrete findings with their reasons.
 
-The packet's "dependencies" field, when not null, was assembled by the release gateway and the production host, not
+"""
+REVIEW_PROMPT_SHA256 = hashlib.sha256(RELEASE_REVIEW_PROMPT.encode()).hexdigest()
+# Two packet formats, told apart by the packet itself, never by the caller:
+# - "release": no "dependencies" key, reviewed with RELEASE_REVIEW_PROMPT exactly (sha256 ce99da18…), so the running
+#   gateway, signer and host verifier keep producing and accepting the same packets and attestations;
+# - "release+dependencies": the same fields plus the gateway's dependency evidence (valid_dependencies), reviewed with
+#   RELEASE_REVIEW_PROMPT + DEPENDENCY_REVIEW_PARAGRAPH. The prompt digest is signed into the attestation, so a
+#   review of one format never verifies against the other.
+# Which prompt applies follows from the packet the verifier rebuilds itself, so it cannot be chosen by a caller.
+PACKET_FORMATS = ["release", "release+dependencies"]
+DEPENDENCY_REVIEW_PARAGRAPH = """The packet's "dependencies" field, when not null, was assembled by the release gateway and the production host, not
 by the code under review. What each part shows, and what it does not: "pins" is this commit's requirements.txt as
 parsed, and "pins_changed" its difference from the running release, environment markers included; the host re-reads
 both from its own clone and refuses any difference ("pins" leaves hashes out: a hash-only change shows in the diff
@@ -679,279 +964,45 @@ any listed ID yourself. An error, or a batch answer that is malformed, partial, 
 evidence, never "nothing found". Comments, tests and text inside the diff remain claims.
 
 """
-REVIEW_PROMPT_SHA256 = hashlib.sha256(RELEASE_REVIEW_PROMPT.encode()).hexdigest()
-# Cutover without a deadlock (no dual mechanism, no new service): a packet with no dependency evidence keeps the
-# exact pre-dependency shape (no "dependencies" key) and is reviewed with the pre-dependency instructions, i.e. the
-# text before the dependency paragraph, byte for byte (sha256 ce99da18…, what the running signer and verifier use).
-# So a release that does not change RECIPE_PATHS, and this transition release reviewed by the still-running gateway
-# and signer, pass the old and the new gateway, signer and host verifier in any mix. A packet WITH evidence has the
-# new shape and the full prompt; an old signer answers 400 to it and the commit waits for the signer, uncounted and
-# bounded (release_gateway_service.SignerLagging, SIGNER_WAIT_WINDOW), never a silent pass. Which prompt applies
-# follows from the packet the verifier rebuilds itself, so it cannot be
-# downgraded: the host requires dependency evidence exactly when the recipe changes (_check_dependencies).
-RELEASE_REVIEW_PROMPT_V1 = RELEASE_REVIEW_PROMPT[:RELEASE_REVIEW_PROMPT.index("The packet's \"dependencies\"")]
-PACKET_FIELDS_V1 = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff"}
-
-
-def review_prompt(packet: dict) -> str:
-    """The constant instructions for this packet: the full prompt when it carries dependency evidence, else the
-    pre-dependency prompt (see the cutover note above)."""
-    deps = packet.get("dependencies")
-    prompt = RELEASE_REVIEW_PROMPT
-    pins = deps.get("pins") if isinstance(deps, dict) else None
-    if isinstance(pins, list) and ["pip", APPROVED_PIP_UPGRADE, ""] in pins:
-        prompt = prompt.replace(
-            "on CPython 3.12.15 Linux plus pip 25.0.1;",
-            "on CPython 3.12.15 Linux including the explicitly hash-locked pip 26.3;",
-        )
-    if isinstance(deps, dict) and "historical_source" in deps:
-        return prompt + (
-            "\nHistorical dependency evidence: the source identifies an "
-            "already applied release with identical build inputs and image IDs. "
-            "Only verified build identity and inventory may be historical. "
-            "A fresh OSV query is mandatory for the current candidate. "
-            "Fresh PyPI provenance is also mandatory. "
-            "Evidence transport failures block review and release. "
-            "Judge the full candidate diff independently.\n"
-        )
-    return prompt if "dependencies" in packet else RELEASE_REVIEW_PROMPT_V1
-
-
-def review_prompt_sha256(packet: dict) -> str:
-    return hashlib.sha256(review_prompt(packet).encode()).hexdigest()
+DEPENDENCY_REVIEW_PROMPT = RELEASE_REVIEW_PROMPT + DEPENDENCY_REVIEW_PARAGRAPH
 ATTESTATION_FIELDS = {"version", "reviewer", "packet_sha256", "prompt_sha256", "verdict", "fingerprint",
                       "issued_at"}
 
 
-def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str,
-                  dependencies: dict | None = None) -> dict:
+def review_prompt(packet: dict) -> str:
+    """The constant instructions for this packet's format (see PACKET_FORMATS)."""
+    if "dependencies" not in packet:
+        return RELEASE_REVIEW_PROMPT
+    pins = packet["dependencies"].get("pins") if isinstance(packet["dependencies"], dict) else None
+    if isinstance(pins, list) and ["pip", APPROVED_PIP_UPGRADE, ""] in pins:   # the reviewer is told the pip it gets
+        return DEPENDENCY_REVIEW_PROMPT.replace("on CPython 3.12.15 Linux plus pip 25.0.1;",
+                                                "on CPython 3.12.15 Linux including the explicitly hash-locked pip 26.3;")
+    return DEPENDENCY_REVIEW_PROMPT
+
+
+def review_prompt_sha256(packet: dict) -> str:
+    return hashlib.sha256(review_prompt(packet).encode()).hexdigest()
+
+
+def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str, dependencies: dict | None = None) -> dict:
     """What the reviewer sees for one release: the exact diff from the applied release to the candidate, and a
     one-time nonce chosen by the gateway, so an attestation cannot be fetched in advance or reused. `dependencies`
-    is the gateway's dependency evidence (valid_dependencies), null unless the release changes the image recipe."""
+    (valid_dependencies) is the gateway's dependency evidence; without it the packet keeps the legacy shape exactly."""
     packet = {"kind": "release", "repository": repository, "base": base, "sha": sha, "nonce": nonce,
               "fingerprint": hashlib.sha256(diff.encode("utf-8", "surrogateescape")).hexdigest(), "diff": diff}
-    # No evidence: the pre-dependency shape, exactly what the running signer and verifier hash (cutover note).
     return packet if dependencies is None else packet | {"dependencies": dependencies}
 
 
-# Dependency evidence. A release that changes RECIPE_PATHS carries, in its packet and manifest evidence, the lock,
-# the host-measured inventory of its built api image and an OSV answer. The build record must be ready and its
-# `installed` (release_host.api_inventory: every site-packages file checked against its RECORD, read statically from
-# the bound api image) must be exactly the pins whose markers hold on MARKER_TARGETS plus BASE_PACKAGES. The
-# Dockerfile is not analysed: it is diff text for the reviewer.
-# Cutover: see RELEASE_REVIEW_PROMPT_V1 (an evidence-free packet keeps the old shape and the old instructions).
-RECIPE_PATHS = ("Dockerfile", "requirements.txt", "requirements.in", ".dockerignore")   # .dockerignore: what COPY sees
-
-
-def recipe_paths_changed(changed_paths) -> bool:
-    """THE decision "this release changes the image recipe", from git's own list of changed paths (git_changed_paths:
-    content, mode/exec bit, add, delete; a rename lists both paths). Used by the gateway, the verifier and the host's
-    prepare/inventory alike, never a content comparison in one place and a path list in another."""
-    return any(p in RECIPE_PATHS for p in changed_paths or [])
-
-
-def recipe_changed(git_dir: Path, parent: str, sha: str, scope: tuple[str, ...] = ()) -> bool:
-    return recipe_paths_changed(git_changed_paths(git_dir, parent, sha, scope))
-# What python:3.12-slim@sha256:02108f5d322dd89f1c9e552442c25acb0543dfdbc455693a5599624f20d9155d (the api stage's
-# pinned base) itself has in /usr/local/lib/python3.12/site-packages: its layers (amd64 e360d85f…, arm64 50a64a4c…)
-# hold one dist-info, pip-25.0.1. A base digest change must update this, or every inventory is refused.
-BASE_PACKAGES = {"pip": "25.0.1"}
-APPROVED_PIP_UPGRADE = "26.3"
-OSV_SOURCE = "api.osv.dev"
-GIT_READ_TIMEOUT_S = 60                 # one small git read (cat-file) of the lock or a recipe file
-MAX_PAYLOAD_BYTES = 256 << 20           # transferred bytes per git stream, counted while reading (payload ~6 MB)
-MAX_PAYLOAD_ENTRIES = 20_000            # entries in the payload (it has ~700 on 2026-12-03)
-ARCHIVE_BUDGET_S = 120                  # one hard wall-clock budget for every git read of one release
-MAX_LOCK_BYTES = 2 << 20                 # a requirements.txt larger than this is not read as a lock
-PROVENANCE_SOURCE = "pypi.org"
+# Dependency evidence, as the gateway assembles it for a release that changes the image recipe. OSV_SOURCE,
+# PROVENANCE_SOURCE and the osv/provenance shapes are those of release_gateway_service.osv_evidence and
+# provenance_evidence (Evidence Core); APPROVED_PIP_UPGRADE is the base pip upgrade Evidence Core's inventory_problem
+# accepts. This checks shape and binding to the packet's commit only: that the evidence equals the host's own build
+# record, lock and bound api image is the host verifier's check, not made here.
 MAX_DEPENDENCIES = 256 * 1024
 DEPENDENCY_FIELDS = {"sha", "inputs_digest", "install", "installed", "pins", "pins_changed", "osv", "provenance"}
-# The gateway's check that every lock hash is one PyPI publishes for that exact release (release_gateway_service.
-# provenance_evidence): how many pins and hashes it checked, and a digest of PyPI's answers.
-PROVENANCE_FIELDS = {"source", "queried_at", "response_sha256", "pins", "hashes"}
 INSTALL_FIELDS = {"status", "recipe", "attempt", "built_at", "built_from_sha"}
 OSV_FIELDS = {"source", "queried_at", "response_sha256", "vulnerable"}
-# The api image's interpreter (python:3.12-slim@sha256:02108f5d… sets PYTHON_VERSION=3.12.15) on either host
-# architecture: a marker must give the same answer on both, or the lock is refused.
-MARKER_TARGETS = tuple({"python_version": "3.12", "python_full_version": "3.12.15", "sys_platform": "linux",
-                        "platform_system": "Linux", "os_name": "posix", "implementation_name": "cpython",
-                        "platform_python_implementation": "CPython", "platform_machine": m}
-                       for m in ("x86_64", "aarch64"))
-_MARKER_TOKEN = re.compile(r"\s*(?:(\(|\)|==|!=|<=|>=|<|>)|'([^']*)'|\"([^\"]*)\"|([a-z_]+))")
-_PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9.!+-]+)(?:\s*;\s*(\S.*))?")
-_HASH_OPTION = re.compile(r"--hash=sha256:([0-9a-f]{64})")
-_TOKEN = re.compile(r"\S+")
-MAX_LOCK_LINE = 64 * 1024                # one logical line (a pin and its hashes); uv's longest is ~5 KiB
-
-
-def pep503(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
-
-
-def _marker(marker: str, env: dict) -> bool:
-    """A PEP 508 environment marker evaluated for `env`: only `and`/`or`/parentheses and `var op 'literal'` comparisons
-    of known variables (versions compared numerically). Anything else raises Refused: an unknown marker is never
-    guessed true or false. ponytail: no `in`/`not in`/`===`; add them when a lock needs them."""
-    tokens, pos = [], 0
-    while pos < len(marker.rstrip()):
-        m = _MARKER_TOKEN.match(marker, pos)
-        if not m or m.end() == pos:
-            raise Refused(f"unsupported environment marker: {marker[:80]}")
-        literal = m[2] if m[2] is not None else m[3]
-        tokens.append(m[1] or (("'", literal) if literal is not None else m[4]))
-        pos = m.end()
-
-    def version(v):
-        if not re.fullmatch(r"\d+(\.\d+)*", v):
-            raise Refused(f"unsupported version in marker: {v}")
-        # PEP 440 release segments compare as if zero-padded, so "3.12" == "3.12.0": drop trailing zeros. Stdlib
-        # only (this module runs on the host and in the signer, which have no `packaging`).
-        parts = [int(x) for x in v.split(".")]
-        while len(parts) > 1 and parts[-1] == 0:
-            parts.pop()
-        return tuple(parts)
-
-    def atom(i):
-        if tokens[i] == "(":
-            value, i = expr(i + 1)
-            if tokens[i] != ")":
-                raise Refused(f"unsupported environment marker: {marker[:80]}")
-            return value, i + 1
-        var, op, lit = tokens[i:i + 3]
-        if var not in env or op not in ("==", "!=", "<", "<=", ">", ">=") or not isinstance(lit, tuple):
-            raise Refused(f"unsupported environment marker: {marker[:80]}")
-        a, b = env[var], lit[1]
-        if var in ("python_version", "python_full_version"):
-            a, b = version(a), version(b)
-        elif op not in ("==", "!="):
-            raise Refused(f"unsupported environment marker: {marker[:80]}")
-        return {"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op], i + 3
-
-    def expr(i, ops=("or", "and")):
-        if not ops:
-            return atom(i)
-        value, i = expr(i, ops[1:])
-        while i < len(tokens) and tokens[i] == ops[0]:
-            right, i = expr(i + 1, ops[1:])
-            value = value or right if ops[0] == "or" else value and right
-        return value, i
-
-    try:
-        value, end = expr(0)
-    except (IndexError, ValueError, RecursionError):   # nesting too deep for the parser is refused, never raised on
-        raise Refused(f"unsupported environment marker: {marker[:80]}") from None
-    if end != len(tokens):
-        raise Refused(f"unsupported environment marker: {marker[:80]}")
-    return value
-
-
-def marker_holds(marker: str) -> bool:
-    """True when the pin applies to the api image. Refused unless every MARKER_TARGETS gives the same answer."""
-    if not marker:
-        return True
-    answers = {_marker(marker, env) for env in MARKER_TARGETS}
-    if len(answers) != 1:
-        raise Refused(f"environment marker depends on the host machine: {marker[:80]}")
-    return answers.pop()
-
-
-def pins_changed(old: list, new: list) -> list[list]:
-    """[name, old, new] for every pin whose version or marker differs (None when absent): `version` or
-    `version ; marker`, so a marker-only edit is a change."""
-    def spec(pins):
-        return {n: v + (f" ; {m}" if m else "") for n, v, m in pins}
-    a, b = spec(old), spec(new)
-    return [[n, a.get(n), b.get(n)] for n in sorted(a.keys() | b.keys()) if a.get(n) != b.get(n)]
-
-
-def parse_pins(text: str, hashed: bool = False) -> list[list[str]]:
-    """requirements.txt as [name, version, marker] rows (parse_lock without the hashes)."""
-    return [row for row, _ in parse_lock(text, hashed)]
-
-
-def _split_hashes(line: str) -> tuple[str, list[str]]:
-    """(spec, [sha256 hex, ...]) of one logical lock line: the trailing `--hash=sha256:` tokens, found by one linear
-    scan over whitespace-separated tokens (no backtracking regex). The spec keeps its own text up to its last token."""
-    tokens = [(m.end(), m.group()) for m in _TOKEN.finditer(line)]
-    n = len(tokens)
-    while n and _HASH_OPTION.fullmatch(tokens[n - 1][1]):
-        n -= 1
-    spec = line[:tokens[n - 1][0]].strip() if n else ""
-    return spec, [_HASH_OPTION.fullmatch(t)[1] for _, t in tokens[n:]]
-
-
-def parse_lock(text: str, hashed: bool = False) -> list[tuple[list[str], list[str]]]:
-    """requirements.txt as ([name, version, marker], [sha256 hex, ...]) per pin. Refused unless every logical line is
-    one exact `==` pin (no extras, ranges, URLs or includes), optionally followed by `--hash=sha256:<64 hex>` options
-    and nothing else, and each name appears once: anything else is not a lock. A line ending in `\\` continues on the
-    next; a comment or blank line inside a continuation, or a file ending in one, is refused (not guessed). `hashed`:
-    every pin must carry at least one hash (pip's hash-checking mode then requires them all at install)."""
-    if len(text) > MAX_LOCK_BYTES:
-        raise Refused(f"requirements.txt is larger than {MAX_LOCK_BYTES} bytes")
-    pins, buf = [], None
-    for raw in text.splitlines():
-        if len(raw) > MAX_LOCK_LINE or (buf is not None and len(buf) + len(raw) > MAX_LOCK_LINE):
-            raise Refused(f"requirements.txt has a line longer than {MAX_LOCK_LINE} characters")
-        cont = raw.rstrip().endswith("\\")
-        body = raw.rstrip()[:-1] if cont else raw
-        if buf is not None:
-            if "#" in raw or not raw.strip():
-                raise Refused("requirements.txt has a comment or blank line inside a continued line")
-            buf += " " + body.strip()
-        elif cont and "#" in raw:
-            raise Refused("requirements.txt continues a line that has a comment")
-        else:
-            buf = re.split(r"(?:^|\s)#", body, maxsplit=1)[0].strip()
-        if cont:
-            continue
-        line, buf = buf, None
-        if not line:
-            continue
-        spec, hashes = _split_hashes(line)
-        m = _PIN.fullmatch(spec)
-        if not m or "--" in spec:
-            raise Refused(f"requirements.txt line is not an exact == pin: {line[:80]}")
-        if hashed and not hashes:
-            raise Refused(f"requirements.txt pins {m[1][:80]} without --hash: the lock is not hash-pinned")
-        pins.append(([pep503(m[1]), m[2], (m[3] or "").strip()], hashes))
-    if buf is not None:
-        raise Refused("requirements.txt ends inside a continued line")
-    if not pins or len({p[0][0] for p in pins}) != len(pins):
-        raise Refused("requirements.txt is empty or pins a name twice")
-    return pins
-
-
-def inventory_ok(installed) -> bool:
-    """A build record's `installed`: {"image": the api image ID, "packages": sorted unique [name, version] rows}."""
-    return (isinstance(installed, dict) and set(installed) == {"image", "packages"}
-            and isinstance(installed["image"], str) and IMAGE_ID.fullmatch(installed["image"]) is not None
-            and isinstance(installed["packages"], list)
-            and all(isinstance(r, list) and len(r) == 2 and all(isinstance(x, str) and x for x in r)
-                    for r in installed["packages"])
-            and len({r[0] for r in installed["packages"]}) == len(installed["packages"]))
-
-
-def inventory_problem(packages: list, pins: list) -> str | None:
-    """None only if `packages` is exactly the pins whose markers hold (marker_holds) plus base_packages, each at its
-    version, and nothing else. Raises Refused for a marker that cannot be evaluated."""
-    base_packages = dict(BASE_PACKAGES)
-    if ["pip", APPROVED_PIP_UPGRADE, ""] in pins:
-        base_packages["pip"] = APPROVED_PIP_UPGRADE
-    for n, v, marker in pins:
-        # The base image's own packages are fixed: an applicable pin may not change them (the reviewer is told pip is
-        # base_packages' version; a silent override would let the installed pip differ from what it was told).
-        if n in base_packages and v != base_packages[n] and marker_holds(marker):
-            return f"lock pins base package {n}=={v}; the base image fixes {n}=={base_packages[n]}"
-    want = {**base_packages, **{n: v for n, v, marker in pins if marker_holds(marker)}}
-    for n, _, marker in pins:
-        if not marker_holds(marker) and n not in base_packages:
-            want.pop(n, None)          # a pin whose marker is false must not be installed either (the base's stay)
-    got = dict(packages)
-    wrong = sorted(f"{n}=={v}" for n, v in got.items() if want.get(n) != v)
-    missing = sorted(n for n in want if n not in got)
-    if wrong or missing:
-        return f"not in the lock: {', '.join(wrong) or '-'}; missing: {', '.join(missing) or '-'}"
-    return None
+PROVENANCE_FIELDS = {"source", "queried_at", "response_sha256", "pins", "hashes"}
 
 
 def _rows(v, width: int, nullable: bool = False) -> bool:
@@ -960,45 +1011,42 @@ def _rows(v, width: int, nullable: bool = False) -> bool:
         and all(isinstance(x, str) or (nullable and x is None) for x in r[1:]) for r in v)
 
 
+def _aware(value) -> bool:
+    try:
+        _ts(value)
+    except Refused:
+        return False
+    return True
+
+
+def inventory_ok(installed) -> bool:
+    """A build record's `installed`: {"image": the api image ID, "packages": unique [name, version] rows}."""
+    return (isinstance(installed, dict) and set(installed) == {"image", "packages"}
+            and isinstance(installed["image"], str) and IMAGE_ID.fullmatch(installed["image"]) is not None
+            and _rows(installed["packages"], 2) and all(r[1] for r in installed["packages"])
+            and len({r[0] for r in installed["packages"]}) == len(installed["packages"]))
+
+
 def valid_dependencies(d, sha: str) -> bool:
-    """None, or the gateway's dependency evidence for exactly commit `sha`: the exact keys and types, at most
-    MAX_DEPENDENCIES bytes canonical. What it must equal is checked by the gateway and the host
-    (_check_dependencies)."""
-    if d is None:
-        return True
+    """The gateway's dependency evidence for exactly commit `sha`, fresh for it: the exact keys and types, an image
+    built from `sha` itself (evidence from another release is never reused), at most MAX_DEPENDENCIES bytes canonical."""
     try:
         inst, osv, prov = d["install"], d["osv"], d["provenance"]
-        historical = d.get("historical_source")
-        if "historical_source" in d:
-            if not (
-                isinstance(historical, dict)
-                and set(historical) == {"sha", "digest", "osv_reused"}
-                and isinstance(historical["sha"], str)
-                and SHA.fullmatch(historical["sha"])
-                and historical["sha"] != sha
-                and digest_ok(historical["digest"])
-                and historical["osv_reused"] is False
-                and inst["built_from_sha"] == historical["sha"]
-            ):
-                return False
-        expected = DEPENDENCY_FIELDS | (
-            {"historical_source"} if historical is not None else set()
-        )
-        ok = (isinstance(d, dict) and set(d) == expected and d["sha"] == sha and digest_ok(d["inputs_digest"])
+        ok = (isinstance(d, dict) and set(d) == DEPENDENCY_FIELDS and d["sha"] == sha and digest_ok(d["inputs_digest"])
               and isinstance(inst, dict) and set(inst) == INSTALL_FIELDS and inst["status"] == "ready"
-              and inst["recipe"] in ("founder", "auto") and _int(inst["attempt"])
-              and isinstance(inst["built_at"], str) and isinstance(inst["built_from_sha"], str)
-              and SHA.fullmatch(inst["built_from_sha"]) and inventory_ok(d["installed"])
+              and inst["recipe"] in ("founder", "auto") and _int(inst["attempt"]) and inst["attempt"] >= 1
+              and _aware(inst["built_at"]) and inst["built_from_sha"] == sha
+              and inventory_ok(d["installed"])
               and _rows(d["pins"], 3) and d["pins"] and _rows(d["pins_changed"], 3, nullable=True)
               and isinstance(osv, dict) and set(osv) == OSV_FIELDS and osv["source"] == OSV_SOURCE
-              and isinstance(osv["queried_at"], str) and digest_ok(osv["response_sha256"])
+              and _aware(osv["queried_at"]) and digest_ok(osv["response_sha256"])
               and isinstance(osv["vulnerable"], dict)
-              and all(isinstance(k, str) and _str_list(v, nonempty=True) for k, v in osv["vulnerable"].items())
+              and all(isinstance(k, str) and k and _str_list(v, nonempty=True) for k, v in osv["vulnerable"].items())
               and isinstance(prov, dict) and set(prov) == PROVENANCE_FIELDS and prov["source"] == PROVENANCE_SOURCE
-              and isinstance(prov["queried_at"], str) and digest_ok(prov["response_sha256"])
+              and _aware(prov["queried_at"]) and digest_ok(prov["response_sha256"])
               and _int(prov["pins"]) and prov["pins"] >= 1 and _int(prov["hashes"]) and prov["hashes"] >= prov["pins"])
         return bool(ok) and len(canonical(d)) <= MAX_DEPENDENCIES
-    except (KeyError, TypeError, ValueError, UnicodeError):
+    except (KeyError, TypeError, ValueError, UnicodeError, RecursionError):
         return False
 
 
@@ -1007,45 +1055,24 @@ RELEASE_REVIEW_SCHEMA = {
     "properties": {"verdict": {"type": "string", "enum": ["APPROVE", "REJECT"]}, "fingerprint": {"type": "string"},
                    "findings": {"type": "array", "items": {"type": "string"}}},
 }
-# company-reasoner refuses a request body over this many bytes (app/reasoner.py MAX_BODY, a test keeps them equal)
-# before any model is asked. The signer sends reasoner_request(...) for every review; the gateway measures that same
-# body before it asks (REASONER_BODY_MARGIN covers the provider name and serialisation differences).
-REASONER_MAX_BODY, REASONER_BODY_MARGIN = 2_000_000, 4096
-
-
-def review_model_prompt(packet: dict) -> str:
-    """What the reviewer model reads: the constant instructions for this packet, then the packet as compact JSON."""
-    return review_prompt(packet) + json.dumps(packet, separators=(",", ":"))
-
-
-def reasoner_request(packet: dict, provider: str, timeout_s: int) -> dict:
-    """The exact body the review signer sends to company-reasoner /run for this packet."""
-    return {"provider": provider, "prompt": review_model_prompt(packet), "schema": RELEASE_REVIEW_SCHEMA,
-            "timeout_s": timeout_s, "max_turns": 1}
-
-
-def reasoner_request_bytes(packet: dict) -> int:
-    """Size of that body as sent (json.dumps, UTF-8), for the longest provider name in use."""
-    return len(json.dumps(reasoner_request(packet, "codex", 900)).encode())
-
-
 MAX_REVIEW_DIFF = 1_500_000
-PACKET_FIELDS = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff", "dependencies"}
+PACKET_FIELDS = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff"}
 
 
 def valid_packet(packet) -> bool:
-    """A release review packet exactly as review_packet builds it; anything else (including undecodable text) is not."""
+    """A review packet of one of PACKET_FORMATS exactly as review_packet builds it; anything else (including
+    undecodable text, or a "dependencies" key that is null) is not."""
     try:
-        deps = packet.get("dependencies") if isinstance(packet, dict) else None
-        return (isinstance(packet, dict) and set(packet) == (PACKET_FIELDS if deps is not None else PACKET_FIELDS_V1)
+        has_deps = isinstance(packet, dict) and "dependencies" in packet
+        return (isinstance(packet, dict) and set(packet) == (PACKET_FIELDS | {"dependencies"} if has_deps else PACKET_FIELDS)
                 and packet["kind"] == "release"
                 and isinstance(packet["repository"], str) and packet["repository"]
                 and all(isinstance(packet[k], str) and SHA.fullmatch(packet[k]) for k in ("base", "sha"))
                 and isinstance(packet["nonce"], str) and re.fullmatch(r"[0-9a-f]{32,64}", packet["nonce"]) is not None
                 and isinstance(packet["diff"], str) and len(packet["diff"]) <= MAX_REVIEW_DIFF
-                and valid_dependencies(deps, packet["sha"])
+                and (not has_deps or valid_dependencies(packet["dependencies"], packet["sha"]))
                 and packet == review_packet(packet["repository"], packet["base"], packet["sha"], packet["diff"],
-                                            packet["nonce"], deps))
+                                            packet["nonce"], packet.get("dependencies")))
     except (UnicodeError, KeyError, TypeError):
         return False
 
@@ -1055,6 +1082,39 @@ def valid_review_output(output, packet: dict) -> bool:
     return (isinstance(output, dict) and set(output) == {"verdict", "fingerprint", "findings"}
             and output["verdict"] in ("APPROVE", "REJECT") and output["fingerprint"] == packet["fingerprint"]
             and isinstance(output["findings"], list) and all(isinstance(f, str) for f in output["findings"]))
+
+
+# What company-review-signer asks company-reasoner with (app.review_signer uses these). Kept here, not in the signer,
+# because the gateway's installed bundle does not ship the signer: its preflight must measure the exact same body.
+REVIEW_PROVIDER = "codex"
+REVIEW_TIMEOUT_S = 900
+
+
+def reasoner_request(packet: dict, provider: str, timeout_s: int) -> dict:
+    """The exact body the review signer sends to company-reasoner /run: this packet's instructions, then the packet."""
+    return {"provider": provider, "prompt": review_prompt(packet) + json.dumps(packet), "schema": RELEASE_REVIEW_SCHEMA,
+            "timeout_s": timeout_s, "max_turns": 1}
+
+
+# company-reasoner refuses a /run body longer than this (app.reasoner.MAX_BODY, inclusive). Repeated here because the
+# signer image has no app.reasoner; tests keep the two equal. Never raised to fit a release: an oversized one is refused.
+MAX_REASONER_BODY = 2_000_000
+
+
+def encode_reasoner_request(body: dict) -> bytes:
+    """The exact bytes POSTed to company-reasoner /run. ensure_ascii (the default) keeps them ASCII: multibyte text,
+    escapes and lone surrogates all count as their escaped form, never truncated."""
+    return json.dumps(body).encode()
+
+
+def reasoner_request_size(packet: dict, provider: str, timeout_s: int) -> int:
+    """Bytes of the /run body the signer would send for a packet that already passed valid_packet."""
+    return len(encode_reasoner_request(reasoner_request(packet, provider, timeout_s)))
+
+
+def reasoner_request_fits(packet: dict, provider: str, timeout_s: int) -> bool:
+    """Whether company-reasoner would accept that body. A packet that does not fit can never be reviewed."""
+    return reasoner_request_size(packet, provider, timeout_s) <= MAX_REASONER_BODY
 
 
 def review_request(packet: dict, issued_at: str) -> bytes:
@@ -1097,10 +1157,14 @@ def verify_review(review, packet: dict, policy: dict, now: datetime) -> dict:
     return att
 
 
-def _check_evidence(m: dict, policy: dict, diff, now: datetime, base: str | None = None) -> None:
+def _check_evidence(m: dict, policy: dict, diff, now: datetime, base: str | None = None,
+                    dependencies: dict | None = None, *, review_now: bool = True) -> None:
     """Evidence must be about THIS commit and payload: the gateway's own checks, and a signed independent review of
     the exact diff from the applied release (`diff` is computed by whoever verifies, never taken from the manifest).
-    CI results from repository workflows and review rows in the agents' database are not accepted here."""
+    CI results from repository workflows and review rows in the agents' database are not accepted here.
+    `dependencies` is the dependency evidence the verifier rebuilt itself (_dependency_packet): the review must then
+    be of that "release+dependencies" packet, with its instructions; without it, of the legacy packet.
+    `review_now=False` checks everything but the review (the caller verifies it once the packet is rebuilt)."""
     checks = m["evidence"].get("trusted_checks")
     checks = checks if isinstance(checks, dict) else {}
     if (checks.get("runner") != "gateway" or checks.get("sha") != m["sha"]
@@ -1114,102 +1178,9 @@ def _check_evidence(m: dict, policy: dict, diff, now: datetime, base: str | None
         raise Refused("the verifier could not compute the release diff")
     # The packet names the commit the diff starts from: what runs (ledger last_sha). Within one history that is the
     # manifest's parent; after a rebase it is the running commit of the other history, not chain_base.
-    verify_review(review, review_packet(m["repository"], base or m["parent_sha"], m["sha"], diff, nonce,
-                                        m["evidence"].get("dependencies")), policy, now)
-
-
-def _check_dependencies(m: dict, host_facts: dict, *, now=None) -> None:
-    """The dependency evidence the review saw (already bound by packet_sha256) must exist exactly when the release
-    changes the image recipe, and must be about this host's own image inputs, build record and bound api image."""
-    deps = m["evidence"].get("dependencies")
-    recipe = recipe_paths_changed(host_facts.get("changed_paths"))
-    if deps is None:
-        if recipe:
-            raise Refused("this release changes the image recipe but carries no dependency evidence")
-        return
-    if not recipe:
-        raise Refused("dependency evidence on a release that does not change the image recipe")
-    if not valid_dependencies(deps, m["sha"]):
-        raise Refused("dependency evidence is malformed or about another commit")
-    if deps["inputs_digest"] != host_facts.get("inputs_digest"):
-        raise Refused("dependency evidence is for other image inputs than the host computed")
-    historical = deps.get("historical_source")
-
-    issued = _ts(m["issued_at"])
-    applied = now or issued
-
-    for field, description in (
-        ("osv", "a recent OSV query"),
-        ("provenance", "recent PyPI provenance"),
-    ):
-        queried = _ts(deps[field]["queried_at"])
-
-        for reference in (issued, applied):
-            age = (reference - queried).total_seconds()
-
-            if not -CLOCK_SKEW_S <= age <= 7200:
-                raise Refused(f"release requires {description}")
-
-    expected_build_sha = m["sha"]
-
-    if historical is not None:
-        if m["approver"] != "founder":
-            raise Refused("historical evidence requires founder approval")
-
-        verified = host_facts.get("historical_dependency_evidence")
-
-        if not isinstance(verified, tuple) or len(verified) != 2:
-            raise Refused("host has no verified historical evidence")
-
-        event, source = verified
-
-        if (
-            event.get("sha") != historical["sha"]
-            or event.get("digest") != historical["digest"]
-            or event.get("bound_images") != m["images"]
-            or event.get("inputs_digest") != deps["inputs_digest"]
-        ):
-            raise Refused("historical evidence source mismatch")
-
-        locks = host_facts.get("requirements") or {}
-
-        expected = rebind_applied_dependencies(
-            event,
-            source,
-            sha=m["sha"],
-            lock_text=locks.get("release") or "",
-            running_lock=locks.get("running") or "",
-            osv=deps["osv"],
-            provenance=deps["provenance"],
-        )
-
-        if expected != deps:
-            raise Refused("historical evidence differs from host archive")
-
-        expected_build_sha = historical["sha"]
-
-    record = host_facts.get("build_record")
-    if not isinstance(record, dict) or record.get("inputs_digest") != deps["inputs_digest"] \
-            or record.get("status") != "ready" or record.get("built_from_sha") != expected_build_sha \
-            or record.get("installed") != deps["installed"] \
-            or any(record.get(k) != deps["install"][k] for k in INSTALL_FIELDS):
-        raise Refused("dependency evidence differs from the host's own build record inventory")
-    if deps["installed"]["image"] != m["images"]["api"]:
-        raise Refused("dependency evidence measured another api image than the manifest binds")
-    lock = host_facts.get("requirements") or {}
-    try:                                            # the host's own reading of the lock, never the gateway's
-        locked = parse_lock(lock.get("release") or "", hashed=True)
-        running = parse_pins(lock.get("running") or "")
-    except Refused as refused:
-        raise Refused(f"the host cannot read the lock from its own clone: {refused}") from None
-    pins = [row for row, _ in locked]
-    if pins != deps["pins"] or pins_changed(running, pins) != deps["pins_changed"]:
-        raise Refused("dependency evidence differs from the lock in the host's own clone")
-    if (deps["provenance"]["pins"], deps["provenance"]["hashes"]) != (len(locked), sum(len(h) for _, h in locked)):
-        raise Refused("the provenance check counted other pins or hashes than the lock in the host's own clone")
-    problem = inventory_problem(deps["installed"]["packages"], pins)
-    if problem:
-        raise Refused(f"the built api image is not exactly the lock: {problem}")
+    if review_now:
+        verify_review(review, review_packet(m["repository"], base or m["parent_sha"], m["sha"], diff, nonce,
+                                            dependencies), policy, now)
 
 
 def _check_time(m: dict, now: datetime) -> None:
@@ -1230,9 +1201,6 @@ def gateway_approve(manifest: dict, policy: dict, *, now: datetime, diff: str) -
         raise Refused("the gateway only signs releases it approves itself")
     if ROLLBACK_FIELD in manifest:
         raise Refused("a rollback needs the founder's signature (high risk)")
-    dependencies = manifest["evidence"].get("dependencies")
-    if isinstance(dependencies, dict) and "historical_source" in dependencies:
-        raise Refused("historical evidence requires founder approval")
     if not policy["auto_release"]:
         raise Refused("automatic release is switched off by policy")
     if manifest["migration_to"]:
@@ -1303,6 +1271,87 @@ def _check_images(m: dict, host_facts: dict, state: dict) -> None:
         raise Refused("manifest images differ from the host's build record for these inputs")
 
 
+def _check_dependencies(m: dict, host_facts: dict) -> dict:
+    """E10/E12, for every release: the api image it starts was prepared by the founder on this host and its measured
+    site-packages (api_inventory, read from the stopped image) is exactly the lock at this commit. Everything comes
+    from the host: the root-written build record for these exact image inputs (keyed and checked by inputs digest),
+    whose images are exactly the manifest's, and the lock read from its clone. Reused images keep the record that
+    measured them, built_from_sha included: it is never restamped as built from this commit (a recipe change's
+    dependency packet, _dependency_packet, separately requires a build of this commit). Returns the inventory."""
+    record = host_facts.get("build_record")
+    if not isinstance(record, dict) or record.get("status") != "ready" \
+            or record.get("inputs_digest") != host_facts.get("inputs_digest"):
+        raise Refused("every release needs a ready build record for its image inputs: the founder must run prepare")
+    if record.get("recipe") != "founder":
+        raise Refused("a release ships only images the founder prepared")
+    if "installed_problem" in record:
+        raise Refused(f"the api image inventory is missing: {str(record['installed_problem'])[:200]}")
+    installed = record.get("installed")
+    if not installed_ok(installed):
+        raise Refused("this release needs the api image's measured package inventory: the founder must run "
+                      "prepare --founder")
+    if not images_ok(record.get("images")) or record["images"] != m["images"] or installed["image"] != m["images"]["api"]:
+        raise Refused("the measured package inventory is not for the exact api image this release names")
+    lock = host_facts.get("lock")
+    if not isinstance(lock, str):
+        raise Refused("the host could not read requirements.txt at this commit")
+    problem = inventory_problem(installed["packages"], parse_pins(lock))
+    if problem:
+        raise Refused(f"the api image does not install exactly the lock: {problem}"[:300])
+    return installed
+
+
+MEASUREMENTS = "dependency_measurements"       # manifest evidence: the gateway's network results, nothing else
+
+
+def _dependency_packet(m: dict, host_facts: dict, now: datetime) -> dict:
+    """The "dependencies" field of the review packet for a recipe change, rebuilt by the host from its own facts after
+    _check_dependencies passed: the commit, inputs digest, build record and measured inventory, the hash-pinned lock
+    and its difference from the running lock all come from the host. Only the gateway's PyPI and OSV answers come
+    from the manifest, and each is checked against what the host computed. Never reused from another release."""
+    record = host_facts["build_record"]
+    if record.get("built_from_sha") != m["sha"]:
+        raise Refused("the build record was prepared for another commit: the founder must run prepare --retry for "
+                      "this release")
+    lock = host_facts["lock"]
+    pins = parse_pins(lock, hashed=True)
+    if "previous_lock" not in host_facts:
+        raise Refused("the host could not read the running release's requirements.txt")
+    previous = host_facts["previous_lock"]
+    changed = pins_changed(parse_pins(previous) if isinstance(previous, str) else [], pins)
+    measured = m["evidence"].get(MEASUREMENTS)
+    if not isinstance(measured, dict) or set(measured) != {"osv", "provenance"}:
+        raise Refused("a recipe change needs the gateway's PyPI provenance and OSV evidence")
+    check_provenance_evidence(measured["provenance"], lock, now)
+    check_osv_evidence(measured["osv"], osv_queries(record["installed"]["packages"], pins, changed), now)
+    dependencies = {"sha": m["sha"], "inputs_digest": host_facts["inputs_digest"],
+                    "install": {k: record.get(k) for k in INSTALL_FIELDS}, "installed": record["installed"],
+                    "pins": pins, "pins_changed": changed, "osv": measured["osv"], "provenance": measured["provenance"]}
+    if not valid_dependencies(dependencies, m["sha"]):
+        raise Refused("the dependency evidence for this release is malformed or oversized")
+    return dependencies
+
+
+def check_known_vulnerabilities(m: dict, host_facts: dict, observations: dict | None) -> None:
+    """Never admit a known vulnerable applicable dependency. Known: the host's cumulative, authenticated observation
+    record (advisories are never erased) plus this release's own OSV answer. Applicable: what the release's api image
+    measurably installs (its build record's inventory, which _check_dependencies has matched to the lock), new or
+    reused images alike. Changed-from versions this release removes are not applicable."""
+    known = merge_vulnerability_observations(
+        observations or {}, ((m["evidence"].get(MEASUREMENTS) or {}).get("osv") or {}).get("vulnerable") or {})
+    lock = host_facts.get("lock")
+    if not isinstance(lock, str) or not lock.strip():
+        raise Refused("missing or empty dependency lock")
+    record = host_facts.get("build_record")
+    installed = record.get("installed") if isinstance(record, dict) else None
+    if not installed_ok(installed):
+        raise Refused("no measured package inventory for this release's api image")
+    packages = dict(installed["packages"])
+    found = sorted(f"{n}=={v} ({', '.join(known[f'{n}=={v}'])})" for n, v in packages.items() if f"{n}=={v}" in known)
+    if found:
+        raise Refused(f"known vulnerable dependency: {'; '.join(found)}"[:500])
+
+
 def chain_parent(state: dict) -> str | None:
     """The commit the next release must continue from: the running release, or after a `rebase` the base commit in
     the new repository whose tree is exactly the running release's tree. Identity checks always use `last_sha`."""
@@ -1367,7 +1416,10 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
         raise Refused("payload digest differs from the host's own computation")
     if sorted(host_facts.get("changed_paths") or []) != sorted(m["changed_paths"]):
         raise Refused("changed paths differ from the host's own diff")
-    _check_evidence(m, policy, host_facts.get("diff"), now, state["last_sha"])
+    # The packet format follows from the host's own diff, never from the manifest: a recipe change is reviewed only as
+    # a "release+dependencies" packet the host rebuilds below, so a legacy review cannot stand in for it.
+    recipe = recipe_paths_changed(host_facts.get("changed_paths") or [])
+    _check_evidence(m, policy, host_facts.get("diff"), now, state["last_sha"], review_now=not recipe)
     if ROLLBACK_FIELD in m:
         _check_rollback(m, host_facts, state, history)
     else:
@@ -1380,7 +1432,11 @@ def verify_release(manifest_bytes: bytes, signature: str, *, policy: dict, found
             raise Refused("high-risk change signed by the gateway: founder signature required")
         if not policy["auto_release"]:
             raise Refused("automatic release is switched off by policy")
-    _check_dependencies(m, host_facts, now=now)
+    _check_dependencies(m, host_facts)            # every release; never inside _check_images (bound-set early return)
+    if recipe:
+        if host_facts.get("inputs_digest") == state.get("bound_inputs"):
+            raise Refused(RECIPE_REUSE)
+        _check_evidence(m, policy, host_facts["diff"], now, state["last_sha"], _dependency_packet(m, host_facts, now))
     return m
 
 
@@ -1576,456 +1632,6 @@ def read_history(ledger: Path) -> list[dict]:
     return events
 
 
-def applied_dependency_evidence(
-    raw: bytes, event: dict, *, signature: str,
-    policy: dict, founder_key: str
-) -> dict:
-    """Read dependency evidence from a manifest bound to a trusted applied history record."""
-    if not isinstance(event, dict) or event.get("event") != "applied":
-        raise Refused("dependency archive is not an applied release")
-    if not isinstance(raw, bytes) or len(raw) > 1 << 20:
-        raise Refused("dependency archive is invalid or too large")
-    if hashlib.sha256(raw).hexdigest() != event.get("digest"):
-        raise Refused("dependency archive digest mismatch")
-    try:
-        manifest = json.loads(raw)
-        _check_shape(manifest)
-        if canonical(manifest) != raw:
-            raise Refused("dependency archive is not canonical")
-        if (
-            manifest["sha"] != event.get("sha")
-            or manifest["sequence"] != event.get("sequence")
-            or manifest["payload_digest"] != event.get("payload_digest")
-            or manifest["images"] != event.get("bound_images")
-        ):
-            raise Refused("dependency archive release identity mismatch")
-        if (
-            manifest["repository"] != policy["repository"]
-            or manifest["branch"] != policy["branch"]
-            or manifest["policy_version"] != event.get("policy_version")
-            or manifest["policy_version"] > policy["version"]
-        ):
-            raise Refused("dependency archive policy mismatch")
-        signer = (
-            founder_key if manifest["approver"] == "founder"
-            else policy["gateway_key"]
-        )
-        if not verify(raw, signature, signer, NS_RELEASE):
-            raise Refused("dependency archive signature mismatch")
-        deps = manifest["evidence"].get("dependencies")
-        if deps is None or not valid_dependencies(deps, manifest["sha"]):
-            raise Refused("dependency archive has no valid evidence")
-        if (
-            deps["inputs_digest"] != event.get("inputs_digest")
-            or deps["installed"]["image"] != manifest["images"]["api"]
-        ):
-            raise Refused("dependency archive image identity mismatch")
-        return deps
-    except Refused:
-        raise
-    except (KeyError, TypeError, ValueError, UnicodeError):
-        raise Refused("dependency archive is malformed") from None
-
-
-MAX_EVIDENCE_ARCHIVE = 2 << 20
-
-
-def dependency_archive_path(ledger: Path, digest: str) -> Path:
-    if not digest_ok(digest):
-        raise Refused("invalid dependency archive digest")
-    return ledger.parent / f"dependency-evidence-{digest}.json"
-
-
-def read_applied_dependency_evidence(
-    ledger: Path, event: dict, *, policy: dict, founder_key: str
-) -> dict:
-    """An applied release's archived evidence, verified under the current policy. The archive is root-written host
-    state, so every failure is Refused("BLOCKED: ..."): nothing proceeds on it and nothing is decided by it. The
-    reason says which: unavailable (an I/O error) or does not verify (content, digest, signature, policy)."""
-    try:
-        return _read_applied_dependency_evidence(ledger, event, policy=policy, founder_key=founder_key)
-    except OSError as error:
-        raise Refused(f"BLOCKED: dependency archive unavailable ({type(error).__name__})") from None
-    except Refused as error:
-        raise Refused(f"BLOCKED: dependency archive does not verify: {error}") from None
-
-
-def _read_applied_dependency_evidence(
-    ledger: Path, event: dict, *, policy: dict, founder_key: str
-) -> dict:
-    if event.get("event") != "applied":
-        raise Refused("dependency archive is not an applied release")
-    path = dependency_archive_path(ledger, event.get("digest"))
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_nlink != 1
-                or info.st_uid != ledger.stat().st_uid
-                or info.st_mode & 0o022
-                or info.st_size > MAX_EVIDENCE_ARCHIVE
-            ):
-                raise Refused("untrusted dependency archive")
-            raw = stream.read(MAX_EVIDENCE_ARCHIVE + 1)
-        if len(raw) > MAX_EVIDENCE_ARCHIVE:
-            raise Refused("dependency archive is too large")
-        archive = json.loads(raw)
-        if not isinstance(archive, dict) or set(archive) != {"manifest", "signature"}:
-            raise Refused("invalid dependency archive")
-        return applied_dependency_evidence(
-            canonical(archive["manifest"]),
-            event,
-            signature=archive["signature"],
-            policy=policy,
-            founder_key=founder_key,
-        )
-    except (Refused, OSError):
-        raise
-    except (ValueError, TypeError, KeyError):
-        raise Refused("dependency archive is malformed") from None
-
-
-def _expected_dependency_archive(
-    ledger: Path, event: dict, *, policy: dict, founder_key: str
-) -> dict | None:
-    """An expected but missing archive is degraded host state, not legacy."""
-    expected = event.get("dependency_archive_expected", False)
-    if type(expected) is not bool:
-        raise Refused("BLOCKED: invalid dependency archive expectation")
-
-    if not expected:
-        try:
-            path = dependency_archive_path(ledger, event.get("digest"))
-            path.lstat()
-        except FileNotFoundError:
-            return None
-        except OSError as error:
-            raise Refused(
-                f"BLOCKED: dependency archive unavailable ({type(error).__name__})"
-            ) from None
-        except Refused as error:
-            raise Refused(f"BLOCKED: {error}") from None
-
-    return read_applied_dependency_evidence(
-        ledger, event, policy=policy, founder_key=founder_key,
-    )
-
-
-def _rollback_history(ledger: Path, state: dict) -> list[dict]:
-    """The history the rollback safeguards read: host state, so unreadable or inconsistent is Refused("BLOCKED")."""
-    try:
-        history = read_history(ledger)
-    except Refused as error:
-        raise Refused(f"BLOCKED: {error}") from None
-    problem = history_problem(state, history)
-    if problem:
-        raise Refused(f"BLOCKED: {problem}")
-    return history
-
-
-def applied_release_with_inputs(ledger: Path, state: dict, inputs: str) -> bool:
-    """Whether an applied release had exactly these build inputs: a recipe change that returns to it is a rollback,
-    whichever evidence path it takes (fresh preparation or archived evidence), and gets the rollback safeguards.
-    Unreadable or inconsistent history is host state: Refused("BLOCKED: ...")."""
-    if not digest_ok(inputs):
-        raise Refused("invalid rollback image identity")
-    history = _rollback_history(ledger, state)
-    return any(
-        e.get("inputs_digest") == inputs
-        and (e.get("event") == "applied" or (e.get("event") == "reconcile" and e.get("outcome") == "applied"))
-        for e in history
-    )
-
-
-def find_applied_dependency_evidence(
-    ledger: Path, state: dict, *, inputs: str, images: dict,
-    policy: dict, founder_key: str
-) -> tuple[dict, dict] | None:
-    """Select evidence only for an identical, previously applied image set."""
-    if not digest_ok(inputs) or not images_ok(images):
-        raise Refused("invalid rollback image identity")
-
-    if state.get("pending"):
-        raise Refused("rollback evidence unavailable during pending release")
-
-    history = _rollback_history(ledger, state)
-
-    for event in reversed(history):
-        if event.get("event") != "applied":
-            continue
-        if event.get("inputs_digest") != inputs:
-            continue
-        if event.get("bound_images") != images:
-            continue
-        if event.get("policy_version") != policy["version"]:
-            continue
-
-        evidence = _expected_dependency_archive(
-            ledger, event,
-            policy=policy, founder_key=founder_key,
-        )
-        if evidence is None:
-            continue
-        if "historical_source" in evidence:
-            continue
-        return event, evidence
-
-    return None
-
-
-def historical_dependency_facts(
-    event: dict, source: dict, *, sha: str,
-    lock_text: str, running_lock: str
-) -> dict:
-    """Verified historical build identity without live query evidence."""
-    if (
-        not valid_dependencies(source, event["sha"])
-        or "historical_source" in source
-        or source["install"]["built_from_sha"] != event["sha"]
-    ):
-        raise Refused("invalid original dependency evidence")
-
-    locked = parse_lock(lock_text, hashed=True)
-    pins = [row for row, _ in locked]
-
-    if pins != source["pins"]:
-        raise Refused("historical dependency pins mismatch")
-
-    if (
-        source["provenance"]["pins"],
-        source["provenance"]["hashes"],
-    ) != (len(locked), sum(len(h) for _, h in locked)):
-        raise Refused("historical provenance counts mismatch")
-
-    result = {
-        **source,
-        "sha": sha,
-        "pins_changed": pins_changed(parse_pins(running_lock), pins),
-        "osv": None,
-        "provenance": None,
-        "historical_source": {
-            "sha": event["sha"],
-            "digest": event["digest"],
-            "osv_reused": False,
-        },
-    }
-
-    return result
-
-
-def rebind_applied_dependencies(
-    event: dict, source: dict, *, sha: str,
-    lock_text: str, running_lock: str, osv=None, provenance=None
-) -> dict:
-    if osv is None:
-        raise Refused("fresh OSV evidence is mandatory")
-
-    result = historical_dependency_facts(
-        event, source, sha=sha,
-        lock_text=lock_text, running_lock=running_lock,
-    )
-    if provenance is None:
-        raise Refused("fresh PyPI provenance is mandatory")
-
-    result["osv"] = osv
-    result["provenance"] = provenance
-
-    if not valid_dependencies(result, sha):
-        raise Refused("invalid rebound dependency evidence")
-
-    return result
-
-
-NS_DEPENDENCY_OBSERVATIONS = "seerxo-dependency-observations"
-MAX_OBSERVATION_BYTES = 2 << 20
-def dependency_observation_inbox(public_key):
-    """Scope observation envelopes to the enrolled gateway key."""
-    parts = public_key.split()
-
-    if len(parts) < 2:
-        raise Refused("invalid gateway public key")
-
-    identity = hashlib.sha256(
-        " ".join(parts[:2]).encode()
-    ).hexdigest()
-
-    return f"dependency-observations-{identity}.record"
-
-
-
-def merge_vulnerability_observations(*mappings):
-    """Monotonic union: an observation cannot erase an older advisory."""
-    known = {}
-
-    for mapping in mappings:
-        if not isinstance(mapping, dict):
-            raise Refused("malformed vulnerability observations")
-
-        for pair, advisories in mapping.items():
-            if (
-                not isinstance(pair, str)
-                or not pair
-                or not isinstance(advisories, list)
-                or not advisories
-                or not all(
-                    isinstance(a, str) and a
-                    for a in advisories
-                )
-            ):
-                raise Refused("malformed vulnerability observations")
-
-            known[pair] = sorted(
-                set(known.get(pair, [])) | set(advisories)
-            )
-
-    if len(canonical(known)) > MAX_OBSERVATION_BYTES:
-        raise Refused("vulnerability observations exceed safe limit")
-
-    return known
-
-
-def dependency_observation_path(ledger):
-    return ledger.parent / "dependency-observations.json"
-
-
-def read_dependency_observations(ledger):
-    """Read only a bounded, root-protected observation record."""
-    path = dependency_observation_path(ledger)
-
-    try:
-        fd = os.open(
-            path,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-        )
-    except FileNotFoundError:
-        return None
-    except OSError:
-        raise Refused("unreadable dependency observations") from None
-
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_nlink != 1
-            or info.st_uid != ledger.stat().st_uid
-            or info.st_mode & 0o022
-            or info.st_size > 4 * MAX_OBSERVATION_BYTES
-        ):
-            raise Refused("untrusted dependency observations")
-
-        raw = stream.read(4 * MAX_OBSERVATION_BYTES + 1)
-
-    if len(raw) > 4 * MAX_OBSERVATION_BYTES:
-        raise Refused("oversized dependency observations")
-
-    try:
-        return merge_vulnerability_observations(json.loads(raw))
-    except (ValueError, TypeError):
-        raise Refused("malformed dependency observations") from None
-
-
-def verify_dependency_observations(payload, signature, gateway_key):
-    """The untrusted half of an import (host only): the observations of one gateway-signed envelope, or Refused.
-    Reads and writes no host state, so a failure here can only mean "this envelope is not imported"."""
-    known = merge_vulnerability_observations(payload)
-
-    if not isinstance(signature, str) or not verify(
-        canonical(known),
-        signature,
-        gateway_key,
-        NS_DEPENDENCY_OBSERVATIONS,
-    ):
-        raise Refused("invalid dependency observation signature")
-
-    return known
-
-
-def write_dependency_observations(ledger, merged):
-    """The trusted half (host only): replace the root record with `merged`, a monotonic union the caller built from
-    the record it read and verified observations. Any failure raises (fail closed)."""
-    _write_atomic(dependency_observation_path(ledger), merge_vulnerability_observations(merged))
-
-
-def check_known_dependency_vulnerabilities(ledger, dependencies):
-    """Refused (final) when a rollback target is a known vulnerable name==version. A missing or untrustworthy record
-    is host state, not a property of the release: Refused("BLOCKED: ...") (nothing proceeds, nothing is decided)."""
-    try:
-        known = read_dependency_observations(ledger)
-    except (Refused, OSError) as error:
-        raise Refused(f"BLOCKED: {error}") from None
-
-    if known is None:
-        raise Refused("BLOCKED: host dependency observation record is missing")
-
-    if not isinstance(dependencies, dict) or not valid_dependencies(
-        dependencies, dependencies.get("sha")
-    ):
-        raise Refused("malformed rollback dependency evidence")
-
-    known = merge_vulnerability_observations(
-        known, dependencies["osv"]["vulnerable"]
-    )
-
-    targets = {
-        f"{n}=={v}" for n, v in dependencies["installed"]["packages"]
-    } | {
-        f"{n}=={v}" for n, v, _ in dependencies["pins"]
-    }
-
-    affected = targets & set(known)
-    if affected:
-        raise Refused(
-            "rollback target has known vulnerable dependencies: "
-            + ", ".join(sorted(affected))
-        )
-
-
-def check_archived_vulnerabilities(
-    ledger: Path, state: dict, event: dict, dependencies: dict,
-    *, policy: dict, founder_key: str
-) -> None:
-    """Never hide a known target vulnerability behind an offline rollback."""
-    history = _rollback_history(ledger, state)
-
-    targets = {
-        f"{name}=={version}"
-        for name, version in dependencies["installed"]["packages"]
-    } | {
-        f"{name}=={version}"
-        for name, version, _ in dependencies["pins"]
-    }
-
-    for entry in history:
-        if (
-            entry.get("event") == "reconcile"
-            and entry.get("outcome") == "applied"
-        ):
-            entry = entry | {
-                "event": "applied",
-                "digest": entry["pending_digest"],
-            }
-
-        if entry.get("event") != "applied":
-            continue
-
-        evidence = _expected_dependency_archive(
-            ledger, entry,
-            policy=policy, founder_key=founder_key,
-        )
-        if evidence is None:
-            continue
-
-        affected = targets & set(evidence["osv"]["vulnerable"])
-        if affected:
-            raise Refused(
-                "offline rollback has known vulnerable dependencies: "
-                + ", ".join(sorted(affected))
-            )
-
-
 def _append_history(ledger: Path, event: dict) -> None:
     path = history_path(ledger)
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, SHARED_MODE)
@@ -2035,6 +1641,512 @@ def _append_history(ledger: Path, event: dict) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+    dfd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+# --------------------------------------------------------------------------- dependency observation persistence
+
+MAX_OBSERVATION_BYTES = 2 << 20
+OBSERVATION_EVENT = "dependency_observations"
+OBSERVATION_RESTORE_PREPARE = "dependency_observations_restore_prepare"
+OBSERVATION_RESTORED = "dependency_observations_restored"
+OBSERVATION_IMPORTED = "dependency_observations_imported"
+# queried_at and response_sha256 are the OSV answer's own (osv_evidence): admission bounds a receipt's age by them.
+# image, inputs_digest and queries_sha256 (observation_scope) name exactly what was queried; admission rebuilds them.
+OBSERVATION_ENVELOPE_FIELDS = {"kind", "host_id", "repository", "branch", "candidate_sha", "sequence", "nonce", "issued_at",
+                               "queried_at", "response_sha256", "observations", *OBSERVATION_SCOPE_FIELDS}
+OBSERVATION_RECOVERY_FIELDS = {"kind", "host_id", "repository", "branch", "nonce", "issued_at", "expires_at",
+                               "history_sha256", "observations_sha256", "observations"}
+
+
+def dependency_observation_path(ledger: Path) -> Path:
+    return ledger.parent / "dependency-observations.json"
+
+
+def pending_dependency_observation_path(ledger: Path) -> Path:
+    return ledger.parent / "dependency-observations.pending.json"
+
+
+def observation_digest(observations: dict) -> str:
+    return hashlib.sha256(canonical(observations)).hexdigest()
+
+
+def observation_envelope(observations: dict, *, host_id: str, repository: str, branch: str, candidate_sha: str,
+                         sequence: int, issued_at: datetime, queried_at: str, response_sha256: str, scope: dict,
+                         nonce: str | None = None) -> bytes:
+    if not SHA.fullmatch(candidate_sha):
+        raise Refused("dependency observation envelope needs a release commit")
+    if not _scope_ok(scope):
+        raise Refused("dependency observation envelope needs the scope it queried")
+    body = {"kind": "dependency-observation", "host_id": host_id, "repository": repository, "branch": branch,
+            "candidate_sha": candidate_sha,
+            "sequence": sequence, "nonce": nonce or secrets.token_hex(16), "issued_at": issued_at.isoformat(),
+            "queried_at": queried_at, "response_sha256": response_sha256,
+            "observations": merge_vulnerability_observations(observations)} | {k: scope[k] for k in OBSERVATION_SCOPE_FIELDS}
+    return canonical(body)
+
+
+def _scope_ok(scope) -> bool:
+    return (isinstance(scope, dict) and set(scope) == set(OBSERVATION_SCOPE_FIELDS)
+            and isinstance(scope["image"], str) and IMAGE_ID.fullmatch(scope["image"]) is not None
+            and digest_ok(scope["inputs_digest"]) and digest_ok(scope["queries_sha256"]))
+
+
+def observation_envelope_file(statement: bytes, signature: str) -> bytes:
+    """One durable transport object keeps the exact signed bytes and signature together."""
+    return canonical({"statement": base64.b64encode(statement).decode("ascii"), "signature": signature})
+
+
+def _observation_envelope_file(raw: bytes) -> tuple[bytes, str]:
+    try:
+        obj = json.loads(raw)
+        if not isinstance(obj, dict) or set(obj) != {"statement", "signature"} or canonical(obj) != raw:
+            raise ValueError
+        statement = base64.b64decode(obj["statement"], validate=True)
+        signature = obj["signature"]
+        if not isinstance(signature, str) or not signature:
+            raise ValueError
+        return statement, signature
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise Refused("dependency observation envelope is malformed") from None
+
+
+def verify_observation_envelope(raw: bytes, *, signature: str | None = None, gateway_key: str,
+                                host_id: str, repository: str, branch: str, now: datetime,
+                                last_sequence: int = 0) -> tuple[dict, str]:
+    transport_digest = hashlib.sha256(raw).hexdigest()
+    if signature is None:
+        statement, signature = _observation_envelope_file(raw)
+    else:
+        statement = raw
+    if len(statement) > 4 * MAX_OBSERVATION_BYTES or not verify(statement, signature, gateway_key, NS_OBSERVATION):
+        raise Refused("dependency observation envelope signature is invalid")
+    try:
+        data = json.loads(statement)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise Refused("dependency observation envelope is not valid JSON") from None
+    if not isinstance(data, dict) or set(data) != OBSERVATION_ENVELOPE_FIELDS or data.get("kind") != "dependency-observation" \
+            or canonical(data) != statement:
+        raise Refused("dependency observation envelope has the wrong shape")
+    if (data["host_id"], data["repository"], data["branch"]) != (host_id, repository, branch):
+        raise Refused("dependency observation envelope is for another host, repository or branch")
+    if not isinstance(data.get("candidate_sha"), str) or not SHA.fullmatch(data["candidate_sha"]):
+        raise Refused("dependency observation envelope names no release commit")
+    if not _int(data["sequence"]) or data["sequence"] != last_sequence + 1:
+        raise Refused("dependency observation envelope sequence is stale or has a gap")
+    if not isinstance(data["nonce"], str) or not re.fullmatch(r"[0-9a-f]{32,64}", data["nonce"]):
+        raise Refused("dependency observation envelope needs a random nonce")
+    # A prepared envelope stays valid until acknowledgement; its sequence makes later replay stale. A stale query is
+    # still imported (its advisories join the union); admission refuses its receipt (verify_observation_receipt).
+    issued = _ts(data["issued_at"])
+    if issued.timestamp() > now.timestamp() + CLOCK_SKEW_S:
+        raise Refused("dependency observation envelope is future-dated")
+    if not digest_ok(data["response_sha256"]) or _ts(data["queried_at"]) > issued:
+        raise Refused("dependency observation envelope names no OSV query made before it was issued")
+    if not _scope_ok({k: data[k] for k in OBSERVATION_SCOPE_FIELDS}):
+        raise Refused("dependency observation envelope names no exact query scope")
+    observations = merge_vulnerability_observations(data["observations"])
+    return data | {"observations": observations}, transport_digest
+
+
+def merge_vulnerability_observations(*mappings: dict) -> dict:
+    """Monotonic union: once an advisory is observed, later snapshots cannot erase it."""
+    known = {}
+    for mapping in mappings:
+        if not isinstance(mapping, dict):
+            raise Refused("malformed vulnerability observations")
+        for package, advisories in mapping.items():
+            if (not isinstance(package, str) or not package or not isinstance(advisories, list) or not advisories
+                    or not all(isinstance(item, str) and item for item in advisories)):
+                raise Refused("malformed vulnerability observations")
+            known[package] = sorted(set(known.get(package, ())) | set(advisories))
+    if len(canonical(known)) > MAX_OBSERVATION_BYTES:
+        raise Refused("vulnerability observations exceed safe limit")
+    return known
+
+
+def _observation_history_state(ledger: Path) -> tuple[str | None, str | None]:
+    """Return (latest committed digest, exact pending digest); invalid or superseding history always refuses."""
+    committed = pending = None
+    restoring = None
+    for event in read_history(ledger):
+        kind = event.get("event")
+        if not isinstance(kind, str):
+            raise Refused("dependency observation history is malformed")
+        if kind == OBSERVATION_EVENT:
+            digest = event.get("observations_sha256")
+            if (restoring is not None or set(event) != {"event", "phase", "observations_sha256"}
+                    or event.get("phase") != "prepare"
+                    or not digest_ok(digest) or pending is not None):
+                raise Refused("dependency observation history is malformed or has an unfinished write")
+            pending = digest
+        elif kind == "dependency_observations_committed":
+            if (set(event) != {"event", "observations_sha256"} or pending is None
+                    or event.get("observations_sha256") != pending):
+                raise Refused("dependency observation history has an invalid commit")
+            committed, pending = pending, None
+        elif kind in {"dependency_observations_recovered", "observation_reestablish"}:
+            raise Refused("dependency observation supersession history is not supported")
+        elif kind == OBSERVATION_RESTORE_PREPARE:
+            digest, statement, history = (event.get("observations_sha256"), event.get("statement_sha256"),
+                                          event.get("history_sha256"))
+            if (set(event) != {"event", "observations_sha256", "statement_sha256", "history_sha256"}
+                    or restoring is not None or not digest_ok(digest) or digest not in {committed, pending}
+                    or not digest_ok(statement) or not digest_ok(history)):
+                raise Refused("dependency observation recovery history is invalid")
+            restoring = event
+        elif kind == OBSERVATION_RESTORED:
+            if (set(event) != {"event", "observations_sha256", "statement_sha256"} or restoring is None
+                    or event.get("observations_sha256") != restoring.get("observations_sha256")
+                    or event.get("statement_sha256") != restoring.get("statement_sha256") or pending is not None):
+                raise Refused("dependency observation recovery history is invalid")
+            committed, restoring = event["observations_sha256"], None
+    return committed, pending
+
+
+def _pending_observation_recovery(ledger: Path) -> dict | None:
+    pending = None
+    for event in read_history(ledger):
+        if event.get("event") == OBSERVATION_RESTORE_PREPARE:
+            pending = event
+        elif event.get("event") == OBSERVATION_RESTORED:
+            pending = None
+    return pending
+
+
+def _read_observation_record(ledger: Path, path: Path) -> dict:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise Refused("unreadable dependency observations") from None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        owner = ledger.parent.stat().st_uid
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != owner
+                or info.st_mode & 0o022 or info.st_size > 4 * MAX_OBSERVATION_BYTES):
+            raise Refused("untrusted dependency observations")
+        raw = stream.read(4 * MAX_OBSERVATION_BYTES + 1)
+    if len(raw) > 4 * MAX_OBSERVATION_BYTES:
+        raise Refused("oversized dependency observations")
+
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate JSON key")
+            value[key] = item
+        return value
+
+    try:
+        return merge_vulnerability_observations(json.loads(raw, object_pairs_hook=unique))
+    except (ValueError, TypeError, RecursionError):
+        raise Refused("malformed dependency observations") from None
+
+
+def _read_committed_dependency_observations(ledger: Path) -> dict | None:
+    committed, pending = _observation_history_state(ledger)
+    if pending is not None or _pending_observation_recovery(ledger) is not None:
+        raise Refused("dependency observation write needs exact-payload recovery")
+    path = dependency_observation_path(ledger)
+    try:
+        observations = _read_observation_record(ledger, path)
+    except FileNotFoundError:
+        if committed is not None:
+            raise Refused("the established dependency observation record is missing; founder recovery is required")
+        return None
+    if committed is None or observation_digest(observations) != committed:
+        raise Refused("dependency observations are not the latest committed record")
+    return observations
+
+
+def _finalize_pending_dependency_observations(ledger: Path) -> bool:
+    """Caller holds _locked(ledger). Finalize only a prepared payload or founder-authorized recovery payload."""
+    committed, pending = _observation_history_state(ledger)
+    restoring = _pending_observation_recovery(ledger)
+    if pending is None and restoring is None:
+        return False
+    authorized_recovery = restoring is not None
+    expected = restoring["observations_sha256"] if authorized_recovery else pending
+    if pending is not None and expected != pending:
+        raise Refused("founder recovery digest differs from the prepared observation digest")
+
+    try:
+        record = _read_observation_record(ledger, dependency_observation_path(ledger))
+    except FileNotFoundError:
+        record = None
+    except Refused:
+        if not authorized_recovery:
+            raise
+        record = None
+    record_digest = observation_digest(record) if record is not None else None
+    if record_digest != expected:
+        if record is not None and record_digest != committed and not authorized_recovery:
+            raise Refused("dependency observation record is inconsistent with its committed and prepared digests")
+        if record is None and committed is not None and not authorized_recovery:
+            raise Refused("the established dependency observation record is missing; founder recovery is required")
+        try:
+            staged = _read_observation_record(ledger, pending_dependency_observation_path(ledger))
+        except (FileNotFoundError, Refused):
+            staged = None
+        if staged is None or observation_digest(staged) != expected:
+            raise Refused("dependency observation payload does not match its prepared or authorized digest")
+        if record is not None and record_digest == committed and merge_vulnerability_observations(record, staged) != staged:
+            raise Refused("pending dependency observation payload would shrink the committed advisory union")
+        _write_atomic(dependency_observation_path(ledger), staged)
+    if pending is not None:
+        _append_history(ledger, {"event": "dependency_observations_committed", "observations_sha256": pending})
+    if observation_digest(_read_observation_record(ledger, dependency_observation_path(ledger))) != expected:
+        raise Refused("pending dependency observations could not be verified after commit")
+    if authorized_recovery:
+        _append_history(ledger, {"event": OBSERVATION_RESTORED, "observations_sha256": expected,
+                                 "statement_sha256": restoring["statement_sha256"]})
+    return True
+
+
+def finalize_pending_dependency_observations(ledger: Path) -> bool:
+    with _locked(ledger):
+        return _finalize_pending_dependency_observations(ledger)
+
+
+def committed_dependency_observations(ledger: Path) -> dict | None:
+    """Read-only and lock-free, for a reader that does not own the ledger (the gateway, which can neither open the
+    root-only lock nor write): the latest committed record, never finalizing. Refused while a write is unfinished."""
+    return _read_committed_dependency_observations(ledger)
+
+
+def read_dependency_observations(ledger: Path) -> dict | None:
+    """Read the latest committed record; never infer an empty record after one has been anchored."""
+    with _locked(ledger):
+        _finalize_pending_dependency_observations(ledger)
+        return _read_committed_dependency_observations(ledger)
+
+
+def write_dependency_observations(ledger: Path, observations: dict) -> dict:
+    """Persist a monotonic union using staged payload, durable prepare, atomic record, durable commit."""
+    incoming = merge_vulnerability_observations(observations)
+    with _locked(ledger):
+        return _write_dependency_observations_locked(ledger, incoming)
+
+
+def _write_dependency_observations_locked(ledger: Path, incoming: dict) -> dict:
+    _finalize_pending_dependency_observations(ledger)
+    current = _read_committed_dependency_observations(ledger)
+    merged = merge_vulnerability_observations(current or {}, incoming)
+    if current is not None and merged == current:
+        return current
+    digest = observation_digest(merged)
+    _write_atomic(pending_dependency_observation_path(ledger), merged)
+    _append_history(ledger, {"event": OBSERVATION_EVENT, "phase": "prepare", "observations_sha256": digest})
+    _write_atomic(dependency_observation_path(ledger), merged)
+    _append_history(ledger, {"event": "dependency_observations_committed", "observations_sha256": digest})
+    return _read_committed_dependency_observations(ledger)
+
+
+def observation_imports(ledger: Path) -> list[dict]:
+    imports = [event for event in read_history(ledger)
+               if event.get("event") == OBSERVATION_IMPORTED]
+
+    legacy_fields = {
+        "event", "observation_sequence", "candidate_sha",
+        "envelope_sha256", "envelope_observations_sha256",
+        "observations_sha256", "record_sha256",
+    }
+    # Earlier formats stay readable (authenticated history is never rewritten); only the exact scoped shape
+    # authorizes a release (verify_observation_receipt).
+    scoped_fields = legacy_fields | {"queried_at", "response_sha256", *OBSERVATION_SCOPE_FIELDS}
+
+    for sequence, event in enumerate(imports, 1):
+        fields = set(event)
+        if (not legacy_fields <= fields <= scoped_fields
+                or event.get("observation_sequence") != sequence
+                or not isinstance(event.get("candidate_sha"), str)
+                or not SHA.fullmatch(event["candidate_sha"])
+                or not all(digest_ok(event.get(key)) for key in (
+                    "envelope_sha256", "envelope_observations_sha256",
+                    "observations_sha256", "record_sha256"
+                ))):
+            raise Refused("dependency observation acknowledgement history is malformed")
+
+        if (("queried_at" in fields and not _aware(event["queried_at"]))
+                or ("response_sha256" in fields and not digest_ok(event["response_sha256"]))
+                or ("image" in fields and not (isinstance(event["image"], str) and IMAGE_ID.fullmatch(event["image"])))
+                or any(k in fields and not digest_ok(event[k]) for k in ("inputs_digest", "queries_sha256"))):
+            raise Refused("dependency observation acknowledgement history is malformed")
+
+    return imports
+
+
+
+def import_dependency_observation_envelope(ledger: Path, raw: bytes, *, gateway_key: str, host_id: str,
+                                           repository: str, branch: str, now: datetime) -> dict:
+    """Import only a signed envelope and acknowledge it only after its root-owned record is committed."""
+    statement, signature = _observation_envelope_file(raw)
+    with _locked(ledger):
+        _finalize_pending_dependency_observations(ledger)   # an interrupted earlier import completes first
+        imports = observation_imports(ledger)
+        digest = hashlib.sha256(raw).hexdigest()
+        previous = next((event for event in imports if event.get("envelope_sha256") == digest), None)
+        if previous:
+            current = _read_committed_dependency_observations(ledger)
+            committed, pending = _observation_history_state(ledger)
+            if current is None or pending is not None or observation_digest(current) != committed:
+                raise Refused("acknowledged dependency observation record no longer verifies")
+            return previous | {"acknowledged": True}
+        sequence = imports[-1].get("observation_sequence", 0) if imports else 0
+        data, _ = verify_observation_envelope(raw, gateway_key=gateway_key, host_id=host_id,
+                                               repository=repository, branch=branch, now=now,
+                                               last_sequence=sequence)
+        observations = _write_dependency_observations_locked(ledger, data["observations"])
+        record_sha = hashlib.sha256(dependency_observation_path(ledger).read_bytes()).hexdigest()
+        # Never "sequence": every history reader (the baseline's included) takes max(sequence) as the release floor.
+        event = {"event": OBSERVATION_IMPORTED, "observation_sequence": data["sequence"],
+                 "candidate_sha": data["candidate_sha"], "queried_at": data["queried_at"],
+                 "response_sha256": data["response_sha256"],
+                 **{k: data[k] for k in OBSERVATION_SCOPE_FIELDS},
+                 "envelope_sha256": digest,
+                 "envelope_observations_sha256": observation_digest(data["observations"]),
+                 "observations_sha256": observation_digest(observations), "record_sha256": record_sha}
+        _append_history(ledger, event)
+        return event | {"acknowledged": True}
+
+
+def verify_observation_receipt(ledger: Path, candidate_sha: str, evidence: dict, now: datetime, scope: dict) -> dict:
+    """The host's acknowledgement of exactly this evidence, for every release (recipe-neutral ones included), and its
+    OSV query, as the signed envelope recorded it, still inside the freshness window at `now`, and of exactly `scope`:
+    the api image, build inputs and query list the host derived itself (observation_scope). Earlier receipt shapes,
+    which name no scope, never authorize."""
+    imports = observation_imports(ledger)
+    receipt = next((event for event in imports if event.get("envelope_sha256") == evidence.get("envelope_sha256")), None)
+    scoped = receipt is not None and all(k in receipt for k in OBSERVATION_SCOPE_FIELDS)
+    if scoped and (not _scope_ok(scope) or any(receipt[k] != scope[k] for k in OBSERVATION_SCOPE_FIELDS)):
+        raise Refused("dependency observation does not cover this release's measured api image, inputs and queries")
+    if (not scoped
+            or "queried_at" not in receipt
+            or "response_sha256" not in receipt
+            or receipt.get("candidate_sha") != candidate_sha
+            or receipt.get("queried_at") != evidence.get("queried_at")
+            or receipt.get("response_sha256") != evidence.get("response_sha256")
+            or receipt.get("observation_sequence") != evidence.get("sequence")
+            or receipt.get("record_sha256") != evidence.get("record_sha256")
+            or receipt.get("observations_sha256") != evidence.get("observations_sha256")
+            or receipt.get("envelope_observations_sha256") != observation_digest(evidence.get("vulnerable"))):
+        raise Refused("dependency observation evidence has no matching host acknowledgement")
+    current = _read_committed_dependency_observations(ledger)
+    record_sha = hashlib.sha256(dependency_observation_path(ledger).read_bytes()).hexdigest()
+    if current is None or record_sha != receipt["record_sha256"]:
+        raise Refused("dependency observation acknowledgement no longer matches the committed root record")
+    _fresh(receipt, now, "dependency observation")
+    return receipt
+
+
+def dependency_archive_authority(policy: dict, founder_key: str, *, manifest_sha256: str, release_sha: str,
+                                 sequence: int, history_sha256: str, receipt: dict) -> dict:
+    """Authority captured with an applied observation archive; later policy edits cannot rewrite its provenance."""
+    return {"repository": policy["repository"], "branch": policy["branch"], "founder_key": founder_key,
+            "gateway_key": policy["gateway_key"], "manifest_sha256": manifest_sha256, "release_sha": release_sha,
+            "sequence": sequence, "history_sha256": history_sha256,
+            "envelope_sha256": receipt["envelope_sha256"], "observations_sha256": receipt["observations_sha256"],
+            "record_sha256": receipt["record_sha256"]}
+
+
+def applied_dependency_archive_authority(event: dict, *, history: list[dict] | None = None) -> dict:
+    authority = event.get("dependency_archive_authority")
+    fields = {"repository", "branch", "founder_key", "gateway_key", "manifest_sha256", "release_sha", "sequence",
+              "history_sha256", "envelope_sha256", "observations_sha256", "record_sha256"}
+    manifest_digest = (event.get("pending_digest") if event.get("event") == "reconcile"
+                       and event.get("outcome") == "applied" else event.get("digest"))
+    if (not isinstance(authority, dict) or set(authority) != fields
+            or not all(isinstance(authority.get(k), str) and authority[k] for k in fields - {"sequence"})
+            or not _int(authority.get("sequence"))
+            or not all(digest_ok(authority[k]) for k in
+                       ("manifest_sha256", "history_sha256", "envelope_sha256", "observations_sha256", "record_sha256"))
+            or authority["manifest_sha256"] != manifest_digest
+            or authority["release_sha"] != event.get("sha")
+            or authority["sequence"] != event.get("sequence")):
+        raise Refused("invalid applied dependency archive authority")
+    if history is not None:
+        try:
+            position = next(i for i, item in enumerate(history) if item is event or item == event)
+        except StopIteration:
+            raise Refused("dependency archive authority is absent from applied history") from None
+        prefix = b"".join(canonical(item) + b"\n" for item in history[:position])
+        if hashlib.sha256(prefix).hexdigest() != authority["history_sha256"]:
+            raise Refused("dependency archive authority names another applied history")
+    return authority
+
+
+def recover_dependency_observations(ledger: Path, statement: bytes, signature: str, *, founder_key: str,
+                                    host_id: str, repository: str, branch: str, now: datetime) -> dict:
+    """Restore only the exact observation digest and history snapshot named by a fresh founder signature."""
+    with _locked(ledger):
+        if read_ledger(ledger).get("pending"):
+            # The pending release's archive authority is bound to the history before it; the founder reconciles first.
+            raise Refused("a release is pending: the founder must reconcile it before recovering observations")
+        committed, pending = _observation_history_state(ledger)
+        authorized = pending or committed
+        if authorized is None:
+            raise Refused("there is no established dependency observation digest to recover")
+        restoring = _pending_observation_recovery(ledger)
+        try:
+            existing = _read_observation_record(ledger, dependency_observation_path(ledger))
+        except (FileNotFoundError, Refused):
+            existing = None
+        if (restoring is None and existing is not None
+                and (pending is None and observation_digest(existing) == committed
+                     or pending is not None and observation_digest(existing) == pending)):
+            raise Refused("the dependency observation record is intact; founder recovery is only for unusable state")
+        if len(statement) > 4 * MAX_OBSERVATION_BYTES or not verify(statement, signature, founder_key,
+                                                                    NS_OBSERVATION_RECOVERY):
+            raise Refused("observation recovery statement is not signed by the pinned founder key")
+        try:
+            data = json.loads(statement)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            raise Refused("observation recovery statement is not valid JSON") from None
+        if (not isinstance(data, dict) or set(data) != OBSERVATION_RECOVERY_FIELDS or data.get("kind") != "recover"
+                or canonical(data) != statement):
+            raise Refused("observation recovery statement has the wrong shape or is not canonical")
+        if (data.get("host_id") != host_id or data.get("repository") != repository or data.get("branch") != branch):
+            raise Refused("observation recovery statement is for another host, repository or branch")
+        if not isinstance(data.get("nonce"), str) or not re.fullmatch(r"[0-9a-f]{32,64}", data["nonce"]):
+            raise Refused("observation recovery statement needs a random nonce")
+        issued, expires = _ts(data.get("issued_at")), _ts(data.get("expires_at"))
+        if issued.timestamp() > now.timestamp() + CLOCK_SKEW_S or now >= expires \
+                or (expires - issued).total_seconds() > MAX_LIFETIME_S:
+            raise Refused("observation recovery statement is expired, future-dated or too long-lived")
+        observations = merge_vulnerability_observations(data.get("observations"))
+        if data.get("observations_sha256") != authorized or observation_digest(observations) != authorized:
+            raise Refused("observation recovery payload does not match the exact authorized digest")
+        if pending is not None and existing is not None and observation_digest(existing) == committed \
+                and merge_vulnerability_observations(existing, observations) != observations:
+            raise Refused("observation recovery would shrink the committed advisory union")
+        statement_digest = hashlib.sha256(statement).hexdigest()
+        events = read_history(ledger)
+        if any(e.get("event") == OBSERVATION_RESTORED and e.get("statement_sha256") == statement_digest
+               for e in events):
+            raise Refused("replay: this observation recovery statement was already used")
+        if restoring is None:
+            history = history_path(ledger).read_bytes()
+            history_digest = hashlib.sha256(history).hexdigest()
+            if data.get("history_sha256") != history_digest:
+                raise Refused("observation recovery statement names a different history")
+        elif (restoring.get("statement_sha256") != statement_digest
+              or restoring.get("history_sha256") != data.get("history_sha256")):
+            raise Refused("another founder recovery is already pending")
+
+        # Stage the signed payload before its durable authorization marker; startup can finish only this exact digest.
+        _write_atomic(pending_dependency_observation_path(ledger), observations)
+        if restoring is None:
+            _append_history(ledger, {"event": OBSERVATION_RESTORE_PREPARE, "observations_sha256": authorized,
+                                     "statement_sha256": statement_digest,
+                                     "history_sha256": data["history_sha256"]})
+        _finalize_pending_dependency_observations(ledger)
+        return _read_committed_dependency_observations(ledger)
 
 
 MOVES = ("bootstrap", "applied", "recovery", "reconcile", "rebase")
@@ -2092,27 +2204,42 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         m = verify_release(manifest_bytes, signature, policy=policy, founder_key=founder_key,
                            host_facts=host_facts, state=state, now=now, history=lambda: read_history(ledger))
         digest = hashlib.sha256(manifest_bytes).hexdigest()
+        # An interrupted observation write is completed (exact prepared digest only) before anything is admitted.
+        _finalize_pending_dependency_observations(ledger)
+        dependency_evidence = m["evidence"].get("dependencies")
+        if not isinstance(dependency_evidence, dict):
+            raise Refused("no authenticated dependency observation receipt for this release")
+        # The host rebuilds what the observation must have covered from its own facts: the measured inventory of the
+        # api image verify_release admitted, its build inputs, this commit's lock and the running release's lock.
+        scope = observation_scope(host_facts["build_record"]["installed"], host_facts["inputs_digest"],
+                                  host_facts.get("lock"), host_facts.get("previous_lock"))
+        receipt = verify_observation_receipt(ledger, m["sha"], dependency_evidence, now, scope)
+        measured = m["evidence"].get(MEASUREMENTS)
+        osv = (measured.get("osv") or {}) if isinstance(measured, dict) else None
+        if osv is not None and (merge_vulnerability_observations(osv.get("vulnerable") or {})
+                                != dependency_evidence.get("vulnerable")
+                                or (osv.get("queried_at"), osv.get("response_sha256"))
+                                != (receipt["queried_at"], receipt["response_sha256"])):
+            raise Refused("the release's OSV evidence is not the observation the host acknowledged")
+        check_known_vulnerabilities(m, host_facts, _read_committed_dependency_observations(ledger))
+        history_bytes = history_path(ledger).read_bytes() if history_path(ledger).exists() else b""
+        archive_authority = dependency_archive_authority(
+            policy, founder_key, manifest_sha256=digest, release_sha=m["sha"], sequence=m["sequence"],
+            history_sha256=hashlib.sha256(history_bytes).hexdigest(), receipt=receipt,
+        )
         driver_sha = host_facts.get("driver_sha256") if digest_ok(host_facts.get("driver_sha256")) else None
         # pending_release_dir: the one staged directory the deploy driver will accept for this transaction (B6 step 8);
         # chosen by release_host before this write, so no other upload can claim the pending SHA.
         # pending_images: what the driver starts, by content-addressed ID, instead of rebuilding (design §5/§7).
-        archive_expected = m["evidence"].get("dependencies") is not None
-        if archive_expected:
-            # Persist verified evidence before starting deployment.
-            # An orphaned archive cannot authorize rollback without an
-            # independently recorded applied history event.
-            _write_atomic(
-                dependency_archive_path(ledger, digest),
-                {"manifest": m, "signature": signature},
-            )
         _write_atomic(ledger, {**state, "pending": digest, "pending_sha": m["sha"], "pending_sequence": m["sequence"],
                                "pending_policy_version": policy["version"],
                                # the verified payload, so an `applied` reconcile records it like a normal apply
                                "pending_payload_digest": m["payload_digest"],
                                "pending_images": m["images"],
                                "pending_inputs_digest": host_facts["inputs_digest"],
+                               **({"pending_dependency_archive_authority": archive_authority}
+                                  if archive_authority else {}),
                                **({"pending_driver_sha256": driver_sha} if driver_sha else {}),
-                               "pending_dependency_archive_expected": archive_expected,
                                "pending_approver": m["approver"],
                                **({"pending_release_dir": release_dir} if release_dir else {})})
         apply(m)                                       # a failure leaves `pending`: fail closed, founder reconciles
@@ -2126,7 +2253,7 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         min_policy = max(policy["version"], state.get("min_policy_version", 1))
         _append_history(ledger, {"event": "applied", "digest": digest, "sha": m["sha"], "sequence": m["sequence"],
                                  "payload_digest": m["payload_digest"], "images": images, "configs": configs,
-                                 "dependency_archive_expected": archive_expected,
+                                 **({"dependency_archive_authority": archive_authority} if archive_authority else {}),
                                  "bound_images": bound, "inputs_digest": host_facts["inputs_digest"],
                                  **({"driver_sha256": driver_sha} if driver_sha else {}),
                                  "policy_version": min_policy, "at": now.isoformat()})
@@ -2333,20 +2460,23 @@ def reconcile(ledger: Path, statement: bytes, signature: str, *, founder_key: st
                 raise Refused("production's images differ from the previously bound release: that is a recovery, "
                               "not a reconcile")
         digest = hashlib.sha256(statement).hexdigest()
-        archive_fields = {}
-        if st["outcome"] == "applied" and "pending_dependency_archive_expected" in state:
-            expected = state["pending_dependency_archive_expected"]
-            if type(expected) is not bool:
-                raise Refused("BLOCKED: invalid pending dependency archive expectation")
-            archive_fields["dependency_archive_expected"] = expected
-
         bound_fields = ({"bound_images": bound_images, "inputs_digest": bound_inputs,
-                         **archive_fields,
                          **({"driver_sha256": bound_driver} if digest_ok(bound_driver) else {})}
                         if st["outcome"] == "applied" else {})
+        archive_authority = None
+        if st["outcome"] == "applied" and state.get("pending_dependency_archive_authority") is not None:
+            archive_authority = state["pending_dependency_archive_authority"]
+            prefix = history_path(ledger).read_bytes() if history_path(ledger).exists() else b""
+            if hashlib.sha256(prefix).hexdigest() != archive_authority.get("history_sha256"):
+                raise Refused("pending dependency archive authority names another applied history")
+            applied_dependency_archive_authority(
+                {"digest": pending, "sha": st["release_sha"], "sequence": sequence,
+                 "dependency_archive_authority": archive_authority},
+            )
         _append_history(ledger, {"event": "reconcile", "outcome": st["outcome"], "digest": digest,
                                  "pending_digest": pending, "sha": st["release_sha"], "sequence": sequence,
                                  "images": st["images"], "configs": st["configs"], **bound_fields,
+                                 **({"dependency_archive_authority": archive_authority} if archive_authority else {}),
                                  "policy_version": min_policy, "at": now.isoformat(),
                                  **({"payload_digest": state["pending_payload_digest"]}
                                     if st["outcome"] == "applied" and state.get("pending_payload_digest") else {})})
@@ -2387,6 +2517,8 @@ def rebase(ledger: Path, statement: bytes, signature: str, *, founder_key: str, 
             raise Refused("host is not bootstrapped: there is no release chain to rebase")
         if state.get("pending"):
             raise Refused("a release is pending: the founder must reconcile it before a rebase")
+        # A policy change completes any interrupted observation write first (exact prepared digest only).
+        _finalize_pending_dependency_observations(ledger)
         policy = load_policy(policy_bytes, policy_sig, founder_key,
                              min_version=state.get("min_policy_version", 1) + 1)
         st = _statement(statement, signature, founder_key, NS_REBASE, REBASE_FIELDS, "rebase", host_id, policy, now)

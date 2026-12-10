@@ -369,7 +369,7 @@ def test_plain_python_names_in_the_objective_are_allowed(repo):
     "secret release key is stored on backup host in root home directory with old password",
     "pilot user email is admin at company domain and password reset token expires tomorrow",
     "Founder note: customer account status is blocked until the payment provider confirms the refund for the pilot task",
-])
+], ids=["refund", "secret-key", "email-token", "account-status"])
 def test_individual_base_names_never_exempt_private_sentences(repo, sentence):
     path, _ = repo
     words = stage_c_runner._WORD.findall(sentence.casefold())

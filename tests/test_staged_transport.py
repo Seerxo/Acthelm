@@ -245,7 +245,8 @@ def rel_block(release_dir):
 
 @pytest.mark.parametrize("value", ["/tmp", "/run/company-os-deploy/" + "a" * 40, "/run/company-os-deploy/../etc",
                                    "/run/company-os-deploy/" + "a" * 40 + ".abc/../x",
-                                   "/run/company-os-deploy/" + "A" * 40 + ".abcdefgh"])
+                                   "/run/company-os-deploy/" + "A" * 40 + ".abcdefgh"],
+                         ids=["outside", "no-suffix", "traversal", "suffix-traversal", "upper-sha"])
 def test_a_release_dir_that_is_not_a_staged_directory_aborts(value):
     out = rel_block(value)
     assert out.returncode != 0 and "ABORT: RELEASE_DIR" in out.stdout

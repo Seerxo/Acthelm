@@ -1,6 +1,7 @@
 """Stage C standing authorization: the founder approves named files for a few days and runs a day, once.
 It widens the authority in time only. Break caught: any form of it that a non-founder can issue, that outlives a
 deploy, covers a file nobody named, exceeds its daily cap, or turns on code writing by itself."""
+import itertools
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -293,7 +294,7 @@ def _cli_failures(L, monkeypatch, task, real_coder, outputs):
     ({"is_error": False, "result": "I updated the login form..."}, "stdout", "CODER_ERROR", False),
     ("catalog in use", "stderr", "CODER_ERROR", False),
     ("insufficient context", "stderr", "CODER_ERROR", False),
-], ids=lambda v: None if isinstance(v, (int, bool)) or v in ("CODER_ERROR", "QUOTA_EXHAUSTED", "RATE_LIMITED", "AUTH_REQUIRED", "TIMEOUT", "stdout", "stderr") else "")
+], ids=itertools.count())
 def test_cli_failure_refund(L, monkeypatch, tmp_path,
                                                                   message, channel, code, refunded):
     from app import enums, stage_c_runner

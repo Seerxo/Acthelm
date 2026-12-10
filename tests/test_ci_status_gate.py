@@ -2,6 +2,7 @@
 required Actions workflow's push run on main for that exact commit (frontend and python-tests on Blacksmith),
 plus any required commit statuses from the trusted publisher. Anything less (spoofed, pending, failed,
 cancelled, skipped, missing, other-commit, truncated, unconfigured) refuses."""
+import itertools
 import importlib.util
 import json
 import os
@@ -123,7 +124,7 @@ def test_the_python_workflow_is_required_on_the_exact_main_commit(python_run, wh
     (runs(run(run_number="1")), "malformed"),
     ({"workflow_runs": []}, "malformed"),
     ([], "malformed"),
-])
+], ids=itertools.count())
 def test_anything_short_of_a_green_main_push_run_is_refused(raw, why):
     allowed, reasons = gate.evaluate_runs(raw, ONE, SHA)
     assert not allowed and why in "; ".join(reasons)

@@ -3,6 +3,7 @@ counts as checks having run. Break caught: reviewer findings stored unredacted; 
 masked; task title / success criteria in the public PR or commit; a credential-shaped added line published; a changed
 test file that never ran passing on the rest of the suite.
 Fake credentials are assembled at runtime so no literal credential shape sits in the repository."""
+import itertools
 import json
 import os
 import subprocess
@@ -618,8 +619,8 @@ def _leaks(secret: str) -> dict[str, tuple[str | None, str, str]]:
     }
 
 
-@pytest.mark.parametrize("where", list(_leaks("x" * 40)))
-@pytest.mark.parametrize("secret", [REFRESH_TOKEN, ACCESS_SIG], ids=["refresh", "access"])
+@pytest.mark.parametrize("where", list(_leaks("x" * 40)), ids=itertools.count())
+@pytest.mark.parametrize("secret", [REFRESH_TOKEN, ACCESS_SIG], ids=itertools.count())
 def test_codex_output_holding_a_slice_of_its_login_is_refused(tmp_path, where, secret):
     from app import providers
     final, events, err = _leaks(secret)[where]
@@ -956,7 +957,7 @@ def test_codex_refuses_when_its_memory_could_be_swapped(tmp_path, monkeypatch):
     ("Filename Type Size Used Priority\n/swap.img file 1 1 -2\n", "0::/sys/a\n", "0", True),
     ("Filename Type Size Used Priority\n/swap.img file 1 1 -2\n", "0::/\n", "max", False),
     ("Filename Type Size Used Priority\n/swap.img file 1 1 -2\n", "0::/\n", None, False),  # unreadable: refused
-])
+], ids=["no-swap", "max-0", "max-0-nested", "max-unlimited", "unreadable"])
 def test_swap_off_reads_swaps_and_the_cgroup_swap_limit(tmp_path, swaps, cgroup, swap_max, expected):
     from app import providers
     proc, cg = tmp_path / "proc", tmp_path / "cgroup"
