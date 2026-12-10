@@ -63,7 +63,7 @@ def _stage(j):
 
 
 # ------------------------------------------------------------------------------------------------ the Desk route
-def test_the_founder_authorizes_the_exact_typed_head(j):
+def test_founder_authorizes_exact_typed_head(j):
     commit = _ready(j)
     assert _grant(j, commit, typed="e" * 40).status_code == 422                       # typed head differs
     assert _grant(j, "d" * 40, typed="d" * 40).status_code == 422                     # not the head it is ready for
@@ -74,7 +74,7 @@ def test_the_founder_authorizes_the_exact_typed_head(j):
 
 
 @pytest.mark.parametrize("who", ["admin", "desk", "operator"])
-def test_only_the_founder_can_authorize_a_merge(j, who):
+def test_only_founder_can_authorize_merge(j, who):
     commit = _ready(j)
     host, headers = {"admin": ("api.example.invalid", {"authorization": "Bearer " + "a" * 40}),
                      "desk": ("stagec.example.invalid", {"authorization": "Bearer " + "d" * 40}),
@@ -85,12 +85,12 @@ def test_only_the_founder_can_authorize_a_merge(j, who):
     assert _audits(j, "stage-c.merge-grant.issue") == []
 
 
-def test_a_task_that_is_not_ready_to_merge_gets_no_grant(j):
+def test_task_not_ready_merge_gets_no_grant(j):
     _to_delivery(j)                                                                   # DELIVERY_READY, not published
     assert _grant(j, "c" * 40).status_code == 422
 
 
-def test_revoking_the_grant_stops_the_merge(j, monkeypatch):
+def test_revoking_grant_stops_merge(j, monkeypatch):
     commit = _ready(j)
     gh = GitHub(j, commit)
     assert _grant(j, commit).status_code == 202
@@ -101,7 +101,7 @@ def test_revoking_the_grant_stops_the_merge(j, monkeypatch):
 
 
 # ------------------------------------------------------------------------------------------------ the executor
-def test_merges_under_a_founder_grant_and_records_through_the_gate(j, monkeypatch):
+def test_merge_under_founder_grant_recorded(j, monkeypatch):
     commit = _ready(j)
     gh = GitHub(j, commit)
     assert _grant(j, commit).status_code == 202
@@ -113,7 +113,7 @@ def test_merges_under_a_founder_grant_and_records_through_the_gate(j, monkeypatc
     assert [a.after["consumed_at"] is not None for a in _audits(j, "stage-c.merge-grant.consume")] == [True]
 
 
-def test_authority_is_rechecked_right_before_the_merge_call(j, monkeypatch):
+def test_authority_rechecked_before_merge_call(j, monkeypatch):
     commit = _ready(j)
     gh = GitHub(j, commit)
     order = []
@@ -133,7 +133,7 @@ def test_no_grant_no_merge(j, monkeypatch):
     assert gh.merge_calls == [] and _audits(j, "improvement.merge_authorized") == []
 
 
-def test_an_expired_or_other_head_grant_never_merges(j, monkeypatch):
+def test_expired_or_other_head_grant_no_merge(j, monkeypatch):
     commit = _ready(j)
     gh = GitHub(j, commit)
     assert _grant(j, commit).status_code == 202
@@ -146,7 +146,7 @@ def test_an_expired_or_other_head_grant_never_merges(j, monkeypatch):
     assert _run(j, commit, gh, monkeypatch)["outcome"] == "NO_AUTHORITY" and gh.merge_calls == []
 
 
-def test_a_grant_binds_one_head_only(j):
+def test_grant_binds_one_head_only(j):
     commit = _ready(j)
     assert _grant(j, commit).status_code == 202
     with Session(j.w.sc) as s:
@@ -156,7 +156,7 @@ def test_a_grant_binds_one_head_only(j):
 
 
 @pytest.mark.parametrize("case", ["ci_red", "head_moved", "same_provider", "withdrawn", "wrong_repo"])
-def test_the_existing_gate_still_decides_before_anything_is_spent(j, monkeypatch, case):
+def test_existing_gate_decides_before_spend(j, monkeypatch, case):
     from app import stage_c_handoff as h
     commit = _ready(j)
     gh = GitHub(j, commit)
@@ -181,7 +181,7 @@ def test_the_existing_gate_still_decides_before_anything_is_spent(j, monkeypatch
     assert gh.merge_calls == [] and _audits(j, "stage-c.merge-grant.consume") == []   # the grant is not even spent
 
 
-def test_a_timed_out_call_is_unknown_never_not_merged(j, monkeypatch):
+def test_timed_out_call_unknown_not_merged(j, monkeypatch):
     commit = _ready(j)
     gh = GitHub(j, commit, merge_result="timeout")
     assert _grant(j, commit).status_code == 202
@@ -195,14 +195,14 @@ def test_a_timed_out_call_is_unknown_never_not_merged(j, monkeypatch):
     assert late["outcome"] == "MERGED" and late["already"] is True and len(gh.merge_calls) == 1
 
 
-def test_a_call_that_timed_out_but_completed_is_verified_and_recorded(j, monkeypatch):
+def test_timeout_completed_verified_recorded(j, monkeypatch):
     commit = _ready(j)
     gh = GitHub(j, commit, merge_result="timeout_then_merged")
     assert _grant(j, commit).status_code == 202
     assert _run(j, commit, gh, monkeypatch)["outcome"] == "MERGED" and len(gh.merge_calls) == 1
 
 
-def test_a_merge_by_anyone_else_is_never_recorded_as_authorized(j, monkeypatch):
+def test_other_merger_not_recorded_authorized(j, monkeypatch):
     commit = _ready(j)
     gh = GitHub(j, commit, merged_by="some-other-user")
     assert _grant(j, commit).status_code == 202
@@ -210,7 +210,7 @@ def test_a_merge_by_anyone_else_is_never_recorded_as_authorized(j, monkeypatch):
     assert _audits(j, "improvement.merge_completed") == []
 
 
-def test_disabled_by_default_and_without_a_credential(j, monkeypatch):
+def test_disabled_default_without_cred(j, monkeypatch):
     commit = _ready(j)
     assert _grant(j, commit).status_code == 202
     from app import stage_c_merge_app as app
@@ -226,7 +226,7 @@ def test_disabled_by_default_and_without_a_credential(j, monkeypatch):
             assert ex.tick(s) == []
 
 
-def test_the_tick_respects_the_pause_fence(j, monkeypatch):
+def test_tick_respects_pause_fence(j, monkeypatch):
     commit = _ready(j)
     assert _grant(j, commit).status_code == 202
     for k, v in {ex.FLAG: "true", "STAGE_C_MERGE_APP_ID": "1", "STAGE_C_MERGE_APP_INSTALLATION_ID": "2",
@@ -238,7 +238,7 @@ def test_the_tick_respects_the_pause_fence(j, monkeypatch):
         assert ex.tick(s) == []
 
 
-def test_the_merge_call_is_bounded_and_carries_only_the_installation_token(monkeypatch):
+def test_merge_call_bounded_installation_token(monkeypatch):
     seen = {}
 
     class Done:
@@ -260,7 +260,7 @@ def test_the_merge_call_is_bounded_and_carries_only_the_installation_token(monke
     assert ex.gh_merge(7, "a" * 40, "t", run=boom)[0] == 124                         # a failed call is "unknown", re-read
 
 
-def test_an_app_auth_failure_refuses_before_the_grant_is_spent(j, monkeypatch):
+def test_app_auth_failure_refuses_before_spend(j, monkeypatch):
     from app import stage_c_merge_app as app
     commit = _ready(j)
     gh = GitHub(j, commit)
@@ -273,7 +273,7 @@ def test_an_app_auth_failure_refuses_before_the_grant_is_spent(j, monkeypatch):
     assert _run(j, commit, gh, monkeypatch)["outcome"] == "MERGED"                  # the grant was still there
 
 
-def test_an_expiring_installation_token_is_refused(j, monkeypatch):
+def test_expiring_installation_token_refused(j, monkeypatch):
     commit = _ready(j)
     gh = GitHub(j, commit)
     assert _grant(j, commit).status_code == 202
@@ -282,7 +282,7 @@ def test_an_expiring_installation_token_is_refused(j, monkeypatch):
 
 
 # ------------------------------------------------------------------------------------------------ token revocation
-def test_the_token_is_revoked_right_after_a_successful_merge(j, monkeypatch):
+def test_token_revoked_after_successful_merge(j, monkeypatch):
     commit = _ready(j)
     gh, tk = GitHub(j, commit), Tokens()
     assert _grant(j, commit).status_code == 202
@@ -292,7 +292,7 @@ def test_the_token_is_revoked_right_after_a_successful_merge(j, monkeypatch):
     assert _audits(j, "improvement.merge_executor.token_revoke_failed") == []
 
 
-def test_the_token_is_revoked_after_an_error_and_after_a_timeout(j, monkeypatch):
+def test_token_revoked_after_error_and_timeout(j, monkeypatch):
     commit = _ready(j)
     assert _grant(j, commit).status_code == 202
     tk = Tokens()
@@ -308,7 +308,7 @@ def test_the_token_is_revoked_after_an_error_and_after_a_timeout(j, monkeypatch)
     assert out["outcome"] == "UNKNOWN" and "tok-2" in tk.revoked                      # and after a timeout
 
 
-def test_tokens_are_never_reused_and_a_revoked_one_is_refused(j, monkeypatch):
+def test_tokens_never_reused_revoked_refused(j, monkeypatch):
     commit = _ready(j)
     gh, tk = GitHub(j, commit, merge_result="timeout"), Tokens()
     assert _grant(j, commit).status_code == 202
@@ -320,7 +320,7 @@ def test_tokens_are_never_reused_and_a_revoked_one_is_refused(j, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["HTTP_500", "Timeout", "ConnectError"])
-def test_a_failed_revocation_is_never_recorded_as_revoked(j, monkeypatch, failure):
+def test_failed_revocation_never_recorded(j, monkeypatch, failure):
     commit = _ready(j)
     gh, tk = GitHub(j, commit), Tokens([failure] * 3)
     assert _grant(j, commit).status_code == 202
@@ -343,7 +343,7 @@ def test_a_failed_revocation_is_never_recorded_as_revoked(j, monkeypatch, failur
         assert len(j.w.client().get("/stage-c/state", headers=ASSERT).json()["merge_warnings"]) == 1   # on the Desk's read model
 
 
-def test_a_revocation_that_succeeds_on_retry_is_recorded_as_revoked(j, monkeypatch):
+def test_retry_revocation_recorded_revoked(j, monkeypatch):
     commit = _ready(j)
     gh, tk = GitHub(j, commit), Tokens(["HTTP_500"])
     assert _grant(j, commit).status_code == 202

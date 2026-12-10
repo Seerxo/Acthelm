@@ -129,7 +129,7 @@ def _takeover_in_its_own_session(bind, task_id, task_key, agent_key):
         other.commit()
 
 
-def test_postgres_owner_change_during_coder_writes_no_later_pipeline_state(db, monkeypatch, tmp_path):
+def test_pg_owner_change_no_later_state(db, monkeypatch, tmp_path):
     hooks = {}
     pipeline(monkeypatch, tmp_path, hooks)
     task = write_task(db)

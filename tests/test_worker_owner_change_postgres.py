@@ -39,7 +39,7 @@ def _reassign_out_of_band(engine, agent_key="ceo", *, audited=True):
 
 
 @pytest.mark.parametrize("audited", [True, False])
-def test_a_real_agent_change_mid_run_blocks_with_an_event_and_is_never_requeued(engine, monkeypatch, audited):
+def test_agent_change_blocks_never_requeued(engine, monkeypatch, audited):
     _task(engine)
     out = _tick(engine, During([GOOD], lambda: _reassign_out_of_band(engine, audited=audited)))
     t, runs, actions, children, _ = _row(engine)
@@ -53,7 +53,7 @@ def test_a_real_agent_change_mid_run_blocks_with_an_event_and_is_never_requeued(
     assert _row(engine)[0].status == T.BLOCKED
 
 
-def test_an_ownership_transfer_while_in_progress_is_refused_and_the_attempt_finishes(engine):
+def test_transfer_in_progress_refused(engine):
     _task(engine)
     codes = []
 
@@ -67,7 +67,7 @@ def test_an_ownership_transfer_while_in_progress_is_refused_and_the_attempt_fini
     assert out["verdict"] == "APPROVED" and t.status == T.REVIEW and _blocked_events(engine) == []
 
 
-def test_a_newer_claim_is_never_blocked_by_the_old_run_even_after_a_reassignment(engine):
+def test_newer_claim_not_blocked_by_old(engine):
     _task(engine)
 
     def reassign_requeue_reclaim():

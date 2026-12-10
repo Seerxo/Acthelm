@@ -34,7 +34,7 @@ def launcher(db, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("value", [None, {}, {"paused": True}, {"paused": 0}, {"paused": "false"}])
-def test_unknown_or_paused_state_never_authorizes_a_coder(db, tmp_path, monkeypatch, value):
+def test_paused_state_never_authorizes_coder(db, tmp_path, monkeypatch, value):
     if value is not None:
         db.add(models.ControlState(key="agents_paused", value=value, updated_by="founder"))
         db.commit()

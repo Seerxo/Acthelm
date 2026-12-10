@@ -205,7 +205,7 @@ def _rows(db):
 
 
 @pytest.mark.parametrize("bad", ["NaN", "Infinity", "-Infinity"])
-def test_a_non_finite_reading_is_rejected_by_name_and_does_not_lose_the_valid_ones(bad):
+def test_non_finite_reading_rejected_by_name(bad):
     db = _db()
     out = polar_metrics.sync(db, "tok", NOW, _raw_client(_month(revenue=bad if False else 100, monthly_recurring_revenue=bad,
                                                                 active_subscriptions=5).replace('"' + bad + '"', bad)))
@@ -218,7 +218,7 @@ def test_a_non_finite_reading_is_rejected_by_name_and_does_not_lose_the_valid_on
 @pytest.mark.parametrize("field,value", [("active_subscriptions", -1), ("active_subscriptions", 2.5),
                                          ("monthly_recurring_revenue", -100)],
                          ids=["subs-neg", "subs-frac", "mrr-neg"])
-def test_negative_fractional_or_impossible_values_are_never_persisted(field, value):
+def test_impossible_values_never_persisted(field, value):
     db = _db()
     period = {"revenue": 100, "monthly_recurring_revenue": 6000, "active_subscriptions": 5, field: value}
     out = polar_metrics.sync(db, "tok", NOW, _client({"periods": [{"timestamp": "2026-10-06T00:00:00Z", **period}],
@@ -242,7 +242,7 @@ def test_legitimate_zero_and_a_negative_net_revenue_are_kept():
 @pytest.mark.parametrize("body", ["[]", '"x"', "5", "null", '{"periods": "x", "totals": []}', '{"periods": [1, "a"], "totals": 3}',
                                   "<html>Bearer " + "t" * 40, ""],
                          ids=["list", "string", "int", "null", "bad-periods", "bad-items", "html", "empty"])
-def test_a_malformed_envelope_never_raises_or_leaks_and_trusts_nothing_from_the_bad_block(body):
+def test_malformed_envelope_never_raises_leaks(body):
     db = _db()
     out = polar_metrics.sync(db, "t" * 40, NOW, _raw_client(body))
     assert out["rejected"] and "t" * 20 not in str(out)                       # said out loud, no body echoed
@@ -288,7 +288,7 @@ def test_exit_status_is_nonzero_when_readings_were_rejected(monkeypatch, capsys)
 
 @pytest.mark.parametrize("lifetime", [[], 5, "x", {"totals": 3}, {"totals": []}, {"totals": {"revenue": False}},
                                       {"totals": {"revenue": "12"}}, {"totals": {"revenue": float("nan")}}])
-def test_a_malformed_all_time_response_is_reported_and_the_month_still_counts(lifetime):
+def test_malformed_all_time_month_still_counts(lifetime):
     """Codex P2 on PR #195: a falsy or malformed lifetime value was skipped silently, so the run looked clean."""
     db = _db()
     out = polar_metrics.sync(db, "tok", NOW, _client(POLAR, [], lifetime=lifetime))

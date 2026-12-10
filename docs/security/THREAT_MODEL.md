@@ -19,9 +19,9 @@ public source → CI runner → artifact → release gateway → production host
 
 | Threat | Control | Evidence |
 |---|---|---|
-| A malicious pull request runs code on company infrastructure | Every job runs on a fresh GitHub-hosted `ubuntu-24.04` VM; no self-hosted label is allowed | Tested: `tests/test_trust_boundary.py::test_every_workflow_runs_on_a_github_hosted_runner` |
-| A pull request gains secrets or write access | No workflow names a secret; every token is read-only; privileged triggers (`pull_request_target`, `workflow_run`, comment triggers) are forbidden | Tested: `test_secrets_are_named_only_where_allowed`, `test_write_scopes_are_only_the_allowed_ones`, `test_no_privileged_trigger` |
-| A compromised or moved action tag | Every third-party action is pinned to a full commit SHA | Tested: `test_every_action_is_pinned_to_a_full_commit` |
+| A malicious pull request runs code on company infrastructure | Every job runs on a fresh GitHub-hosted `ubuntu-24.04` VM; no self-hosted label is allowed | Tested: `tests/test_trust_boundary.py::test_every_workflow_on_github_hosted` |
+| A pull request gains secrets or write access | No workflow names a secret; every token is read-only; privileged triggers (`pull_request_target`, `workflow_run`, comment triggers) are forbidden | Tested: `test_secrets_are_named_only_where_allowed`, `test_write_scopes_only_allowed_ones`, `test_no_privileged_trigger` |
+| A compromised or moved action tag | Every third-party action is pinned to a full commit SHA | Tested: `test_every_action_pinned_full_commit` |
 | Checkout credentials persist into later steps | `persist-credentials: false` on checkouts | Tested for the readiness workflow; reviewed for the others |
 | Secrets committed by a contributor | TruffleHog on every pull request and push; `.gitignore` covers keys, `.env`, dumps | Workflow `secret-scan`; GitHub push protection is an **assumption** until enabled on the repository |
 | Vulnerable dependencies | OSV scan on dependency changes and weekly; pinned versions | Workflow `dependency-scan` |

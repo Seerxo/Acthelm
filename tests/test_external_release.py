@@ -78,7 +78,7 @@ def test_matching_new_evidence_releases_once_with_audit_and_preserves_attempts(d
     {"payload": []},
     {"occurred_at": NOW-timedelta(days=1)}, {"occurred_at": NOW+timedelta(minutes=1)},
 ])
-def test_wrong_stale_future_or_unproven_event_never_wakes_a_model(db, change):
+def test_wrong_stale_unproven_event_no_wake(db, change):
     task = waiting(db); terminal(db, **change)
     fake = FakeProvider("claude", [])
     out = worker.run_once(db, {"claude": fake}, SPECS)
@@ -89,7 +89,7 @@ def test_wrong_stale_future_or_unproven_event_never_wakes_a_model(db, change):
 
 @pytest.mark.parametrize("gate", ["feature_off", "opt_out", "approval", "risk", "write",
     "agent_disabled", "underspecified", "legacy_wait", "malformed_wait"])
-def test_release_cannot_bypass_existing_authority_and_eligibility_gates(db, monkeypatch, gate):
+def test_release_cannot_bypass_authority_gates(db, monkeypatch, gate):
     task = waiting(db); terminal(db)
     if gate == "feature_off": monkeypatch.setattr(worker, "ENABLE_AUTOMATIC_EXTERNAL_RELEASE", False)
     elif gate == "opt_out": task.context = {**task.context, "autonomous": False}
@@ -143,7 +143,7 @@ def test_failed_audit_rolls_back_the_release_and_evidence_together(db, monkeypat
     assert "external_release" not in task.context and count(db, "EXTERNAL_WAIT_RELEASED") == 0
 
 
-def test_released_evidence_reaches_the_agent_as_untrusted_data_and_result_stops_at_review(db):
+def test_evidence_untrusted_result_stops_review(db):
     class CapturingProvider(FakeProvider):
         def _run(self, prompt, schema, **kwargs):
             self.prompt = prompt
@@ -162,7 +162,7 @@ def test_released_evidence_reaches_the_agent_as_untrusted_data_and_result_stops_
     {"after_event_id": True}, {"after_event_id": -1}, {"match": {}},
     {"match": {"job": []}}, {"match": {"status": [True]}}, {"unknown": "evaluate me"},
 ])
-def test_malformed_conditions_fail_closed_without_poisoning_the_tick(db, change):
+def test_malformed_conditions_fail_closed_tick(db, change):
     task = waiting(db); terminal(db)
     task.context = {**task.context, "external_wait": {**task.context["external_wait"], **change}}
     db.commit(); out = worker.run_once(db, {}, SPECS); db.refresh(task)
@@ -226,7 +226,7 @@ def test_daily_budget_holds_execution_but_not_external_release(db):
 
 
 @pytest.mark.parametrize("exhausted", [False, True])
-def test_backoff_and_attempt_limits_hold_execution_not_external_evidence(db, exhausted):
+def test_backoff_attempt_limits_hold_exec_only(db, exhausted):
     task = waiting(db, retry_count=1, result="previous result")
     if exhausted: task.retry_count = task.max_attempts
     run = models.AgentRun(agent_id=task.assigned_agent_id, task_id=task.id, provider="claude",
@@ -279,7 +279,7 @@ def test_rearm_does_not_replay_the_previously_released_event_even_with_old_curso
 
 @pytest.mark.parametrize("status", [enums.TaskStatus.WAITING_APPROVAL, enums.TaskStatus.BLOCKED,
     enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED, enums.TaskStatus.REVIEW])
-def test_relaxed_dispatch_check_cannot_admit_other_non_ready_states(db, status):
+def test_relaxed_dispatch_no_other_nonready(db, status):
     from app import dispatch
     task = _task(db, status=status)
     agent = db.get(models.Agent, task.assigned_agent_id)

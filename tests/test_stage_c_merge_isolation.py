@@ -21,7 +21,7 @@ def _mounts(service: dict) -> list[str]:
     return [v if isinstance(v, str) else f'{v.get("source")}:{v.get("target")}' for v in service.get("volumes", [])]
 
 
-def test_the_key_is_mounted_read_only_into_the_merge_host_and_nowhere_else():
+def test_key_mounted_ro_only_in_merge_host():
     holders = {name: svc for name, svc in COMPOSE["services"].items() if any(KEY_TARGET in m for m in _mounts(svc))}
     assert list(holders) == ["company-stage-c-merge"]
     assert all(m.endswith(":ro") for m in _mounts(holders["company-stage-c-merge"]) if KEY_TARGET in m)
@@ -29,12 +29,12 @@ def test_the_key_is_mounted_read_only_into_the_merge_host_and_nowhere_else():
     assert host.startswith("${STAGE_C_MERGE_APP_KEY_HOST") and "/dev/null" in host            # absent key = a refused device
 
 
-def test_only_the_worker_gets_the_dedicated_key_group():
+def test_only_worker_gets_key_group():
     holders = [n for n, svc in COMPOSE["services"].items() if svc.get("group_add")]
     assert holders == ["company-stage-c-merge"] and "STAGE_C_MERGE_APP_KEY_GID" in COMPOSE["services"]["company-stage-c-merge"]["group_add"][0]
 
 
-def test_no_other_service_receives_the_key_path_or_any_app_setting():
+def test_no_other_service_gets_key():
     for name, svc in COMPOSE["services"].items():
         env = svc.get("environment") or {}
         env = env if isinstance(env, dict) else dict(e.split("=", 1) for e in env)
@@ -42,7 +42,7 @@ def test_no_other_service_receives_the_key_path_or_any_app_setting():
         assert (name == "company-stage-c-merge") == bool(has), (name, has)
 
 
-def test_the_key_never_enters_an_image_or_the_shared_jobs_directory():
+def test_key_never_in_image_or_jobs():
     assert not re.search(r"(?i)\.pem|stage-c-merge-app|APP_KEY", DOCKERFILE)
     jobs = "/srv/company-coder/jobs"
     assert not KEY_TARGET.startswith(jobs) and ":".join(["", ""]) not in KEY_TARGET
@@ -50,14 +50,14 @@ def test_the_key_never_enters_an_image_or_the_shared_jobs_directory():
     assert [m for m in _mounts(worker) if jobs in m] == [f"{jobs}:{jobs}"]                  # the one path shared with the launcher
 
 
-def test_the_worker_is_not_root_and_cannot_gain_privileges():
+def test_worker_not_root_no_privileges():
     assert re.search(r"(?m)^USER worker$", _stage("worker")) and "useradd --create-home --uid 10001 worker" in _stage("worker")
     worker = COMPOSE["services"]["company-worker"]
     assert worker["read_only"] is True and worker["cap_drop"] == ["ALL"] and "no-new-privileges:true" in worker["security_opt"]
     assert not worker.get("privileged") and worker.get("pid") is None and worker.get("user") in (None, "10001")
 
 
-def test_the_coder_runs_in_its_own_container_and_mounts_only_the_job_copy(tmp_path, L):
+def test_coder_own_container_job_copy(tmp_path, L):
     assert re.search(r"(?m)^USER coder$", _stage("coder"))
     argv = L.docker_argv({"kind": "code", "provider": "claude", "timeout_s": 10}, CFG, tmp_path / "ws", "n")
     sources = [a.split("source=")[1].split(",")[0] for a in argv if a.startswith("type=bind")]
@@ -69,11 +69,11 @@ def test_the_coder_runs_in_its_own_container_and_mounts_only_the_job_copy(tmp_pa
     assert all(not re.search(r"(?i)merge|app_key|private", a) for a in env)
 
 
-def test_no_service_mounts_the_docker_socket():
+def test_no_service_mounts_docker_socket():
     assert not any("docker.sock" in m for svc in COMPOSE["services"].values() for m in _mounts(svc))
 
 
-def test_the_merge_call_gets_only_a_minimal_environment(monkeypatch):
+def test_merge_call_gets_only_minimal_env(monkeypatch):
     from app import stage_c_merge_executor as ex
     monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
     for k, v in {"DATABASE_URL": "postgres://secret", "STAGE_C_MERGE_APP_KEY_FILE": KEY_TARGET, "GH_TOKEN": "worker-token",
@@ -89,7 +89,7 @@ def test_the_merge_call_gets_only_a_minimal_environment(monkeypatch):
     assert "worker-token" not in repr(seen) and "postgres" not in repr(seen) and KEY_TARGET not in repr(seen)
 
 
-def test_key_bytes_do_not_reach_exceptions_or_logs(tmp_path, caplog):
+def test_key_bytes_not_in_exceptions_or_logs(tmp_path, caplog):
     from app import stage_c_merge_app as app
     pem = tmp_path / "k.pem"
     pem.write_text("-----BEGIN PRIVATE KEY-----\nTOPSECRETKEYMATERIAL\n-----END PRIVATE KEY-----\n")

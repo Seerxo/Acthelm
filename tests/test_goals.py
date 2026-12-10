@@ -67,7 +67,7 @@ def test_unpinned_selector_with_multiple_sources_is_unavailable():
     assert view["latest"] is None and view["progress"] is None
 
 
-def test_source_pinned_selector_remains_authoritative_when_another_source_reports():
+def test_pinned_selector_stays_authoritative():
     db = _db()
     g = _goal(db, selector=schemas.GoalSelector(**SEL, source="youtube-data-api"))
     _observe(db, 12_500, source="youtube-data-api")
@@ -77,7 +77,7 @@ def test_source_pinned_selector_remains_authoritative_when_another_source_report
     assert view["latest"]["source"] == "youtube-data-api" and view["progress"] == 0.25
 
 
-def test_pinned_source_going_quiet_is_not_replaced_by_a_fresher_source():
+def test_pinned_source_quiet_not_replaced():
     db = _db()
     g = _goal(db, selector=schemas.GoalSelector(**SEL, source="youtube-data-api"))
     _observe(db, 11_000, at=NOW - timedelta(days=9), source="youtube-data-api")
@@ -89,7 +89,7 @@ def test_pinned_source_going_quiet_is_not_replaced_by_a_fresher_source():
     assert view["progress"] == 0.1
 
 
-def test_future_dated_observation_is_not_goal_evidence():
+def test_future_dated_obs_not_goal_evidence():
     db = _db()
     g = _goal(db)
     # Relative to the real clock: progress() evaluates at call time, and NOW is fixed at import.
@@ -207,12 +207,12 @@ def test_desk_priority_carries_measured_progress_and_serving_work():
 
 @pytest.mark.parametrize("raw, expected", [
     (None, None), ("12,400", 12400.0), ("1_000", 1000.0), ("  7 ", 7.0), ("1e3", 1000.0)])
-def test_number_parses_plain_and_formatted_values(raw, expected):
+def test_number_parses_plain_and_formatted(raw, expected):
     assert goals.number(raw) == expected
 
 
 @pytest.mark.parametrize("raw", ["abc", "nan", "inf"])
-def test_number_rejects_non_numeric_and_non_finite_text(raw):
+def test_number_rejects_non_numeric_non_finite(raw):
     assert goals.number(raw) is None
 
 
@@ -235,7 +235,7 @@ def test_number_rejects_non_numeric_and_non_finite_text(raw):
     ({"subject": "youtube:channel", "metric": "views", "source": 5}, False),
 ], ids=["minimal", "window", "null-source", "full", "none", "string", "list", "no-subject", "empty-subj",
         "int-subject", "no-metric", "empty-metric", "int-metric", "int-window", "empty-source", "int-source"])
-def test_selector_valid_accepts_only_well_formed_selectors(selector, expected):
+def test_selector_valid_accepts_only_well_formed(selector, expected):
     assert goals.selector_valid(selector) is expected
 
 

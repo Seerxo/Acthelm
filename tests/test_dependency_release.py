@@ -41,7 +41,7 @@ def test_all_dependencies_done_releases_to_ready_with_audit(db):
 @pytest.mark.parametrize("status", [enums.TaskStatus.REVIEW, enums.TaskStatus.IN_PROGRESS,
                                      enums.TaskStatus.READY, enums.TaskStatus.CANCELLED,
                                      enums.TaskStatus.FAILED])
-def test_one_unfinished_dependency_keeps_it_parked(db, status):
+def test_one_unfinished_dep_keeps_parked(db, status):
     task = parked(db, deps=(dep(db, "TASK-0201", enums.TaskStatus.DONE), dep(db, "TASK-0202", status)))
     assert worker.release_dependency_waits(db) == []
     db.refresh(task)

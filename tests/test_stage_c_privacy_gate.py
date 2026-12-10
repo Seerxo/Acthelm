@@ -168,7 +168,7 @@ def test_recovery_publication_goes_through_the_same_gate(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("move", ["commit", "workspace", "index", "branch", "remote", "error"])
-def test_commit_changed_after_the_scan_is_not_pushed(monkeypatch, tmp_path, move):
+def test_changed_after_scan_not_pushed(monkeypatch, tmp_path, move):
     remote, hooks, pushes = _setup(monkeypatch, tmp_path, "def test_metric():\n    assert 1 == 1\n")
     gate = stage_c_runner._privacy_stop
     def scan_then_move(db, worktree, *args, **kwargs):
@@ -240,7 +240,7 @@ TASK = SimpleNamespace(key="TASK-0100", title="t", description=OPS_NOTE, objecti
                        context={"customer": RECORD})
 
 
-def test_scan_covers_only_commits_new_to_the_push_target_even_when_the_tip_is_clean(repo, tmp_path):
+def test_scan_covers_only_new_commits(repo, tmp_path):
     path, base = repo
     remote = tmp_path / "fork.git"
     subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
@@ -370,7 +370,7 @@ def test_plain_python_names_in_the_objective_are_allowed(repo):
     "pilot user email is admin at company domain and password reset token expires tomorrow",
     "Founder note: customer account status is blocked until the payment provider confirms the refund for the pilot task",
 ], ids=["refund", "secret-key", "email-token", "account-status"])
-def test_individual_base_names_never_exempt_private_sentences(repo, sentence):
+def test_base_names_never_exempt_sentences(repo, sentence):
     path, _ = repo
     words = stage_c_runner._WORD.findall(sentence.casefold())
     # Every word is a NAME in valid code, but their sequence occurs only in comments and a literal.
@@ -408,7 +408,7 @@ def test_existing_base_function_signature_verbatim_is_allowed(repo):
     lambda text: "\n".join(f'x{i} = b"{word}"' for i, word in enumerate(text.split())),
 ], ids=["zero-width", "soft-hyphen", "fullwidth", "underscores", "camel-case", "per-literal",
         "per-f-literal", "per-b-literal"])
-def test_normalized_and_split_literal_private_text_is_blocked(repo, transform):
+def test_split_literal_private_text_blocked(repo, transform):
     path, base = repo
     note = "the founder needs a manual refund before the customer invoice is closed"
     task = SimpleNamespace(**{**vars(TASK), "description": note})
@@ -469,7 +469,7 @@ def test_copy_spanning_unchanged_and_added_lines_is_blocked(repo):
 
 
 @pytest.mark.parametrize("surface", ["blob", "message", "path"])
-def test_credential_in_earlier_commit_is_blocked_even_after_deletion(repo, surface):
+def test_earlier_commit_cred_blocked(repo, surface):
     path, base = repo
     canary = "".join(["github_", "pat_", "A1b2C3" * 6])
     filename = f"{canary}.py" if surface == "path" else "note.py"

@@ -97,7 +97,7 @@ def test_a_complete_restore_with_the_company_in_it_passes(tmp_path, counts):
     "22 8\n11 5", "9 8 11 5", "22 0 11 5",
 ], ids=["empty", "three", "five", "nan", "neg-1st", "neg-2nd", "neg-3rd", "neg-4th", "invalid", "newline",
         "low-first", "zero"])
-def test_restore_counts_must_prove_the_complete_nonnegative_company_sample(tmp_path, counts):
+def test_counts_must_prove_complete_sample(tmp_path, counts):
     out, [report] = _run(tmp_path, b"PGDMP", STUB, RESTORE_RC="0", COUNTS=counts)
     assert out.returncode == 1
     assert report["ok"] is False and report["integrity_verified"] is False

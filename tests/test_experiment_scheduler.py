@@ -172,7 +172,7 @@ def test_repeating_a_tick_is_idempotent_and_writes_no_second_audit_row():
     assert first.transitions == 2
 
 
-def test_waiting_experiments_report_the_same_state_each_tick_without_writing():
+def test_waiting_experiments_same_state_no_write():
     db = _db()
     _running(db)
     sched.tick(db, END, commit=True)
@@ -425,7 +425,7 @@ def _snapshot(db):
     (None, None), (None, "yes"), ("true", None), ("true", "no"), ("false", "yes"), ("yes", "yes"), ("1", "yes"),
     ("true", "YES"),
 ])
-def test_apply_and_run_if_enabled_need_both_switches_and_otherwise_change_nothing(monkeypatch, enabled, apply):
+def test_apply_needs_both_switches_no_change(monkeypatch, enabled, apply):
     for name, value in (("EXPERIMENT_SCHEDULER_ENABLED", enabled), ("EXPERIMENT_SCHEDULER_APPLY", apply)):
         if value is None:
             monkeypatch.delenv(name, raising=False)
@@ -558,7 +558,7 @@ def test_stuck_experiments_beyond_the_scan_cap_cannot_hide_newer_work(monkeypatc
     assert _snapshot(db)[1] == rows[0]   # once everything has been seen, repeated laps write no audit rows
 
 
-def test_without_advances_one_scheduler_examines_every_candidate_within_ceil_n_over_cap_ticks(monkeypatch):
+def test_without_advances_all_examined(monkeypatch):
     """Nothing here can advance, so the limit never stops a tick: min(limit, SCAN_CAP) = SCAN_CAP."""
     monkeypatch.setattr(sched, "SCAN_CAP", 4)
     db = _db()
@@ -571,7 +571,7 @@ def test_without_advances_one_scheduler_examines_every_candidate_within_ceil_n_o
 
 @pytest.mark.parametrize("value", [None, {"after_id": -3}, {"after_id": "7"}, {"after_id": True}, "garbage",
                                    {"after_id": 10 ** 9}, {"after_id": 2 ** 31}, {"after_id": 10 ** 20}])
-def test_a_missing_or_corrupt_cursor_only_restarts_the_rotation(value):
+def test_missing_or_corrupt_cursor_only_restarts(value):
     db = _db()
     exp = _running(db)
     if value is not None:
@@ -604,7 +604,7 @@ def _examined(monkeypatch):
     return seen, tick_no
 
 
-def test_the_advancement_limit_slows_the_rotation_but_one_scheduler_still_reaches_every_candidate(monkeypatch):
+def test_advancement_limit_slows_rotation(monkeypatch):
     """N=30, SCAN_CAP=10, limit=2: ceil(N / SCAN_CAP) = 3 ticks is NOT enough (the old, wrong claim); the supported
     bound for one scheduler is ceil(N / min(limit, SCAN_CAP)) = 15, and the cursor passes >= 2 candidates a tick."""
     monkeypatch.setattr(sched, "SCAN_CAP", 10)
@@ -670,7 +670,7 @@ def _watchdog_on(monkeypatch, db, enabled=None, apply=None):
 
 
 @pytest.mark.parametrize("enabled,apply", [(None, None), ("true", None), (None, "yes"), ("false", "yes"), ("true", "no")])
-def test_the_watchdog_tick_leaves_experiments_alone_unless_both_switches_are_set(monkeypatch, enabled, apply):
+def test_watchdog_tick_idle_unless_both_switches(monkeypatch, enabled, apply):
     db = _db()
     exp = _running(db)                                   # its window is long over by the pinned real clock
     before = _audits(db)
@@ -680,7 +680,7 @@ def test_the_watchdog_tick_leaves_experiments_alone_unless_both_switches_are_set
     assert exp.status == enums.ExperimentStatus.RUNNING and _audits(db) == before
 
 
-def test_the_watchdog_tick_advances_an_elapsed_window_when_the_founder_enabled_both(monkeypatch):
+def test_watchdog_tick_advances_elapsed_window(monkeypatch):
     db = _db()
     exp = _running(db)
     watchdog = _watchdog_on(monkeypatch, db, "true", "yes")
@@ -713,7 +713,7 @@ def _pause(db, value):
 
 
 @pytest.mark.parametrize("value", [{"paused": True}, "garbage"])
-def test_paused_agents_stop_the_scheduler_and_the_skip_is_reported(value):
+def test_paused_agents_stop_scheduler_reported(value):
     # Break caught: the kill switch stopped the worker while the scheduler kept closing windows and evaluating.
     db = _db()
     exp = _running(db)

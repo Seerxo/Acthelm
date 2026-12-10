@@ -8,7 +8,7 @@ package verified against the integrity hashes in `desk/package-lock.json`) and `
 The checked-in generated assets are not the production artifact.
 Source changes do not require committing regenerated `app/static` files.
 The six committed asset blobs remain frozen by
-`test_the_committed_static_copy_is_frozen`.
+`test_committed_static_copy_frozen`.
 A deliberate refresh requires updating the pinned blobs in the same reviewed
 change. Committed asset changes remain in independent review scope.
 

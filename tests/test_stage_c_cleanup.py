@@ -140,7 +140,7 @@ def test_apply_cleans_once_and_preserves_evidence(db):
     ({"runs": ()}, "own_lease_execution_not_verified_inactive"),  # expired, and no run recorded at all
     ({"lease": "malformed"}, "lease_malformed"),
 ], ids=["not-ready", "not-testing", "run-started", "other-lease", "own-live", "not-ended", "no-runs", "malformed"])
-def test_refusals_are_exact_and_nothing_changes(db, kw, reason):
+def test_refusals_exact_nothing_changes(db, kw, reason):
     _seed(db, **kw)
     before = _snap(db) if kw.get("lease") != "none" else None
     plan = cc.preview_cleanup(db, KEY, now=NOW)
@@ -217,7 +217,7 @@ def test_plain_actor_is_not_authority(db, make):
     {"audit": False},  # founder prefix but the endpoint never recorded the decision
     {"audit_actor": "operator:host"},  # the recorded decider is someone else
 ])
-def test_approval_must_be_granted_bound_and_fresh(db, kw):
+def test_approval_must_granted_bound_fresh(db, kw):
     _seed(db)
     plan = cc.preview_cleanup(db, KEY, now=NOW)
     auth = _approve(db, plan, **kw)
@@ -375,7 +375,7 @@ def test_postgres_injected_failure_rolls_back_everything(pg, monkeypatch):
     (ai.from_caller("desk"), 403), (ai.Principal("operator", FOUNDER.id), 403),  # founder-looking id, wrong kind
     (ai.Principal("founder", "founder"), 403),  # legacy string as a founder-kind principal
 ])
-def test_only_a_verified_founder_request_can_mint_authority(principal, code):
+def test_only_founder_request_mints_auth(principal, code):
     with pytest.raises(HTTPException) as e:
         cc.TrustedBoundary.issue(_req(principal) if principal else None, "APR-1")
     assert e.value.status_code == code
@@ -441,7 +441,7 @@ def test_postgres_worker_claim_after_preview_makes_apply_refuse(pg):
         assert _snap(c) == before and c.scalar(select(models.Task)).status == enums.TaskStatus.IN_PROGRESS
 
 
-def test_postgres_worker_claim_racing_an_uncommitted_cleanup_claims_nothing(pg):
+def test_pg_claim_racing_claims_nothing(pg):
     with Session(pg) as s:
         _seed(s)
         plan = cc.preview_cleanup(s, KEY, now=NOW)

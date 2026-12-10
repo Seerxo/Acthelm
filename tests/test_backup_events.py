@@ -47,7 +47,7 @@ def test_verified_backup_event_releases_only_the_matching_wait(monkeypatch):
     {"checksum": None}, {"checksum": "not-a-sha256"}, {"destination": None},
     {"size_bytes": 0}, {"error": "verification failed"},
 ])
-def test_incomplete_or_contradictory_report_never_emits_success(changes):
+def test_contradictory_report_no_success(changes):
     with _db() as db:
         main.report_backup(report(**changes), db)
         assert db.scalar(select(func.count()).select_from(models.Event).where(

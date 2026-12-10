@@ -201,7 +201,7 @@ def test_the_measurement_rule_stays_attended_with_the_switch_on(monkeypatch):
     (True, True, "research", "duplicate-create", enums.TaskStatus.REVIEW),
     (True, True, "research", "no-create-row", enums.TaskStatus.REVIEW),
 ], ids=itertools.count())
-def test_goal_gap_closes_only_after_an_owned_read_only_child(monkeypatch, close, auto_ready, kind, creator, expected):
+def test_goal_gap_closes_after_owned_child(monkeypatch, close, auto_ready, kind, creator, expected):
     """The whole loop: verified goal -> CEO plan -> a policy-routed child -> review or done."""
     from app import registry, worker
     from tests.test_worker import FakeProvider
@@ -338,7 +338,7 @@ def test_invalid_measurement_never_triggers_achievement_or_trajectory_planning()
     assert g.id and _task(db).context["evidence"]["reason_code"] == "FUTURE_OBSERVATION"
 
 
-def test_explanation_change_does_not_duplicate_open_work_and_reruns_are_idempotent():
+def test_explanation_change_no_duplicate_work():
     db = _db()
     g = _goal(db)
     _observe(db, 3500)
@@ -408,7 +408,7 @@ def test_invalid_goal_config_only_repair_task(field, value, code, reading):
 
 
 @pytest.mark.parametrize("selector", [{"subject": "youtube:channel"}, "views", ["subject"], 7, {**SEL, "source": 3}])
-def test_malformed_persisted_selector_is_a_config_repair_not_an_exception(selector, caplog):
+def test_malformed_selector_is_config_repair(selector, caplog):
     db = _db()
     g = _goal(db)
     g.metric_selector = selector
@@ -465,7 +465,7 @@ def test_config_repair_cooldown_and_autonomy_switch(monkeypatch):
 
 @pytest.mark.parametrize("selector", [{}, [], "", 0, False])
 @pytest.mark.parametrize("reading", [True, False])
-def test_falsy_malformed_selector_is_a_config_repair_not_a_silent_skip(selector, reading, monkeypatch):
+def test_falsy_selector_config_repair_no_skip(selector, reading, monkeypatch):
     monkeypatch.setenv("RECONCILER_AUTONOMOUS_PLANNING", "true")
     db = _db()
     g = _goal(db, days_in=90)
@@ -494,7 +494,7 @@ def _task_count(db):
 
 
 @pytest.mark.parametrize("value", [{"paused": True}, ["not", "a", "dict"]])
-def test_paused_or_malformed_pause_state_skips_reconcile_and_says_so(value):
+def test_paused_state_skips_reconcile_says_so(value):
     # Break caught: the kill switch stopped the worker but the reconciler kept opening tasks every tick.
     db = _db()
     _goal(db)
@@ -520,7 +520,7 @@ def test_unreadable_pause_state_counts_as_paused(monkeypatch):
     assert out.paused is True and _task_count(db) == 0
 
 
-def test_the_heartbeat_records_a_paused_skip_without_claiming_goals_were_checked():
+def test_heartbeat_paused_skip_no_goals_checked():
     from app import reconciler_heartbeat as hb
     db = _db()
     _goal(db)

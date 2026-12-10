@@ -385,7 +385,7 @@ def test_recovery_waits_for_in_flight_alert_before_closing_condition():
         assert len(adapter.sent) == 2
 
 
-def test_uncertain_in_flight_alert_latches_recovery_for_founder_review():
+def test_uncertain_alert_latches_recovery():
     engine = create_engine("sqlite://")
     models.Base.metadata.create_all(engine)
 
@@ -566,7 +566,7 @@ def test_delayed_older_watchdog_episode_cannot_block_current_recovery():
         assert len(adapter.sent) == 2
 
 
-def test_repeated_recovery_dispatch_preserves_pending_decision_and_sends_once():
+def test_repeated_recovery_sends_once():
     engine = create_engine("sqlite://")
     models.Base.metadata.create_all(engine)
     scope = "watchdog-condition:worker"
@@ -727,7 +727,7 @@ def test_slow_old_send_cannot_overwrite_new_watchdog_episode():
         db.close()
 
 
-def test_recovery_send_failure_is_persisted_as_ambiguous_not_resendable():
+def test_recovery_send_failure_ambiguous():
     engine = create_engine("sqlite://")
     models.Base.metadata.create_all(engine)
 
@@ -921,7 +921,7 @@ def test_uncertain_delivery_requires_explicit_delayed_retry():
         assert len(adapter.sent) == 1
 
 
-def test_founder_can_resume_exhausted_recovery_after_source_alert_is_sent():
+def test_founder_resumes_exhausted_recovery():
     engine = create_engine("sqlite://")
     models.Base.metadata.create_all(engine)
     adapter = _Adapter()

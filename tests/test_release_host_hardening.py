@@ -25,7 +25,7 @@ REMOTE = SOURCE[SOURCE.index("<<'REMOTE'\n"):SOURCE.index("\nREMOTE\n")]
     ("EXIT 7", False, 7),
     ("EXIT 0", True, 3),
 ])
-def test_follow_waits_after_ssh_disconnect_and_checks_the_same_deploy(tmp_path, exit_line, changed_pid, expected):
+def test_follow_waits_after_ssh_disconnect(tmp_path, exit_line, changed_pid, expected):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     (fake_bin / "ssh").write_text("""#!/usr/bin/env bash
@@ -177,7 +177,7 @@ def test_an_archive_entry_that_is_itself_writable_by_others_is_reported(tmp_path
 
 
 @pytest.mark.parametrize("content", [b"", b"not a tarball", b"\x1f\x8b\x08\x00garbage"])
-def test_a_corrupted_or_unreadable_archive_is_an_error_not_a_pass(tmp_path, content):
+def test_corrupt_archive_is_error_not_pass(tmp_path, content):
     archive = tmp_path / "src.tgz"
     archive.write_bytes(content)
     out = subprocess.run([sys.executable, str(VERIFY), "--root", str(tmp_path), "--archive", str(archive)],
@@ -295,7 +295,7 @@ def test_trusted_dir_accepts_a_clean_owned_chain(opt):
 
 
 @pytest.mark.parametrize("mode", [0o775, 0o757, 0o777, 0o1777])
-def test_trusted_dir_rejects_a_group_or_world_writable_directory_anywhere_on_the_path(opt, mode):
+def test_trusted_dir_rejects_writable_dir(opt, mode):
     (opt / "backups").mkdir()
     for target in (opt, opt / "backups"):
         target.chmod(mode)
@@ -322,7 +322,7 @@ def test_trusted_dir_rejects_a_directory_owned_by_someone_else(opt):
 
 
 @pytest.mark.parametrize("suffix", ["/backups/..", "/backups/.", "/./backups", "//backups"])
-def test_trusted_dir_rejects_dot_and_empty_components_even_when_they_would_resolve_to_a_trusted_dir(opt, suffix):
+def test_trusted_dir_rejects_dot_empty(opt, suffix):
     (opt / "backups").mkdir(mode=0o755)
     assert run_functions('trusted_dir "$1" "$2"', f"{opt}/backups", ME).returncode == 0
     out = run_functions('trusted_dir "$1" "$2"', f"{opt}{suffix}", ME)
@@ -345,7 +345,7 @@ def test_new_backup_dir_creates_a_fresh_private_directory(opt):
 
 
 @pytest.mark.parametrize("collision", ["dir", "file", "symlink-to-dir", "dangling-symlink"])
-def test_a_pre_created_deploy_path_is_refused_never_reused(opt, tmp_path, collision):
+def test_pre_created_deploy_path_refused(opt, tmp_path, collision):
     (opt / "backups").mkdir(mode=0o755)
     target = opt / "backups" / "deploy-STAMP"
     planted = tmp_path / "planted"
@@ -433,7 +433,7 @@ def test_gate_passes_a_clean_release_in_both_modes(release, enforce):
 
 
 @pytest.mark.parametrize("state", ["finding", "invalid-archive", "missing-path", "no-python"])
-def test_gate_names_each_state_and_never_reports_it_verified(release, tmp_path, state):
+def test_gate_names_each_state_never_verified(release, tmp_path, state):
     archive, python = None, None
     if state == "finding":
         (release.root / "scripts/companyctl").chmod(0o775)
@@ -474,7 +474,7 @@ def test_enforcement_is_off_in_source_and_its_abort_restores_files_before_any_sw
 
 @pytest.mark.parametrize("exit_code, output", [(1, "Traceback: interpreter broke"), (0, ""), (0, "OK-ish")],
                          ids=["crash", "empty", "ok-ish"])
-def test_an_exit_code_without_the_verifiers_own_verdict_is_unverified(release, tmp_path, exit_code, output):
+def test_exit_code_without_verdict_unverified(release, tmp_path, exit_code, output):
     fake = tmp_path / "fake-python"
     fake.write_text(f"#!/bin/sh\necho '{output}'\nexit {exit_code}\n")
     fake.chmod(0o755)
@@ -500,7 +500,7 @@ def trusted_uid(sudo_uid):
     (None, "0"), ("", "0"), ("1000", "1000"), ("0", "0"),
     ("1000; rm -rf /", "0"), ("-1", "0"), ("1e3", "0"), (" 1000", "0"),
 ])
-def test_only_root_and_the_numeric_sudo_invoker_are_trusted_owners(sudo_uid, expected):
+def test_only_root_sudo_invoker_trusted_owners(sudo_uid, expected):
     """The host's /opt/company-os is owned by the deploy user (semih, uid 1000), who already holds sudo:
     trusting that uid adds nothing an attacker in that account could not do via sudo. Anything that is
     not a plain number falls back to root only."""
