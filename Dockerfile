@@ -23,7 +23,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+ENV PYTHONDONTWRITEBYTECODE=1
+RUN python -m pip install --no-cache-dir --no-compile \
+    --require-hashes --only-binary=:all: -r requirements.txt
 
 COPY alembic.ini .
 COPY migrations ./migrations
