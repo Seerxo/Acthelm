@@ -86,7 +86,7 @@ def assert_waits(tmp_path):
     assert mod.main([str(tmp_path), "--founder-login", "founder"]) == 2          # unreadable: error, no guess
 
 
-def test_founder_id_format_matches_the_app_rule():
+def test_founder_id_format_matches_app_rule():
     """The checker keeps its own copy of the founder-id format guard (it must not import the app). Both must agree."""
     from app import approval_identity as ai
     checker = _mod()

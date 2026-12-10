@@ -23,7 +23,7 @@ def _children(db):
         models.Task.created_by == "task-materializer").order_by(models.Task.id)).scalars())
 
 
-def test_an_approved_run_creates_at_most_three_backlog_tasks_with_the_parents_scope():
+def test_approved_run_creates_max_three():
     db = _db()
     goal = models.Goal(title="MRR $100", metric="mrr", target="100", status=enums.GoalStatus.ACTIVE)
     db.add(goal)
@@ -70,7 +70,7 @@ def test_rejected_runs_cannot_create_proposals_even_when_called_directly():
     assert _children(db) == []
 
 
-def test_approved_proposals_are_not_duplicated_when_materialization_is_repeated():
+def test_approved_proposals_not_duplicated():
     from app import task_materializer
 
     db = _db()
@@ -83,7 +83,7 @@ def test_approved_proposals_are_not_duplicated_when_materialization_is_repeated(
 
 
 @pytest.mark.parametrize("change", ["status", "verdict", "task", "agent"])
-def test_materialization_requires_the_approved_completion_for_this_parent_and_owner(change):
+def test_materialize_needs_approved_completion(change):
     from app import task_materializer
 
     db = _db()
@@ -138,7 +138,7 @@ def _code(title, reason="", **extra):
     return [{"title": title, "reason": reason, "kind": "code_change", **extra}]
 
 
-def test_a_code_change_goes_to_the_developer_as_a_scoped_backlog_proposal_without_a_grant(monkeypatch):
+def test_code_change_to_developer_no_grant(monkeypatch):
     db = _handoff_db(monkeypatch)
     db.add(models.Agent(key="developer", role="developer", enabled=True)) if not db.scalar(
         select(models.Agent).where(models.Agent.key == "developer")) else None
@@ -188,7 +188,7 @@ def test_a_standing_grant_cannot_make_a_read_only_project_handoff_ready(monkeypa
     ("protected file", "Change app/main.py to loosen the auth check", [METRICS]),
     ("protected plus allowed", f"Edit {METRICS} and docker-compose.yml", [METRICS]),
 ], ids=["not-covered", "other-sha", "no-file", "protected", "protected-plus"])
-def test_handoff_is_never_ready_outside_the_founders_grant(monkeypatch, label, title, grant):
+def test_handoff_never_ready_outside_grant(monkeypatch, label, title, grant):
     if grant == "other-sha":
         db = _handoff_db(monkeypatch)
         from app import control
@@ -205,7 +205,7 @@ def test_handoff_is_never_ready_outside_the_founders_grant(monkeypatch, label, t
 
 
 @pytest.mark.parametrize("project", [None, "other-repo", "paused"])
-def test_handoff_without_an_admissible_project_never_becomes_autonomous(monkeypatch, project):
+def test_no_admissible_project_not_autonomous(monkeypatch, project):
     from app import task_materializer
 
     db = _handoff_db(monkeypatch, grant=[METRICS])
@@ -347,7 +347,7 @@ def test_ceo_to_research_to_developer_end_to_end(monkeypatch):
     assert db.get(models.AgentRun, out["run_id"]).tool_calls["materialized"]["handoff"][0]["ready"] is True
 
 
-def test_at_depth_one_only_a_code_change_may_go_deeper_and_the_rest_is_counted_as_dropped(monkeypatch):
+def test_depth_one_only_code_change_deeper(monkeypatch):
     db = _handoff_db(monkeypatch)
     out = _run(db, _depth1_research(db), [
         {"title": "Investigate more", "reason": "r", "kind": "research"},
@@ -357,7 +357,7 @@ def test_at_depth_one_only_a_code_change_may_go_deeper_and_the_rest_is_counted_a
     assert [k.context["kind"] for k in _children(db)] == ["code_change"] and mat["dropped"] == 2
 
 
-def test_the_developer_task_is_terminal_and_a_depth_one_task_with_no_code_change_still_drops_everything(monkeypatch):
+def test_developer_terminal_depth_one_drops(monkeypatch):
     db = _handoff_db(monkeypatch)
     deep = _task(db, key="TASK-0095", context={"autonomous": True, "scope": "company-os", "depth": 2,
                                                  "verify": {"must_contain": ["selftest-x", "TASK-0095"]}})

@@ -125,7 +125,7 @@ def ci_policy(tmp_path, **changes):
 
 
 @pytest.mark.parametrize("unused_statuses", [None, "not JSON", '[null]'])
-def test_actions_only_preflight_does_not_demand_commit_status_permission(tmp_path, unused_statuses):
+def test_actions_only_no_status_perm(tmp_path, unused_statuses):
     calls = []
 
     def run(argv, **kwargs):
@@ -145,7 +145,7 @@ def test_actions_only_preflight_does_not_demand_commit_status_permission(tmp_pat
 
 
 @pytest.mark.parametrize("contexts", [None, "", ["ci", "ci"]])
-def test_preflight_rejects_malformed_required_status_policy_before_any_read(tmp_path, contexts):
+def test_rejects_malformed_status_policy(tmp_path, contexts):
     path = ci_policy(tmp_path, required_statuses=contexts)
     report = pf.evaluate(**world(tmp_path, policy=path,
                                  run=lambda *args, **kwargs: pytest.fail("invalid policy must not query GitHub")))
@@ -239,7 +239,7 @@ def test_host_fact_tristate(tmp_path, fact, check):
 
 
 @pytest.mark.parametrize("proof", [None, {}, {"sez-company": None}, "not a mapping"])
-def test_missing_checks_command_proof_is_unknown(tmp_path, proof):
+def test_missing_checks_proof_unknown(tmp_path, proof):
     report = pf.evaluate(**world(tmp_path, host={**HOST, "checks_command_fingerprints": proof}))
     assert status(report, "checks_command") == "UNKNOWN"
     assert report["ready"] is False
@@ -248,7 +248,7 @@ def test_missing_checks_command_proof_is_unknown(tmp_path, proof):
 @pytest.mark.parametrize("fingerprint", [123, "not-a-hash", [], False, {},
     "A" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n"],
     ids=["int", "not-hex", "list", "false", "dict", "upper", "short", "long", "newline"])
-def test_malformed_checks_command_fingerprint_is_unknown(tmp_path, fingerprint):
+def test_malformed_fingerprint_unknown(tmp_path, fingerprint):
     report = pf.evaluate(**world(tmp_path, host={**HOST, "checks_command_fingerprints": {
         "sez-company": fingerprint}}))
     assert status(report, "checks_command") == "UNKNOWN"
@@ -286,7 +286,7 @@ def test_github_credential_presence_is_reported_without_revealing_it(tmp_path):
 
 
 @pytest.mark.parametrize("code", [401, 403, 404])
-def test_a_token_that_cannot_read_ci_statuses_is_not_ready(tmp_path, code):
+def test_token_cannot_read_ci_not_ready(tmp_path, code):
     report = pf.evaluate(**world(tmp_path, policy=ci_policy(tmp_path, required_statuses=["ci/test"]),
                                 run=lambda *a, **k: SimpleNamespace(
         returncode=1, stdout="secret body", stderr=f"secret token (HTTP {code})")))
@@ -297,7 +297,7 @@ def test_a_token_that_cannot_read_ci_statuses_is_not_ready(tmp_path, code):
     assert "Commit statuses: Read-only" in pf.render(report)
 
 
-def test_ci_access_checks_the_deployed_commit_using_only_the_worker_environment(tmp_path):
+def test_ci_access_worker_env_only(tmp_path):
     calls = []
 
     def run(argv, **kwargs):
@@ -345,7 +345,7 @@ def test_ci_access_unknown(tmp_path, result):
     (SimpleNamespace(returncode=0, stdout='{"workflow_runs": [null]}'), "UNKNOWN"),
     (SimpleNamespace(returncode=0, stdout='{"workflow_runs": []}'), "PASS"),
 ])
-def test_configured_actions_workflows_also_require_read_access(tmp_path, response, expected):
+def test_actions_workflows_need_read(tmp_path, response, expected):
     import yaml
 
     policy = yaml.safe_load(pf.stage_c_worker.POLICY.read_text())
@@ -408,7 +408,7 @@ def test_guardian_policy_must_name_exact_repository_and_branch(tmp_path):
     assert status(pf.evaluate(**world(tmp_path / "gone", policy=tmp_path / "nope.yaml")), "guardian_policy") == "FAIL"
 
 
-def test_project_profiles_require_one_supported_writer_and_keep_other_repos_read_only(tmp_path):
+def test_one_writer_others_read_only(tmp_path):
     import yaml
 
     raw = yaml.safe_load(pf.project_profiles.PROFILE_PATH.read_text())
@@ -460,7 +460,7 @@ def runner(answers):
     return run
 
 
-def test_collector_reports_only_booleans_shas_and_fingerprints_and_unknown_on_missing_tools(tmp_path):
+def test_collector_only_bools_shas_fingerprints(tmp_path):
     cfg = tmp_path / "launcher.json"
     cfg.write_text(json.dumps(LAUNCHER_CFG))
     claude = tmp_path / "claude.env"
@@ -487,7 +487,7 @@ def test_collector_reports_only_booleans_shas_and_fingerprints_and_unknown_on_mi
 @pytest.mark.parametrize("command", [
     ["true"], ["python", "-m", "pytest", "-q", "tests/test_packaging.py"],
     ["python", "-m", "pytest", "-q "]])
-def test_host_checks_command_must_run_the_complete_supported_suite(tmp_path, command):
+def test_checks_command_runs_full_suite(tmp_path, command):
     cfg = tmp_path / "launcher.json"
     cfg.write_text(json.dumps({"coder_image": IMAGE, "checks_images": {"sez-company": IMAGE},
                                "checks_commands": {"sez-company": command}}))
@@ -579,7 +579,7 @@ def answering_role_with(response):
 
 
 @pytest.mark.parametrize("granted", [{"push": True}, {"maintain": True}, {"admin": True, "push": True}])
-def test_an_agent_later_granted_upstream_write_is_never_ready(tmp_path, granted):
+def test_agent_granted_write_never_ready(tmp_path, granted):
     # Break caught (#192): "not the founder" alone passed, so seerxo-agent with Write could merge upstream.
     report = pf.evaluate(**world(tmp_path, run=answering_role_with(lambda a: role(**granted))))
     assert status(report, "worker_identity") == "FAIL" and report["ready"] is False
@@ -637,7 +637,7 @@ def test_host_facts_and_the_launcher_share_one_config_contract():
 
 @pytest.mark.parametrize("over", [{"network": "bridge"}, {"proxy": "http://evil:8888"}, {"extra": 1},
                                   {"checks_commands": {"sez-company": ["sh", "-c", "true"]}}])
-def test_host_facts_refuse_a_config_the_launcher_would_refuse(tmp_path, over):
+def test_host_facts_refuse_launcher_config(tmp_path, over):
     cfg = tmp_path / "launcher.json"
     cfg.write_text(json.dumps({**LAUNCHER_CFG, **over}))
     internal = runner({"docker network inspect": (0, '{"Internal": true}')})

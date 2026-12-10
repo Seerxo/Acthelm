@@ -43,7 +43,7 @@ def _restore_findings(db: Session) -> list:
 
 
 @pytest.mark.parametrize("history", ["no_restore_ever", "only_local_fallback_restores"], ids=["never", "local-only"])
-def test_no_verified_off_site_restore_ever_raises_a_high_restore_finding(history):
+def test_no_offsite_restore_raises_high_finding(history):
     now = datetime.now(timezone.utc)
     with _db() as db:
         _verified(db, now - timedelta(hours=2), restore=False, n=1)   # backups are fine: only the restore is missing
@@ -58,7 +58,7 @@ def test_no_verified_off_site_restore_ever_raises_a_high_restore_finding(history
     assert [(f.dedupe, f.severity) for f in found] == [("restore-never", enums.Severity.HIGH)]
 
 
-def test_a_fresh_verified_r2_restore_raises_nothing_and_a_stale_one_keeps_the_existing_alert():
+def test_fresh_r2_restore_raises_nothing():
     now = datetime.now(timezone.utc)
     with _db() as db:
         _verified(db, now - timedelta(hours=2), restore=False, n=1)
@@ -71,7 +71,7 @@ def test_a_fresh_verified_r2_restore_raises_nothing_and_a_stale_one_keeps_the_ex
         assert _restore_findings(db) == []
 
 
-def test_restore_never_pages_once_across_ticks_survives_local_restores_and_closes_on_fresh_r2(monkeypatch):
+def test_restore_pages_once_closes_on_fresh_r2(monkeypatch):
     sent = []
 
     def dispatch(session, event):

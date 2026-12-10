@@ -159,7 +159,7 @@ def _requeue_past_open_run(engine):
         db.commit()
 
 
-def test_aba_cancelled_then_claimed_again_rejects_the_old_result(engine):
+def test_aba_reclaim_rejects_old_result(engine):
     _task(engine)
 
     def cancel_and_reclaim():
@@ -177,7 +177,7 @@ def test_aba_cancelled_then_claimed_again_rejects_the_old_result(engine):
         assert worker.holds_attempt(db, worker._locked_task(db, t.id))
 
 
-def test_aba_cancelled_then_set_in_progress_by_hand_rejects_the_old_result(engine):
+def test_aba_manual_in_progress_rejects_old(engine):
     _task(engine)
 
     def cancel_and_take_over():
@@ -268,7 +268,7 @@ def test_the_successful_lifecycle_is_unchanged(engine):
 
 
 @pytest.mark.parametrize("seed", range(12))
-def test_a_cancel_racing_the_finalization_is_serialized_by_the_row_lock(engine, seed):
+def test_cancel_racing_finalization_row_lock(engine, seed):
     """The founder's cancel and the worker's result land at the same moment. Either order is fine, a mix never
     is: the result is written only if it committed before the cancel; the cancel is never lost. Outcomes seen:
     APPROVED (result first), SUPERSEDED (cancel first) and RESULT_SAVED (lock busy; recovery then discards it)."""

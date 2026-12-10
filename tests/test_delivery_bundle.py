@@ -41,7 +41,7 @@ def refused_code(mirror, ev):
     return exc.value.code
 
 
-def test_bundle_survives_discard_and_verifies(mirror, tmp_path):
+def test_bundle_survives_discard_verifies(mirror, tmp_path):
     root = tmp_path / "delivery"
     ev = evidence_for(mirror, root)
     jobs = tmp_path / "jobs"
@@ -82,7 +82,7 @@ def test_invalid_key_refused(mirror, tmp_path):
         sr.write_delivery_bundle(mirror["path"], mirror["base"], mirror["commit"], tmp_path, "bad key")
 
 
-def test_commit_restored_from_bundle_when_mirror_lost_it(mirror, tmp_path):
+def test_commit_restored_from_bundle(mirror, tmp_path):
     """After discard the mirror may no longer hold the delivered commit; the verified bundle brings it back."""
     ev = evidence_for(mirror, tmp_path / "delivery")
     empty = tmp_path / "empty-mirror"

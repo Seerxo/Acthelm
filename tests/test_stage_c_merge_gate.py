@@ -94,7 +94,7 @@ def test_pr_classification_uses_publication_identity_instead_of_branch_name():
         stage_c_merge_gate.task_for_pr(db, 7, renamed)
 
 
-def test_pr_authorization_fails_closed_if_task_disappears_after_classification(monkeypatch):
+def test_pr_auth_fails_closed_task_disappears(monkeypatch):
     db, _, facts = _ready()
     monkeypatch.setattr(db, "scalar", lambda statement: None)
 
@@ -131,7 +131,7 @@ def test_completion_retry_rejects_a_replayed_audit_row_with_wrong_identity():
     {"head_repo": "attacker/fork"},
     {"merge_commit": None},
 ])
-def test_unverified_github_merge_facts_never_create_completion_audit(changes):
+def test_unverified_gh_facts_no_completion_audit(changes):
     db, task, facts = _ready()
     receipt = stage_c_merge_gate.authorize(db, task, 7, SHA, facts)
     merged = {**facts, "state": "closed", "merged": True, "merged_by": stage_c_merge_gate.FOUNDER,
@@ -157,7 +157,7 @@ def test_authorization_refuses_unreviewed_or_moved_head():
 
 
 @pytest.mark.parametrize("status", [enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED])
-def test_terminal_task_status_cannot_receive_new_merge_authorization(status):
+def test_terminal_task_cannot_get_merge_auth(status):
     db, task, facts = _ready()
     task.status = status
     with pytest.raises(ValueError, match="not in REVIEW state"):

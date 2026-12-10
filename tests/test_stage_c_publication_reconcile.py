@@ -48,7 +48,7 @@ def failed_publication(monkeypatch, tmp_path, request):
     return db, task, run, coded, providers, reads, remote
 
 
-def test_transient_pr_lookup_failure_recovers_delivery_without_another_execution(failed_publication):
+def test_transient_lookup_failure_recovers(failed_publication):
     db, task, run, coded, providers, reads, _ = failed_publication
     stage_c_worker.reconcile(db)
 
@@ -89,7 +89,7 @@ def test_b5_fork_publication_recovers_after_restart_without_another_coder_or_pr_
     fresh.close()
 
 
-def test_job_directory_loss_after_restart_recovers_the_pr_without_another_execution(failed_publication, monkeypatch):
+def test_job_dir_loss_recovers_pr_no_rerun(failed_publication, monkeypatch):
     import shutil
     db, task, run, coded, providers, reads, _ = failed_publication
     task_id, key = task.id, task.key
@@ -114,7 +114,7 @@ def test_job_directory_loss_after_restart_recovers_the_pr_without_another_execut
     fresh.close()
 
 
-def test_an_import_without_its_durable_bundle_never_recovers_from_the_mirror(failed_publication, monkeypatch):
+def test_import_no_bundle_never_recovers(failed_publication, monkeypatch):
     import shutil
     from app import stage_c_handoff
     db, task, run, coded, providers, reads, _ = failed_publication
@@ -137,7 +137,7 @@ def test_an_import_without_its_durable_bundle_never_recovers_from_the_mirror(fai
 
 @pytest.mark.parametrize("change", ["founder_block","keyed_founder_block", "owner", "contract", "paused_project", "read_only",
                                      "run_id", "commit", "receipt", "review", "run", "legacy", "task_key"])
-def test_unclear_or_changed_authority_never_reopens_a_block(failed_publication, change):
+def test_unclear_authority_keeps_block(failed_publication, change):
     db, task, run, _, _, reads, _ = failed_publication
     if change in ("founder_block", "keyed_founder_block"):
         audit.record(db, actor="founder", action="task.status", entity_type="task", entity_key=task.key,
@@ -175,7 +175,7 @@ def test_unclear_or_changed_authority_never_reopens_a_block(failed_publication, 
 @pytest.mark.parametrize("checkpoint", [None, {}, "bad", {"attempts": True, "next_check_at": "now"},
     {"attempts": 0, "next_check_at": "2026-10-01T00:00:00+00:00"},
     {"attempts": 1, "next_check_at": "2026-10-01T00:00:00"}])
-def test_malformed_recovery_checkpoint_does_not_reset_the_probe_budget(failed_publication, checkpoint):
+def test_bad_checkpoint_keeps_probe_budget(failed_publication, checkpoint):
     db, task, run, _, _, reads, _ = failed_publication
     run.tool_calls = {**run.tool_calls, "publication_recovery": checkpoint}
     db.commit()
@@ -232,7 +232,7 @@ def test_founder_takeover_during_the_read_wins(failed_publication, monkeypatch):
 
 
 @pytest.mark.parametrize("change", ["project", "review", "receipt", "paused"])
-def test_concurrent_restriction_is_visible_with_the_production_session_cache(failed_publication, monkeypatch, change):
+def test_concurrent_restriction_visible(failed_publication, monkeypatch, change):
     db, task, run, _, _, reads, _ = failed_publication
     db.expire_on_commit = False
     project = db.get(models.Project, task.project_id)

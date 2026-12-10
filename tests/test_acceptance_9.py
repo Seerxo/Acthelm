@@ -269,7 +269,7 @@ def _ready(j):
 
 
 # ------------------------------------------------------------------------------------------------ criterion 1
-def test_c1_desk_creates_the_objective(j):
+def test_c1_desk_creates_objective(j):
     r = j.desk_objective()
     t = j.ptask(r["key"])
     assert t.created_by == "founder" and t.objective and t.success_criteria
@@ -282,7 +282,7 @@ def test_c1_desk_creates_the_objective(j):
 
 
 # ------------------------------------------------------------------------------------------------ criterion 2
-def test_c2_safe_link_to_stage_c(j):
+def test_c2_safe_link_stage_c(j):
     j.desk_objective()
     j.plan()
     j.deliver_import(j.keys[0])
@@ -297,7 +297,7 @@ def test_c2_safe_link_to_stage_c(j):
 
 
 # ------------------------------------------------------------------------------------------------ criterion 3
-def test_c3_planning_is_ordered_bounded_and_gated(j):
+def test_c3_planning_ordered_bounded_gated(j):
     j.desk_objective()
     view = j.plan()
     a, b = view["subtasks"]
@@ -320,7 +320,7 @@ def test_c3_planning_is_ordered_bounded_and_gated(j):
 
 
 # ------------------------------------------------------------------------------------------------ criterion 4
-def test_c4_claude_develops_to_a_recorded_delivery(j):
+def test_c4_claude_develops_to_recorded_delivery(j):
     _to_delivery(j)
     commit = j.delivery_commit()
     assert j.hooks["opened"] == [] and j.scans == []                              # nothing pushed: DELIVERY_READY only
@@ -333,7 +333,7 @@ def test_c4_claude_develops_to_a_recorded_delivery(j):
 
 
 # ------------------------------------------------------------------------------------------------ criterion 5
-def test_c5_the_reviewer_is_not_the_coder(j):
+def test_c5_reviewer_not_coder(j):
     from app import stage_c_worker
     _to_delivery(j)
     assert j.reviewers["codex"].packets and not j.reviewers["claude"].packets    # Codex reviewed, Claude only coded
@@ -348,7 +348,7 @@ def test_c5_the_reviewer_is_not_the_coder(j):
 
 
 # ------------------------------------------------------------------------------------------------ criterion 6
-def test_c6_authorized_publication_ci_and_merge(j):
+def test_c6_authorized_publication_ci_merge(j):
     _to_delivery(j)
     commit = j.delivery_commit()
     assert "PR_OPEN" not in j.stages()
@@ -362,7 +362,7 @@ def test_c6_authorized_publication_ci_and_merge(j):
         assert s.scalar(select(models.AuditLog).where(models.AuditLog.action == h.DELIVERY_EVIDENCE)).after["commit"] == commit
 
 
-def test_c6_merge_within_founder_authority_only(j, monkeypatch):
+def test_c6_merge_only_within_founder_authority(j, monkeypatch):
     """C6: with a founder merge grant for the exact head, the executor merges through the existing gate and records it;
     without one nothing merges. (The credential is a dedicated GitHub App, off unless configured.)"""
     commit = _ready(j)
@@ -380,7 +380,7 @@ def test_c6_merge_within_founder_authority_only(j, monkeypatch):
     assert attempt()["outcome"] == "MERGED" and gh.merge_calls == [(999, commit)] and j.stages()[-1] == "MERGED"
 
 
-def test_c6_publication_requires_exact_founder_grant(j):
+def test_c6_publication_needs_founder_grant(j):
     _to_delivery(j)
     commit = j.delivery_commit()
 
@@ -395,7 +395,7 @@ def test_c6_publication_requires_exact_founder_grant(j):
 
 
 # ------------------------------------------------------------------------------------------------ criterion 7
-def test_c7_a_transport_failure_is_bounded_and_recovers(j):
+def test_c7_transport_failure_bounded_recovers(j):
     j.desk_objective()
     j.plan()
     assert j.handoff(j.keys[0]).status_code == 201
@@ -410,7 +410,7 @@ def test_c7_a_transport_failure_is_bounded_and_recovers(j):
 
 
 @pytest.mark.parametrize("owner_state", ["dead", "held", "unknown"])
-def test_c7_a_crashed_run_recovers_without_waiting_an_hour(
+def test_c7_crashed_run_recovers_without_wait(
     j, monkeypatch, owner_state
 ):
     from app import worker
@@ -451,7 +451,7 @@ def test_c7_a_crashed_run_recovers_without_waiting_an_hour(
 
 
 # ------------------------------------------------------------------------------------------------ criterion 8
-def test_c8_revoke_stops_the_claim(j):
+def test_c8_revoke_stops_claim(j):
     j.desk_objective()
     j.plan()
     j.deliver_import(j.keys[0])
@@ -461,7 +461,7 @@ def test_c8_revoke_stops_the_claim(j):
     assert _try_claim(j.w, j.imp.key) is not None                                  # a revoked grant never spends
 
 
-def test_c8_cancel_withdraws_the_import_and_stops_work(j):
+def test_c8_cancel_withdraws_import_stops_work(j):
     j.desk_objective()
     j.plan()
     j.deliver_import(j.keys[0])
@@ -472,7 +472,7 @@ def test_c8_cancel_withdraws_the_import_and_stops_work(j):
     assert j.grant().status_code != 201                                            # and a new one is refused for good
 
 
-def test_c8_pause_stops_deliveries_but_not_withdrawals(j):
+def test_c8_pause_stops_deliveries_not_withdraw(j):
     j.desk_objective()
     j.plan()
     assert j.handoff(j.keys[0]).status_code == 201
@@ -489,7 +489,7 @@ FOUNDER_ACTS = [("POST", "/desk/command"), ("POST", "/tasks/TASK-0001/plan"), ("
                 ("POST", "/tasks/TASK-0001/status"), ("POST", "/stage-c/acceptance")]
 
 
-def test_c9_every_founder_act_is_a_desk_reachable_route():
+def test_c9_founder_acts_are_desk_routes():
     """The Desk runs the chain as the verified founder; none of these is terminal-only."""
     routes = {(m, p) for m, p in FOUNDER_ACTS}
     reachable = {(m, p) for m, p in routes
@@ -497,7 +497,7 @@ def test_c9_every_founder_act_is_a_desk_reachable_route():
     assert reachable == routes, sorted(routes - reachable)
 
 
-def test_c9_the_desk_sees_the_delivery_and_the_close(j):
+def test_c9_desk_sees_delivery_close(j):
     _to_delivery(j)
     commit = j.delivery_commit()
     assert j.publish(commit)["verdict"] == "PR_OPEN"
@@ -512,7 +512,7 @@ def test_c9_the_desk_sees_the_delivery_and_the_close(j):
     assert r.status_code == 201, r.text
 
 
-def test_c9_a_verified_merge_closes_the_production_task_by_itself(j):
+def test_c9_verified_merge_closes_prod_task(j):
     """G3: production DONE stays the founder's act (j.close); Stage C then closes its import by itself, after reconciling, DONE."""
     from app import stage_c_close
     _to_delivery(j)
@@ -526,13 +526,13 @@ def test_c9_a_verified_merge_closes_the_production_task_by_itself(j):
         assert s.scalar(select(models.Task).where(models.Task.key == j.imp.key)).status == enums.TaskStatus.DONE
 
 
-def test_c9_merge_is_a_desk_route():
+def test_c9_merge_desk_route():
     assert api_auth._match(api_auth.FOUNDER_SCOPE, "POST", "/tasks/TASK-0001/merge")
     assert api_auth._match(api_auth.ENFORCE_ALWAYS, "POST", "/tasks/TASK-0001/merge")
 
 
 # ------------------------------------------------------------------------------------------------ rest of the final scope
-def test_scope_b_founder_desk_actions_that_exist(j):
+def test_scope_b_founder_desk_actions_exist(j):
     """C9 (what exists): publication grant, grants (one-task and standing, issue and revoke), cancel/close and host
     acceptance are founder routes the Desk reaches; the publication grant takes `publish_commit`."""
     from app import schemas
@@ -542,14 +542,14 @@ def test_scope_b_founder_desk_actions_that_exist(j):
     assert all(api_auth._match(api_auth.FOUNDER_SCOPE, m, p) for m, p in needed)
 
 
-def test_scope_b_desk_dispatch_is_server_side():
+def test_scope_b_desk_dispatch_server_side():
     """C9: a founder-only server-side dispatch exists (POST /tasks/{key}/dispatch asks the worker's own gate; no herdr next_command)."""
     assert api_auth._match(api_auth.FOUNDER_SCOPE, "POST", "/tasks/TASK-0001/dispatch")
     assert api_auth._match(api_auth.ENFORCE_ALWAYS, "POST", "/tasks/TASK-0001/dispatch")
     assert any(getattr(r, "path", "") == "/tasks/{key}/dispatch" and "POST" in r.methods for r in main.app.routes)
 
 
-def test_scope_a_task_scoped_write_scope_replaces_the_fixed_list(j, monkeypatch, tmp_path):
+def test_scope_a_task_scope_replaces_fixed_list(j, monkeypatch, tmp_path):
     """SAFE_FILES replacement: with a repository profile that lists directories, a task-scoped path the old fixed list never
     contained is released and imported; authority-bearing files stay refused by the hard-deny set whatever the profile says."""
     from app import project_profiles
@@ -563,7 +563,7 @@ def test_scope_a_task_scoped_write_scope_replaces_the_fixed_list(j, monkeypatch,
     assert j.handoff(view["subtasks"][0]["key"]).status_code == 201          # inside the profile and the founder's scope
     packet = j.ptask(view["subtasks"][0]["key"]).context["remote_stage_c"]["packet"]
     assert packet["task"]["paths"] == ["app/notebook.py"]
-def test_scope_a_the_hard_deny_set_holds_under_a_directory_profile(j, monkeypatch, tmp_path):
+def test_scope_a_hard_deny_holds_under_dir(j, monkeypatch, tmp_path):
     from app import project_profiles
     profile = tmp_path / "profiles.yaml"
     profile.write_text("version: 1\nprojects:\n  company-os:\n    business_unit: null\n    repositories:\n      seerxo/acthelm:\n"
@@ -576,13 +576,13 @@ def test_scope_a_the_hard_deny_set_holds_under_a_directory_profile(j, monkeypatc
     assert r.status_code == 422 and r.json()["detail"] == "SCOPE_REFUSED" and not j.w.calls      # nothing is sent
 
 
-def test_scope_a_out_of_scope_stays_refused_today(j):
+def test_scope_out_scope_stays_refused_today(j):
     j.desk_objective()
     view = j.plan({"subtasks": [{**PLAN["subtasks"][0], "write_paths": ["app/main.py"]}]}, ["app/main.py"])
     assert j.handoff(view["subtasks"][0]["key"]).json()["detail"] == "SCOPE_REFUSED"   # the fixed list still protects
 
 
-def test_scope_c_machine_routes_use_their_own_access_aud():
+def test_scope_c_machine_routes_own_aud():
     import inspect
     from app import api_auth as a, cloudflare_access as c
     assert "STAGE_C_HANDOFF_ACCESS_AUD" in inspect.getsource(c) + inspect.getsource(a)

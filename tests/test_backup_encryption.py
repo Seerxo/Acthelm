@@ -93,7 +93,7 @@ def test_api_rejecting_backup_report_fails_the_backup_job(tmp_path):
     assert "backup end failed=1" in (tmp_path / "backup.log").read_text()
 
 
-def test_local_prune_uses_each_backup_class_and_requires_verified_replacement(tmp_path, monkeypatch):
+def test_prune_per_class_verified(tmp_path, monkeypatch):
     monkeypatch.setenv("BACKUP_RETENTION_DAILY", "1")
     monkeypatch.setenv("BACKUP_RETENTION_WEEKLY", "20")
     monkeypatch.setenv("BACKUP_RETENTION_MONTHLY", "20")

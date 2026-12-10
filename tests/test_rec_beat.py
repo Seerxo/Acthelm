@@ -46,6 +46,6 @@ def test_heartbeat_hard_max():
     assert run.status == enums.AgentRunStatus.FAILED
 
 
-def test_hard_maximum_is_the_hang_exit():
+def test_hard_max_hang_exit():
     """No tick, so no run, outlives the liveness hang exit; past it a beat proves nothing."""
     assert worker.RUN_MAX_AGE == timedelta(seconds=worker.HANG_EXIT_S)

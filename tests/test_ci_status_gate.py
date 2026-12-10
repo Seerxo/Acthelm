@@ -71,7 +71,7 @@ def test_every_required_context_green_from_circleci_is_allowed():
     (green() + [status(100 + i, "other", "success") for i in range(100 - len(CONTEXTS))], "incomplete"),
     ({"not": "a list"}, "malformed"),
 ], ids=["missing", "pending", "failure", "untrusted", "incomplete", "malformed"])
-def test_anything_short_of_trusted_success_is_refused(raw, why):
+def test_short_of_trusted_success_refused(raw, why):
     allowed, reasons = gate.evaluate(raw, CONTEXTS, PUBLISHER)
     assert not allowed and why in "; ".join(reasons)
 
@@ -98,7 +98,7 @@ def test_a_green_push_run_on_main_for_the_exact_commit_is_allowed():
     ({"head_sha": "b" * 40}, "no push run"),
     ({"event": "pull_request"}, "no push run"),
 ], ids=["absent", "failure", "cancelled", "skipped", "running", "other-sha", "pr-event"])
-def test_the_python_workflow_is_required_on_the_exact_main_commit(python_run, why):
+def test_python_workflow_required_exact_main(python_run, why):
     rows = [run(id=1, path=WORKFLOWS[0])]
     if python_run is not None:
         rows.append(run(id=2, path=WORKFLOWS[1], **python_run))
@@ -144,13 +144,13 @@ def cli(tmp_path, statuses, run_evidence, policy=None):
 
 
 @pytest.mark.parametrize("statuses", ["", "not JSON", "[null]"])
-def test_actions_only_cli_does_not_parse_unused_status_input(tmp_path, statuses):
+def test_actions_only_cli_skips_status_input(tmp_path, statuses):
     result = cli(tmp_path, statuses, all_green())
     assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("contexts", [None, "", [None], ["ci", "ci"]])
-def test_cli_refuses_malformed_status_declarations(tmp_path, contexts):
+def test_cli_refuses_malformed_statuses(tmp_path, contexts):
     assert cli(tmp_path, [], all_green(), {**POLICY, "required_statuses": contexts}).returncode == 1
 
 
@@ -200,7 +200,7 @@ def test_the_cli_exits_nonzero_unless_allowed(tmp_path, statuses, run_evidence, 
 
 
 @pytest.mark.parametrize("workflows", [None, "x", ["../evil.yml"]])
-def test_the_cli_refuses_a_malformed_workflow_policy(tmp_path, workflows):
+def test_cli_refuses_malformed_policy(tmp_path, workflows):
     policy = {**POLICY, "workflows": workflows}
     assert cli(tmp_path, [], all_green(), policy).returncode == 1
 
@@ -215,6 +215,6 @@ def test_the_cli_refuses_a_policy_with_no_ci_evidence(tmp_path):
     ([], 1), ([status(1, CONTEXTS[0], "pending")], 1), ([status(1, CONTEXTS[0], "success", {"id": 1, "login": "x"})], 1),
     ([status(1, CONTEXTS[0], "success")], 0),
 ])
-def test_the_cli_still_enforces_statuses_when_a_policy_requires_them(tmp_path, statuses, code):
+def test_cli_enforces_statuses_when_required(tmp_path, statuses, code):
     policy = {**POLICY, "required_statuses": list(CONTEXTS)}
     assert cli(tmp_path, statuses, all_green(), policy).returncode == code

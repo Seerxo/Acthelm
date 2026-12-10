@@ -45,7 +45,7 @@ def engine():
         admin.dispose()
 
 
-def test_plan_creates_ordered_backlog_subtasks_and_is_idempotent(engine):
+def test_plan_ordered_subtasks_idempotent(engine):
     fake = Fake(plan3())
     with Session(engine) as db:
         parent = db.scalar(select(models.Task).where(models.Task.key == "TASK-0500"))

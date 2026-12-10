@@ -117,7 +117,7 @@ def test_scope_refused(monkeypatch, path):
 
 
 @pytest.mark.parametrize("change", ["missing_paths", "inactive", "other_repo", "write_not_boolean"])
-def test_write_scope_must_be_explicit_and_project_allowed(monkeypatch, change):
+def test_write_scope_explicit_allowed(monkeypatch, change):
     monkeypatch.setattr(worker, "ENABLE_AUTONOMOUS_CODE_WRITE", True)
     db = _db()
     task = write_task(db)
@@ -163,7 +163,7 @@ def test_reconcile_recovers_its_merge_block_from_complete_github_proof(monkeypat
     assert db.query(models.AgentRun).filter_by(task_id=task.id).count() == 0
 
 
-def test_reconcile_does_not_poll_or_reopen_a_founder_reasserted_merge_block(monkeypatch):
+def test_reconcile_keeps_founder_block(monkeypatch):
     db = _db()
     task = _published_task_for_merge_reconciliation(db)
     policy = {"repositories": [stage_c_worker.REPOSITORY],
@@ -311,7 +311,7 @@ def test_a_new_attempt_codes_on_current_main_while_history_keeps_the_old_base(mo
     assert task.context["improvement"]["stage"] == "PR_OPEN", out
 
 
-def test_worker_routes_write_through_export_checks_independent_review_and_publish(monkeypatch, tmp_path):
+def test_write_export_review_publish(monkeypatch, tmp_path):
     remote = pipeline(monkeypatch, tmp_path)
     db = _db()
     task = write_task(db)
@@ -389,7 +389,7 @@ def test_only_control_plane_https_git_gets_the_scoped_credential(monkeypatch, tm
     assert all("DATABASE_URL" not in env for _, env in calls)
 
 
-def test_disarmed_control_loop_recognizes_a_green_interval_missed_during_an_outage(monkeypatch, tmp_path):
+def test_disarmed_loop_sees_missed_green(monkeypatch, tmp_path):
     pipeline(monkeypatch, tmp_path)
     db = _db()
     task = write_task(db)
@@ -550,7 +550,7 @@ def saved_review(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("availability", ["available", "unavailable", "no_providers"])
-def test_restart_after_saved_approval_publishes_without_repeating_review(saved_review, availability):
+def test_restart_publishes_saved_approval(saved_review, availability):
     db, task, ps, coded = saved_review
     resumed = ({} if availability == "no_providers" else {n: Down(n) for n in ps}
                if availability == "unavailable" else ps)
@@ -564,7 +564,7 @@ def test_restart_after_saved_approval_publishes_without_repeating_review(saved_r
 
 @pytest.mark.parametrize("field,value", [("base", "f" * 40), ("checks", "different checks"), ("checks_passed", False)],
                          ids=["base", "checks", "not-passed"])
-def test_saved_approval_is_bound_to_the_original_base_and_checks(saved_review, field, value):
+def test_saved_approval_bound_base_checks(saved_review, field, value):
     db, task, _, _ = saved_review
     imp = task.context["improvement"]
     stage = "TESTING" if field == "base" else "INDEPENDENT_REVIEW"
@@ -635,7 +635,7 @@ def test_review_rechecked(saved_review, monkeypatch, change):
     assert task.context["improvement"]["stage"] != "PR_OPEN"
 
 
-def test_a_finished_diff_waits_for_the_reviewer_without_being_recoded(monkeypatch, tmp_path):
+def test_finished_diff_waits_not_recoded(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "NO_PROGRESS_BACKOFF", (timedelta(0),) * 4)   # retries here are immediate on purpose
     """The writer never reviews itself. If Codex is out after Claude has coded, the exact diff
     waits at INDEPENDENT_REVIEW (no retry spent, no second coder run) until a reviewer is back."""
@@ -692,7 +692,7 @@ def test_coder_quota_cools_down_without_spending_task_retry(monkeypatch, tmp_pat
     assert out["model_calls"] == 1
 
 
-def test_three_consecutive_coder_capacity_failures_block_and_refund_once_each(monkeypatch, tmp_path):
+def test_three_capacity_failures_block(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "NO_PROGRESS_BACKOFF", (timedelta(0),) * 4)   # retries here are immediate on purpose
     pipeline(monkeypatch, tmp_path, mock_authorization=False)
     monkeypatch.setenv("COMPANY_OS_GIT_SHA", SHA_A)
@@ -727,7 +727,7 @@ def test_three_consecutive_coder_capacity_failures_block_and_refund_once_each(mo
 
 
 @pytest.mark.parametrize("intervening", ["PR_OPEN", "CODER_FAILED", "REVIEW_FAILED"])
-def test_non_capacity_coder_outcome_resets_consecutive_capacity_count(monkeypatch, tmp_path, intervening):
+def test_non_capacity_outcome_resets_count(monkeypatch, tmp_path, intervening):
     pipeline(monkeypatch, tmp_path)
     db = _db()
     task = write_task(db)
@@ -749,7 +749,7 @@ def test_non_capacity_coder_outcome_resets_consecutive_capacity_count(monkeypatc
 
 
 @pytest.mark.parametrize("exception,code", [(ValueError, "CODER_ERROR"), (TimeoutError, "TIMEOUT")])
-def test_internal_coder_failure_detail_keeps_only_exception_type(monkeypatch, tmp_path, exception, code):
+def test_coder_failure_detail_type_only(monkeypatch, tmp_path, exception, code):
     pipeline(monkeypatch, tmp_path)
     db = _db()
     write_task(db)
@@ -796,7 +796,7 @@ def test_start_ack_persistence_failure_blocks_without_spending_retry(monkeypatch
     assert (tmp_path / "jobs" / task.key / "done" / "result.json").is_file()
 
 
-def test_review_quota_resumes_the_exact_diff_without_recoding(monkeypatch, tmp_path):
+def test_review_quota_resumes_exact_diff(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "NO_PROGRESS_BACKOFF", (timedelta(0),) * 4)   # retries here are immediate on purpose
     pipeline(monkeypatch, tmp_path)
     original = stage_c_runner.provider_reviewer
@@ -913,7 +913,7 @@ def fully_accepted(monkeypatch, tmp_path, sha="a" * 40):
     return db
 
 
-def test_code_writes_fail_closed_unless_the_live_runtime_report_is_fresh_ready_and_ours(monkeypatch, tmp_path):
+def test_code_writes_fail_closed_not_ready(monkeypatch, tmp_path):
     """Acceptance is a past attestation. A launcher, proxy or image that broke after it must stop
     the next claim, not just raise an alert (the watchdog stores what it sees; ready() enforces it)."""
     db = fully_accepted(monkeypatch, tmp_path)
@@ -933,7 +933,7 @@ def test_code_writes_fail_closed_unless_the_live_runtime_report_is_fresh_ready_a
     assert stage_c_worker.ready(db) == "stage_c_runtime_not_ready"
 
 
-def test_lost_runtime_readiness_skips_the_write_task_without_spend_and_stage_b_still_runs(monkeypatch, tmp_path):
+def test_lost_readiness_skips_write_task(monkeypatch, tmp_path):
     db = fully_accepted(monkeypatch, tmp_path)
     monkeypatch.setattr(worker, "ENABLE_AUTONOMOUS_CODE_WRITE", True)
     write = write_task(db, priority=enums.Priority.P1)
@@ -1018,7 +1018,7 @@ def stage_stage_c_repo():
 
 
 @pytest.mark.parametrize("stage", ["DETECTED", "PLANNED", "IMPLEMENTING", "TESTING"])
-def test_interrupted_attempt_before_review_is_abandoned_not_recoded(stage, tmp_path):
+def test_interrupted_pre_review_abandoned(stage, tmp_path):
     from app import stage_c
     db = _db()
     task, run = interrupted(db, stage)
@@ -1055,7 +1055,7 @@ def test_interrupted_before_any_lifecycle_requeues_without_a_retry():
     assert not (task.context or {}).get("improvement")
 
 
-def test_interrupted_during_independent_review_resumes_only_the_exact_tested_diff():
+def test_interrupted_review_resumes_diff():
     db = _db()
     task, run = interrupted(db, "INDEPENDENT_REVIEW")
     assert worker.recover_stale(db) == [task.key]
@@ -1097,7 +1097,7 @@ def interrupted_repair(db, stage):
 
 
 @pytest.mark.parametrize("stage", ["IMPLEMENTING", "TESTING"])
-def test_an_interrupted_ci_repair_keeps_its_pr_and_is_never_cancelled_or_recoded(stage):
+def test_interrupted_repair_keeps_pr_no_recode(stage):
     from app import stage_c
     db = _db()
     task, run = interrupted_repair(db, stage)
@@ -1134,7 +1134,7 @@ def test_reconcile_keeps_tracking_the_pr_of_an_interrupted_repair(monkeypatch):
     assert task.status == enums.TaskStatus.BLOCKED and "closed" in (task.error or "").lower()
 
 
-def test_an_interrupted_repair_records_a_merge_outside_the_gate_and_stops_polling(monkeypatch):
+def test_interrupted_repair_records_merge(monkeypatch):
     db = _db()
     task, _ = interrupted_repair(db, "IMPLEMENTING")
     worker.recover_stale(db)
@@ -1251,7 +1251,7 @@ def test_an_authorization_is_for_one_task_one_sha_and_a_short_time(monkeypatch, 
                                    {"task_key": "TASK-0100", "repository": "seerxo/acthelm",
                                     "source_sha": SHA_A, "issued_by": "founder", "issued_at": "yesterday",
                                     "expires_at": "tomorrow", "consumed_at": None}])
-def test_bad_authorization_denied(monkeypatch, tmp_path, value):
+def test_bad_authz_denied(monkeypatch, tmp_path, value):
     db, task, ps = armed(monkeypatch, tmp_path)
     db.add(models.ControlState(key="stage-c-pilot-authorization", value=value, updated_by="founder")); db.commit()
     out, skipped = tick(db, ps)
@@ -1269,7 +1269,7 @@ def test_an_expiry_beyond_the_bound_is_refused_at_issue_and_at_use(monkeypatch, 
     assert tick(db, ps)[1] == {"stage_c_authorization_invalid"}
 
 
-def test_a_valid_authorization_is_spent_by_the_attempt_and_cannot_run_twice(monkeypatch, tmp_path):
+def test_valid_auth_spent_not_rerun(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
     control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
     out = worker.run_once(db, ps, SPECS)
@@ -1300,7 +1300,7 @@ def test_an_unfinished_job_directory_refuses_the_attempt_before_spending_the_aut
     assert db.query(models.AgentRun).count() == 0
 
 
-def test_a_restart_or_interrupted_recovery_never_recreates_the_authorization(monkeypatch, tmp_path):
+def test_restart_never_recreates_auth(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
     control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
     out = worker.run_once(db, ps, SPECS)
@@ -1344,7 +1344,7 @@ def test_revoking_removes_the_authorization_and_is_audited(monkeypatch, tmp_path
 
 # --------------------------------------------------------------------------- claim-to-run crash window
 
-def test_a_worker_dying_between_claim_and_run_leaves_no_permanent_orphan_stage_b():
+def test_worker_death_no_orphan_stage_b():
     db = _db()
     task = _task(db)
     task.started_at = worker._now() - timedelta(days=3); db.commit()     # a retry keeps its first started_at
@@ -1359,7 +1359,7 @@ def test_a_worker_dying_between_claim_and_run_leaves_no_permanent_orphan_stage_b
     assert worker.recover_stale(db) == []
 
 
-def test_that_window_for_stage_c_neither_spends_nor_restores_the_authorization(monkeypatch, tmp_path):
+def test_stage_c_window_keeps_auth(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
     control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
     before = dict(authorization(db).value)
@@ -1397,7 +1397,7 @@ def test_an_autonomous_task_the_founder_moved_in_progress_is_never_recovered():
     assert task.status == enums.TaskStatus.IN_PROGRESS
 
 
-def test_a_founder_move_after_the_worker_claim_also_takes_ownership_away():
+def test_founder_move_after_claim_wins():
     from app import main, schemas
     db = _db()
     task = _task(db)
@@ -1409,7 +1409,7 @@ def test_a_founder_move_after_the_worker_claim_also_takes_ownership_away():
     assert task.status == enums.TaskStatus.IN_PROGRESS
 
 
-def test_worker_claimed_task_with_only_historical_runs_is_recovered_and_a_current_run_is_not():
+def test_historical_runs_recovered_not_current():
     db = _db()
     task = _task(db)
     db.add(models.AgentRun(task_id=task.id, provider="claude", status=enums.AgentRunStatus.FAILED,
@@ -1440,7 +1440,7 @@ def test_claim_recovery_leaves_unclaimed_in_progress_work_and_running_work_alone
     assert human.status == running.status == enums.TaskStatus.IN_PROGRESS
 
 
-def test_a_founder_change_landing_between_recovery_read_and_write_is_not_overwritten():
+def test_founder_change_not_overwritten():
     """recover_stale reads 'latest audit == my claim', then writes READY. A person acting in between must
     win: the write is one conditional statement, not a read followed by an unconditional update."""
     from app import main, schemas
@@ -1498,7 +1498,7 @@ def _merged_outside_gate(commit):
             "checks": [{"name": "ci", "status": "completed", "conclusion": "failure"}]}
 
 
-def test_a_ready_implementing_task_whose_pr_was_merged_never_reaches_the_coder(monkeypatch, tmp_path):
+def test_merged_pr_never_reaches_coder(monkeypatch, tmp_path):
     pipeline(monkeypatch, tmp_path)
     db = _db()
     task = write_task(db)
@@ -1533,7 +1533,7 @@ def test_a_failed_github_lookup_fails_closed_and_runs_no_coder(monkeypatch, tmp_
     assert task.status == enums.TaskStatus.READY  # not blocked by a transient error: it simply waits
 
 
-def test_a_merge_that_lands_between_reconcile_and_the_claim_is_still_refused(monkeypatch, tmp_path):
+def test_merge_before_claim_refused(monkeypatch, tmp_path):
     pipeline(monkeypatch, tmp_path)
     db = _db()
     task = write_task(db)
@@ -1567,7 +1567,7 @@ def test_an_open_pr_during_repair_is_not_blocked_by_the_guard(monkeypatch, tmp_p
     assert task.status == enums.TaskStatus.READY
 
 
-def test_published_guard_supplies_repository_when_recording_an_eligible_founder_merge(monkeypatch, tmp_path):
+def test_guard_supplies_repo_founder_merge(monkeypatch, tmp_path):
     pipeline(monkeypatch, tmp_path)
     db = _db()
     task = write_task(db)
@@ -1598,7 +1598,7 @@ def _launcher_must_not_run(monkeypatch):
     return calls
 
 
-def test_a_founder_status_change_during_the_github_lookup_is_never_overwritten(monkeypatch, tmp_path):
+def test_founder_status_not_overwritten(monkeypatch, tmp_path):
     pipeline(monkeypatch, tmp_path)
     db = _db()
     task = write_task(db)
@@ -1651,7 +1651,7 @@ def _founder_takes_over(db, task, actor="founder:access:founder@example.invalid"
     return ceo.id
 
 
-def test_a_same_status_founder_takeover_during_the_lookup_is_never_overwritten(monkeypatch, tmp_path):
+def test_same_status_takeover_kept(monkeypatch, tmp_path):
     pipeline(monkeypatch, tmp_path)
     db = _db()
     task = write_task(db)
@@ -1672,7 +1672,7 @@ def test_a_same_status_founder_takeover_during_the_lookup_is_never_overwritten(m
     assert fresh.assigned_agent_id == db.query(models.Agent).filter_by(key="ceo").one().id
 
 
-def test_a_takeover_between_the_claim_and_the_coder_never_reaches_the_coder(monkeypatch, tmp_path):
+def test_takeover_never_reaches_coder(monkeypatch, tmp_path):
     pipeline(monkeypatch, tmp_path)
     db = _db()
     task = write_task(db)
@@ -1699,7 +1699,7 @@ def test_a_takeover_between_the_claim_and_the_coder_never_reaches_the_coder(monk
 @pytest.mark.parametrize("role,code", [(("FAIL", "the token can write seerxo/acthelm (push)"), "upstream_role_not_read_only"),
                                        (("UNKNOWN", "GitHub refused or failed the role read"), "upstream_role_unverified")],
                          ids=["fail", "unknown"])
-def test_write_granted_after_admission_stops_the_push(monkeypatch, tmp_path, role, code):
+def test_write_after_admission_stops_push(monkeypatch, tmp_path, role, code):
     # Break caught (#192): admission trusts a preflight up to 15 min old; Write granted to the agent account in
     # that window let the attempt push upstream-capable credentials. The role is re-read at the push itself.
     hooks = {}
@@ -1718,7 +1718,7 @@ def test_write_granted_after_admission_stops_the_push(monkeypatch, tmp_path, rol
     assert task.status == enums.TaskStatus.BLOCKED and task.error.startswith(code)
 
 
-def test_takeover_after_the_pr_guard_but_before_publication_prevents_the_push(monkeypatch, tmp_path):
+def test_takeover_before_publish_no_push(monkeypatch, tmp_path):
     hooks = {}
     remote = pipeline(monkeypatch, tmp_path, hooks)
     db = _db()
@@ -1873,7 +1873,7 @@ def test_a_merge_during_review_stops_the_publication(monkeypatch, tmp_path):
     assert task.status == enums.TaskStatus.BLOCKED
 
 
-def test_a_takeover_at_the_real_enqueue_fence_refuses_the_launch_and_removes_the_attempt(monkeypatch, tmp_path):
+def test_takeover_at_fence_removes_attempt(monkeypatch, tmp_path):
     real_launcher_coder = stage_c_runner.launcher_coder
     pipeline(monkeypatch, tmp_path)
     monkeypatch.setattr(stage_c_runner, "launcher_coder", real_launcher_coder)
@@ -1905,7 +1905,7 @@ def test_a_takeover_at_the_real_enqueue_fence_refuses_the_launch_and_removes_the
 @pytest.mark.parametrize("error", ["RUNTIME_ERROR", "PUSH_FAILED",
                                    "PR_FAILED: read-only verification exhausted; founder must inspect the existing branch/PR"],
                          ids=["runtime", "push", "pr-failed"])
-def test_any_blocked_repair_of_a_published_pr_keeps_its_pr_tracked(monkeypatch, error):
+def test_blocked_repair_keeps_pr_tracked(monkeypatch, error):
     # Review finding: resuming without discarding the job dir turned REPAIR_INTERRUPTED into RUNTIME_ERROR and
     # reconcile stopped looking at the PR again. Any BLOCKED pre-merge repair of a published PR is tracked.
     db = _db()
@@ -1973,7 +1973,7 @@ def test_an_authorization_denial_reports_the_state_actually_persisted(monkeypatc
     assert out["task_status"] == persisted.value
 
 
-def test_repository_guardian_evidence_during_an_attempt_neither_refuses_nor_blocks_it(monkeypatch, tmp_path):
+def test_guardian_evidence_no_block(monkeypatch, tmp_path):
     # repo-guardian evidence rows are automation, not an owner change; a legitimate attempt still publishes.
     pipeline(monkeypatch, tmp_path)
     inner = stage_c_runner.launcher_coder
@@ -2033,7 +2033,7 @@ def test_a_reassignment_while_the_coder_runs_blocks_the_task_with_an_event(monke
 
 
 @pytest.mark.parametrize("status", ["IN_PROGRESS", "CANCELLED"])
-def test_a_founder_status_decision_during_a_stage_c_attempt_is_preserved_without_blocking(monkeypatch, tmp_path,
+def test_founder_decision_kept_without_blocking(monkeypatch, tmp_path,
                                                                                             status):
     # D2: a status-only founder touch (or a cancel), even together with a reassignment, is the founder's state.
     pipeline(monkeypatch, tmp_path)
@@ -2259,7 +2259,7 @@ def test_merge_recovery_block_tolerates_a_malformed_envelope():
     stage_c_worker.reconcile(db)  # must not raise
 
 
-def test_merge_gate_refuses_to_classify_when_a_publication_is_unreadable():
+def test_merge_gate_unreadable_refused():
     from app import stage_c_merge_gate
     db = _db()
     task = _published_task_for_merge_reconciliation(db)

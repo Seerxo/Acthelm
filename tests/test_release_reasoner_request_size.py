@@ -47,7 +47,7 @@ def test_each_unit_costs_what_the_double_escape_says():
 
 @pytest.mark.parametrize("fmt", FORMATS, ids=itertools.count())
 @pytest.mark.parametrize("unit", [ALL] + list(UNITS), ids=itertools.count())
-def test_the_limit_is_exact_and_inclusive(fmt, unit):
+def test_limit_exact_inclusive(fmt, unit):
     deps = FORMATS[fmt]
     at = sized(LIMIT, unit, deps)
     over = packet(at["diff"] + "x", deps)
@@ -58,7 +58,7 @@ def test_the_limit_is_exact_and_inclusive(fmt, unit):
 
 
 @pytest.mark.parametrize("fmt", FORMATS)
-def test_a_diff_within_the_character_cap_can_still_be_too_large(fmt):
+def test_diff_within_cap_can_be_too_large(fmt):
     p = packet("😀" * 150_000, FORMATS[fmt])
     assert len(p["diff"]) <= rg.MAX_REVIEW_DIFF and rg.valid_packet(p)
     assert size(p) > LIMIT and not rg.reasoner_request_fits(p, rs.REVIEW_PROVIDER, rs.REVIEW_TIMEOUT_S)

@@ -95,7 +95,7 @@ F = "/opt/company-os/ops/company-coder-pause.compose.yml"
     (f" company-worker:{F}", "", True, "no", [f"company-worker:{F}"]),               # only company-api carries it
     ("", "", True, "no", []),
 ], ids=["kept", "kept-others-ack", "founder-drops", "unverified", "worker-only", "none"])
-def test_the_verified_fence_is_kept_and_everything_else_keeps_the_ack_path(overrides, ack, ok, keep, rest):
+def test_verified_fence_kept_others_ack_path(overrides, ack, ok, keep, rest):
     assert decide(overrides, ack, ok) == (keep, rest)
 
 
@@ -254,7 +254,7 @@ up_services bound'''
 
 @pytest.mark.parametrize("keep, env, ok", [("yes", "true", True), ("yes", "", False), ("yes", "false", False),
                                            ("no", "", True)])
-def test_fence_live_requires_the_running_api_to_carry_the_fence(keep, env, ok):
+def test_fence_live_requires_api_carry_fence(keep, env, ok):
     script = fn("fence_live") + f'FENCE_KEEP={keep}\ndocker() {{ echo "{env}"; }}\nfence_live'
     assert (bash(script).returncode == 0) is ok
 
@@ -347,7 +347,7 @@ def fence_before(overrides, ack):
     ("", "", "no|no"),
     (f" company-worker:{F}", "", "no|no"),
 ], ids=["kept", "acked", "none", "worker-only"])
-def test_the_pre_deploy_fence_state_is_recorded_apart_from_the_forward_decision(overrides, ack, expected):
+def test_pre_deploy_fence_recorded_apart(overrides, ack, expected):
     assert fence_before(overrides, ack) == expected
     assert 'write_env FENCE_BEFORE "$FENCE_BEFORE"' in REMOTE and "FENCE_BEFORE" in fn("read_env")
 
@@ -441,7 +441,7 @@ cleanup'''
     ("ROLLBACK_FAILED", False), ("SWITCHING", False), ("MIGRATED", False),             # recovery still needs B's images
     ("ROLLED_BACK_PARTIAL", False),
 ], ids=["rb-verified", "aborted", "verified", "rb-failed", "switching", "migrated", "rb-partial"])
-def test_pending_anchors_survive_an_exit_a_recovery_still_needs(tmp_path, phase, dropped):
+def test_pending_anchors_survive_needed_exit(tmp_path, phase, dropped):
     # Review N1: cleanup dropped the pre-deploy release's only anchors on every exit, so after ROLLBACK_FAILED or an
     # interrupted switch Coolify's nightly rmi could delete the images RECOVER_DIR restores.
     assert cleanup_drops(tmp_path, phase) is dropped
@@ -470,7 +470,7 @@ def rollback_unverified(tmp_path, before, ok):
 
 
 @pytest.mark.parametrize("before, ok", [("yes", False), ("unverified", True), ("unverified", False)])
-def test_rollback_never_strands_the_candidate_when_the_old_fence_cannot_be_verified(tmp_path, before, ok):
+def test_unverified_fence_no_stranded_candidate(tmp_path, before, ok):
     # Review N2: FENCE_KEEP=yes made up_services return before any compose call, so the failed candidate kept running.
     result, composes = rollback_unverified(tmp_path, before, ok)
     assert composes == ["compose up -d --no-deps --no-build --pull never company-api company-worker "

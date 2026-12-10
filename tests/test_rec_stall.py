@@ -59,7 +59,7 @@ def test_new_not_stale(status):
     assert f"stale:{status.value}" not in _labels(db)
 
 
-def test_same_status_audit_row_does_not_reset_the_clock():
+def test_same_status_row_keeps_clock():
     """A row that keeps the status (context write, assignment) is not a transition into it."""
     db = _db()
     task = _task(db, enums.TaskStatus.REVIEW, timedelta(days=10))
@@ -70,7 +70,7 @@ def test_same_status_audit_row_does_not_reset_the_clock():
     assert "stale:REVIEW" in _labels(db)
 
 
-def test_no_audit_created_at():
+def test_no_audit_created():
     db = _db()
     task = _task(db, enums.TaskStatus.IN_PROGRESS, timedelta(hours=4))
     before = (task.status, dict(task.artifacts or {}))   # no task.revision column since 7cac384: compare the state
@@ -79,7 +79,7 @@ def test_no_audit_created_at():
     assert task.status == enums.TaskStatus.IN_PROGRESS and (task.status, dict(task.artifacts or {})) == before
 
 
-def test_in_progress_inside_the_recovery_window_is_quiet():
+def test_in_progress_in_window_quiet():
     db = _db()
     _task(db, enums.TaskStatus.IN_PROGRESS, timedelta(hours=2))
     assert "stale:IN_PROGRESS" not in _labels(db)

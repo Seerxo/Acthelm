@@ -76,7 +76,7 @@ def test_resume_audited(armed, error):
     assert worker.resume_resolved_blocks(db, SPECS) == []
 
 
-def test_off_by_default(armed, monkeypatch):
+def test_off_default(armed, monkeypatch):
     monkeypatch.setattr(worker, "ENABLE_BLOCKED_AUTO_RESUME", False)
     task = _blocked(armed, LAUNCHER)
     _later_coder_run(armed)
@@ -142,7 +142,7 @@ def test_gates(armed, monkeypatch, gate):
     assert task.status == enums.TaskStatus.BLOCKED
 
 
-def test_at_most_one_resume_per_tick(armed):
+def test_most_one_resume_per_tick(armed):
     first = _blocked(armed, LAUNCHER, key="TASK-0101", authorize=False)
     second = _blocked(armed, LAUNCHER, key="TASK-0102", authorize=False)
     control.issue_standing(armed, ["tests/test_metrics.py"], SHA, founder=FOUNDER_ID, max_per_day=3)

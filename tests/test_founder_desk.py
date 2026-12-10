@@ -177,7 +177,7 @@ def test_route_failure_is_visible_as_a_founder_action():
     assert "three bounded attempts" in action["why"]
 
 
-def test_activity_exposes_latest_watchdog_evidence_without_mutating_event():
+def test_activity_shows_evidence_no_mutation():
     from datetime import timedelta
     from app import watchdog
 
@@ -274,7 +274,7 @@ def test_active_watchdog_desk_reports_when_condition_list_is_truncated():
         assert health["watchdog_conditions_truncated"] is True
 
 
-def test_desk_backup_and_restore_evidence_keep_source_and_latest_failure_visible():
+def test_desk_backup_restore_keep_failure():
     desk, control = _modules()
     engine = create_engine("sqlite://")
     models.Base.metadata.create_all(engine)
@@ -314,7 +314,7 @@ def test_desk_backup_and_restore_evidence_keep_source_and_latest_failure_visible
     }
 
 
-def test_local_only_backup_is_not_presented_as_verified_off_site_recovery():
+def test_local_backup_not_off_site_verified():
     desk, control = _modules()
     engine = create_engine("sqlite://")
     models.Base.metadata.create_all(engine)
@@ -332,7 +332,7 @@ def test_local_only_backup_is_not_presented_as_verified_off_site_recovery():
     assert "verified_event=False" in backup_attention["evidence"]
 
 
-def test_non_database_backup_cannot_satisfy_or_replace_database_health_evidence():
+def test_non_db_backup_cannot_replace_db():
     desk, control = _modules()
     engine = create_engine("sqlite://")
     models.Base.metadata.create_all(engine)
@@ -404,7 +404,7 @@ def test_newer_non_database_backup_cannot_hide_missing_database_backup():
     assert backup_attention["evidence"] == "never recorded"
 
 
-def test_unverified_latest_company_backup_never_inherits_an_older_proof():
+def test_unverified_backup_no_old_proof():
     desk, control = _modules()
     engine = create_engine("sqlite://")
     models.Base.metadata.create_all(engine)
@@ -500,7 +500,7 @@ def test_pause_is_persistent_audited_and_stops_dispatch_until_resumed():
         assert resumed["work_count"] == 1
 
 
-def test_command_becomes_ready_ceo_task_once_and_is_visible_in_activity():
+def test_command_becomes_one_ready_ceo_task():
     import pytest
     from fastapi import HTTPException
     from app import schemas
@@ -550,7 +550,7 @@ def test_memory_view_reads_persistent_rows():
         assert "FACT-" in memory["permanent"]
 
 
-def test_the_hosts_real_facts_win_and_are_never_replaced_by_the_repository_file(tmp_path, monkeypatch):
+def test_host_facts_win_over_repository_file(tmp_path, monkeypatch):
     mount = tmp_path / "company-facts"
     mount.mkdir()
     real = mount / "PERMANENT_FACTS.md"
@@ -648,7 +648,7 @@ def test_agent_detail_separates_unattended_gates_from_historical_errors():
                    desk.agent_detail(db, agent, specs["research"], True)["unattended_tasks"])
 
 
-def test_recovered_capacity_failure_is_history_not_a_current_agent_failure():
+def test_recovered_failure_is_history():
     desk, _ = _modules()
     engine = create_engine("sqlite://")
     models.Base.metadata.create_all(engine)
@@ -673,7 +673,7 @@ def test_recovered_capacity_failure_is_history_not_a_current_agent_failure():
         assert desk.agent_detail(db, agent, registry.load()["research"], False)["status"] == "FAILED"
 
 
-def test_structured_command_carries_the_work_contract_and_refuses_a_mismatched_project():
+def test_command_contract_refuses_project():
     import pytest
     from fastapi import HTTPException
     from app import schemas

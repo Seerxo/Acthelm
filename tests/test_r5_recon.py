@@ -204,7 +204,7 @@ def test_no_proof():
     assert row["recommended"] == R.KEEP_WAITING and row["blocker_evidence"] == ["no proof run yet"]
 
 
-def test_flag_on():
+def test_flag():
     f = R.Facts(key="TASK-9001", status="BLOCKED", error_class="CODER_CAPACITY",
                 resolution_evidence={"proof_run_id": 9, "proof_provider": "claude", "blocking_run_id": 3})
     row = R.classify(f, R.System(auto_resume_flag=True))
