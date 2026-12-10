@@ -2599,7 +2599,7 @@ def test_idle_tick_commits_nothing(w):
 
 
 @pytest.mark.parametrize("url", ["https://10.0.0.5", "https://[2001:db8::1]:8443", "https://[::ffff:10.0.0.5]",
-                                 "https://stagec.example.invalid"])
+                                 "https://stagec.example.invalid"], ids=["ipv4", "ipv6", "mapped-v4", "hostname"])
 def test_origin_host_only(monkeypatch, url):
     """The Stage C origin is a host name: an IPv4 or (bracketed) IPv6 literal is refused, since its rebuilt origin
     loses the brackets the transport needs; a host name passes unchanged."""

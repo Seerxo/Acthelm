@@ -64,7 +64,7 @@ def test_founder_merged_prs_pass_and_advance_the_checkpoint(db):
     ({}, "direct push"),                                            # no PR at all
     ({10: (sha(2), "seerxo-agent")}, "merged by seerxo-agent"),     # the agent merged its own PR
     ({10: (sha(2), None)}, "merged by unknown"),                    # no merged_by recorded
-])
+], ids=["direct-push", "agent-merge", "no-merger"])
 def test_anything_but_a_founder_merge_alerts_critically(db, prs, why):
     main_guard.run(db, GitHub([sha(1)], {}))
     out = main_guard.run(db, GitHub([sha(2), sha(1)], prs))

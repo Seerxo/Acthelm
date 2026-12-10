@@ -37,7 +37,9 @@ SCENARIOS = [
 ]
 
 
-@pytest.mark.parametrize("name,raw,expected", SCENARIOS, ids=[s[0] for s in SCENARIOS])
+@pytest.mark.parametrize("name,raw,expected", SCENARIOS, ids=[
+    "verified", "no-evidence", "no-token", "other-task", "no-fields", "bad-status", "empty-sum",
+    "not-object", "failed", "asks-approval", "blocked", "smuggled-ask", "claim-no-token"])
 def test_supervisor(name, raw, expected):
     verdict, _, _ = worker.supervise(TASK, raw)
     assert verdict == expected

@@ -131,7 +131,8 @@ def test_a_sparse_member_is_refused():
 
 
 @pytest.mark.parametrize("key", ["renders/../company-db/x.tar.gz", "renders/../../out.tar.gz", "renders//a.tar.gz",
-                                 "renders/./a.tar.gz"])
+                                 "renders/./a.tar.gz"],
+                         ids=["up-to-db", "up-twice", "empty-seg", "dot-seg"])
 def test_restore_test_refuses_dot_segment_keys(key, tmp_path):
     script = (Path(r2.__file__).resolve().parent / "restore-test.sh").read_text()
     block = script[script.index('if [ "${1:-}" = renders ]; then'):script.index("SOURCE_UPLOADED=0")]
