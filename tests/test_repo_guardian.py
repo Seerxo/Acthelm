@@ -117,7 +117,7 @@ def test_external_check_text_cannot_become_attended_control_instruction():
 
 
 @pytest.mark.parametrize("conclusion", ["success", "cancelled", None])
-def test_healthy_cancelled_or_pending_check_does_not_invent_work(conclusion):
+def test_healthy_cancelled_pending_no_work(conclusion):
     db = db_fixture()
     data = facts(conclusion=conclusion)
     if conclusion is None:
@@ -159,7 +159,7 @@ def test_repository_limit_is_shared_across_projects_and_aliases():
 
 
 @pytest.mark.parametrize("name", ["../repo", "owner/..", "./repo"])
-def test_invalid_repository_segments_are_rejected(name):
+def test_invalid_repo_segments_rejected(name):
     from app import repo_guardian
     assert repo_guardian.repository_name(name) is None
 
@@ -189,7 +189,7 @@ def test_dry_run_is_read_only_and_unknown_repository_is_not_guessed():
     assert run(db)["skipped"] == "repository_not_allowed"
 
 
-def test_no_change_is_quiet_and_out_of_order_snapshot_cannot_rewind_checkpoint():
+def test_no_change_quiet_snapshot_no_rewind():
     db = db_fixture()
     run(db, facts(conclusion="success"))
     run(db, facts(NEXT, conclusion="success", base=SHA))

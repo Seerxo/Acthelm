@@ -8,7 +8,7 @@ import pytest
 from app import stage_c_runner, stage_c_scope as sc, stage_c_worker
 
 
-def test_outside_lists_ungranted_and_hard_denied_paths():
+def test_outside_lists_ungranted_and_denied():
     assert sc.outside(["app/goals.py"], ["app/goals.py"]) == []
     assert sc.outside(["app/goals.py", "app/other.py"], ["app/goals.py"]) == ["app/other.py"]
     assert sc.outside(["app/control.py"], ["app/control.py"]) == ["app/control.py"]       # granted but hard-denied
@@ -43,7 +43,7 @@ def _diff(tmp_path, git, names):
     (["app/goals.py", "tests/test_goals.py"], ["app/goals.py"], False),      # a file the task was not granted
     (["app/control.py"], ["app/control.py"], False),                          # granted, but authority-bearing
     (["app/control.py", "app/goals.py"], ["app/goals.py"], False)])
-def test_the_delivery_tree_may_differ_from_the_base_only_in_granted_files(tmp_path, monkeypatch, touched, granted, ok):
+def test_delivery_tree_differs_only_granted(tmp_path, monkeypatch, touched, granted, ok):
     git, base = _repo(tmp_path)
     diff = _diff(tmp_path, git, touched)
     monkeypatch.setattr(stage_c_runner, "_public_text", lambda key, approval: ("t", "b", "TASK-1: change"))
@@ -59,6 +59,6 @@ def test_the_delivery_tree_may_differ_from_the_base_only_in_granted_files(tmp_pa
         assert git("rev-parse", "HEAD") == base                                  # nothing was committed
 
 
-def test_the_runner_checks_the_diff_against_the_granted_paths_and_the_deny_set():
+def test_runner_checks_diff_grants_and_deny():
     src = open(stage_c_runner.__file__).read()
     assert "stage_c_scope.outside([*change[\"modified\"], *change[\"added\"]], [*job.paths, *job.allowed_new])" in src

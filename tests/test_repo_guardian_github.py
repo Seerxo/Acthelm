@@ -46,7 +46,7 @@ def test_no_main_ci_is_unknown_and_no_compare_without_change(monkeypatch):
 
 
 @pytest.mark.parametrize("total", [-1, 0, 2, True, 100])
-def test_guardian_workflow_pages_must_be_complete_and_bounded(monkeypatch, total):
+def test_workflow_pages_complete_bounded(monkeypatch, total):
     rows = [workflow("success")]
     if total == 100:
         rows += [{**rows[0], "path": ".github/workflows/other.yml"} for _ in range(99)]
@@ -86,7 +86,7 @@ def test_invalid_checkpoint_is_rejected_before_network(monkeypatch):
     assert calls == []
 
 
-def test_tracked_branch_is_required_per_repository_and_used_instead_of_default(monkeypatch, tmp_path):
+def test_tracked_branch_per_repo(monkeypatch, tmp_path):
     path = tmp_path / "policy.yaml"
     base = "enabled: false\nrepositories:\n  - semihbugrasezer/youtube-auto\nworkflows:\n  - .github/workflows/ci.yml\n"
     path.write_text(base)
@@ -130,7 +130,7 @@ def test_merge_statuses_is_required_and_strictly_shaped():
             github.merge_statuses(policy)
 
 
-def test_checked_in_policy_requires_the_frontend_python_and_secret_scan_workflows():
+def test_policy_requires_workflows():
     from pathlib import Path
     policy = github.load_policy(Path(__file__).resolve().parents[1] / "agents/repository_guardian.yaml")
     assert policy["workflows"] == [".github/workflows/frontend.yml", ".github/workflows/python-tests.yml",
@@ -291,7 +291,7 @@ def test_b5_publish_fork_is_optional_exact_and_canonical(tmp_path):
             github.load_policy(path)
 
 
-def test_b5_repository_policy_in_git_publishes_from_the_agent_fork():
+def test_b5_git_policy_agent_fork():
     from pathlib import Path
     policy = github.load_policy(Path(github.__file__).resolve().parents[1] / "agents/repository_guardian.yaml")
     assert github.publish_repository(policy, "seerxo/acthelm") == "seerxo-agent/acthelm"
@@ -301,7 +301,7 @@ def test_b5_repository_policy_in_git_publishes_from_the_agent_fork():
     "publish_forks:\n  seerxo/acthelm: seerxo-agent/seerxo-os\npublish_forks:\n  seerxo/acthelm: other/os\n",
     "publish_forks:\n  seerxo/acthelm: seerxo-agent/seerxo-os\n  seerxo/acthelm: other/os\n",
 ], ids=["duplicate-key", "duplicate-entry"])
-def test_b5_duplicate_fork_policy_is_rejected_instead_of_last_value_winning(tmp_path, declaration):
+def test_b5_duplicate_fork_rejected(tmp_path, declaration):
     from pathlib import Path
     source = Path(github.__file__).resolve().parents[1] / "agents/repository_guardian.yaml"
     path = tmp_path / "policy.yaml"

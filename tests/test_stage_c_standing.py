@@ -55,7 +55,7 @@ def test_the_daily_cap_stops_further_runs_and_resets_the_next_day(monkeypatch, t
     assert standing(db).value["used"] == {"day": tomorrow.date().isoformat(), "count": 1}
 
 
-def test_a_one_task_authorization_is_spent_first_and_leaves_the_standing_count_alone(monkeypatch, tmp_path):
+def test_one_task_authz_spent_first(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
     control.issue_standing(db, [PATH], SHA_A, founder=FOUNDER_ID)
     control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
@@ -71,7 +71,7 @@ def _second_task(db, first):
                  context=dict(first.context))
 
 
-def test_a_worker_armed_for_one_task_never_writes_for_another(monkeypatch, tmp_path):
+def test_armed_worker_never_writes_other(monkeypatch, tmp_path):
     """The host arming component arms the worker for the one Start Pilot task (STAGE_C_ARMED_TASK). Another task that
     holds a valid standing grant may neither claim nor spend a code write on that worker; nothing is consumed."""
     db, x, ps = armed(monkeypatch, tmp_path)
@@ -88,7 +88,7 @@ def test_a_worker_armed_for_one_task_never_writes_for_another(monkeypatch, tmp_p
     assert authorization(db).value["consumed_by_run_id"] == 6 and standing(db).value["used"]["count"] == 0
 
 
-def test_the_armed_task_never_falls_back_to_standing_after_its_pilot_grant(monkeypatch, tmp_path):
+def test_armed_task_never_falls_to_standing(monkeypatch, tmp_path):
     """R3 review finding 2: while the worker stays armed for X (between timer ticks), X itself must not claim another
     run under a standing grant once its one-task grant is consumed or revoked. Armed = that task's pilot grant only."""
     db, x, ps = armed(monkeypatch, tmp_path)
@@ -109,7 +109,7 @@ def test_the_armed_task_never_falls_back_to_standing_after_its_pilot_grant(monke
 
 
 @pytest.mark.parametrize("value", ["", "task-0100", "TASK-0100 ", "TASK-0999"])
-def test_an_armed_value_that_is_not_exactly_this_task_refuses(monkeypatch, tmp_path, value):
+def test_armed_value_not_exact_task_refuses(monkeypatch, tmp_path, value):
     db, x, ps = armed(monkeypatch, tmp_path)
     control.issue_standing(db, [PATH], SHA_A, founder=FOUNDER_ID)
     monkeypatch.setenv(control.ARMED_TASK_ENV, value)
@@ -118,7 +118,7 @@ def test_an_armed_value_that_is_not_exactly_this_task_refuses(monkeypatch, tmp_p
     assert standing(db).value["used"]["count"] == 0
 
 
-def test_the_worker_tick_skips_another_task_on_a_worker_armed_for_one(monkeypatch, tmp_path):
+def test_tick_skips_other_task_when_armed(monkeypatch, tmp_path):
     db, x, ps = armed(monkeypatch, tmp_path)
     y = _second_task(db, x)
     x.status = enums.TaskStatus.DONE                                          # only Y is admissible
@@ -131,7 +131,7 @@ def test_the_worker_tick_skips_another_task_on_a_worker_armed_for_one(monkeypatc
     assert standing(db).value["used"]["count"] == 0
 
 @pytest.mark.parametrize("label", ["other file", "no paths", "wrong sha", "expired", "revoked", "no row"])
-def test_anything_outside_the_grant_is_denied_and_spends_nothing(monkeypatch, tmp_path, label):
+def test_outside_grant_denied_spends_nothing(monkeypatch, tmp_path, label):
     db, task, ps = armed(monkeypatch, tmp_path)
     issued = datetime.now(timezone.utc)
     if label == "expired":
@@ -202,7 +202,7 @@ def test_no_non_founder_string_can_issue_it(monkeypatch, tmp_path, who):
     {"paths": ["app/main.py"]}, {"paths": ["app/api_auth.py"]}, {"paths": ["docker-compose.yml"]},
     {"paths": ["../escape.py"]}, {"paths": []}, {"paths": [PATH, PATH]}, {"paths": "tests/test_metrics.py"},
     {"days": 8}, {"days": 0}, {"max_per_day": 4}, {"max_per_day": 0}, {"max_per_day": True}, {"sha": "short"}])
-def test_it_cannot_name_a_protected_file_or_exceed_the_bounds(monkeypatch, tmp_path, kwargs):
+def test_protected_file_or_bounds_refused(monkeypatch, tmp_path, kwargs):
     db, task, ps = armed(monkeypatch, tmp_path)
     args = {"paths": [PATH], "sha": SHA_A, "days": 3, "max_per_day": 1, **kwargs}
     with pytest.raises(ValueError):
@@ -234,7 +234,7 @@ def test_the_standing_grant_is_never_longer_than_a_week(monkeypatch, tmp_path):
 
 # ------------------------------------------------------------------------------------------- the route
 @pytest.mark.parametrize("label,headers,host", CALLERS, ids=[c[0].split()[0] for c in CALLERS])
-def test_only_the_verified_founder_can_issue_it_over_http(env, label, headers, host):   # noqa: F811
+def test_only_verified_founder_issues_http(env, label, headers, host):   # noqa: F811
     engine, _ = env
     r = _c(host).post("/stage-c/standing", json={"paths": [PATH], "days": 3, "max_per_day": 1}, headers=headers)
     assert r.status_code in (401, 403), label
@@ -470,7 +470,7 @@ def test_denied_authorization_with_capacity_output_never_claims_or_refunds(L, mo
 
 
 @pytest.mark.parametrize("how", ["revoked", "expired"])
-def test_a_restarted_armed_worker_cannot_write_on_a_revoked_or_expired_grant(monkeypatch, tmp_path, how):
+def test_restarted_worker_revoked_no_write(monkeypatch, tmp_path, how):
     """R4a-1v4 review finding 2: a stopped armed worker that is `docker start`ed keeps STAGE_C_ARMED_TASK and the
     write flag until the next tick. Its own checks still refuse the armed task once its one-task grant is revoked or
     expired, whatever standing grant exists, and spend nothing."""

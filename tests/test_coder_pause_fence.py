@@ -20,7 +20,7 @@ def enable_api_fence(path, monkeypatch):
     monkeypatch.setattr(control, "_FENCE_TIMEOUT", 0.05)
 
 
-def test_helper_death_cannot_let_founder_pause_commit_before_permission_grant(L, tmp_path, monkeypatch):
+def test_helper_death_no_pause_before_grant(L, tmp_path, monkeypatch):
     job = _job(L)
     mod = _load()
     path = fence(mod, tmp_path, monkeypatch)
@@ -66,7 +66,7 @@ def test_helper_death_cannot_let_founder_pause_commit_before_permission_grant(L,
 
 
 @pytest.mark.parametrize("kind", ["missing", "symlink", "writable", "directory", "hardlink", "wrong-owner"])
-def test_invalid_fences_refuse_both_pause_commit_and_root_admission(tmp_path, monkeypatch, kind):
+def test_invalid_fences_refuse_commit_admission(tmp_path, monkeypatch, kind):
     mod = _load()
     path = fence(mod, tmp_path, monkeypatch)
     enable_api_fence(path, monkeypatch)

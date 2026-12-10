@@ -108,7 +108,7 @@ def test_pf_names(env):
     ("anonymous", {}, "172.18.0.5", 401), ("youtube", _bearer(YT), "172.18.0.5", 403),
     ("desk token", _bearer(DESK), "172.18.0.5", 403), ("admin", _bearer(ADMIN), "172.18.0.5", 403),
     ("local", {}, "127.0.0.1", 403), ("host", {}, "10.0.6.1", 403)], ids=itertools.count())
-def test_only_the_verified_founder_reads_the_stage_c_state(env, monkeypatch, mode, label, headers, host, code):
+def test_only_verified_founder_reads_state(env, monkeypatch, mode, label, headers, host, code):
     monkeypatch.setenv("API_AUTH_MODE", mode)
     r = _c(host).get("/stage-c/state", headers=headers)
     assert r.status_code == code, (label, mode, r.text)
@@ -302,7 +302,7 @@ def test_a_revoked_standing_grant_reads_as_revoked_not_absent(env, monkeypatch):
     assert st["used_today"] == 0 and st["remaining_today"] == 0
 
 
-def test_a_spent_daily_cap_names_the_standing_limit_not_the_consumed_pilot(env, monkeypatch):
+def test_spent_cap_names_standing_limit(env, monkeypatch):
     heartbeat(monkeypatch)
     with db(env) as s:
         green(s)
@@ -354,7 +354,7 @@ def test_a_standing_grant_for_another_deploy_is_a_sha_mismatch(env, monkeypatch)
 
 
 @pytest.mark.parametrize("status", ["EXPIRED", "INVALID", "SHA_MISMATCH"])
-def test_non_active_standing_grants_have_no_remaining_capacity(env, monkeypatch, status):
+def test_non_active_grants_no_capacity(env, monkeypatch, status):
     heartbeat(monkeypatch)
     with db(env) as s:
         control.issue_standing(s, [PATH], OLD if status == "SHA_MISMATCH" else SHA, founder=FID,
@@ -402,7 +402,7 @@ def test_runtime_gates(env, monkeypatch, label, kw, state, blocker):
     assert out["runtime"]["write_enabled"] in (True, False, None)
 
 
-def test_no_watchdog_preflight_is_not_verified_and_no_acceptance_is_null_not_false(env, monkeypatch):
+def test_no_preflight_unverified_no_accept_null(env, monkeypatch):
     heartbeat(monkeypatch)
     out = get(env)
     assert out["runtime"]["preflight"] == {"status": "NOT_VERIFIED", "checked_at": None, "source_sha": None,
@@ -445,7 +445,7 @@ def test_runtime_reader_exceptions_are_unverified(env, monkeypatch, source):
 @pytest.mark.parametrize("key,expected", [
     ("A" * 25 + "-123456", "A" * 25 + "-123456"), ("A" * 26 + "-123456", None), ("TASK-１２３", None)],
     ids=["max-len", "too-long", "non-ascii"])
-def test_task_keys_are_bounded_ascii_identifiers_in_every_view(env, monkeypatch, key, expected):
+def test_task_keys_bounded_ascii_all_views(env, monkeypatch, key, expected):
     heartbeat(monkeypatch)
     with db(env) as s:
         hist, _ = published()
@@ -740,7 +740,7 @@ def test_malformed_json_never_leaks_or_crashes_the_contract(env, monkeypatch):
     assert out["tasks"][0]["reviewer_verdict"] == "UNVERIFIED"
 
 
-def test_task_counts_do_not_count_attempts_and_unrecorded_model_splits_are_absent(env, monkeypatch):
+def test_task_counts_skip_attempts_splits(env, monkeypatch):
     heartbeat(monkeypatch)
     with db(env) as s:
         t = task(s, tool_calls={"stage_c": True})
@@ -830,7 +830,7 @@ def test_a_revoke_is_enforced_server_side(env, monkeypatch, grant):
 
 
 @pytest.mark.parametrize("grant", list(GRANTS))
-def test_the_state_view_reads_a_revoked_grant_as_revoked(env, monkeypatch, grant):
+def test_state_view_reads_grant_revoked(env, monkeypatch, grant):
     heartbeat(monkeypatch)
     with db(env) as s:
         green(s)
@@ -845,7 +845,7 @@ def test_the_state_view_reads_a_revoked_grant_as_revoked(env, monkeypatch, grant
 
 
 @pytest.mark.parametrize("grant", list(GRANTS))
-def test_an_attempt_already_running_is_not_stopped_by_a_revoke_current_behaviour(monkeypatch, tmp_path, grant):
+def test_running_attempt_survives_revoke(monkeypatch, tmp_path, grant):
     """Row 6, CURRENT behaviour (documented, not changed in this PR). The authorization is checked at the claim
     (worker._eligible -> write_authorization_denial) and spent once when the attempt starts
     (stage_c_worker.execute -> consume_write_authorization). The pre-publish re-check in execute() is

@@ -188,12 +188,12 @@ def test_eligibility_does_not_mutate_its_inputs():
     ({REQUIRED[0]: "success", REQUIRED[1]: "failure"}, "failure, not success"),
     ({REQUIRED[0]: "success", REQUIRED[1]: "error"}, "error, not success"),
 ], ids=["missing", "pending", "failure", "error"])
-def test_each_required_circleci_status_must_be_its_latest_success(statuses, reason):
+def test_circleci_needs_latest_success(statuses, reason):
     d = _run(facts=_facts(statuses=statuses))
     assert not d.eligible and any(reason in r for r in d.reasons), d.reasons
 
 
-def test_untrusted_or_malformed_status_evidence_refuses_even_if_the_latest_is_success():
+def test_untrusted_status_evidence_refuses():
     d = _run(facts=_facts(status_problems=["ci/circleci: frontend-tests was posted by an untrusted publisher"]))
     assert not d.eligible and any("untrusted or malformed" in r for r in d.reasons)
 
@@ -219,7 +219,7 @@ def test_workflow_evidence_alone_is_eligible_when_no_statuses_are_required():
     ([{"name": "python-tests", "status": "in_progress", "conclusion": None}], True),
     (GREEN, False),   # a required workflow has no run on the head
 ])
-def test_workflow_evidence_short_of_complete_success_refuses_without_statuses(checks, complete):
+def test_short_workflow_refused_no_statuses(checks, complete):
     d = _run(required_statuses=(), facts=_facts(statuses={}, checks=checks, checks_complete=complete))
     assert not d.eligible
 
@@ -239,6 +239,6 @@ def test_b5_pr_from_exactly_the_configured_fork_is_eligible():
 
 
 @pytest.mark.parametrize("head_repo", [REPO, "attacker/product", None])
-def test_b5_with_a_fork_configured_any_other_head_is_refused(head_repo):
+def test_b5_fork_set_other_head_refused(head_repo):
     d = _run(facts=_facts(head_repo=head_repo), head_repository=FORK)
     assert not d.eligible and any("head repository" in r for r in d.reasons)

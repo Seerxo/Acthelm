@@ -60,7 +60,7 @@ def L(tmp_path, monkeypatch):
     {"kind": "code", "provider": "claude", "timeout_s": 10, "image": "evil"},
     {"kind": "checks", "repo": "other", "timeout_s": 10},
 ])
-def test_a_request_outside_the_two_profiles_is_refused(L, req):
+def test_request_outside_profiles_refused(L, req):
     # Break caught: a request widens the container (unknown kind, field, provider or a long run).
     with pytest.raises(L.Refused):
         L.parse_request(json.dumps(req).encode(), CFG)
@@ -130,7 +130,7 @@ def test_checks_temp_dir_is_the_writable_workspace_not_the_noexec_tmpfs(L, tmp_p
 @pytest.mark.parametrize("content", ["ANTHROPIC_API_KEY=sk-ant-api\n",
                                      "CLAUDE_CODE_OAUTH_TOKEN=x\nOPENAI_API_KEY=y\n", ""],
                          ids=["api-key", "extra-key", "empty"])
-def test_the_claude_env_file_holds_only_the_subscription_token(L, content):
+def test_claude_env_file_holds_only_token(L, content):
     L.CLAUDE_ENV.write_text(content)
     # Break caught: a metered key or an extra variable rides into the coder (§26A).
     with pytest.raises(L.Refused):
@@ -273,7 +273,7 @@ class FakeProcess:
         return self.returncode
 
 
-def test_container_start_is_acknowledged_from_inside_the_coder_container(L, monkeypatch, tmp_path):
+def test_container_start_acked_from_inside(L, monkeypatch, tmp_path):
     import threading
     events = []
     started = threading.Event()
@@ -294,7 +294,7 @@ def test_container_start_is_acknowledged_from_inside_the_coder_container(L, monk
     assert events == ["spawned", "started", "finished"]
 
 
-def test_container_exit_before_the_start_ack_never_releases_the_owner_lock(L, monkeypatch, tmp_path):
+def test_early_exit_keeps_owner_lock(L, monkeypatch, tmp_path):
     events = []
     class Process(FakeProcess):
         returncode = 1
@@ -336,7 +336,7 @@ def test_worker_launch_lock_acquisition_is_bounded(tmp_path):
         os.close(fd)
 
 
-def test_unknown_cancel_lock_keeps_the_enqueued_attempt_and_does_not_claim_no_start(tmp_path, monkeypatch):
+def test_unknown_cancel_lock_keeps_attempt(tmp_path, monkeypatch):
     job = tmp_path / "TASK-0101"
     job.mkdir()
     calls, released = 0, []
@@ -403,7 +403,7 @@ def test_a_failed_or_timed_out_coder_is_a_failure(L, tmp_path):
     ({"exit": 1, "failure_class": "quota RAW_CODER_CANARY"}, "CODER_ERROR"),
     ({"exit": 1, "failure_class": ["QUOTA_EXHAUSTED"]}, "CODER_ERROR"),
 ], ids=["quota", "rate", "auth", "timeout", "raw-summary", "raw-class", "list-class"])
-def test_coder_adapter_accepts_only_fixed_failure_codes(monkeypatch, tmp_path, result, code):
+def test_adapter_accepts_only_fixed_codes(monkeypatch, tmp_path, result, code):
     monkeypatch.setattr(stage_c_runner, "_launch", lambda *a, **k: result)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -427,7 +427,7 @@ def test_checks_pass_only_on_exit_zero(L):
     ("1 failed, 3 passed in 0.2s", False), ("3 passed, 1 error in 0.2s", False), ("2 errors in 0.1s", False),
     ("12 passed in 3.1s", True), ("========= 12 passed, 2 skipped, 1 warning in 3.10s =========", True),
 ], ids=["empty", "done", "no-tests", "0-passed", "failed", "error", "errors-only", "passed", "banner"])
-def test_exit_zero_passes_only_with_a_pytest_result(L, summary, passed):
+def test_exit_zero_passes_only_pytest_result(L, summary, passed):
     """An import-time os._exit(0) ends pytest with exit 0 before any test ran: exit 0 alone is not a result."""
     job_dir = L.JOBS / "TASK-0101"
     (job_dir / "checks").mkdir(parents=True)
@@ -513,7 +513,7 @@ def _takeover_before_enqueue():
     raise stage_c_runner.CoderLaunchRefused("task_changed")
 
 
-def test_a_takeover_before_enqueue_leaves_no_request_in_the_real_launch_path(tmp_path):
+def test_takeover_before_enqueue_no_request(tmp_path):
     job = tmp_path / "TASK-0102"
     job.mkdir()
     started = []
@@ -621,7 +621,7 @@ def test_the_reference_config_loads(L, tmp_path, monkeypatch):
     {"extra_mounts": ["/var/run/docker.sock:/var/run/docker.sock"]},
     {"coder_image": "ubuntu:latest"},
 ])
-def test_a_launcher_config_outside_the_contract_is_refused(L, tmp_path, monkeypatch, over):
+def test_config_outside_contract_refused(L, tmp_path, monkeypatch, over):
     # Break caught: launcher.json accepted any network, proxy or checks command (only images were checked).
     with pytest.raises(L.Refused):
         _config(L, tmp_path, monkeypatch, {**CFG, **over})

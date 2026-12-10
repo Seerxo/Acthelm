@@ -104,7 +104,7 @@ FROZEN_STATIC = {
 }
 
 
-def test_the_committed_static_copy_is_frozen():
+def test_committed_static_copy_frozen():
     static = ROOT / "app/static"
     found = {}
     for path in sorted(static.rglob("*")):

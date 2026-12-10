@@ -82,7 +82,7 @@ def grants(engine):
 # ------------------------------------------------------------------ plan API
 
 @pytest.mark.parametrize("kind", NON_FOUNDERS)
-def test_only_the_founder_can_request_a_plan(engine, monkeypatch, kind):
+def test_only_founder_can_request_plan(engine, monkeypatch, kind):
     fake = Fake(plan3())
     monkeypatch.setattr(planner_api, "_reasoner", lambda: fake)
     c, h = other(kind)
@@ -91,14 +91,14 @@ def test_only_the_founder_can_request_a_plan(engine, monkeypatch, kind):
 
 
 @pytest.mark.parametrize("paths", [[], ["/etc/passwd"], ["../x"], [".env"], ["app/*"], "app/", ["app/a.py", "APP/a.py"]])
-def test_bad_scope_is_422_and_changes_nothing(engine, monkeypatch, paths):
+def test_bad_scope_422_changes_nothing(engine, monkeypatch, paths):
     fake = Fake(plan3())
     monkeypatch.setattr(planner_api, "_reasoner", lambda: fake)
     assert founder().post("/tasks/TASK-0500/plan", json={"paths": paths}, headers=H).status_code == 422
     assert fake.calls == 0 and count(engine, models.AuditLog) == 0
 
 
-def test_plan_view_shape_and_idempotence(engine, monkeypatch):
+def test_plan_view_shape_idempotence(engine, monkeypatch):
     v, fake = plan(engine, monkeypatch)
     assert v["schema"] == "plan.v1" and v["state"] == "PLANNED" and v["outcome"] == "PLANNED" and v["scope"] == SCOPE
     a, b, c = v["subtasks"]
@@ -114,18 +114,18 @@ def test_plan_view_shape_and_idempotence(engine, monkeypatch):
     assert got.status_code == 200 and got.json()["subtasks"] == v["subtasks"] and got.json()["outcome"] is None
 
 
-def test_without_a_reachable_reasoner_the_request_is_recorded_only(engine):
+def test_no_reasoner_request_recorded_only(engine):
     r = founder().post("/tasks/TASK-0500/plan", json={"paths": SCOPE}, headers=H).json()
     assert r["state"] == "REQUESTED" and r["outcome"] == "no_reasoner" and r["subtasks"] == []
 
 
-def test_view_of_an_unplanned_task_and_unknown_task(engine):
+def test_view_unplanned_task_unknown_task(engine):
     c = founder()
     assert c.get("/tasks/TASK-0500/plan", headers=H).json()["state"] == "NONE"
     assert c.get("/tasks/TASK-9999/plan", headers=H).status_code == 404
 
 
-def test_a_refused_plan_is_visible_in_the_view(engine, monkeypatch):
+def test_refused_plan_visible_view(engine, monkeypatch):
     v, _ = plan(engine, monkeypatch, Fake({"subtasks": [{"x": 1}]}))
     assert v["state"] == "RETRY" and v["failures"] == 1 and v["reason"].startswith("plan_refused: malformed_plan") and v["subtasks"] == []
 
@@ -162,7 +162,7 @@ def test_tick_paused_makes_no_model_call(engine, monkeypatch):
     assert prov.calls == 0 and count(engine, models.Task) == 2
 
 
-def test_tick_flag_on_plans_one_per_sweep_and_records_a_heartbeat(engine, monkeypatch):
+def test_tick_flag_on_plans_one_per_sweep(engine, monkeypatch):
     _two_parents(engine)
     monkeypatch.setenv("RECONCILER_AUTONOMOUS_PLANNING", "true")
     prov = FakeProvider("claude", [plan3(), plan3()])
@@ -176,7 +176,7 @@ def test_tick_flag_on_plans_one_per_sweep_and_records_a_heartbeat(engine, monkey
     assert prov.calls == 2 and count(engine, models.Task, models.Task.created_by == planner.ACTOR) == 6   # next sweep, next plan
 
 
-def test_tick_without_a_usable_provider_is_not_a_model_call(engine, monkeypatch):
+def test_tick_no_provider_not_a_model_call(engine, monkeypatch):
     _two_parents(engine)
     monkeypatch.setenv("RECONCILER_AUTONOMOUS_PLANNING", "true")
     from app.providers import Health
@@ -194,7 +194,7 @@ def key_of(v, i):
 
 
 @pytest.mark.parametrize("kind", ["admin", "operator"])
-def test_operator_and_admin_cannot_make_a_planned_subtask_ready(engine, monkeypatch, kind):
+def test_operator_cannot_ready_planned(engine, monkeypatch, kind):
     v, _ = plan(engine, monkeypatch)
     c, h = other(kind)
     r = c.post(f"/tasks/{key_of(v, 0)}/status", json={"status": "READY", "actor": "x", "reason": "x"}, headers=h)
@@ -203,7 +203,7 @@ def test_operator_and_admin_cannot_make_a_planned_subtask_ready(engine, monkeypa
         assert db.scalar(select(models.Task.status).where(models.Task.key == key_of(v, 0))) == T.BACKLOG
 
 
-def test_operator_run_report_never_requeues_a_planned_subtask(engine, monkeypatch):
+def test_operator_report_no_requeue(engine, monkeypatch):
     v, _ = plan(engine, monkeypatch)
     k = key_of(v, 0)
     with Session(engine) as db:
@@ -220,13 +220,13 @@ def test_operator_run_report_never_requeues_a_planned_subtask(engine, monkeypatc
         assert "founder" in row.after["requeue_refused"]
 
 
-def test_the_founder_is_not_blocked_by_the_founder_only_rule(engine, monkeypatch):
+def test_founder_not_blocked_by_founder_rule(engine, monkeypatch):
     v, _ = plan(engine, monkeypatch)
     r = founder().post(f"/tasks/{key_of(v, 1)}/status", json={"status": "READY", "actor": "x", "reason": "x"}, headers=H)
     assert r.status_code == 409 and "not DONE" in r.json()["detail"]      # past the 403, stopped by the ordering gate
 
 
-def test_dependency_wait_release_skips_planned_subtasks(engine, monkeypatch):
+def test_dep_wait_release_skips_planned(engine, monkeypatch):
     v, _ = plan(engine, monkeypatch)
     with Session(engine) as db:
         for t in db.scalars(select(models.Task).where(models.Task.created_by == planner.ACTOR)):
@@ -245,7 +245,7 @@ def test_founder_only_refusal_helper():
     assert planner.founder_only_refusal(models.Task(context={}), ai.from_caller("host")) is None
 
 
-def test_invalid_scope_does_not_expose_exception_details(
+def test_invalid_scope_no_exception_details(
     engine, monkeypatch
 ):
     def refused(paths):
@@ -265,7 +265,7 @@ def test_invalid_scope_does_not_expose_exception_details(
     assert count(engine, models.AuditLog) == 0
 
 
-def test_provider_exception_diagnostics_are_not_exposed(engine, monkeypatch):
+def test_provider_exception_not_exposed(engine, monkeypatch):
     diagnostic = "INTERNAL_DIAGNOSTIC_MARKER /srv/private/provider.py"
 
     def broken_reasoner(*args, **kwargs):

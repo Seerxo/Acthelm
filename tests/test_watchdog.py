@@ -237,7 +237,7 @@ def test_the_live_stage_c_report_is_stored_for_admission_to_enforce():
         assert value["failed_status"] == {"other": "UNKNOWN", "github_actions": "FAIL"}
 
 
-def test_watchdog_emits_one_event_per_active_condition_episode():
+def test_one_event_per_condition_episode():
     from sqlalchemy import create_engine, func, select
     from sqlalchemy.orm import Session
     from app import models, watchdog
@@ -748,7 +748,7 @@ def test_watchdog_recovery_during_alert_send_does_not_stale_the_route_claim(monk
         assert len(sent) == 2
 
 
-def test_founder_can_resume_exhausted_watchdog_recovery_after_source_delivery(monkeypatch):
+def test_founder_resumes_exhausted_recovery(monkeypatch):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
     from app import models, watchdog

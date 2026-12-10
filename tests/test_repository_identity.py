@@ -22,13 +22,13 @@ ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM, FORK, LEGACY = "seerxo/acthelm", "seerxo-agent/acthelm", "seerxo/seerxo-os"
 
 
-def test_every_upstream_identity_names_acthelm():
+def test_upstream_identity_names_acthelm():
     assert stage_c_worker.REPOSITORY == stage_c_merge_gate.REPOSITORY == cb.UPSTREAM == control.AUTH_REPOSITORY \
         == UPSTREAM
     assert main_guard.REPOSITORY == ci_usage.REPOSITORY == "Seerxo/Acthelm"     # GitHub API spelling
 
 
-def test_the_policies_track_acthelm_and_keep_the_fork():
+def test_policies_track_acthelm_keep_fork():
     guardian = yaml.safe_load((ROOT / "agents/repository_guardian.yaml").read_text())
     assert guardian["repositories"] == [UPSTREAM] and set(guardian["branches"]) == {UPSTREAM}
     assert guardian["publish_forks"] == {UPSTREAM: FORK}                         # the upstream's real fork

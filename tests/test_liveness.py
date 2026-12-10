@@ -34,7 +34,7 @@ def exit_(code):
     raise Exited(code)
 
 
-def test_a_stuck_loop_exits_once_progress_is_older_than_the_limit():
+def test_stuck_loop_exits_past_limit():
     clock, seen = Clock(), []
 
     def progress():
@@ -57,7 +57,7 @@ def test_a_loop_that_keeps_making_progress_is_never_killed():
         liveness.watch(progress, limit_s=100, every_s=30, clock=clock, sleep=clock.sleep, exit=exit_)
 
 
-def test_a_probe_that_raises_counts_as_no_progress_and_never_kills_the_watcher():
+def test_raising_probe_no_progress_not_killed():
     clock = Clock()
 
     def progress():

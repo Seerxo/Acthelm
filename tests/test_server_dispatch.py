@@ -57,7 +57,7 @@ def audits(engine, action="task.dispatch"):
         return db.scalar(select(func.count()).select_from(models.AuditLog).where(models.AuditLog.action == action))
 
 
-def test_the_founder_dispatches_an_eligible_task_to_the_server_side_worker(engine):
+def test_founder_dispatches_eligible_task(engine):
     task(engine)
     r = founder().post("/tasks/TASK-0100/dispatch", headers=H)
     assert r.status_code == 200 and r.json() == {"task": "TASK-0100", "dispatched": True, "executor": "company-worker",
@@ -66,7 +66,7 @@ def test_the_founder_dispatches_an_eligible_task_to_the_server_side_worker(engin
 
 
 @pytest.mark.parametrize("who", ["admin", "desk", "operator", "anon"])
-def test_only_the_founder_can_dispatch(engine, who):
+def test_only_founder_can_dispatch(engine, who):
     task(engine)
     host = "127.0.0.1" if who == "operator" else "172.18.0.5"
     headers = {"admin": {"authorization": f"Bearer {ADMIN}"}, "desk": {"authorization": f"Bearer {DESK}"}}.get(who, {})
@@ -78,7 +78,7 @@ def test_only_the_founder_can_dispatch(engine, who):
 @pytest.mark.parametrize("over,reason", [
     ({"status": enums.TaskStatus.BACKLOG}, "task_not_ready"),
     ({"risk_level": enums.RiskLevel.HIGH}, None), ({"approval_required": True}, None), ({"retry_count": 3}, "attempts_exhausted")])
-def test_an_ineligible_task_is_refused_with_the_workers_reason_and_nothing_is_granted(engine, over, reason):
+def test_ineligible_refused_nothing_granted(engine, over, reason):
     task(engine, **over)
     r = founder().post("/tasks/TASK-0100/dispatch", headers=H)
     assert r.status_code == 409 and (reason is None or r.json()["detail"] == reason)
@@ -97,7 +97,7 @@ def test_dispatch_never_grants_autonomy(engine):
         assert db.scalar(select(models.Task)).context["autonomous"] is False
 
 
-def test_a_code_task_needs_its_stage_c_authorization_and_dispatch_does_not_issue_one(engine):
+def test_stage_c_auth_needed_not_by_dispatch(engine):
     task(engine, agent="developer", context={"autonomous": True, "write": True, "stage_c": {"paths": ["app/goals.py"]}})
     r = founder().post("/tasks/TASK-0100/dispatch", headers=H)
     assert r.status_code == 409
@@ -105,5 +105,5 @@ def test_a_code_task_needs_its_stage_c_authorization_and_dispatch_does_not_issue
         assert db.get(models.ControlState, "stage-c-pilot-authorization") is None
 
 
-def test_unknown_task_is_404(engine):
+def test_unknown_task_404(engine):
     assert founder().post("/tasks/TASK-9999/dispatch", headers=H).status_code == 404

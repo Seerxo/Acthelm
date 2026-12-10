@@ -95,7 +95,7 @@ def _first_publish_fails_after_the_push(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("absent, verdict", [(True, "PR_OPEN"), (False, "PR_FAILED"), (None, "PR_FAILED")])
-def test_recovery_opens_the_missing_pr_only_when_github_has_none(monkeypatch, tmp_path, absent, verdict):
+def test_recovery_opens_missing_pr_if_none(monkeypatch, tmp_path, absent, verdict):
     db, task = _first_publish_fails_after_the_push(monkeypatch, tmp_path)
     asked = []
 

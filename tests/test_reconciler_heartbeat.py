@@ -174,7 +174,7 @@ def _store_db(value):
     ({"last_attempt_at": NOW_.isoformat(), "last_completed_at": NOW_.isoformat(), "outcome": "COMPLETED"}, None),
     ({"last_attempt_at": NOW_.isoformat(), "outcome": "STARTED"}, None),  # in flight, fresh
 ], ids=["none", "stale", "crashed", "raised", "garbage", "fresh", "in-flight"])
-def test_founder_sees_unhealthy_reconciler_execution(value, title, monkeypatch):
+def test_founder_sees_unhealthy_reconciler(value, title, monkeypatch):
     monkeypatch.setattr(hb, "_now", lambda: NOW_)
     db = _db()
     if value is not None:
@@ -276,7 +276,7 @@ def _pending_note(db):
     db.add(models.Learning(title="pending caller work", lesson="l"))
 
 
-def test_heartbeat_neither_commits_nor_rolls_back_unrelated_caller_work(tmp_path):
+def test_heartbeat_no_commit_or_rollback(tmp_path):
     engine = _file_db(tmp_path)
     caller = Session(engine)
 
@@ -370,7 +370,7 @@ CLOCK = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
 @pytest.mark.parametrize("offset,future", [
     (-US, False), (timedelta(0), False), (US, True), (timedelta(minutes=4), True),
     (timedelta(minutes=5), True), (timedelta(minutes=6), True), (timedelta(hours=2), True)])
-def test_attempt_boundary_against_the_evaluation_clock(offset, future):
+def test_attempt_boundary_vs_evaluation_clock(offset, future):
     db = _db()
     at = (CLOCK + offset).isoformat()
     _store(db, {"last_attempt_at": at, "last_completed_at": at, "outcome": "COMPLETED"})
@@ -392,7 +392,7 @@ def test_stale_boundary_is_unchanged(age, fresh):
 
 
 @pytest.mark.parametrize("value", ["2026-10-08T11:59:00", "garbage", "", None, 12345, "2026-13-45T00:00:00+00:00"])
-def test_naive_and_malformed_attempt_timestamps_are_untrusted(value):
+def test_naive_malformed_timestamps_untrusted(value):
     db = _db()
     _store(db, {"last_attempt_at": value, "last_completed_at": (CLOCK - timedelta(minutes=1)).isoformat(),
                 "outcome": "COMPLETED"})
@@ -462,7 +462,7 @@ def test_postgres_heartbeat_write_failure_keeps_unrelated_caller_work(pg, monkey
         assert hb.view(o)["outcome"] == "NO_EVIDENCE"  # nothing invented
 
 
-def test_postgres_uncommitted_caller_rows_stay_invisible_until_caller_commits(pg):
+def test_pg_uncommitted_rows_stay_invisible(pg):
     caller = Session(pg)
     seen = []
 

@@ -6,7 +6,7 @@ from tests.test_worker import SPECS, FakeProvider, _db, _good, _task
 
 
 @pytest.mark.parametrize("status", [s for s in enums.ProjectStatus if s != enums.ProjectStatus.ACTIVE])
-def test_an_inactive_project_never_consumes_a_provider_call(status):
+def test_inactive_project_no_provider_call(status):
     db = _db()
     project = models.Project(key="paused-project", name="Paused project", status=status)
     db.add(project)
