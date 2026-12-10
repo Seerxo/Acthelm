@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 import tarfile
+from pathlib import Path
 from types import SimpleNamespace
 
 from app import release_host as host
@@ -58,3 +59,17 @@ def test_api_inventory_reads_stopped_image_and_never_runs_candidate_code():
     assert calls[0][1:3] == ["create", "--network"]
     assert calls[-1][1:3] == ["rm", "-v"]
     assert "cp" in popen_calls[0] and all("run" not in call for call in calls + popen_calls)
+
+
+def test_api_stage_installs_the_lock_without_writing_bytecode():
+    # api_inventory refuses any .pyc in site-packages, so the recipe must never compile: a recipe change that drops
+    # --no-compile or PYTHONDONTWRITEBYTECODE would only fail at prepare time on the host.
+    text = (Path(__file__).parents[1] / "Dockerfile").read_text().replace("\\\n", " ")
+    stage = text.split(" AS api\n", 1)[1].split("\nFROM ", 1)[0].splitlines()
+    installs = [n for n, line in enumerate(stage) if "pip install" in line]
+    assert len(installs) == 1, "the api stage must install dependencies in exactly one RUN"
+    flags = stage[installs[0]].split()
+    assert stage[installs[0]].startswith("RUN python -m pip install ")
+    assert {"--no-compile", "--require-hashes", "--only-binary=:all:"} <= set(flags)
+    assert "PYTHONDONTWRITEBYTECODE=1" in [w for line in stage[:installs[0]] if line.startswith("ENV ") for w in line.split()]
+    assert not any("compileall" in line or "py_compile" in line for line in stage)
