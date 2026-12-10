@@ -87,7 +87,7 @@ def test_postgres_merge_after_failed_ci_is_blocked_with_history_and_audit(db):
                                                         models.AuditLog.action == "improvement.blocked")).all()) == 1
 
 
-def test_postgres_refreshed_merge_is_append_only(db, scene):
+def test_pg_refreshed_merge_append_only(db, scene):
     _, source, _, _, facts, chain, mirror, *_ = scene
     task = models.Task(key=source.key, title=source.title, success_criteria=source.success_criteria,
                        priority=source.priority, status=enums.TaskStatus.BLOCKED, error=source.error,

@@ -84,7 +84,7 @@ def test_checks_summary_is_masked_before_history_and_feedback(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("passed_files", [[], ["tests/test_other.py"], None, "tests/test_metrics.py"])
-def test_checks_fail_closed_unless_every_changed_test_file_reported_a_pass(monkeypatch, tmp_path, passed_files):
+def test_checks_fail_closed_unless_all_passed(monkeypatch, tmp_path, passed_files):
     pipeline(monkeypatch, tmp_path, publish_repository=FORK)
     _checks(monkeypatch, {"passed": True, "summary": "5 passed in 0.1s", "passed_files": passed_files})
     db = _db()
@@ -144,7 +144,7 @@ def test_recovery_opens_the_missing_pr_with_the_same_public_text(monkeypatch, tm
     ("TASK-0100", {"fingerprint": "F" * 64, "reviewer": "codex"}),
     ("TASK-0100", {"fingerprint": None, "reviewer": "codex"}),
 ], ids=["bad-key", "gemini", "list-rev", "upper-fp", "no-fp"])
-def test_public_text_refuses_unvalidated_identifiers(key, approval):
+def test_public_text_refuses_unvalidated_ids(key, approval):
     with pytest.raises(ValueError):
         stage_c_runner._public_text(key, approval)
 
@@ -183,7 +183,7 @@ ODD_JWTS = [_b64({"alg": "HS256"}) + "." + _b64({"a": 1}) + ".c2ln",
 
 
 @pytest.mark.parametrize("jwt", ODD_JWTS, ids=["tiny", "empty", "formatted", "alg-none"])
-def test_any_valid_jwt_is_masked_and_stops_publication(jwt):
+def test_valid_jwt_masked_and_stops_publish(jwt):
     assert jwt not in stage_c_runner._redact_secrets(f"found x.{jwt} here")
     assert stage_c_runner._outgoing_credentials(f"diff --git a/t.py b/t.py\n+X = '{jwt}'\n".encode()) == ["t.py"]
 
@@ -195,7 +195,7 @@ def test_dotted_code_is_not_a_jwt():
 
 
 @pytest.mark.parametrize("sep", ["\r", "\x0b", " ", "\x1c", "\x85"])
-def test_a_credential_after_an_embedded_line_separator_is_still_caught(sep):
+def test_cred_after_line_separator_caught(sep):
     """Break caught: splitlines() split inside an added line and dropped the `+` before the credential."""
     diff = f"diff --git a/t.py b/t.py\n+# note{sep}# credential = {PAT}\n".encode()
     assert stage_c_runner._outgoing_credentials(diff) == ["t.py"]
@@ -212,7 +212,7 @@ def test_a_jwt_split_over_adjacent_literals_or_lines_is_caught():
 
 
 @pytest.mark.parametrize("prefix", ["", "r", "b", "f", "br", "rb", "fr", "rf", "R", "B", "F"])
-def test_prefixed_adjacent_literals_are_detected_before_redaction(prefix):
+def test_prefixed_literals_detected_early(prefix):
     head, rest = ODD_JWTS[0].split(".", 1)
     text = f'VALUE = ({prefix}"{head}."\n {prefix}"{rest}")'
     diff = "diff --git a/t.py b/t.py\n" + "\n".join("+" + line for line in text.split("\n")) + "\n"
@@ -254,7 +254,7 @@ def test_ordinary_task_names_are_not_credentials(name):
                                   " " * (1 << 20), "\t" * (1 << 20),
                                   '"' + " " * (1 << 20) + "!", "token" + " " * (1 << 20) + "!"],
                          ids=["letters", "json-dotted", "dotted", "spaces", "tabs", "literal-spaces", "key-spaces"])
-def test_jwt_scanning_stays_linear_on_hostile_megabyte_inputs(text):
+def test_jwt_scanning_stays_linear_megabyte(text):
     import time
     import signal
     def timed_out(*_):
@@ -274,7 +274,7 @@ def test_jwt_scanning_stays_linear_on_hostile_megabyte_inputs(text):
 @pytest.mark.parametrize("literal", ['(r"{h}."\n+ r"{r}")', '(b"{h}."\n+ b"{r}")', '(f"{h}."\n+ f"{r}")',
                                      '("{h}." + "{r}")', "'{h}=.' \\\n+ '{r}'"],
                          ids=["raw", "bytes", "fstring", "plus", "backslash"])
-def test_a_jwt_written_as_any_split_literal_is_caught(literal):
+def test_jwt_as_any_split_literal_caught(literal):
     head, rest = ODD_JWTS[0].split(".", 1)
     diff = ("diff --git a/t.py b/t.py\n+VALUE = " + literal.format(h=head, r=rest) + "\n").encode()
     assert stage_c_runner._outgoing_credentials(diff) == ["t.py"]
@@ -298,7 +298,7 @@ def test_ordinary_names_do_not_block_publication(name):
                                   "'" + " " * (1 << 20) + "'", "A" * (1 << 20), ("abcdefgh " * (1 << 17))],
                          ids=["quote-hash", "quote-newline", "ghp-run", "spaces", "tab-newline", "token-spaces",
                               "token-colons", "quoted-spaces", "letters", "words"])
-def test_scanning_stays_linear_on_hostile_blank_and_word_runs(text):
+def test_scanning_linear_on_blank_word_runs(text):
     import time
     started = time.monotonic()
     stage_c_runner._redact_secrets(text)
@@ -342,7 +342,7 @@ def test_a_putty_key_is_withheld_from_kept_text_but_publication_keeps_the_base_p
     ['DB_API_KEY = os.environ.get("DB_API_KEY")'], ['DB_PASSWORD_FIELD = "database_password"'],
     ["AWS_SECRET_" + "ACCESS_KEY=" + "wJalrXUt" + "nFEMIK7MDENGbPxRfiCYzz9q8a7b6c5d"],   # masked, never a blocker
 ])
-def test_ordinary_code_still_publishes(lines):
+def test_ordinary_code_publishes(lines):
     assert _scan(*lines) == []
 
 
@@ -356,7 +356,7 @@ def test_a_large_x5c_jwt_header_is_detected():
                                   "AWS_SECRET_" + "ACCESS_KEY=" + "wJalrXUt" + "nFEMIK7MDENGbPxRfiCYzz9q8a7b6c5d",
                                   "API_" + "KEY=" + "abcdefgh" + "ijklmnop", "TOKEN=testingProduction2026"],
                          ids=["password", "json-key", "aws-secret", "api-key", "token"])
-def test_credential_assignments_are_masked_with_their_whole_value(text):
+def test_cred_assignments_masked_whole_value(text):
     value = text.split("=", 1)[1] if "=" in text and ":" not in text.split("=", 1)[0] else text.split(":", 1)[1]
     assert value.strip(' "') not in stage_c_runner._redact_secrets(text)
 
@@ -651,7 +651,7 @@ def test_codex_unreadable_login_after_the_run_refuses_its_output(tmp_path):
 
 @pytest.mark.parametrize("exc", [RuntimeError(f"runner died holding {REFRESH_TOKEN}"),
                                  UnicodeDecodeError("utf-8", b"\xff" + REFRESH_TOKEN.encode(), 0, 1, "bad byte")])
-def test_codex_runner_exception_still_snapshots_and_returns_only_the_fixed_refusal(tmp_path, exc):
+def test_runner_exc_snapshots_fixed_refusal(tmp_path, exc):
     from app import providers
 
     seen = {}
@@ -741,7 +741,7 @@ def test_codex_without_a_tmpfs_is_refused_before_running(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("fstype", [None, "apfs", "ext4"])
-def test_codex_explicit_macos_directory_cannot_bypass_storage_verification(tmp_path, monkeypatch, fstype):
+def test_codex_macos_dir_cannot_bypass_storage(tmp_path, monkeypatch, fstype):
     from app import providers
     calls = []
     p, _ = _codex(tmp_path, lambda *a, **k: calls.append(a) or (0, "", ""))
@@ -753,7 +753,7 @@ def test_codex_explicit_macos_directory_cannot_bypass_storage_verification(tmp_p
 
 
 @pytest.mark.parametrize("outcome", ["ok", "timeout", "raise"])
-def test_codex_cleanup_repairs_permissions_the_child_removed(tmp_path, outcome):
+def test_codex_cleanup_repairs_perms(tmp_path, outcome):
     """A directory the child made read-only or unsearchable is opened up and removed: nothing is left behind."""
     from pathlib import Path
     from app import providers
@@ -827,7 +827,7 @@ def test_codex_run_directory_failure_returns_only_a_fixed_refusal(tmp_path, monk
 
 
 @pytest.mark.parametrize("transformation", ["base64", "reverse"])
-def test_codex_transform_filter_does_not_replace_the_no_tools_boundary(tmp_path, transformation):
+def test_codex_transform_not_replace_no_tools(tmp_path, transformation):
     import base64
     from app import providers
     secret = "rt_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
@@ -846,7 +846,7 @@ def test_codex_transform_filter_does_not_replace_the_no_tools_boundary(tmp_path,
 
 @pytest.mark.parametrize("auth", [None, "{not json", json.dumps({"auth_mode": "chatgpt", "tokens": {}})],
                          ids=["missing", "bad-json", "no-tokens"])
-def test_codex_without_a_readable_login_snapshot_fails_closed(tmp_path, auth):
+def test_codex_unreadable_snapshot_fails_closed(tmp_path, auth):
     calls = []
     p, home = _codex(tmp_path, lambda *a, **k: calls.append(a) or (0, "", ""))
     if auth is None:
@@ -886,7 +886,7 @@ def test_a_failed_review_detail_is_masked_at_review(tmp_path):
 
 
 @pytest.mark.parametrize("where", ["final", "split_findings", "split_escaped_findings"])
-def test_a_codex_leak_reaches_review_only_as_the_fixed_refusal(tmp_path, where):
+def test_codex_leak_reaches_review_as_refusal(tmp_path, where):
     """End to end through provider_reviewer and review(): a reconstructed credential fragment refuses the review;
     no finding is recorded and the detail is the fixed string."""
     from app import providers
@@ -1139,7 +1139,7 @@ def test_a_switch_to_an_api_key_after_the_health_check_never_reaches_the_run(tmp
 
 
 @pytest.mark.parametrize("secret", [REFRESH_TOKEN, ACCESS_SIG], ids=["refresh", "access-sig"])
-def test_a_json_encoded_string_in_an_error_message_is_decoded_before_release(tmp_path, secret):
+def test_json_encoded_err_msg_decoded_first(tmp_path, secret):
     """Repro: an event message whose value is a JSON-encoded string ('"\\u00.."'); json.loads(result.error) would
     recover the slice. Decoded with the other JSON layers, so the run is refused."""
     from app import providers

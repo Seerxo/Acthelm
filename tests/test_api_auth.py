@@ -151,7 +151,7 @@ def test_the_host_gateway_is_trusted_only_when_configured():
 @pytest.mark.parametrize("base_url", ["http://localhost:8099", "http://127.0.0.1:8099", "http://api.example.invalid"],
                          ids=["localhost", "loopback", "api-host"])
 @pytest.mark.parametrize("mode", ["log", "enforce"])
-def test_browser_origin_checks_apply_on_every_host_but_machine_posts_still_work(monkeypatch, base_url, mode):
+def test_origin_checks_machine_posts_work(monkeypatch, base_url, mode):
     from fastapi import FastAPI, Request
 
     monkeypatch.setenv("API_HOST_IPS", "10.0.6.1")
@@ -184,7 +184,7 @@ def test_browser_origin_checks_apply_on_every_host_but_machine_posts_still_work(
 @pytest.mark.parametrize("headers", [{"Origin": "http://evil:8099"}, {"Sec-Fetch-Site": "same-origin"},
                                     {"Origin": "http://evil:8099", "Sec-Fetch-Site": "same-origin"}])
 @pytest.mark.parametrize("mode", ["log", "enforce"])
-def test_dns_rebinding_cannot_inherit_the_tunnel_peer_authority(monkeypatch, headers, mode):
+def test_dns_rebinding_no_tunnel_authority(monkeypatch, headers, mode):
     monkeypatch.setenv("API_HOST_IPS", "172.18.0.5")
     client = _client(monkeypatch, mode)
     response = client.post("/registry/sync", headers={"Host": "evil:8099", **headers})
@@ -260,7 +260,7 @@ def test_allowed_metrics_still_reach_the_writer(monkeypatch, mode, caller, unit,
     ("POST", "/approvals/APR-1", "testserver/webhooks/youtube-auto?x=", "y"),
     ("POST", "/control/agents", "testserver/metrics/observations#", "y"),
 ], ids=["health-q", "port-root-q", "sw-frag", "yt-webhook", "yt-metrics"])
-def test_a_crafted_host_header_cannot_change_the_authorized_path(monkeypatch, method, path, host, auth):
+def test_crafted_host_header_no_path_change(monkeypatch, method, path, host, auth):
     from app import approval_identity
     monkeypatch.setattr(approval_identity, "founder", lambda email: pytest.fail("reached Access"))
     c = _client(monkeypatch, "enforce")
@@ -283,7 +283,7 @@ def test_a_malformed_host_header_is_refused(monkeypatch, host):
 
 @pytest.mark.parametrize("host", ["testserver", "testserver:8000", "API:8000", "company-api:8000", "testserver.",
                                   "127.0.0.1:8099", "[::1]:8099"])
-def test_ordinary_host_headers_still_work(monkeypatch, host):
+def test_ordinary_host_headers_work(monkeypatch, host):
     assert _client(monkeypatch, "enforce").get("/", headers={"host": host}).status_code == 200
 
 

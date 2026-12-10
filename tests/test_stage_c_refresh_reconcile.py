@@ -211,7 +211,7 @@ def test_merge_tree_return_codes(blocked_scene, monkeypatch, rc, error):
                                      pr_commits=[chain["published_head"], facts["head_sha"]])
 
 
-def test_refresh_second_parent_must_be_on_main(blocked_scene, monkeypatch):
+def test_refresh_second_parent_must_main(blocked_scene, monkeypatch):
     _, _, _, _, facts, chain, mirror, upstream, fork = blocked_scene
     published = chain["published_head"]
     main_move = git(upstream, "rev-parse", f"{facts['merge_commit']}^")
@@ -248,7 +248,7 @@ def test_refresh_second_parent_must_be_on_main(blocked_scene, monkeypatch):
                                      pr_commits=[published, first_refresh, final])
 
 
-def test_clean_refresh_records_evidence_but_stays_blocked(scene):
+def test_clean_refresh_stays_blocked(scene):
     db, task, _, block, facts, chain, *_ = scene
     old = deepcopy(task.context["improvement"]["history"])
     assert judge(scene) == {"outcome": "BLOCKED", "reasons": ["REFRESH_CONTEXT_NOT_REVIEWED"]}
@@ -263,7 +263,7 @@ def test_clean_refresh_records_evidence_but_stays_blocked(scene):
     assert row.after["context_review"] == "not_performed" and row.after["status"] == "BLOCKED"
 
 
-def test_refresh_without_context_review_never_reaches_merged(scene):
+def test_refresh_no_review_never_merged(scene):
     """F1 regression: same fingerprint + clean merge + green CI is not a review of the refreshed context."""
     db, task, request, _, facts, chain, mirror, *_ = scene
     judge(scene)
@@ -281,7 +281,7 @@ def test_refresh_without_context_review_never_reaches_merged(scene):
     assert task.context["improvement"]["stage"] == "READY_TO_MERGE"
 
 
-def test_merge_not_recorded_shape_is_reconciled(scene):
+def test_merge_not_recorded_shape_reconciled(scene):
     db, task, request, _, facts, chain, mirror, *_ = scene
     task.error = stage_c_ci.MERGE_NOT_RECORDED + "eligibility was not proven"
     audit.record(db, actor="stage-c-ci", action="improvement.blocked", entity_type="task",
@@ -320,7 +320,7 @@ def test_two_refresh_merges_keep_all_heads(scene):
         required_statuses=(), apply=True) == {"outcome": "BLOCKED", "reasons": ["REFRESH_CONTEXT_NOT_REVIEWED"]}
 
 
-def test_worker_request_is_idempotent(scene, monkeypatch):
+def test_worker_request_idempotent(scene, monkeypatch):
     db, task, request, _, facts, chain, mirror, upstream, *_ = scene
     from app import repo_guardian_github
     monkeypatch.setenv("STAGE_C_REFRESH_RECONCILE", "apply")
@@ -339,7 +339,7 @@ def test_worker_request_is_idempotent(scene, monkeypatch):
         models.AuditLog.action == "improvement.refresh_reconciled")).all()) == 1
 
 
-def test_no_founder_request_does_not_reconcile(scene):
+def test_no_founder_request_not_reconcile(scene):
     _, source, *_ = scene
     engine = create_engine("sqlite://")
     models.Base.metadata.create_all(engine)
@@ -399,7 +399,7 @@ def worker_facts(monkeypatch, scene, *, mode, chain=None):
 
 
 @pytest.mark.parametrize("mode", ["off", "expired"], ids=["off", "expired"])
-def test_pending_to_merge_rec(blocked_scene, monkeypatch, mode):
+def test_pending_merge_rec(blocked_scene, monkeypatch, mode):
     db, task, request, *_ = blocked_scene
     if mode == "expired":
         request.occurred_at = datetime.now(timezone.utc) - timedelta(hours=25)
@@ -559,7 +559,7 @@ def test_dry_run_writes_nothing(scene):
     assert task.status == enums.TaskStatus.BLOCKED
 
 
-def test_renderer_is_identical_to_import(scene, tmp_path):
+def test_renderer_identical_import(scene, tmp_path):
     _, _, _, _, facts, chain, mirror, _, fork = scene
     base = tmp_path / "base"
     work = tmp_path / "work"
@@ -570,7 +570,7 @@ def test_renderer_is_identical_to_import(scene, tmp_path):
     assert coder_diff.render_range(mirror, chain["fingerprint_base"], facts["head_sha"]) == coder_diff.import_changes(base, work, manifest)["diff"]
 
 
-def test_non_founder_request_is_403(scene, monkeypatch):
+def test_non_founder_request_403(scene, monkeypatch):
     db, task, request, *_ = scene
     monkeypatch.setenv("COMPANY_API_TOKEN_ADMIN", "a" * 40)
     main.app.dependency_overrides[main.get_db] = lambda: db
@@ -583,7 +583,7 @@ def test_non_founder_request_is_403(scene, monkeypatch):
         main.app.dependency_overrides.pop(main.get_db, None)
 
 
-def test_founder_endpoint_audits_without_changing_task(scene):
+def test_founder_endpoint_audits_only(scene):
     db, task, request, *_ = scene
     who = approval_identity.founder("founder@example.invalid")
     body = schemas.StageCRefreshReconcile(**request.after)
@@ -701,7 +701,7 @@ def test_apply_refusal_keeps_rec(blocked_scene, monkeypatch):
         assert calls == [] and out[1:] == []
 
 
-def test_request_consumed_by_its_own_result(scene, monkeypatch):
+def test_request_consumed_own_result(scene, monkeypatch):
     """R4a-3 review: a request counted as consumed by ANY later result for the task. A result that names an older
     request (written after a newer request was recorded) does not consume the newer one; and an answered or expired
     request is not scanned again."""

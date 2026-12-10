@@ -214,7 +214,7 @@ def test_a_gateway_signed_release_is_applied_through_the_existing_driver(hw):
     assert step(hw) == {"outcome": "IDLE"}                                  # applied once
 
 
-def test_host_imports_signed_observations_before_manifest_and_ack_authorizes_exact_applied_archive(hw):
+def test_signed_obs_imported_before_manifest(hw):
     sha = hw.commit("docs", **{"docs/HANDOFF.md": "new\n"})
     hw.push()
     waiting = svc.tick(hw.cfg, now=NOW, checks=hw.checks, review=hw.review,
@@ -306,7 +306,7 @@ def test_a_missing_signature_is_rejected(hw):
     assert step(hw)["outcome"] == "REJECTED" and hw.runs == []
 
 
-def test_a_failed_deploy_leaves_the_host_pending_until_the_founder_reconciles(hw):
+def test_failed_deploy_leaves_host_pending(hw):
     _, name = signed_docs_release(hw)
     hw.driver_exit = 1
     out = step(hw)
@@ -376,7 +376,7 @@ def test_a_founder_signed_high_risk_release_from_the_founder_inbox_is_applied(hw
     assert hw.runs[0]["env"]["ALLOW_MIGRATION"] == "abcdef012345"
 
 
-def test_the_gateway_draft_cannot_be_applied_unsigned_or_with_the_gateway_key(hw):
+def test_draft_refused_unsigned_or_gateway_key(hw):
     hw.commit("risky", **{"app/main.py": "x = 2\n"})
     hw.push()
     hw.tick()
@@ -417,7 +417,7 @@ def test_identity_changing_between_the_report_and_the_lock_blocks(hw):
     assert "pending" not in json.loads(hw.hcfg.ledger.read_text())
 
 
-def test_a_driver_that_exits_0_but_did_not_switch_production_leaves_the_host_pending(hw):
+def test_driver_exit_0_no_switch_pending(hw):
     signed_docs_release(hw)
     hw.run_quietly = hw.run
 
@@ -722,7 +722,7 @@ def test_a_planted_reason_symlink_does_not_make_root_write_elsewhere(hw, tmp_pat
 
 
 @pytest.mark.parametrize("which", ["outbox", "rejected", "run_root"])
-def test_a_symlinked_inbox_rejected_or_run_directory_blocks_before_root_touches_it(hw, tmp_path, which):
+def test_symlinked_inbox_or_run_dir_blocks(hw, tmp_path, which):
     # The gateway can write its outbox; if it (or a writable parent) can swap a directory for a symlink, root would
     # glob, move or write inside the link's target (e.g. move /etc/docker/daemon.json into rejected/).
     signed_docs_release(hw)
@@ -776,7 +776,7 @@ def test_a_symlinked_ledger_lock_is_refused(hw, tmp_path):
 
 # --------------------------------------------------------------------------- V3: inbox entries and directories
 
-def test_a_directory_named_like_a_manifest_is_skipped_and_never_wedges_the_queue(hw):
+def test_dir_named_like_manifest_skipped(hw):
     hw.cfg.outbox.mkdir(parents=True, exist_ok=True)
     junk = hw.cfg.outbox / "000001-x.json"
     junk.mkdir()
@@ -878,7 +878,7 @@ def test_untrusted_rejected_or_run_root_leaf_blocks(hw):
 
 
 @pytest.mark.parametrize("which", ["identity_report", "ledger"])
-def test_a_symlinked_report_or_ledger_directory_blocks_before_anything_is_written(hw, tmp_path, which):
+def test_symlinked_report_or_ledger_blocks(hw, tmp_path, which):
     victim = tmp_path / "victim"
     victim.mkdir()
     link = tmp_path / "linkdir"
@@ -971,7 +971,7 @@ def _kept(hw, name):
         PermissionError("cleanup")) if str(p).startswith(str(host.RUN_ROOT)) else real(p, *a, **k))(host.shutil.rmtree)),
     lambda hw, mp: mp.setattr(rg, "_append_history", lambda *a: (_ for _ in ()).throw(OSError("history"))),
 ])
-def test_any_failure_after_pending_is_apply_failed_and_keeps_the_manifest(hw, monkeypatch, failure):
+def test_post_pending_failure_keeps_manifest(hw, monkeypatch, failure):
     _, name = signed_docs_release(hw)
     failure(hw, monkeypatch)
     out = step(hw)
@@ -984,7 +984,7 @@ def test_any_failure_after_pending_is_apply_failed_and_keeps_the_manifest(hw, mo
     lambda hw: setattr(hw.hcfg, "fetch_url", str(hw.tmp / "no-such-remote.git")),     # fetch fails
     lambda hw: setattr(hw.hcfg, "policy", hw.tmp / "no-such-policy.json"),             # policy unreadable
 ])
-def test_an_infrastructure_failure_before_pending_is_retried_not_rejected(hw, failure):
+def test_infra_failure_pre_pending_retried(hw, failure):
     _, name = signed_docs_release(hw)
     good = (hw.hcfg.fetch_url, hw.hcfg.policy)
     failure(hw)
@@ -1114,7 +1114,7 @@ def _founder_release(hw, message, files, name):
     return sha
 
 
-def test_a_declared_rollback_is_refused_and_the_same_revert_ships_as_a_forward_release(hw):
+def test_rollback_refused_revert_ships(hw):
     good = _founder_release(hw, "good", {"app/main.py": "x = 2\n"}, "good")
     bad = _founder_release(hw, "bad", {"app/main.py": "x = 666\n"}, "bad")
     sh(hw.work, "git", "revert", "--no-edit", bad)
@@ -1162,7 +1162,7 @@ def test_the_set_like_list_is_the_tested_one():
 
 
 @pytest.mark.parametrize("key", SET_LIKE_KEYS)
-def test_every_set_like_list_is_order_independent(key):
+def test_every_set_like_list_order_indep(key):
     import copy
     a, b = copy.deepcopy(BASE_INFO), copy.deepcopy(BASE_INFO)
     a["HostConfig"][key] = ["one", "two", {"k": "v"}]
@@ -1205,7 +1205,7 @@ def migration(rev, down):
 
 
 @pytest.mark.parametrize("migration_to", ["", "fedcba987654"])
-def test_b8_a_schema_change_applies_only_with_the_founder_signed_head(hw, migration_to):
+def test_b8_schema_applies_only_founder_head(hw, migration_to):
     hw.commit("schema", **{"app/main.py": "x = 3\n"}, **migration("abcdef012345", None))
     hw.push()
     assert hw.tick()["outcome"] == "FOUNDER_REQUIRED"
@@ -1233,7 +1233,7 @@ def test_infrastructure_and_migrations_are_high_even_if_the_policy_calls_everyth
     assert rg.classify(["docs/x.md"], policy) == "low"
 
 
-def test_b7_a_founder_signed_compose_change_applies_with_the_host_files_own_hash(hw):
+def test_b7_founder_compose_host_hash(hw):
     sha = hw.commit("compose", **{"docker-compose.yml": "services: {x: {}}\n"})
     hw.push()
     assert hw.tick()["outcome"] == "FOUNDER_REQUIRED"
@@ -1251,7 +1251,7 @@ def test_b7_an_unchanged_compose_sends_no_acknowledgement(hw):
     assert hw.runs[0]["env"]["ACK_COMPOSE"] == ""
 
 
-def test_b7_a_compose_change_claimed_by_the_gateway_is_refused_before_pending(hw):
+def test_b7_gateway_compose_claim_refused(hw):
     hw.commit("compose", **{"docker-compose.yml": "services: {x: {}}\n"})
     hw.push()
     hw.tick()
@@ -1266,7 +1266,7 @@ def test_b7_a_compose_change_claimed_by_the_gateway_is_refused_before_pending(hw
 
 
 @pytest.mark.parametrize("host_compose", ["services: {manual: {}}\n", None])
-def test_b7_a_host_compose_that_is_not_the_applied_releases_blocks_everything(hw, host_compose):
+def test_b7_host_compose_not_applied_blocks(hw, host_compose):
     sha, name = signed_docs_release(hw)
     if host_compose is None:
         host.HOST_COMPOSE.unlink()
@@ -1316,7 +1316,7 @@ def test_a_merge_revision_tuple_over_several_lines_closes_both_parents(tmp_path)
     'revision = "aaaaaaaaaaaa"\ndown_revision = 7\n',                 # malformed parent
     'revision = (\n',                                                 # does not parse
 ], ids=["no-revision", "twice", "not-literal", "not-hex", "bad-parent", "unparsable"])
-def test_a_migration_file_the_host_cannot_read_exactly_refuses(tmp_path, text):
+def test_unreadable_migration_file_refuses(tmp_path, text):
     repo, sha = migration_repo(tmp_path, {"a.py": text})
     with pytest.raises(rg.Refused):
         rg.alembic_heads(repo, sha)
@@ -1382,7 +1382,7 @@ def test_a_star_import_anywhere_refuses(tmp_path, extra):
     'f = lambda revision: revision\n',                                    # lambda parameter
     'class C:\n    revision = 1\n',                                       # class attribute
 ], ids=["func-local", "comp-var", "lambda", "class-attr"])
-def test_locals_in_their_own_scope_are_allowed(tmp_path, extra):
+def test_locals_own_scope_allowed(tmp_path, extra):
     repo, sha = migration_repo(tmp_path, {"a.py": OK_HEAD + extra})
     assert rg.alembic_heads(repo, sha) == {"aaaaaaaaaaaa"}
 
@@ -1446,7 +1446,7 @@ def test_a_gateway_release_whose_driver_predates_image_binding_is_refused_before
     assert calls == [] and "pending" not in json.loads(hw.cfg.ledger.read_text())
 
 
-def test_the_driver_is_handed_exactly_the_staged_directory_the_ledger_marks_pending(hw):
+def test_driver_gets_exact_staged_dir(hw):
     # B6 step 8 binding: the deploy driver accepts only RELEASE_DIR == ledger.pending_release_dir, written in the same
     # atomic pending write; release_host names the directory before that write and then hands exactly it over.
     seen = []
@@ -1541,7 +1541,7 @@ def _rebase(hw, tmp_path, new, host_id):
                                  observe=hw.prod.observe, machine_id=host_id)
 
 
-def test_the_host_rebases_onto_a_different_history_and_the_founder_releases_the_reviewed_payload_diff(hw, tmp_path):
+def test_rebase_then_founder_releases_diff(hw, tmp_path):
     work, running, base, new, gateway, host_id = _rebase_setup(hw, tmp_path)
     before = hw.hcfg.ledger.read_text()
     runs_before, prod_before = len(hw.runs), hw.prod.observe()
@@ -1655,7 +1655,7 @@ def test_a_ledger_left_behind_its_history_blocks_every_release(hw, tmp_path):
     assert report["ok"] is False and "history" in report["problem"]
 
 
-def test_the_host_refuses_a_rebase_when_the_old_clone_drifted_from_the_recorded_payload(hw, tmp_path):
+def test_rebase_refused_when_clone_drifted(hw, tmp_path):
     _, running, _, new, _, host_id = _rebase_setup(hw, tmp_path)
     hw.hcfg.ledger.write_text(hw.hcfg.ledger.read_text())
     history = rg.history_path(hw.hcfg.ledger)
@@ -1704,7 +1704,7 @@ def test_a_config_that_fetches_another_repository_is_refused(hw, monkeypatch):
     lambda d: d["files"].pop("app/release_identity.py"),
     lambda d: d["files"].update({"app/release_host.py": "0" * 64}),
 ])
-def test_bundle_requires_the_complete_exact_verifier_inventory(hw, change):
+def test_bundle_needs_exact_verifier_list(hw, change):
     assert host.bundle_problem() is None
     path = host.BUNDLE / "BUNDLE.json"
     doc = json.loads(path.read_bytes())
@@ -1925,7 +1925,7 @@ def _running(hw, sha):
     hw.prod = Production.from_state(state)
 
 
-def test_the_unhashed_baseline_ships_recipe_neutral_releases_then_e12_passes_every_dependency_gate(hw, monkeypatch):
+def test_unhashed_baseline_then_e12_passes(hw, monkeypatch):
     """E12 transition: production runs a lock without hashes (the baseline's). A recipe-neutral release is observed
     by the real collector and ships; then a recipe change with a hash-pinned lock and the approved pip upgrade waits
     for the founder's measured build, is observed against that inventory, reviewed as a dependency packet the host

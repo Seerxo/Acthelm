@@ -89,7 +89,7 @@ def test_verified_founder_can_report_on_a_closed_task_over_http(engine):
         assert a.actor == f"founder:access:{FOUNDER}"
 
 
-def test_the_verified_founder_principal_may_report_on_a_closed_task_and_is_the_audit_actor(engine):
+def test_founder_may_report_closed_task_audited(engine):
     from types import SimpleNamespace
     from app import approval_identity, schemas
     founder = SimpleNamespace(state=SimpleNamespace(principal=approval_identity.founder(FOUNDER)))
@@ -100,7 +100,7 @@ def test_the_verified_founder_principal_may_report_on_a_closed_task_and_is_the_a
         assert a.actor == f"founder:access:{FOUNDER}" and a.after["client_claimed_reported_by"] == "ceo-agent"
 
 
-def test_an_in_process_call_without_a_request_has_no_identity_and_cannot_change_a_closed_task(engine):
+def test_no_request_no_identity_cannot_change(engine):
     from fastapi import HTTPException
     from app import schemas
     before = _snap(engine, "TASK-0002")
@@ -110,7 +110,7 @@ def test_an_in_process_call_without_a_request_has_no_identity_and_cannot_change_
 
 
 @pytest.mark.parametrize("key", ["TASK-0003", "TASK-0004"])
-def test_reports_on_open_tasks_keep_working_and_audit_the_real_caller(engine, key):
+def test_open_task_reports_audit_real_caller(engine, key):
     body = {**REPORT, "herdr_state": {**REPORT["herdr_state"], "state": "running"}}
     r = _client("127.0.0.1").post(f"/tasks/{key}/run-report", json=body)
     assert r.status_code == 201, r.text
@@ -128,7 +128,7 @@ def test_the_run_report_never_makes_a_task_done(engine):
 
 @pytest.mark.parametrize("key", ["TASK-0003", "TASK-0004", "TASK-0005"], ids=["active", "ready", "review"])
 @pytest.mark.parametrize("label,headers,host,code", CALLERS, ids=["anon", "admin", "local", "host"])
-def test_operator_cannot_create_or_overwrite_review_via_run_report(engine, key, label, headers, host, code):
+def test_operator_cannot_write_review_via_report(engine, key, label, headers, host, code):
     before = _snap(engine, key)
     r = _client(host).post(f"/tasks/{key}/run-report", json=FINISHED_REPORT, headers=headers)
     assert r.status_code == code, (label, r.text)
@@ -146,7 +146,7 @@ def test_verified_founder_can_record_review_run(engine):
 
 
 @pytest.mark.parametrize("label,headers,host,code", CALLERS, ids=["anon", "admin", "local", "host"])
-def test_operator_cannot_reopen_a_dead_letter_task_with_a_run_report(engine, label, headers, host, code):
+def test_operator_cannot_reopen_dead_letter(engine, label, headers, host, code):
     before = _snap(engine, "TASK-0006")
     body = {**REPORT, "herdr_state": {**REPORT["herdr_state"], "state": "running"}}
     r = _client(host).post("/tasks/TASK-0006/run-report", json=body, headers=headers)

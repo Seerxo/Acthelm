@@ -112,7 +112,7 @@ def _toy_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def test_symlinks_stay_symlinks_and_everything_else_is_tightened(tmp_path):
+def test_symlinks_kept_others_tightened(tmp_path):
     repo = _toy_repo(tmp_path)
     out = tmp_path / "out"
     out.mkdir()
@@ -270,7 +270,7 @@ def test_the_previous_path_list_leaves_out_exactly_desk_and_dockerignore(tmp_pat
 
 @pytest.mark.parametrize("name", ["app/Türkçe ğüşıöç.py", "app/with space.txt", "app/tab\tname.txt", "desk/ünicode/é.ts"],
                          ids=["turkish", "space", "tab", "unicode-dir"])
-def test_the_driver_manifest_names_files_exactly_as_the_gateway(tmp_path, name):
+def test_driver_manifest_names_match_gateway(tmp_path, name):
     """main.sha256 from the driver equals payload_listing for names git would C-quote (non-ASCII) or that hold a space
     or a tab: both read NUL-separated paths with core.quotePath=false, so the host's manifest check and the gateway's
     digest agree. Non-ASCII names and spaces stay raw; git still quotes control characters such as a tab in

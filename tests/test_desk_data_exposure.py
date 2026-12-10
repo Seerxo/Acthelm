@@ -224,7 +224,7 @@ def test_row_id(env, later):
     assert (row["pr_number"], row["repository"]) == (None if later else 77, "seerxo/acthelm")
 
 
-def test_provider_error_is_redacted_before_it_is_bounded():
+def test_provider_error_redacted_first():
     # The URL's `@` falls past the 500-character cut: truncating first would keep the password unmatched.
     stderr = "x" * 475 + f" https://u:{PASSWORD}@git.example " + "y" * 40
     assert stderr.index("@") >= providers.MAX_ERROR_CHARS
@@ -245,7 +245,7 @@ def _boundary_url(boundary):
     return "x" * (boundary - url.index("@")) + url
 
 
-def test_the_scan_boundary_withholds_whole_text_and_never_exposes_a_jwt_tail(monkeypatch):
+def test_scan_withholds_text_no_jwt_tail(monkeypatch):
     url = _boundary_url(8000)
     jwt = _b64({"alg": "HS256"}) + "." + "A" * 8500 + "." + JWT_SIG
     assert url.index("@") == redact.MAX_SCAN_CHARS
@@ -263,21 +263,21 @@ def test_a_jwt_is_redacted_whole_before_taking_a_short_tail():
     _no_leak(providers.provider_error(jwt, tail=True))
 
 
-def test_quota_reset_text_is_redacted_before_extraction_and_truncation():
+def test_quota_text_redacted_first():
     message = "quota: try again at " + _boundary_url(providers.MAX_ERROR_CHARS)
     _no_leak(providers.quota_message(message))
     jwt = "quota: try again at " + JWT
     _no_leak(providers.quota_message(jwt))
 
 
-def test_improvement_evidence_drops_containers_but_keeps_scalars(env):
+def test_evidence_drops_containers(env):
     improvement = _desk().get("/desk/state", headers=ASSERT).json()["improvements"][0]
     assert improvement["risk"] is None and improvement["expected_effect"] is None
     assert improvement["pr_number"] is None and improvement["ci_state"] == "failed"
     assert improvement["pr_verified"] is False   # the fixture's mixed-case URL is not this upstream
 
 
-def test_legacy_learning_lessons_are_redacted_on_both_desk_reads(env):
+def test_legacy_lessons_redacted(env):
     client = _desk()
     recent = client.get("/agents/research", headers=ASSERT).json()["recent_learnings"]
     memory = client.get("/desk/memory", headers=ASSERT).json()["learnings"]
@@ -360,7 +360,7 @@ CROSS_SITE = [{"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}
 @pytest.mark.parametrize("path", ["/dispatch/run", "/stage-c/acceptance", "/desk/command"],
                          ids=["dispatch", "accept", "command"])
 @pytest.mark.parametrize("headers", CROSS_SITE, ids=["cross", "same", "null", "http"])
-def test_a_cross_site_write_on_the_desk_host_is_refused(env, path, headers):
+def test_cross_site_write_desk_host_refused(env, path, headers):
     r = _desk().post(path, headers={**ASSERT, **headers}, json={"text": "do the thing"})
     assert r.status_code == 403 and r.json()["detail"] == "cross-site request refused"
     with Session(env) as db:
@@ -401,7 +401,7 @@ def sent(monkeypatch):
     return payloads
 
 
-def test_a_model_reported_failure_is_redacted_in_every_stored_row_and_the_notification(sent):
+def test_model_failure_redacted_everywhere(sent):
     db = _db()
     task = _task(db)
     worker.run_once(db, {"claude": FakeProvider("claude", [_good(task.key, status="failed",
@@ -415,7 +415,7 @@ def test_a_model_reported_failure_is_redacted_in_every_stored_row_and_the_notifi
     _no_leak("\n".join(sent))   # Telegram is its own egress channel
 
 
-def test_an_approved_summary_is_redacted_in_the_result_and_the_notification_title(sent):
+def test_summary_redacted_result_title(sent):
     db = _db()
     task = _task(db)
     worker.run_once(db, {"claude": FakeProvider("claude", [_good(task.key, summary=f"done {GH}")])}, SPECS)
@@ -426,7 +426,7 @@ def test_an_approved_summary_is_redacted_in_the_result_and_the_notification_titl
 
 
 @pytest.mark.parametrize("boundary", [worker.MAX_ACTION_CHARS, redact.MAX_SCAN_CHARS], ids=["storage", "scan-cap"])
-def test_approved_actions_are_redacted_before_storage_truncation(sent, boundary):
+def test_actions_redacted_before_truncate(sent, boundary):
     db = _db()
     task = _task(db)
     action = _boundary_url(boundary)
@@ -439,7 +439,7 @@ def test_approved_actions_are_redacted_before_storage_truncation(sent, boundary)
     assert ("***" in stored) if boundary == worker.MAX_ACTION_CHARS else (stored == redact.TOO_LARGE)
 
 
-def test_approved_output_is_redacted_in_artifacts_child_tasks_checkpoints_and_nested_audits(sent, monkeypatch):
+def test_approved_output_redacted_all(sent, monkeypatch):
     db = _db()
     task = _task(db, artifacts={"legacy": {"nested": [{"detail": GH, GH: "keep this text"}]}})
     original_materialize = worker.task_materializer.materialize
@@ -508,7 +508,7 @@ def test_provider_run_redacts_any_providers_error():
 
 
 @pytest.mark.parametrize("word", ["token", "bearer", "authorization"])
-def test_raw_verification_survives_redacted_checkpoint_recovery(sent, monkeypatch, word):
+def test_raw_verification_survives_recovery(sent, monkeypatch, word):
     db = _db()
     key = worker.create_selftest(db)
     task = db.scalar(select(models.Task).where(models.Task.key == key))
@@ -562,7 +562,7 @@ def test_company_brief_redacts_legacy_task_titles(env):
     ("status", {"status": "BLOCKED", "actor": "founder", "reason": "hold"}, "task.status"),
     ("assign", {"agent": "research", "actor": "founder"}, "task.assign"),
 ], ids=["status", "assign"])
-def test_task_mutations_redact_legacy_values_in_both_audit_snapshots(env, route, body, action):
+def test_mutations_redact_legacy_audits(env, route, body, action):
     response = _desk().post(f"/tasks/TASK-0101/{route}", headers=ASSERT, json=body)
     assert response.status_code == 200, response.text
     with Session(env) as db:
@@ -572,7 +572,7 @@ def test_task_mutations_redact_legacy_values_in_both_audit_snapshots(env, route,
 
 
 @pytest.mark.parametrize("source", ["event", "stderr"])
-def test_codex_error_is_redacted_before_its_head_or_tail_is_truncated(source):
+def test_codex_error_redacted_first(source):
     raw = "failure " + _boundary_url(providers.MAX_ERROR_CHARS)
     provider = providers.CodexProvider(environ={})
     out = json.dumps({"type": "error", "message": raw}) if source == "event" else ""
@@ -645,7 +645,7 @@ ORDINARY = ["codex run refused: its login could not be snapshotted or its output
 
 
 @pytest.mark.parametrize("text", ORDINARY, ids=range(len(ORDINARY)))
-def test_ordinary_text_passes_through_unchanged(text):
+def test_ordinary_text_unchanged(text):
     from app import desk
     assert desk._clean(text) == text
     assert providers.provider_error(text) == text and providers.provider_error(text, tail=True) == text

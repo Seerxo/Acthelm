@@ -104,7 +104,7 @@ def test_skipping_review_is_refused():
         stage_c.advance(db, task, "PR_OPEN", "company-worker")
 
 
-def test_returning_to_implementation_revokes_the_previous_review_approval():
+def test_back_to_impl_revokes_approval():
     db = _db()
     task = models.Task(key="TASK-0044", title="t", success_criteria="s")
     db.add(task)

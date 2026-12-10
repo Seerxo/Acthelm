@@ -34,12 +34,12 @@ def test_valid_plan_passes():
     assert [s.ref for s in planner.validate_plan(plan3(), SCOPE)] == ["a", "b", "c"]
 
 
-def test_cycle_is_reported_as_a_cycle():
+def test_cycle_reported_cycle():
     assert refused({"subtasks": [sub("a", ["b"]), sub("b", ["a"])]}).startswith("cycle:")
     assert refused({"subtasks": [sub("a", ["a"])]}).startswith("cycle:")
 
 
-def test_forward_and_unknown_dependencies_are_refused():
+def test_forward_unknown_deps_refused():
     assert refused({"subtasks": [sub("a"), sub("b", ["c"]), sub("c")]}).startswith("forward_dependency:")
     assert refused({"subtasks": [sub("a", ["zzz"])]}).startswith("forward_dependency:")
 
@@ -50,7 +50,7 @@ def test_forward_and_unknown_dependencies_are_refused():
     ({"subtasks": [sub("a", paths=["app/a.py", "APP/A.py"])]}, "duplicate: a repeats a write path"),
     ({"subtasks": [sub("a"), sub("b", ["a", "a"])]}, "duplicate: b repeats a dependency"),
 ])
-def test_duplicates_are_refused(raw, prefix):
+def test_duplicates_refused(raw, prefix):
     assert refused(raw).startswith(prefix)
 
 
@@ -63,18 +63,18 @@ def test_duplicates_are_refused(raw, prefix):
     {"subtasks": [sub("a", paths=[])]},
     {"subtasks": [sub("a", objective="y" * 2001)]},
 ])
-def test_oversize_is_refused(raw):
+def test_oversize_refused(raw):
     assert refused(raw).startswith("oversize:")
 
 
-def test_exactly_max_subtasks_is_allowed():
+def test_exactly_max_subtasks_allowed():
     raw = {"subtasks": [sub(f"s{i}", [f"s{i-1}"] if i else []) for i in range(planner.MAX_SUBTASKS)]}
     assert len(planner.validate_plan(raw, SCOPE)) == 8
 
 
 @pytest.mark.parametrize("raw", [None, [], {"subtasks": "x"}, {"subtasks": [sub("a", extra=1)]},
                                  {"subtasks": [{**sub("a"), "depends_on": "a"}]}, {"x": 1}])
-def test_malformed_is_refused(raw):
+def test_malformed_refused(raw):
     assert refused(raw).startswith("malformed_plan")
 
 
@@ -83,46 +83,46 @@ def test_malformed_is_refused(raw):
     ("C:x.py", "absolute"), ("app\\a.py", "backslash"), ("app/*.py", "glob"), ("app/{a,b}.py", "glob"),
     ("app//a.py", "parent, empty"), ("app/./a.py", "parent, empty"), ("", "empty"),
 ])
-def test_path_escapes_are_refused(path, why):
+def test_path_escapes_refused(path, why):
     assert why in refused({"subtasks": [sub("a", paths=[path])]})
 
 
-def test_path_outside_scope_is_refused():
+def test_path_outside_scope_refused():
     assert "outside the allowed scope" in refused({"subtasks": [sub("a", paths=["scripts/x.py"])]})
 
 
 @pytest.mark.parametrize("path", ["app/api_token.py", "app/.env", "app/server.pem", "app/id_rsa", "tests/credentials.json"])
-def test_secret_paths_are_refused(path):
+def test_secret_paths_refused(path):
     assert "secret path" in refused({"subtasks": [sub("a", paths=[path])]})
 
 
-def test_a_secret_cannot_be_put_in_scope():
+def test_secret_cannot_put_scope():
     with pytest.raises(planner.PlanRefused, match="scope_invalid.*secret"):
         planner.parse_scope(["app/", ".env"])
 
 
 @pytest.mark.parametrize("path", ["app/Dockerfile", "app/deploy/run.sh", "app/docker-compose.yml", "app/.github/x.yml"])
-def test_infra_paths_under_a_directory_scope_are_refused(path):
+def test_infra_paths_under_dir_scope_refused(path):
     assert "infra path not explicitly listed" in refused({"subtasks": [sub("a", paths=[path])]}, ["app/"])
 
 
-def test_infra_file_explicitly_listed_is_allowed():
+def test_infra_file_listed_is_allowed():
     scope = planner.parse_scope(["app/", ".github/workflows/ci.yml"])
     assert planner.validate_plan({"subtasks": [sub("a", paths=[".github/workflows/ci.yml"])]}, scope)
 
 
-def test_infra_directory_scope_is_refused():
+def test_infra_dir_scope_refused():
     with pytest.raises(planner.PlanRefused, match="infra directory"):
         planner.parse_scope([".github/"])
 
 
 @pytest.mark.parametrize("bad", [None, [], "app/", ["/abs"], ["../x"], ["app/*"], ["app/a.py", "APP/a.py"]])
-def test_bad_scope_is_refused(bad):
+def test_bad_scope_refused(bad):
     with pytest.raises(planner.PlanRefused, match="scope_invalid"):
         planner.parse_scope(bad)
 
 
-def test_credential_shaped_text_is_refused():
+def test_cred_shaped_text_refused():
     raw = {"subtasks": [sub("a", objective="use sk-ant-api03-" + "A" * 40 + " to call the API")]}
     assert refused(raw).startswith("secret_like_text")
 
@@ -157,7 +157,7 @@ def subtasks(db):
     return list(db.scalars(select(models.Task).where(models.Task.created_by == planner.ACTOR).order_by(models.Task.id)))
 
 
-def test_objective_becomes_ordered_backlog_subtasks_with_dependencies(db):
+def test_objective_becomes_ordered_subtasks(db):
     parent, fake = founder_task(db), Fake(plan3())
     out = planner.plan(db, parent, fake)
     assert out["state"] == "PLANNED" and len(out["created"]) == 3
@@ -173,7 +173,7 @@ def test_objective_becomes_ordered_backlog_subtasks_with_dependencies(db):
     assert parent.status == enums.TaskStatus.BACKLOG and parent.context["planning"]["tasks"] == [a.key, b.key, c.key]
 
 
-def test_planning_never_creates_a_run_grant_or_release(db):
+def test_planning_never_makes_grant_release(db):
     before = db.scalar(select(func.count()).select_from(models.ControlState))
     planner.plan(db, founder_task(db), Fake(plan3()))
     assert db.scalar(select(func.count()).select_from(models.AgentRun)) == 0
@@ -183,7 +183,7 @@ def test_planning_never_creates_a_run_grant_or_release(db):
     assert {r.action for r in db.scalars(select(models.AuditLog))} >= {"planner.call", "task.create", "planner.planned"}
 
 
-def test_release_of_a_later_subtask_is_refused_until_the_earlier_is_done(db):
+def test_later_release_refused_until_done(db):
     planner.plan(db, founder_task(db), Fake(plan3()))
     a, b, c = subtasks(db)
     assert "not DONE: " + a.key in worker.ready_refusal(db, b)
@@ -195,7 +195,7 @@ def test_release_of_a_later_subtask_is_refused_until_the_earlier_is_done(db):
     assert "earlier planned subtasks" in worker.ready_refusal(db, c)     # b is still open
 
 
-def test_ordinary_tasks_are_unaffected_by_the_planner_gate(db):
+def test_ordinary_tasks_unaffected_by_planner(db):
     t = _task(db, key="TASK-0600", status=enums.TaskStatus.BACKLOG)
     assert worker.ready_refusal(db, t) is None
 
@@ -208,7 +208,7 @@ def test_pause_fence_stops_planning(db):
     assert fake.calls == 0 and subtasks(db) == []
 
 
-def test_autonomy_flag_gates_the_unattended_sweep(db, monkeypatch):
+def test_autonomy_flag_gates_unattended_sweep(db, monkeypatch):
     founder_task(db)
     fake = Fake(plan3())
     monkeypatch.delenv("RECONCILER_AUTONOMOUS_PLANNING", raising=False)
@@ -219,7 +219,7 @@ def test_autonomy_flag_gates_the_unattended_sweep(db, monkeypatch):
     assert planner.run_pending(db, fake) == []        # planned parents are skipped
 
 
-def test_sweep_plans_at_most_one_parent_per_run(db, monkeypatch):
+def test_sweep_plans_most_one_parent_per_run(db, monkeypatch):
     monkeypatch.setenv("RECONCILER_AUTONOMOUS_PLANNING", "true")
     founder_task(db, "TASK-0500")
     founder_task(db, "TASK-0501")
@@ -227,13 +227,13 @@ def test_sweep_plans_at_most_one_parent_per_run(db, monkeypatch):
     assert len(planner.run_pending(db, fake)) == 1 and fake.calls == 1
 
 
-def test_planning_is_idempotent(db):
+def test_planning_idempotent(db):
     parent, fake = founder_task(db), Fake(plan3())
     planner.plan(db, parent, fake)
     assert planner.plan(db, parent, fake)["state"] == "PLANNED" and fake.calls == 1 and len(subtasks(db)) == 3
 
 
-def test_invalid_plan_is_refused_visibly_counted_and_backed_off_then_terminal(db):
+def test_invalid_plan_refused_then_terminal(db):
     parent, fake = founder_task(db), Fake({"subtasks": [sub("a", ["b"]), sub("b", ["a"])]})
     t0 = datetime(2026, 12, 3, tzinfo=timezone.utc)
     out = planner.plan(db, parent, fake, t0)
@@ -248,7 +248,7 @@ def test_invalid_plan_is_refused_visibly_counted_and_backed_off_then_terminal(db
     assert db.scalar(select(models.AuditLog).where(models.AuditLog.action == "planner.failed"))
 
 
-def test_provider_error_is_a_bounded_infrastructure_failure_and_redacted(db):
+def test_provider_error_bounded_infra_redacted(db):
     parent = founder_task(db)
     fake = Fake(RuntimeError("quota exhausted token sk-ant-api03-" + "B" * 40))
     out = planner.plan(db, parent, fake)
@@ -256,7 +256,7 @@ def test_provider_error_is_a_bounded_infrastructure_failure_and_redacted(db):
     assert "sk-ant-api03" not in out["reason"] and subtasks(db) == []
 
 
-def test_provider_reasoner_maps_unhealthy_provider_to_infra_failure(db):
+def test_unhealthy_provider_maps_to_infra_fail(db):
     class P:
         def run(self, *a, **k):
             return ProviderResult("claude", Health.QUOTA_EXHAUSTED, error="usage limit")
@@ -272,7 +272,7 @@ def test_provider_reasoner_returns_output(db):
     assert planner.plan(db, founder_task(db), planner.provider_reasoner(P()))["state"] == "PLANNED"
 
 
-def test_bad_scope_is_final_without_calling_the_model(db):
+def test_bad_scope_final_without_model_call(db):
     parent, fake = founder_task(db), Fake(plan3())
     parent.context = {**parent.context, "plan_request": {"paths": [".env"]}}
     db.commit()
@@ -280,7 +280,7 @@ def test_bad_scope_is_final_without_calling_the_model(db):
     assert out["state"] == "FAILED" and "scope_invalid" in out["reason"] and fake.calls == 0
 
 
-def test_a_proposed_task_cannot_be_planned(db):
+def test_proposed_task_cannot_planned(db):
     parent, fake = founder_task(db, depth=1), Fake(plan3())
     assert planner.plan(db, parent, fake)["state"] == "FAILED" and fake.calls == 0
 
@@ -293,7 +293,7 @@ def test_daily_call_budget(db):
     assert planner.plan(db, parent, fake)["state"] == "daily_budget" and fake.calls == 0
 
 
-def test_a_concurrent_planner_duplicate_writes_nothing(db):
+def test_concurrent_planner_dup_writes_nothing(db):
     parent = founder_task(db)
     db.add(models.Task(key="TASK-0999", title="x", success_criteria="x", status=enums.TaskStatus.BACKLOG, dedupe_key=f"plan:{parent.key}:b",
                        priority=enums.Priority.P3, risk_level=enums.RiskLevel.LOW))
@@ -304,7 +304,7 @@ def test_a_concurrent_planner_duplicate_writes_nothing(db):
     assert "planning" not in parent.context
 
 
-def test_no_request_is_a_noop(db):
+def test_no_request_noop(db):
     t = _task(db, key="TASK-0700", status=enums.TaskStatus.BACKLOG)
     fake = Fake(plan3())
     assert planner.plan(db, t, fake)["state"] == "no_request" and fake.calls == 0

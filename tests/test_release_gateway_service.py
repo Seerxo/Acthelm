@@ -214,7 +214,7 @@ def test_a_low_risk_commit_becomes_a_manifest_the_host_accepts(w):
     assert not w.cfg.founder_queue.exists()
 
 
-def test_dependency_observation_collection_uses_current_pins_and_base_image_packages(w, monkeypatch):
+def test_dep_observation_uses_current_pins(w, monkeypatch):
     digest = "a" * 64
     locks = {"candidate": f"pip=={rg.APPROVED_PIP_UPGRADE} --hash=sha256:{digest}\n"
                           f"demo==1 --hash=sha256:{digest}\n",
@@ -267,7 +267,7 @@ def test_the_same_commit_is_never_checked_or_reviewed_twice(w):
 
 @pytest.mark.parametrize("files", [{"app/main.py": "x = 2\n"}, {"migrations/versions/a.py": "rev = 1\n"},
                                    {".github/workflows/ci.yml": "on: push\n"}, {"app/api_auth/__init__.py": "\n"}])
-def test_a_high_risk_commit_is_queued_for_the_founder_never_signed(w, files):
+def test_high_risk_queued_never_signed(w, files):
     sha = w.commit("risky", **files)
     w.push()
     out = w.tick()
@@ -317,7 +317,7 @@ def test_a_rewritten_main_is_refused(w):
 
 @pytest.mark.parametrize("ledger, why", [({"last_sequence": 0, "seen": []}, "not bootstrapped"),
                                          ({"last_sha": "x", "pending": "abc"}, "pending")])
-def test_without_an_applied_release_or_with_a_pending_one_nothing_happens(w, ledger, why):
+def test_pending_release_nothing_happens(w, ledger, why):
     w.cfg.ledger.write_text(json.dumps(ledger))
     w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
     w.push()
@@ -369,7 +369,7 @@ def test_a_review_that_takes_longer_than_the_clock_skew_still_releases(w):
     assert manifest["issued_at"] == later.isoformat()
 
 
-def test_after_a_rejection_the_next_candidate_on_the_same_base_goes_to_the_founder(w):
+def test_next_after_rejection_to_founder(w):
     # Review finding: a trivial new commit bought a fresh roll of the reviewer for the same diff.
     w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
     w.push()
@@ -384,7 +384,7 @@ def test_after_a_rejection_the_next_candidate_on_the_same_base_goes_to_the_found
 
 
 @pytest.mark.parametrize("content", ["[]", "{not json", '{"done": []}'])
-def test_a_malformed_state_file_refuses_instead_of_crashing(w, content):
+def test_malformed_state_refuses_no_crash(w, content):
     w.cfg.state.write_text(content)
     with pytest.raises(rg.Refused, match="state"):
         w.tick()
@@ -450,7 +450,7 @@ def test_a_docs_only_tip_on_top_of_unreleased_backend_changes_is_judged_on_the_w
 
 
 @pytest.mark.parametrize("where", ["sign", "outbox", "founder_queue"])
-def test_a_failure_after_the_review_is_bounded_and_never_reruns_the_model_unboundedly(w, monkeypatch, where):
+def test_post_review_failure_bounded_rerun(w, monkeypatch, where):
     # Anything that fails after checks and review (signing, the outbox or founder-queue write) must count as an
     # attempt that was recorded BEFORE the model was asked, so it is bounded by MAX_ATTEMPTS.
     files = {"docs/HANDOFF.md": "new\n"} if where != "founder_queue" else {"app/main.py": "x = 2\n"}
@@ -474,7 +474,7 @@ def test_a_failure_after_the_review_is_bounded_and_never_reruns_the_model_unboun
     assert json.loads(w.cfg.state.read_text())["attempts"]
 
 
-def test_the_gateway_refuses_a_commit_whose_archive_differs_from_the_reviewed_bytes(w):
+def test_gateway_refuses_archive_mismatch(w):
     sha = w.commit("subject becomes code", **{".gitattributes": "app/main.py export-subst\n",
                                               "app/main.py": "$Format:%s$\n"})
     w.push()
@@ -486,7 +486,7 @@ def test_the_gateway_refuses_a_commit_whose_archive_differs_from_the_reviewed_by
 
 @pytest.mark.parametrize("error", [TimeoutError("read timed out"), RuntimeError("review signer answered HTTP 502"),
                                    ConnectionResetError("reset after send")])
-def test_an_unknown_review_outcome_counts_as_a_rejection_on_that_base(w, error):
+def test_unknown_outcome_counts_as_rejection(w, error):
     # The signer may have asked the model (and an answer may exist) before the transport failed: retrying would be a
     # fresh reviewer roll. The commit is decided, and later candidates on the same base go to the founder.
     w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
@@ -587,7 +587,7 @@ def test_an_unfinished_host_write_makes_the_gateway_wait_not_fail(w):
     assert out["outcome"] == "WAITING" and path.exists() and w.review_calls == []
 
 
-def test_an_oversized_review_request_is_decided_once_before_any_check_or_reviewer_call(w, monkeypatch):
+def test_oversized_request_decided_once(w, monkeypatch):
     w.commit("docs", **{"docs/HANDOFF.md": "new\n" * 2000})          # ~8 KB of diff
     w.push()
     asked, real = [], rg.reasoner_request_fits

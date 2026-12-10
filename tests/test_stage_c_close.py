@@ -41,7 +41,7 @@ def merged(j):
 
 
 # ------------------------------------------------------------------------------------------------ the happy path
-def test_a_merged_delivery_is_closed_done_and_production_reads_the_closed_record(j):
+def test_merged_delivery_closed_done(j):
     commit, gh = merged(j)
     j.close(j.keys[0], "DONE")                                         # the founder's close; the withdrawal reached Stage C
     assert tick(j, gh.facts) == [{"task": j.imp.key, "outcome": sc.CLOSED, "status": "DONE"}]
@@ -60,7 +60,7 @@ def test_a_merged_delivery_is_closed_done_and_production_reads_the_closed_record
     assert closure["state"] == "CLOSED" and closure["merged"] is True and closure["merge_commit"] == MERGE
 
 
-def test_a_delivery_that_never_merged_is_closed_cancelled(j):
+def test_unmerged_delivery_closed_cancelled(j):
     _to_delivery(j)
     j.close(j.keys[0], "CANCELLED")
     out = tick(j, None)
@@ -68,7 +68,7 @@ def test_a_delivery_that_never_merged_is_closed_cancelled(j):
     assert close_row(j)["facts"]["merged"] is False and sc_task(j)[0] == enums.TaskStatus.CANCELLED
 
 
-def test_closing_is_idempotent(j):
+def test_closing_idempotent(j):
     commit, gh = merged(j)
     j.close(j.keys[0], "DONE")
     assert tick(j, gh.facts)[0]["outcome"] == sc.CLOSED
@@ -76,7 +76,7 @@ def test_closing_is_idempotent(j):
     assert tick(j, gh.facts) == [] and (close_row(j), len(_audits(j, "handoff.import_closed"))) == before
 
 
-def test_an_attempt_on_an_already_closed_import_changes_nothing(j):
+def test_closed_import_attempt_changes_nothing(j):
     commit, gh = merged(j)
     j.close(j.keys[0], "DONE")
     assert tick(j, gh.facts)[0]["outcome"] == sc.CLOSED
@@ -87,7 +87,7 @@ def test_an_attempt_on_an_already_closed_import_changes_nothing(j):
     assert (close_row(j), len(_audits(j, "handoff.import_closed"))) == before
 
 
-def test_nothing_closes_without_a_withdrawal_and_nothing_on_a_non_receiver(j, monkeypatch):
+def test_close_needs_withdrawal_and_receiver(j, monkeypatch):
     _to_delivery(j)
     assert tick(j) == [] and close_row(j) is None                      # production has not closed it: no withdrawal
     j.close(j.keys[0], "CANCELLED")
@@ -104,7 +104,7 @@ def unknown(j, monkeypatch):
     return commit, gh
 
 
-def test_a_close_never_goes_over_an_unknown_merge(j, monkeypatch):
+def test_close_never_goes_over_unknown_merge(j, monkeypatch):
     commit, gh = unknown(j, monkeypatch)
     j.close(j.keys[0], "CANCELLED")
     boom = lambda number: (_ for _ in ()).throw(RuntimeError("github unreachable"))   # noqa: E731
@@ -122,7 +122,7 @@ def test_a_close_never_goes_over_an_unknown_merge(j, monkeypatch):
     assert state["closures"] == [{"task": j.imp.key, "state": sc.WAITING, "reason": "merge_unknown", "attempts": 2}]
 
 
-def test_the_pr_is_read_and_recorded_before_the_close_and_then_the_merge_is_reconciled(j, monkeypatch):
+def test_pr_recorded_before_close_merge(j, monkeypatch):
     commit, gh = unknown(j, monkeypatch)
     j.close(j.keys[0], "CANCELLED")
     gh.merged = True                                                    # GitHub completed the merge the call timed out on
@@ -145,7 +145,7 @@ def test_the_pr_is_read_and_recorded_before_the_close_and_then_the_merge_is_reco
     assert not closed or max(ids) < closed[0].id                         # observation first, close second
 
 
-def test_an_open_pr_at_close_is_a_resolved_fact_not_a_wait(j, monkeypatch):
+def test_open_pr_at_close_resolved_fact(j, monkeypatch):
     commit, gh = unknown(j, monkeypatch)
     j.close(j.keys[0], "CANCELLED")
     out = tick(j, gh.facts)                                              # GitHub says: still open, not merged
@@ -153,7 +153,7 @@ def test_an_open_pr_at_close_is_a_resolved_fact_not_a_wait(j, monkeypatch):
     assert close_row(j)["facts"]["pr_open_at_close"] is True and close_row(j)["facts"]["merged"] is False
 
 
-def test_a_run_still_going_blocks_the_close(j):
+def test_run_going_blocks_close(j):
     _to_delivery(j)
     with Session(j.w.sc) as s:
         s.add(models.AgentRun(task_id=j.imp.id, provider="claude", status=enums.AgentRunStatus.STARTED, tool_calls={"stage_c": True}))
@@ -163,7 +163,7 @@ def test_a_run_still_going_blocks_the_close(j):
     assert _audits(j, "handoff.import_closed") == []
 
 
-def test_an_unknown_publication_waits_until_it_can_be_looked_up(j):
+def test_unknown_publication_waits_for_lookup(j):
     _to_delivery(j)
     with Session(j.w.sc) as s:
         t = s.scalar(select(models.Task).where(models.Task.key == j.imp.key))
@@ -176,7 +176,7 @@ def test_an_unknown_publication_waits_until_it_can_be_looked_up(j):
 
 
 # ------------------------------------------------------------------------------------------------ bounded and visible
-def test_retries_are_bounded_then_the_close_is_blocked_in_the_open_until_the_founder_retries(j, monkeypatch):
+def test_retries_bounded_then_close_blocked(j, monkeypatch):
     commit, gh = unknown(j, monkeypatch)
     j.close(j.keys[0], "CANCELLED")
     boom = lambda number: (_ for _ in ()).throw(RuntimeError("down"))   # noqa: E731
@@ -196,7 +196,7 @@ def test_retries_are_bounded_then_the_close_is_blocked_in_the_open_until_the_fou
 
 
 @pytest.mark.parametrize("who", ["admin", "desk", "operator"])
-def test_only_the_founder_can_retry_a_blocked_close(j, who):
+def test_only_founder_can_retry_blocked_close(j, who):
     _to_delivery(j)
     host = "127.0.0.1" if who == "operator" else "172.18.0.5"
     headers = {"admin": {"authorization": "Bearer " + "a" * 40}, "desk": {"authorization": "Bearer " + "d" * 40}}.get(who, {})
@@ -205,7 +205,7 @@ def test_only_the_founder_can_retry_a_blocked_close(j, who):
     assert r.status_code in (401, 403)
 
 
-def test_retry_refuses_a_non_founder_actor_before_touching_anything(j):
+def test_retry_refuses_non_founder_actor(j):
     _to_delivery(j)
     with j.w.on("sc"), Session(j.w.sc) as s:
         task = s.scalar(select(models.Task).where(models.Task.key == j.imp.key))
@@ -213,7 +213,7 @@ def test_retry_refuses_a_non_founder_actor_before_touching_anything(j):
             sc.retry(s, task, actor="admin")
 
 
-def test_state_survives_a_restart(j, monkeypatch):
+def test_state_survives_restart(j, monkeypatch):
     commit, gh = unknown(j, monkeypatch)
     j.close(j.keys[0], "CANCELLED")
     boom = lambda number: (_ for _ in ()).throw(RuntimeError("down"))   # noqa: E731
@@ -226,7 +226,7 @@ def test_state_survives_a_restart(j, monkeypatch):
 
 
 # ------------------------------------------------------------------------------------------------ production's final read
-def test_production_reads_until_stage_c_reports_closed_then_states_it_is_pending(j, monkeypatch):
+def test_production_reads_until_closed_pending(j, monkeypatch):
     commit, gh = unknown(j, monkeypatch)
     j.close(j.keys[0], "CANCELLED")                                           # Stage C never closes (waiting)
     t = datetime.now(timezone.utc)
@@ -240,7 +240,7 @@ def test_production_reads_until_stage_c_reports_closed_then_states_it_is_pending
         assert sc.final_fetch(s, j.w.transport, now=t + timedelta(days=9)) == []   # stated, then stops
 
 
-def test_done_is_refused_without_verified_merge(j, monkeypatch):
+def test_done_refused_without_verified_merge(j, monkeypatch):
     unknown(j, monkeypatch)
 
     with pytest.raises(

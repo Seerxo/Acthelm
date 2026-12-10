@@ -23,7 +23,7 @@ MERGE_CAPABLE = re.compile(
     r'--admin\b|--auto\b.*merge|push[^\n]*\b(origin|--force)[^\n]*\bmain\b')
 # The only file that may merge: the founder-run gate. Tests and docs describe forbidden calls.
 # The founder-run gate, and the C6 merge executor in app/. The executor is isolated: its GitHub App key is read only by
-# app/stage_c_merge_host.py, a separate process (test_the_github_app_key_is_read_only_by_the_merge_host); the worker
+# app/stage_c_merge_host.py, a separate process (test_github_app_key_read_only_merge_host); the worker
 # imports the executor module but never calls a merge.
 ALLOWED = {"scripts/merge-pr", "app/stage_c_merge_app.py", "app/stage_c_merge_executor.py"}
 
@@ -59,7 +59,7 @@ def test_only_the_founder_run_gate_can_merge():
     assert not offenders, "merge-capable call outside scripts/merge-pr: " + "; ".join(offenders)
 
 
-def test_the_github_app_key_is_read_only_by_the_merge_host():
+def test_github_app_key_read_only_merge_host():
     key = "stage-c-merge-app.pem"
     readers = set()
     for rel in _tracked("app"):
@@ -71,7 +71,7 @@ def test_the_github_app_key_is_read_only_by_the_merge_host():
     assert readers <= {"app/stage_c_merge_host.py", "app/stage_c_merge_app.py"}, readers
 
 
-def test_actions_workflows_hold_no_write_token_for_pull_requests_merge():
+def test_workflows_hold_no_write_token():
     for rel in _tracked(".github/workflows"):
         workflow = yaml.safe_load((ROOT / rel).read_text())
         assert "permissions" in workflow, rel
@@ -128,38 +128,38 @@ def test_merge_inventory_detects_argv_quotes(tmp_path, monkeypatch, command, rel
     "permissions: read-all\njobs:\n  ci:\n    permissions: write-all",
     "permissions: read-all\njobs:\n  ci:\n    permissions: {contents: write}",
 ], ids=itertools.count())
-def test_workflow_inventory_detects_shorthand_and_job_write_permissions(tmp_path, monkeypatch, permissions):
+def test_inventory_detects_write_perms(tmp_path, monkeypatch, permissions):
     (tmp_path / "workflow.yml").write_text(permissions)
     monkeypatch.setitem(globals(), "ROOT", tmp_path)
     monkeypatch.setitem(globals(), "_tracked", lambda *roots: ["workflow.yml"])
     with pytest.raises(AssertionError, match="workflow.yml"):
-        test_actions_workflows_hold_no_write_token_for_pull_requests_merge()
+        test_workflows_hold_no_write_token()
 
 
 @pytest.mark.parametrize("permissions", [
     "", "permissions: null", "permissions: unknown", "permissions: []", "permissions: true",
     "permissions: 1", "permissions: {contents: unknown}",
 ], ids=["absent", "null", "unknown", "list", "bool", "int", "unknown-key"])
-def test_workflow_inventory_rejects_unknown_permission_defaults(tmp_path, monkeypatch, permissions):
+def test_inventory_rejects_unknown_defaults(tmp_path, monkeypatch, permissions):
     (tmp_path / "workflow.yml").write_text(permissions + "\njobs:\n  ci:\n    runs-on: ubuntu-latest\n")
     monkeypatch.setitem(globals(), "ROOT", tmp_path)
     monkeypatch.setitem(globals(), "_tracked", lambda *roots: ["workflow.yml"])
     with pytest.raises(AssertionError, match="workflow.yml"):
-        test_actions_workflows_hold_no_write_token_for_pull_requests_merge()
+        test_workflows_hold_no_write_token()
 
 
 @pytest.mark.parametrize("permissions", ["read-all", "{}"])
-def test_workflow_jobs_can_inherit_explicit_read_or_empty_permissions(tmp_path, monkeypatch, permissions):
+def test_jobs_inherit_read_or_empty_perms(tmp_path, monkeypatch, permissions):
     (tmp_path / "workflow.yml").write_text(f"permissions: {permissions}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n")
     monkeypatch.setitem(globals(), "ROOT", tmp_path)
     monkeypatch.setitem(globals(), "_tracked", lambda *roots: ["workflow.yml"])
-    test_actions_workflows_hold_no_write_token_for_pull_requests_merge()
+    test_workflows_hold_no_write_token()
 
 
 @pytest.mark.parametrize("kind", ["code", "checks"], ids=itertools.count())
 @pytest.mark.parametrize("variable", ["GH_TOKEN", "GITHUB_TOKEN"], ids=itertools.count())
 @pytest.mark.parametrize("delivery", ["variable", "env_file_equals", "env_file_separate"], ids=itertools.count())
-def test_github_token_forwarding_in_the_actual_launcher_is_detected(tmp_path, monkeypatch, kind, variable, delivery):
+def test_launcher_token_forwarding_detected(tmp_path, monkeypatch, kind, variable, delivery):
     launcher = (ROOT / "scripts/company-coder-launch").read_text()
     assert launcher.count('argv = ["docker", "run",') == 1
     leaked_env = tmp_path / "config.env"
@@ -274,7 +274,7 @@ def test_a_verified_read_only_upstream_role_proves_the_token_cannot_merge():
 
 
 @pytest.mark.parametrize("perms", [{"push": True}, {"maintain": True}, {"admin": True}])
-def test_upstream_write_or_higher_fails_and_merge_stays_unproven(perms):
+def test_write_role_fails_merge_unproven(perms):
     base = {"admin": False, "maintain": False, "push": False, "pull": True}
     report = cb.evaluate({"GH_TOKEN": "x"},
                          role_run(role_stdout=json.dumps({"full_name": "seerxo/acthelm", "permissions": base | perms})))
@@ -294,7 +294,7 @@ def test_upstream_write_or_higher_fails_and_merge_stays_unproven(perms):
                      '"push": false, "pull": true}}'}, "FAIL"),
     ({"role_stdout": '{"permissions": {"admin": false, "maintain": false, "push": false, "pull": true}}'}, "FAIL"),
 ])
-def test_an_unproven_upstream_role_never_passes_and_never_echoes(kwargs, expected):
+def test_unproven_role_never_passes_echoes(kwargs, expected):
     report = cb.evaluate({"GH_TOKEN": "x"}, role_run(**kwargs))
     assert status(report, "worker_upstream_role") == expected
     assert status(report, "worker_token_cannot_merge") == "UNKNOWN"

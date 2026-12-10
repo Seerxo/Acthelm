@@ -29,7 +29,7 @@ def _inventory_tar():
     return output.getvalue()
 
 
-def test_api_inventory_reads_stopped_image_and_never_runs_candidate_code():
+def test_api_inventory_never_runs_candidate():
     tar = _inventory_tar()
     calls, popen_calls = [], []
 

@@ -59,7 +59,7 @@ def test_fresh_host_gets_a_symlink_to_the_release_cli_and_restore_removes_it(hos
     assert not host.bin.exists() and not host.bin.is_symlink()
 
 
-def test_an_outdated_regular_file_is_replaced_and_restored_byte_for_byte_with_its_mode(host):
+def test_outdated_file_replaced_restored_mode(host):
     host.bin.write_bytes(OLD_CLI)
     host.bin.chmod(0o755)
     assert host("install").returncode == 0
@@ -226,7 +226,7 @@ def test_interruption_at_the_publish_step_leaves_no_valid_looking_state(host, tm
 
 
 @pytest.mark.parametrize("damage", ["no-manifest", "no-complete-line", "file-bytes", "unknown-kind", "bad-mode"])
-def test_incomplete_or_corrupted_recorded_state_is_rejected_by_install_and_restore(host, damage):
+def test_corrupt_state_rejected_by_install(host, damage):
     host.bin.write_bytes(OLD_CLI)
     assert host("install").returncode == 0
     state = host.backup / "host-cli.prev"
@@ -250,7 +250,7 @@ def test_incomplete_or_corrupted_recorded_state_is_rejected_by_install_and_resto
 
 # --------------------------------------------------------------------------- verified rollback
 
-def test_a_restore_that_wrote_the_wrong_bytes_is_detected_not_reported_as_restored(host, tmp_path):
+def test_wrong_bytes_restore_detected(host, tmp_path):
     host.bin.write_bytes(OLD_CLI)
     host.bin.chmod(0o755)
     assert host("install").returncode == 0
@@ -269,7 +269,7 @@ def test_a_restore_that_lost_the_mode_is_detected(host, tmp_path):
     assert result.returncode != 0
 
 
-def test_restore_verifies_the_source_files_it_depends_on_against_their_pre_deploy_checksums(host, tmp_path):
+def test_restore_verifies_source_files_checksums(host, tmp_path):
     previous_cli = b"#!/usr/bin/env bash\n# the PRE-deploy release companyctl\n"
     sibling = host.release / "stage-c-host-facts.py"
     old_sibling = b"# pre-deploy sibling\n"
@@ -312,7 +312,7 @@ def test_malformed_pre_deploy_checksums_fail_the_restore(host, tmp_path):
 
 @pytest.mark.parametrize("value", ["", "abc", "G" * 64, "A" * 64, "a" * 63, "a" * 65],
                          ids=["empty", "abc", "non-hex", "upper", "short", "long"])
-def test_install_refuses_a_missing_or_malformed_release_checksum_before_touching_anything(host, value):
+def test_bad_checksum_refused_before_touching(host, value):
     host.bin.write_bytes(OLD_CLI)
     result = host("install", "--expect-sha256", value)
     assert result.returncode != 0 and "64-hex" in result.stderr
@@ -380,7 +380,7 @@ def status_lines(host):
 
 
 @pytest.mark.parametrize("mode, group_w, world_w", [(0o755, False, False), (0o775, True, False), (0o777, True, True)])
-def test_status_reports_target_permissions_and_warns_on_writable_but_stays_current(host, mode, group_w, world_w):
+def test_status_warns_writable_stays_current(host, mode, group_w, world_w):
     assert host("install").returncode == 0
     host.target.chmod(mode)
     code, lines = status_lines(host)
@@ -406,7 +406,7 @@ def test_status_also_audits_the_directory_that_holds_the_target(host):
         host.release.chmod(0o755)
 
 
-def test_status_on_a_stale_symlink_still_exits_1_and_reports_what_it_points_at(host, tmp_path):
+def test_stale_symlink_status_exits_1(host, tmp_path):
     other = tmp_path / "other-companyctl"
     other.write_bytes(OLD_CLI)
     other.chmod(0o777)
@@ -433,7 +433,7 @@ exec /usr/bin/readlink "$@"
 
 
 @pytest.mark.parametrize("readlink", ["platform", "gnu"])
-def test_status_with_an_absent_target_reports_it_and_never_creates_it(host, tmp_path, readlink):
+def test_absent_target_status_never_creates(host, tmp_path, readlink):
     """A dangling link is never "current", whichever readlink -f semantics the host has (CI found the GNU case)."""
     env = gnu_readlink(tmp_path) if readlink == "gnu" else None
     assert host("install").returncode == 0

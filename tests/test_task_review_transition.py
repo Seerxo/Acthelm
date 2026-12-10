@@ -14,7 +14,7 @@ from tests.test_agent_lifecycle_postgres import FOUNDER_H, OPERATOR_H, _api, _ta
     enums.TaskStatus.WAITING_EXTERNAL, enums.TaskStatus.WAITING_APPROVAL,
     enums.TaskStatus.REVIEW, enums.TaskStatus.FAILED,
 ])
-def test_manual_review_requires_verified_founder_from_every_open_state(engine, start):
+def test_manual_review_needs_verified_founder(engine, start):
     key = _task(engine, status=start)
     with Session(engine) as db:
         task = db.scalar(select(models.Task).where(models.Task.key == key))

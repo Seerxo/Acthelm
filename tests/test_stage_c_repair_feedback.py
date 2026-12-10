@@ -63,7 +63,7 @@ def _last_evidence(task):
     return task.context["improvement"]["history"][-1]["evidence"]
 
 
-def test_the_coder_reads_the_module_it_tests_and_is_told_it_is_read_only(monkeypatch, tmp_path):
+def test_coder_reads_module_told_read_only(monkeypatch, tmp_path):
     seen = {}
 
     def coder(directory, job):
@@ -79,7 +79,7 @@ def test_the_coder_reads_the_module_it_tests_and_is_told_it_is_read_only(monkeyp
     assert "never copy phrases from them" in seen["prompt"]   # task text is private to the privacy gate
 
 
-def test_an_edit_to_a_read_only_file_is_refused(monkeypatch, tmp_path):
+def test_edit_read_only_file_refused(monkeypatch, tmp_path):
     def coder(directory, job):
         (directory / CONTEXT).write_text("def total(values):\n    return 0\n")
         (directory / "tests/test_metrics.py").write_text("def test_metric():\n    assert 1 == 1\n")
@@ -90,7 +90,7 @@ def test_an_edit_to_a_read_only_file_is_refused(monkeypatch, tmp_path):
     assert task.context["improvement"]["stage"] == "IMPLEMENTING"     # never reached TESTING with that change
 
 
-def test_failed_checks_feed_back_the_failing_tests_the_cause_and_the_previous_change(monkeypatch, tmp_path):
+def test_failed_checks_feed_back_failures(monkeypatch, tmp_path):
     prompts = []
 
     def coder(directory, job):

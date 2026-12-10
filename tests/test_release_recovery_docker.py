@@ -92,7 +92,7 @@ def test_prebind_still_refuses_an_unanchored_image(tmp_path):
 
 
 @pytest.mark.parametrize("extra", [0, 20000])
-def test_a_repository_named_sha256_is_refused_however_long_the_listing(tmp_path, extra):
+def test_repo_named_sha256_refused(tmp_path, extra):
     """The same early-exit under pipefail turned this refusal into a pass: fail open on a long image list."""
     gate = SOURCE[SOURCE.index("# Images are content-addressed;"):SOURCE.index("# Nothing sourced later")]
     env = fake_docker(tmp_path, [], ["sha256", *["company-os-api"] * extra]) | {"BOUND": "yes"}

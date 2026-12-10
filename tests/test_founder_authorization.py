@@ -82,7 +82,7 @@ def _mem(engine):
 
 @pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
 @pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
-def test_nobody_but_the_verified_founder_can_approve_a_learning(env, monkeypatch, mode, label, headers, host):
+def test_only_verified_founder_approves_learning(env, monkeypatch, mode, label, headers, host):
     engine, _ = env
     monkeypatch.setenv("API_AUTH_MODE", mode)
     before = _mem(engine)
@@ -213,7 +213,7 @@ def test_api_and_worker_must_agree_on_the_source_sha(env, monkeypatch):
                                  None, "founder:access:", "founder:access:UPPER@x.io", "founder (via admin)"],
                          ids=["founder", "worker", "operator", "service", "anonymous", "empty", "none",
                               "access-blank", "access-upper", "via-admin"])
-def test_no_non_founder_string_can_mint_authority(env, who):
+def test_non_founder_string_cannot_mint(env, who):
     engine, _ = env
     with pytest.raises(PermissionError):
         _issue(engine, founder=who)
@@ -306,7 +306,7 @@ def test_require_founder_approval_rejects_legacy_operator_and_forged_decisions(e
                 ai.require_founder_approval(s, key, action="stage-c.cleanup TASK-0045 abc", task_id=task.id)
 
 
-def test_cleanup_approval_binds_task_action_digest_and_age_through_the_real_endpoint(env):
+def test_cleanup_approval_binds_digest_and_age(env):
     engine, _ = env
     action = "stage-c.cleanup TASK-0045 abc"
     with Session(engine) as s:
@@ -333,7 +333,7 @@ PROTECTED = {  # (method, path regex) -> required principal; asserted against th
 }
 
 
-def test_critical_routes_are_enforce_always_and_reachable_by_the_founder_scope():
+def test_critical_routes_enforce_always_founder():
     from app import api_auth
     for method, path in PROTECTED["founder"]:
         probe = re.sub(r"\[[^\]]+\]\+", "X1", re.sub(r"\[0-9\]\+", "7", path))
@@ -402,7 +402,7 @@ RESUME = {"paused": False, "actor": "founder", "reason": "all clear"}
 
 @pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
 @pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
-def test_only_the_verified_founder_can_resume_agents(env, monkeypatch, mode, label, headers, host):
+def test_only_verified_founder_resumes_agents(env, monkeypatch, mode, label, headers, host):
     engine, _ = env
     with Session(engine) as s:
         control.set_agents_paused(s, True, actor="operator:local", reason="stop")
@@ -460,7 +460,7 @@ def test_accept_done_founder_only(env, monkeypatch):
         assert row.actor == FID and row.reason == body["evidence"]
 
 
-def test_pause_stays_an_operator_emergency_stop_and_resume_names_the_founder(env):
+def test_pause_is_operator_resume_names_founder(env):
     engine, _ = env
     r = _c("127.0.0.1").post("/control/agents", json={"paused": True, "actor": "founder", "reason": "runaway"})
     assert r.status_code == 200 and _paused(engine)[0] is True
@@ -500,7 +500,7 @@ def _goal_state(engine):
 
 @pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
 @pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
-def test_only_the_verified_founder_can_create_or_edit_a_goal(env, monkeypatch, mode, label, headers, host):
+def test_only_founder_creates_or_edits_goal(env, monkeypatch, mode, label, headers, host):
     # Break caught: an operator, the admin token or an agent on the host network steering business planning.
     engine, _ = env
     with Session(engine) as s:

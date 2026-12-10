@@ -344,7 +344,7 @@ def test_sh_rearm_rel(tmp_path, drift):
     assert (tmp_path / "state.sha").read_text().strip() == SHA_A
 
 
-def test_timeout_budget_covers_the_worst_case():
+def test_timeout_budget_covers_worst_case():
     """R4a-1v2 review finding 1, recounted for R4a-1v12: systemd must never kill a run before the fallback stop and its
     read-back. The worst case (an ARM tick whose arm and disarm starts both fail) counts every bounded call: Docker
     calls incl. the configuration renders (10 s + 5 s), Compose `up` (60 s + 5 s), the python checks (5 s + 5 s) and
@@ -450,7 +450,7 @@ def test_sh_arm_stopped(tmp_path):
     assert "action=ARM_SKIPPED reason=worker_stopped task=TASK-0100" in log
 
 
-def test_sh_rearms_for_a_new_task(tmp_path):
+def test_sh_rearms_new_task(tmp_path):
     """Armed for one task, a Start Pilot for another re-arms the worker for that task only (R3 finding 1)."""
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false")
     assert out.returncode == 0 and (tmp_path / "state.task").read_text().strip() == "TASK-0100"
@@ -1011,7 +1011,7 @@ def test_pub(tmp_path):
 
 
 # ------------------------------------------------------------- R5 F2: an interrupted arm is disarmed (verified)
-def test_sh_stop_during_the_arm_disarms(tmp_path):
+def test_sh_stop_during_arm_disarms(tmp_path):
     """`systemctl stop` (SIGTERM to the unit) while the arming Compose runs: one verified disarm, exit 143, no ARM,
     and no rendered configuration (it holds secrets) left behind."""
     out, log, ovr = _run(tmp_path, "ARM TASK-0100", "false", extra={"FAKE_HANG_ARM": "1"}, interrupt_on="arming")
@@ -1021,7 +1021,7 @@ def test_sh_stop_during_the_arm_disarms(tmp_path):
     assert not list((tmp_path / "root").glob(".stage-c-*"))
 
 
-def test_stop_timeout_covers_the_interrupted_disarm():
+def test_stop_timeout_covers_disarm():
     """TimeoutStopSec covers one bounded call in progress (a Compose `up`) plus one whole disarm: the off render and
     its check, `up`, the new worker's two read-backs, the fallback stop and its read-back, two log lines."""
     import re

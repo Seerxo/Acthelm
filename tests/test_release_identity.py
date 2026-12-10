@@ -50,7 +50,7 @@ def test_verified_recovery_preserves_four_identities_and_database_schema(evidenc
     lambda s: s.update(schema=b"CREATE TABLE tasks(id text);"),
     lambda s: s["rows"].pop(),
 ])
-def test_recovery_refuses_config_image_database_or_inventory_drift(evidence, change):
+def test_recovery_refuses_config_image_db_drift(evidence, change):
     path, state = evidence
     change(state)
     with pytest.raises(ValueError):

@@ -15,7 +15,7 @@ def _plan_one(j, path, scope):
     return j.plan({"subtasks": [{**PLAN["subtasks"][0], "write_paths": [path]}]}, scope)
 
 
-def test_planned_paths_flow_into_the_packet_and_the_import(j):
+def test_planned_paths_flow_packet_import(j):
     j.desk_objective()
     j.plan()
     j.deliver_import(j.keys[0])
@@ -24,7 +24,7 @@ def test_planned_paths_flow_into_the_packet_and_the_import(j):
     assert j.imp.context["stage_c"]["paths"] == ["tests/test_metrics.py"]            # as imported on Stage C
 
 
-def test_a_planned_path_outside_the_stage_c_allow_list_is_refused_before_anything_is_sent(j):
+def test_path_outside_allow_list_refused_unsent(j):
     view = _plan_one(j, "app/main.py", ["tests/test_metrics.py", "app/main.py"])      # inside the founder's scope ...
     assert view["subtasks"][0]["paths"] == ["app/main.py"]
     r = j.handoff(view["subtasks"][0]["key"])                                         # ... but not Stage C's allow-list
@@ -32,7 +32,7 @@ def test_a_planned_path_outside_the_stage_c_allow_list_is_refused_before_anythin
     assert "remote_stage_c" not in (j.ptask(view["subtasks"][0]["key"]).context or {}) and j.w.sc_tasks() == [] and not j.w.calls
 
 
-def test_stage_c_refuses_an_out_of_scope_import_even_if_production_signed_it(j):
+def test_stage_c_refuses_out_of_scope_import(j):
     j.desk_objective()
     j.plan()
     assert j.handoff(j.keys[0]).status_code == 201
@@ -45,7 +45,7 @@ def test_stage_c_refuses_an_out_of_scope_import_even_if_production_signed_it(j):
 
 
 @pytest.mark.parametrize("who", ["admin", "desk", "operator"])
-def test_only_the_founder_can_hand_off_or_ready_a_planned_subtask(j, who):
+def test_only_founder_hands_off_readies_subtask(j, who):
     j.desk_objective()
     j.plan()
     k = j.keys[0]
