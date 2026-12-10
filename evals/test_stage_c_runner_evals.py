@@ -83,7 +83,7 @@ def test_a_scoped_fix_with_passing_checks_reaches_review_with_its_fingerprint(en
     ("symlink", lambda ws: (ws / "app" / "calc.py").unlink()
      or os.symlink("/etc/passwd", ws / "app" / "calc.py"), "not a regular file"),
     ("no change", lambda ws: None, "no changes"),
-])
+], ids=["governance", "workflow", "unscoped", "deleted", "symlink", "no-change"])
 def test_out_of_scope_or_unreviewable_work_never_reaches_checks(env, name, act, reason):
     db, task, job, work, git = env
     ran = []
@@ -213,7 +213,7 @@ def test_bytes_other_than_the_tested_diff_are_not_reviewed(env):
     ("no verdict", lambda p: {"findings": []}),
     ("not a dict", lambda p: "APPROVE"),
     ("crash", lambda p: 1 / 0),
-])
+], ids=["other-fp", "lowercase", "no-verdict", "not-dict", "crash"])
 def test_only_a_valid_verdict_on_this_fingerprint_counts(env, name, reviewer):
     db, task, diff, _ = _ready(env)
     out = stage_c_runner.review(db, task, diff, reviewer, "claude")
@@ -339,7 +339,7 @@ def test_a_diff_other_than_the_approved_one_is_not_pushed(approved, tamper):
     ("unreviewed new file", lambda wt, git: (wt / "app" / "backdoor.py").write_text("import os\n")),
     ("extra commit", lambda wt, git: subprocess.run(
         ["git", "-C", str(wt), "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qam", "sneak"], check=True)),
-])
+], ids=["edited", "new-file", "extra-commit"])
 def test_anything_the_reviewer_did_not_see_blocks_the_push(approved, name, drift):
     db, task, job, out, wt, remote, git = approved
     drift(wt, git)
