@@ -71,7 +71,7 @@ def test_pg_guard():
 def test_pg_serialized(request):
     """These tests drop and recreate the shared disposable database's tables: under CI's `-n 4 --dist loadgroup` they
     run on one worker with every other shared-PostgreSQL test (tests/conftest.py groups them), never concurrently."""
-    assert [m.args for m in request.node.iter_markers("xdist_group")] == [("shared-postgres",)]
+    assert [m.args for m in request.node.iter_markers("xdist_group")] == [("pg",)]
 
 
 @pytest.fixture

@@ -268,7 +268,8 @@ def test_the_previous_path_list_leaves_out_exactly_desk_and_dockerignore(tmp_pat
     assert set(before.splitlines()) < set(now.splitlines())
 
 
-@pytest.mark.parametrize("name", ["app/Türkçe ğüşıöç.py", "app/with space.txt", "app/tab\tname.txt", "desk/ünicode/é.ts"])
+@pytest.mark.parametrize("name", ["app/Türkçe ğüşıöç.py", "app/with space.txt", "app/tab\tname.txt", "desk/ünicode/é.ts"],
+                         ids=["turkish", "space", "tab", "unicode-dir"])
 def test_the_driver_manifest_names_files_exactly_as_the_gateway(tmp_path, name):
     """main.sha256 from the driver equals payload_listing for names git would C-quote (non-ASCII) or that hold a space
     or a tab: both read NUL-separated paths with core.quotePath=false, so the host's manifest check and the gateway's

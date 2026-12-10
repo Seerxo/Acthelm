@@ -128,7 +128,8 @@ def test_checks_temp_dir_is_the_writable_workspace_not_the_noexec_tmpfs(L, tmp_p
 
 
 @pytest.mark.parametrize("content", ["ANTHROPIC_API_KEY=sk-ant-api\n",
-                                     "CLAUDE_CODE_OAUTH_TOKEN=x\nOPENAI_API_KEY=y\n", ""])
+                                     "CLAUDE_CODE_OAUTH_TOKEN=x\nOPENAI_API_KEY=y\n", ""],
+                         ids=["api-key", "extra-key", "empty"])
 def test_the_claude_env_file_holds_only_the_subscription_token(L, content):
     L.CLAUDE_ENV.write_text(content)
     # Break caught: a metered key or an extra variable rides into the coder (§26A).
@@ -401,7 +402,7 @@ def test_a_failed_or_timed_out_coder_is_a_failure(L, tmp_path):
     ({"exit": 1, "summary": "usage limit RAW_CODER_CANARY"}, "CODER_ERROR"),
     ({"exit": 1, "failure_class": "quota RAW_CODER_CANARY"}, "CODER_ERROR"),
     ({"exit": 1, "failure_class": ["QUOTA_EXHAUSTED"]}, "CODER_ERROR"),
-])
+], ids=["quota", "rate", "auth", "timeout", "raw-summary", "raw-class", "list-class"])
 def test_coder_adapter_accepts_only_fixed_failure_codes(monkeypatch, tmp_path, result, code):
     monkeypatch.setattr(stage_c_runner, "_launch", lambda *a, **k: result)
     workspace = tmp_path / "workspace"
@@ -425,7 +426,7 @@ def test_checks_pass_only_on_exit_zero(L):
     ("", False), ("done", False), ("no tests ran in 0.01s", False), ("0 passed", False),
     ("1 failed, 3 passed in 0.2s", False), ("3 passed, 1 error in 0.2s", False), ("2 errors in 0.1s", False),
     ("12 passed in 3.1s", True), ("========= 12 passed, 2 skipped, 1 warning in 3.10s =========", True),
-])
+], ids=["empty", "done", "no-tests", "0-passed", "failed", "error", "errors-only", "passed", "banner"])
 def test_exit_zero_passes_only_with_a_pytest_result(L, summary, passed):
     """An import-time os._exit(0) ends pytest with exit 0 before any test ran: exit 0 alone is not a result."""
     job_dir = L.JOBS / "TASK-0101"
@@ -632,7 +633,7 @@ def test_a_launcher_config_outside_the_contract_is_refused(L, tmp_path, monkeypa
     ('{"Name": "company-coder-net"}', False),                       # unknown is not internal
     ("not json", False),
     (None, False),                                                  # docker failed or network missing
-])
+], ids=["internal", "external", "unknown", "not-json", "none"])
 def test_the_coder_network_must_really_be_internal(L, inspect, ok):
     def run(cmd, **kw):
         assert cmd[:3] == ["docker", "network", "inspect"] and cmd[-1] == "company-coder-net"
@@ -727,7 +728,8 @@ def test_exactly_the_stdout_bound_is_whole_and_a_public_header_does_not_withhold
     assert result["summary"] == "1 passed in 0.1s" and result["passed_files"] == ["tests/test_b.py"]
 
 
-@pytest.mark.parametrize("noise", ["{header}.", "checking format -----BEGIN " + "PRIVATE" + " KEY-----"])
+@pytest.mark.parametrize("noise", ["{header}.", "checking format -----BEGIN " + "PRIVATE" + " KEY-----"],
+                         ids=["jwt-header", "key-marker"])
 def test_a_printed_public_header_or_key_marker_keeps_passing_evidence(L, monkeypatch, noise):
     import base64
     header = base64.urlsafe_b64encode(b'{"alg":"RS256"}').decode().rstrip("=")
@@ -750,14 +752,16 @@ def test_launcher_masking_keeps_the_base_whole_value(L):
 
 
 @pytest.mark.parametrize("url", ["https" + "://bob:" + "Pw9_token=abcdefgh@hostname",   # built: no URL-shaped
-                                 "https" + "://refresh_token:" + "abcdefgh@hostname"])   # literal in the public repo
+                                 "https" + "://refresh_token:" + "abcdefgh@hostname"],   # literal in the public repo
+                         ids=["pw-token", "user-token"])
 def test_launcher_masks_url_userinfo_before_key_value_rules(L, url):
     out = stage_c_runner._redact_secrets(L.mask("E   " + url))
     assert out == "E   https://***@hostname"
 
 
 @pytest.mark.parametrize("path", ["tests/test_token_refresh_flow.py", "tests/tokens/test_cache.py",
-                                  "tests/test_bearer_token_parsing.py"])
+                                  "tests/test_bearer_token_parsing.py"],
+                         ids=["refresh", "tokens-dir", "bearer"])
 def test_token_named_test_files_still_count_as_passed(L, monkeypatch, path):
     out = f"PASSED {path}::test_a\n1 passed in 0.1s\n".encode()
     monkeypatch.setattr(L.subprocess, "Popen", lambda *a, **k: FakeProcess(out))

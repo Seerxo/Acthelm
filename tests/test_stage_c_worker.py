@@ -104,7 +104,8 @@ def test_explicit_low_risk_active_project_write_is_admitted(monkeypatch):
     "docs/CONSTITUTION_REFERENCE.md", ".github/workflows/ci.yml", "docker-compose.yml",
     "scripts/deploy-company-os.sh", "app/billing.py", "tests/test_api_auth.py",
     "../escape.py", "unknown/file.py",
-])
+], ids=["migration", "api-auth", "main", "config", "worker", "agent-yaml", "agents-md", "claude-md",
+        "constitution", "ci-workflow", "compose", "deploy-sh", "billing", "auth-test", "escape", "unknown"])
 def test_protected_or_unknown_scope_never_admitted(monkeypatch, path):
     monkeypatch.setattr(worker, "ENABLE_AUTONOMOUS_CODE_WRITE", True)
     db = _db()
@@ -557,7 +558,8 @@ def test_restart_after_saved_approval_publishes_without_repeating_review(saved_r
     assert task.retry_count == 0
 
 
-@pytest.mark.parametrize("field,value", [("base", "f" * 40), ("checks", "different checks"), ("checks_passed", False)])
+@pytest.mark.parametrize("field,value", [("base", "f" * 40), ("checks", "different checks"), ("checks_passed", False)],
+                         ids=["base", "checks", "not-passed"])
 def test_saved_approval_is_bound_to_the_original_base_and_checks(saved_review, field, value):
     db, task, _, _ = saved_review
     imp = task.context["improvement"]
@@ -574,7 +576,10 @@ def test_saved_approval_is_bound_to_the_original_base_and_checks(saved_review, f
 @pytest.mark.parametrize("change", ["objective", "criteria", "owner", "scope", "audit", "independence",
                                     "legacy_approval", "diff", "malformed_history", "pause", "cancel", "metered",
                                     "authorization_missing", "authorization_consumed", "authorization_expired",
-                                    "authorization_sha", "write_disabled"])
+                                    "authorization_sha", "write_disabled"],
+                         ids=["objective", "criteria", "owner", "scope", "audit", "independent", "legacy",
+                              "diff", "bad-history", "pause", "cancel", "metered", "auth-missing", "auth-used",
+                              "auth-expired", "auth-sha", "write-off"])
 def test_saved_review_never_bypasses_current_contract_proof_or_authority(saved_review, monkeypatch, change):
     db, task, ps, coded = saved_review
     imp = task.context["improvement"]
@@ -1890,7 +1895,8 @@ def test_a_takeover_at_the_real_enqueue_fence_refuses_the_launch_and_removes_the
 
 
 @pytest.mark.parametrize("error", ["RUNTIME_ERROR", "PUSH_FAILED",
-                                   "PR_FAILED: read-only verification exhausted; founder must inspect the existing branch/PR"])
+                                   "PR_FAILED: read-only verification exhausted; founder must inspect the existing branch/PR"],
+                         ids=["runtime", "push", "pr-failed"])
 def test_any_blocked_repair_of_a_published_pr_keeps_its_pr_tracked(monkeypatch, error):
     # Review finding: resuming without discarding the job dir turned REPAIR_INTERRUPTED into RUNTIME_ERROR and
     # reconcile stopped looking at the PR again. Any BLOCKED pre-merge repair of a published PR is tracked.
@@ -2227,7 +2233,7 @@ def test_b3_old_repository_pr_is_refused_before_github_lookup(monkeypatch):
 
 
 @pytest.mark.parametrize("stage", ["PR_OPEN", "CI", "READY_TO_MERGE", "MERGED", "VERIFYING"])
-@pytest.mark.parametrize("history", [None, []])
+@pytest.mark.parametrize("history", [None, []], ids=["none", "empty"])
 def test_published_stage_without_history_is_unreadable(stage, history):
     # A published stage with no PR_OPEN row cannot be "unpublished": it must never reach the coder.
     imp = {"stage": stage} if history is None else {"stage": stage, "history": history}

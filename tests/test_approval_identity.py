@@ -70,7 +70,7 @@ DECIDE = {"granted": True, "decided_by": "founder", "notes": "forged"}
     (_bearer(DESK), "172.18.0.5", 403),            # the legacy Desk token is not the founder
     (_bearer(YT), "172.18.0.5", 403),
     (_bearer("wrong"), "172.18.0.5", 401),
-])
+], ids=["anon", "admin", "desk", "youtube", "bad-token"])
 def test_forged_founder_string_is_refused_and_nothing_changes(env, headers, host, status):
     engine, _ = env
     before = _state(engine)
@@ -90,7 +90,8 @@ def test_assertion_on_api_host_with_a_bearer_is_never_founder(env):
     assert r.status_code == 403 and _state(engine) == before  # bearer wins: service:desk, not founder
 
 
-@pytest.mark.parametrize("host,who", [("127.0.0.1", "operator:local"), ("10.0.6.1", "operator:host")])
+@pytest.mark.parametrize("host,who", [("127.0.0.1", "operator:local"), ("10.0.6.1", "operator:host")],
+                         ids=["local", "host"])
 def test_operator_decides_as_itself_never_as_founder(env, host, who):
     engine, _ = env
     r = _client(host).post("/approvals/APR-0001", json=DECIDE)  # body claims "founder"
