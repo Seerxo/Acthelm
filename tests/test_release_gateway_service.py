@@ -166,7 +166,8 @@ class World:
     def tick(self, clock=None, checks=None):
         def tick_once():
             return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=checks or self.checks, review=self.review,
-                            collect_observations=lambda *args: osv_answer({"demo==1": ["GHSA-observed"]}))
+                            # not installed: as the host derives it (rg.check_known_vulnerabilities), admissible
+                            collect_observations=lambda *args: osv_answer({"demo==0.9": ["GHSA-observed"]}))
         result = tick_once()
         if result.get("reason", "").startswith("dependency observations published"):
             path = self.cfg.outbox / result["observation"]
@@ -414,8 +415,8 @@ def test_ticks_are_serialised_by_a_lock(w):
     ("missing", "not verified by the host"),
     ("other", "not exactly the recorded release"),
     ("no-host", "names no host"),
-])
-def test_the_gateway_prepares_nothing_unless_the_host_verified_production_identity(w, report, why):
+], ids=["not-ok", "pending", "stale", "future", "naive-time", "missing", "other", "no-host"])
+def test_no_prepare_unless_verified_prod(w, report, why):
     w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
     w.push()
     if report == "missing":

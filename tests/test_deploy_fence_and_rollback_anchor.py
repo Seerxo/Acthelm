@@ -440,7 +440,7 @@ cleanup'''
     ("VERIFIED", False),          # promoted already; if promotion failed they are the previous release's only anchors
     ("ROLLBACK_FAILED", False), ("SWITCHING", False), ("MIGRATED", False),             # recovery still needs B's images
     ("ROLLED_BACK_PARTIAL", False),
-])
+], ids=["rb-verified", "aborted", "verified", "rb-failed", "switching", "migrated", "rb-partial"])
 def test_pending_anchors_survive_an_exit_a_recovery_still_needs(tmp_path, phase, dropped):
     # Review N1: cleanup dropped the pre-deploy release's only anchors on every exit, so after ROLLBACK_FAILED or an
     # interrupted switch Coolify's nightly rmi could delete the images RECOVER_DIR restores.

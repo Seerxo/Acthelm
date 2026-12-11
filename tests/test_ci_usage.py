@@ -134,7 +134,7 @@ def test_pagination_reads_every_page():
     [(3, [1, 2, 3])], [(3, [1, 2]), (4, [3, 4])], [(3, [1, 2]), (2, [])],
     [(4, [1, 2]), (4, [3])], [(2, [1, 1])], [(3, [1, 2]), (3, [1])],
 ], ids=itertools.count())
-def test_incomplete_or_contradictory_pages_never_prove_usage(monkeypatch, key, pages):
+def test_incomplete_pages_never_prove_usage(monkeypatch, key, pages):
     monkeypatch.setattr(ci_usage, "PAGE", 2)
     def fetch(path, params):
         total, ids = pages[params["page"] - 1]
@@ -247,7 +247,7 @@ def test_small_collection_clock_skew_does_not_invalidate_usage(seconds):
     (86, "high", enums.Severity.HIGH),          # 2580 >= 2550
     (96, "critical", enums.Severity.CRITICAL),  # 2880 >= 2850
     (100, "exhausted", enums.Severity.CRITICAL),
-])
+], ids=["warning", "high", "critical", "exhausted"])
 def test_threshold_alerts_are_labelled_estimates_and_deduplicated_per_cycle(jobs, level, severity):
     db = _db()
     seed_state(db, [bs(30)] * jobs)

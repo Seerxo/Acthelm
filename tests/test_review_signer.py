@@ -291,7 +291,9 @@ def test_concurrent_requests_with_one_nonce_get_one_durable_review(k, tmp_path):
 @pytest.mark.parametrize("content", ['{"created": 1}\n{"nonce": "ab"}\n', '{"created": 1}\nnot json\n',
                                      '{"nonce": "ab", "at": 1}\n', '{"created": "yesterday"}\n',
                                      '{"created": 1}\n{"nonce": 7, "at": 1}\n', "\n", "\udcff\n", "garbage",
-                                     '{"created": 1}\n{"nonce": 7, "at": 1}\n{"at": 1', '{"created": 1}\n{"nonce": "ab'])
+                                     '{"created": 1}\n{"nonce": 7, "at": 1}\n{"at": 1', '{"created": 1}\n{"nonce": "ab'],
+                         ids=["no-at", "bad-line", "no-header", "created-str", "nonce-int", "blank", "surrogate",
+                              "garbage", "trunc-after", "trunc-nonce"])
 def test_a_corrupt_store_refuses_every_request_and_is_never_rewritten(k, tmp_path, content):
     store = tmp_path / "nonces.jsonl"
     store.write_bytes(content.encode(errors="surrogateescape"))

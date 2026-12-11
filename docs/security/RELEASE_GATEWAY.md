@@ -147,7 +147,88 @@ whose review request would exceed company-reasoner's body limit (for the
 signer's own provider and timeout, `rg.REVIEW_PROVIDER`/`REVIEW_TIMEOUT_S`)
 once, before any check or reviewer call. Founder observation recovery runs as
 `release_host recover-observations STATEMENT SIG` and refuses while a release
-is pending (reconcile first).
+is pending (reconcile first). It restores an exact anchored digest after
+corruption only; it refuses an intact record and never corrects an advisory.
+
+Advisory corrections (withdrawal, corrected affected range). An observed
+advisory blocks its exact `name==version` until it is corrected; an empty,
+missing, partial, stale or failed OSV answer never clears it, and the
+observation record is never shrunk. A correction is one append-only history
+event (`advisory_correction`) for one (`name==version`, advisory) pair, made
+only by `release_host correct-advisory EVIDENCE STATEMENT SIG` (root, never a
+timer, no blocked release needed, refused while a release is pending):
+
+- EVIDENCE: the gateway's collection of the official single-advisory answer
+  (`GET https://api.osv.dev/v1/vulns/<id>`, no redirect, size and length
+  checked), raw bytes included, signed with the gateway key in namespace
+  `seerxo-advisory-evidence` (`release_gateway_service advisory-evidence ID
+  NAME==VERSION OUT`, run as the gateway user). The signature authenticates
+  what the gateway fetched, from where and when; it does not authenticate
+  OSV as publisher. OSV is trusted exactly as it is for every observation.
+- STATEMENT: the founder's authorization in namespace
+  `seerxo-advisory-correction`, at most 24 h valid, binding host, repository,
+  branch, nonce, the sha256 of the current history file, the evidence
+  digest, advisory id, ecosystem `PyPI`, normalised `name==version`, the
+  advisory revision (`modified`) and the basis (`withdrawn` or `range`).
+- The host re-reads the evidence itself (`advisory_exclusion`) and refuses
+  unless it establishes exactly the stated basis and revision: the advisory
+  id, a revision no later than its collection, and either `withdrawn` (not
+  after `modified`) or exclusion by every PyPI entry naming the package.
+  Ranges are evaluated only for release-only versions (`N(.N)*`, 1.0 ==
+  1.0.0) with `ECOSYSTEM` ranges of `introduced`/`fixed`/`last_affected`
+  events; SEMVER or GIT ranges, `limit`, pre/post/dev/local/epoch versions,
+  two events at one version, a range without `introduced`, an entry without
+  ranges or versions, a lower-case `pypi` ecosystem or no entry for the
+  package refuse (fail closed). The pair must be in the committed record,
+  and no acknowledged observation may be newer than the evidence.
+- Replay, stale authorization and concurrency: any history change since the
+  founder signed (an import, another correction) refuses; collect and sign
+  again. A correction for the same pair needs a strictly newer revision, and
+  none may name a revision older than an earlier correction of the advisory.
+
+Authorization expiry is separate from validity: a correction stays in force
+until a later observation names its pair again (`advisory_reobserved`,
+appended by the import before its acknowledgement) or a correction for a
+newer revision of the same advisory exists. A release's own OSV answer and
+acknowledged observation are never cleared by any correction. Gateway and host
+derive the same state with `effective_dependency_observations` (record minus
+corrections in force) and `check_known_vulnerabilities`; the host derives it
+again under the ledger lock at admission and trusts no gateway verdict. The
+gateway waits, uncounted and unreviewed, on a candidate the state blocks.
+
+Receipts and outstanding releases: each correction records the latest
+acknowledged observation sequence as a floor. A receipt at or below it never
+authorizes (`verify_observation_receipt`); the gateway re-observes its kept
+receipt and stops waiting for an outstanding manifest or draft holding one.
+Because the gateway counts such a release as decided (SIGNED or
+FOUNDER_REQUIRED), `correct-advisory` refuses while a release manifest awaits
+admission in a host inbox; a founder draft not yet signed is the founder's to
+discard or sign first. A correction therefore needs a new commit on main for a
+candidate the gateway already decided.
+An interrupted import is replayed first and invalidates at most once; the
+correction itself is one fsynced history line. Older history (no correction
+events) derives exactly the record; correction events carry no `sequence`,
+`digest` or `policy_version`, so no release floor moves.
+
+Operating a correction (founder):
+1. Confirm from OSV that the advisory is withdrawn, or that its current
+   revision excludes the installed version. Prefer replacing the dependency
+   when in doubt; a replacement release needs no correction.
+2. As the gateway user: `python3 -m app.release_gateway_service
+   advisory-evidence <ID> <name>==<version> /tmp/<ID>.evidence`.
+3. As root on the host: `sha256sum <ledger>.history`; check that no release
+   is pending, no release manifest or observation envelope waits in an inbox,
+   and no founder draft you mean to sign is outstanding (sign it first, or
+   discard it: its receipt never authorizes after the correction).
+4. Write the statement (fields above; `evidence_sha256` = sha256 of the
+   decoded `statement` inside the evidence file) on the founder machine and
+   sign: `ssh-keygen -Y sign -f <founder key> -n seerxo-advisory-correction`.
+5. As root: `python3 -m app.release_host correct-advisory <evidence>
+   <statement> <statement>.sig`. "another history" means something changed
+   since step 3: repeat from step 2. Nothing is written on any refusal.
+6. The gateway re-observes the candidate. If OSV still names the pair, the
+   correction is suspended and the release stays blocked: replace the
+   dependency, or wait for a newer advisory revision and correct again.
 
 One outstanding release at a time. Importing a later candidate's envelope can
 change the cumulative record an earlier signed release's receipt names, and
@@ -205,6 +286,10 @@ running commit and covers the deployed payload plus all recipe paths.
 | Reviewer = author; review of another commit; founder approving own change | independent, exact-commit review required |
 | Expired, future-dated, over-long or naive-time manifest | time checks with bounded skew and lifetime |
 | Policy signed by the gateway, tampered policy, policy disabling checks or review, gateway key = founder key | policy must be founder-signed and cannot lower the floor |
+| Clear an observed advisory with an empty, partial or failed OSV answer, or by recovering the record | the record only grows; recovery refuses an intact record; only a founder-authorized correction over host-validated evidence clears one pair |
+| Correction for another advisory, package, ecosystem or version; unsupported or ambiguous range; affected or reactivated advisory | `advisory_exclusion` re-derives the basis from the raw evidence and refuses anything it cannot establish |
+| Replayed, stale, rolled-back or conflicting correction; old receipt or outstanding manifest after it | history digest binding, strictly newer revision per pair, receipt floor (`test_advisory.py`) |
+| OSV answer in a recipe manifest that is not the acknowledged observation | host comparison with the receipt, with a valid review of that answer (`test_advisory.py::test_e12`) |
 
 Mutation check: removing any one of twenty checks (eleven verifier checks, nine hardening checks from the
 independent review) fails at least one test.

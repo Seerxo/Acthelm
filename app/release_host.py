@@ -1175,6 +1175,27 @@ def recover_observations(cfg: Config, statement: Path, signature: Path, *, now=N
     return {"outcome": "RECOVER_OBSERVATIONS_DONE", "observations_sha256": rg.observation_digest(observations)}
 
 
+def correct_advisory(cfg: Config, evidence: Path, statement: Path, signature: Path, *, now=None,
+                     machine_id=None) -> dict:
+    """`correct-advisory EVIDENCE STATEMENT SIG`: append one founder-authorized advisory correction over gateway-signed
+    OSV evidence (rg.correct_advisory). Run by root like every ledger write, never by a timer; needs no blocked release."""
+    now = now or datetime.now(timezone.utc)
+    with _lock(INSTALL_LOCK, shared=True):
+        _founder_common(cfg)
+        if candidates(cfg):
+            # Its receipt would fall below the correction's floor: refused here, while the gateway counts it decided.
+            raise rg.Refused("a release manifest awaits admission: let it apply, be rejected or expire first")
+        founder_key = cfg.founder_key.read_text().strip()
+        policy = rg.load_policy(cfg.policy.read_bytes(), cfg.policy_sig.read_text(), founder_key,
+                                min_version=rg.read_ledger(cfg.ledger).get("min_policy_version", 1))
+        event = rg.correct_advisory(
+            cfg.ledger, evidence.read_bytes(), statement.read_bytes(), signature.read_text(),
+            gateway_key=policy["gateway_key"], founder_key=founder_key,
+            host_id=host_id() if machine_id is None else machine_id, repository=cfg.repository, branch=cfg.branch,
+            now=now)
+    return {"outcome": "CORRECT_ADVISORY_DONE", "package": event["package"], "advisory": event["advisory"]}
+
+
 def rebase_provenance(cfg: Config, old: Config):
     """The host's own git evidence for a rebase: the new clone (this config, freshly fetched) holds the base commit on
     its branch and the running commit's objects; the old clone (the previous config) recomputes the running payload."""
@@ -1259,6 +1280,9 @@ def main() -> int:
             return 0
         if len(sys.argv) == 4 and sys.argv[1] == "recover-observations":
             print(json.dumps(recover_observations(cfg, Path(sys.argv[2]), Path(sys.argv[3])), sort_keys=True))
+            return 0
+        if len(sys.argv) == 5 and sys.argv[1] == "correct-advisory":
+            print(json.dumps(correct_advisory(cfg, *map(Path, sys.argv[2:])), sort_keys=True))
             return 0
         if len(sys.argv) == 4 and sys.argv[1] in ("bootstrap", "recover", "reconcile"):
             out = founder_statement(cfg, sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]))

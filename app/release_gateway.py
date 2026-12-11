@@ -50,6 +50,8 @@ NS_RECONCILE = "seerxo-ledger-reconcile"          # founder only: close a `pendi
 NS_REBASE = "seerxo-ledger-rebase"                 # founder only: move the release chain to another repository
 NS_REVIEW_REQUEST = "seerxo-review-request"      # the gateway key: only the gateway may ask for a release review
 NS_OBSERVATION_RECOVERY = "seerxo-observation-recovery"  # founder only: restore one exact anchored observation digest
+NS_ADVISORY_EVIDENCE = "seerxo-advisory-evidence"     # gateway only: one OSV single-advisory answer, as collected
+NS_ADVISORY_CORRECTION = "seerxo-advisory-correction"  # founder only: stop one observed advisory blocking one version
 NS_OBSERVATION = "seerxo-dependency-observation"       # gateway only: publish authenticated host observations
 MANIFEST_VERSION = 2
 # The verifier and the root-side driver are installed as one versioned bundle; both carry this integer and refuse
@@ -337,8 +339,9 @@ def check_osv_evidence(evidence, queries: list, now: datetime) -> dict:
     _fresh(evidence, now, "OSV")
     asked, vulnerable = {f"{n}=={v}" for n, v in queries}, evidence["vulnerable"]
     if not isinstance(vulnerable, dict) or not all(
-            key in asked and isinstance(ids, list) and ids and ids == sorted(set(ids))
+            key in asked and isinstance(ids, list) and ids
             and all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", i) for i in ids)
+            and ids == sorted(set(ids))
             for key, ids in vulnerable.items()):
         raise Refused("OSV evidence names advisories for versions this release did not query, or is malformed")
     return vulnerable
@@ -1334,11 +1337,14 @@ def _dependency_packet(m: dict, host_facts: dict, now: datetime) -> dict:
 
 def check_known_vulnerabilities(m: dict, host_facts: dict, observations: dict | None) -> None:
     """Never admit a known vulnerable applicable dependency. Known: the host's cumulative, authenticated observation
-    record (advisories are never erased) plus this release's own OSV answer. Applicable: what the release's api image
-    measurably installs (its build record's inventory, which _check_dependencies has matched to the lock), new or
-    reused images alike. Changed-from versions this release removes are not applicable."""
+    record (advisories are never erased; `observations` is its effective state, effective_dependency_observations)
+    plus this release's own OSV answer and acknowledged observation, which no advisory correction ever clears.
+    Applicable: what the release's api image measurably installs (its build record's inventory, which
+    _check_dependencies has matched to the lock), new or reused images alike. Changed-from versions this release
+    removes are not applicable."""
     known = merge_vulnerability_observations(
-        observations or {}, ((m["evidence"].get(MEASUREMENTS) or {}).get("osv") or {}).get("vulnerable") or {})
+        observations or {}, ((m["evidence"].get(MEASUREMENTS) or {}).get("osv") or {}).get("vulnerable") or {},
+        (m["evidence"].get("dependencies") or {}).get("vulnerable") or {})
     lock = host_facts.get("lock")
     if not isinstance(lock, str) or not lock.strip():
         raise Refused("missing or empty dependency lock")
@@ -2003,6 +2009,12 @@ def import_dependency_observation_envelope(ledger: Path, raw: bytes, *, gateway_
                                                repository=repository, branch=branch, now=now,
                                                last_sequence=sequence)
         observations = _write_dependency_observations_locked(ledger, data["observations"])
+        # A positive observation of a corrected pair contradicts its correction: invalidated before the ack, so a
+        # crash in between is repaired by the re-import (an invalidated pair is no longer active: never twice).
+        active, _ = advisory_corrections(read_history(ledger))
+        for package, advisory in sorted(set(active) & {(p, i) for p, ids in data["observations"].items() for i in ids}):
+            _append_history(ledger, {"event": REOBSERVED_EVENT, "package": package, "advisory": advisory,
+                                     "envelope_sha256": digest})
         record_sha = hashlib.sha256(dependency_observation_path(ledger).read_bytes()).hexdigest()
         # Never "sequence": every history reader (the baseline's included) takes max(sequence) as the release floor.
         event = {"event": OBSERVATION_IMPORTED, "observation_sequence": data["sequence"],
@@ -2037,6 +2049,8 @@ def verify_observation_receipt(ledger: Path, candidate_sha: str, evidence: dict,
             or receipt.get("observations_sha256") != evidence.get("observations_sha256")
             or receipt.get("envelope_observations_sha256") != observation_digest(evidence.get("vulnerable"))):
         raise Refused("dependency observation evidence has no matching host acknowledgement")
+    if receipt["observation_sequence"] <= advisory_corrections(read_history(ledger))[1]:
+        raise Refused("dependency observation was acknowledged before the latest advisory correction: observe again")
     current = _read_committed_dependency_observations(ledger)
     record_sha = hashlib.sha256(dependency_observation_path(ledger).read_bytes()).hexdigest()
     if current is None or record_sha != receipt["record_sha256"]:
@@ -2149,6 +2163,226 @@ def recover_dependency_observations(ledger: Path, statement: bytes, signature: s
         return _read_committed_dependency_observations(ledger)
 
 
+# --------------------------------------------------------------------------- advisory corrections (append-only)
+# The record above is never shrunk. A correction is one founder-authorized history event that stops one observed
+# (name==version, advisory) pair from blocking, on the gateway's collected OSV single-advisory answer, which the host
+# re-reads itself. The gateway's signature authenticates that collection (what it fetched, when, from which URL),
+# not OSV as publisher: OSV is trusted exactly as for every observation. Never a "sequence" field (history_problem).
+
+OSV_VULN_URL = "https://api.osv.dev/v1/vulns/"
+ADVISORY_ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")      # the advisory ids check_osv_evidence accepts
+_RELEASE = re.compile(r"[0-9]{1,9}(?:\.[0-9]{1,9}){0,15}")
+CORRECTION_EVENT, REOBSERVED_EVENT = "advisory_correction", "advisory_reobserved"
+CORRECTION_EVENT_FIELDS = {"event", "package", "advisory", "modified", "basis", "evidence_sha256", "statement_sha256",
+                           "history_sha256", "observation_floor"}
+ADVISORY_EVIDENCE_FIELDS = {"kind", "advisory", "package", "url", "fetched_at", "response"}
+CORRECTION_FIELDS = {"kind", "host_id", "repository", "branch", "nonce", "issued_at", "expires_at", "history_sha256",
+                     "evidence_sha256", "advisory", "ecosystem", "package", "modified", "basis"}
+
+
+def _release(value) -> tuple | None:
+    """A PEP 440 release-only version as a comparable tuple (1.0 == 1.0.0); None for every other form."""
+    # ponytail: release segments only; pre/post/dev/local/epoch forms refuse (fail closed) rather than a PEP 440 parser
+    if not isinstance(value, str) or not _RELEASE.fullmatch(value):
+        return None
+    parts = [int(x) for x in value.split(".")]
+    while len(parts) > 1 and not parts[-1]:
+        parts.pop()
+    return tuple(parts)
+
+
+def _in_range(r, target: tuple) -> bool:
+    """OSV range evaluation for one ECOSYSTEM range of introduced/fixed/last_affected release versions; anything else
+    (SEMVER, GIT, `limit`, a non-release bound, two events at one version, no introduced) is ambiguous: refused."""
+    events = r.get("events") if isinstance(r, dict) and r.get("type") == "ECOSYSTEM" else None
+    parsed = [(_release(v), k) for e in events if isinstance(e, dict) and len(e) == 1 for k, v in e.items()] \
+        if isinstance(events, list) else []
+    if (not parsed or len(parsed) != len(events) or len({p for p, _ in parsed}) != len(parsed)
+            or any(p is None or k not in ("introduced", "fixed", "last_affected") for p, k in parsed)
+            or not any(k == "introduced" for _, k in parsed)):
+        raise Refused("OSV advisory has an unsupported or ambiguous affected range")
+    # Refuse malformed ranges before evaluating membership.
+    opened = False
+    previous = None
+    for point, kind in parsed:
+        if previous is not None and point <= previous:
+            raise Refused("OSV advisory has an unsupported or ambiguous affected range")
+        if (kind == "introduced") == opened:
+            raise Refused("OSV advisory has an unsupported or ambiguous affected range")
+        opened = kind == "introduced"
+        previous = point
+
+    affected = False
+    for point, kind in parsed:
+        if point < target or (point == target and kind != "last_affected"):
+            affected = kind == "introduced"
+    return affected
+
+
+def _unique_pairs(pairs):
+    if len({k for k, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return dict(pairs)
+
+
+def advisory_exclusion(raw: bytes, advisory: str, package: str, fetched_at: datetime) -> tuple[str, str]:
+    """(basis, revision) only when this OSV single-advisory answer positively establishes that `package` (normalised
+    PyPI name==release version) is no longer affected by `advisory`: withdrawn, or excluded by every PyPI affected
+    entry naming the package. Another advisory, a revision after its collection, an entry without a package, no entry
+    for the package, or any unsupported version or range refuses: the pair stays blocked."""
+    name, _, version = package.partition("==") if isinstance(package, str) else ("", "", "")
+    target = _release(version)
+    if not name or pep503(name) != name or target is None:
+        raise Refused("advisory correction supports only a normalised PyPI name and a release version")
+    try:
+        doc = json.loads(raw, object_pairs_hook=_unique_pairs)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise Refused("OSV advisory answer is not valid JSON") from None
+    if not isinstance(doc, dict) or doc.get("id") != advisory:
+        raise Refused("OSV answered another advisory")
+    modified = _ts(doc.get("modified"))
+    if modified.timestamp() > fetched_at.timestamp() + CLOCK_SKEW_S:
+        raise Refused("OSV advisory revision postdates its collection")
+    if "withdrawn" in doc:
+        if _ts(doc["withdrawn"]) > modified:
+            raise Refused("OSV advisory withdrawal postdates its revision")
+        return "withdrawn", doc["modified"]
+    named = False
+    for entry in doc.get("affected") if isinstance(doc.get("affected"), list) else [None]:
+        pkg = entry.get("package") if isinstance(entry, dict) else None
+        if not isinstance(pkg, dict) or not isinstance(pkg.get("ecosystem"), str) or not isinstance(pkg.get("name"), str):
+            raise Refused("OSV advisory has an affected entry without a package")
+        if pkg["ecosystem"] != "PyPI" and pkg["ecosystem"].casefold().startswith("pypi"):
+            raise Refused("OSV advisory names an ambiguous PyPI ecosystem")
+        if pkg["ecosystem"] != "PyPI" or pep503(pkg["name"]) != name:
+            continue
+        named = True
+        versions, ranges = entry.get("versions", []), entry.get("ranges", [])
+        if not isinstance(versions, list) or not isinstance(ranges, list) or not (versions or ranges) \
+                or any(_release(v) is None for v in versions):
+            raise Refused("OSV advisory lists versions or ranges this host cannot compare")
+        if target in map(_release, versions) or any(_in_range(r, target) for r in ranges):
+            raise Refused(f"OSV advisory {advisory} still affects {package}")
+    if not named:
+        raise Refused("OSV advisory names no PyPI entry for this package: exclusion is ambiguous")
+    return "range", doc["modified"]
+
+
+def advisory_corrections(history: list[dict]) -> tuple[dict, int]:
+    """({(package, advisory): correction event} in force, receipt floor). A correction is in force until a later
+    observation names its pair again (REOBSERVED_EVENT) or a correction for a newer revision of its advisory exists.
+    No receipt acknowledged at or below the floor authorizes (verify_observation_receipt). Malformed events refuse."""
+    active, newest, floor = {}, {}, 0
+    for e in history:
+        kind = e.get("event")
+        if kind == CORRECTION_EVENT:
+            if (set(e) != CORRECTION_EVENT_FIELDS or not _int(e["observation_floor"]) or e["basis"] not in
+                    ("withdrawn", "range") or not all(isinstance(e[k], str) and e[k] for k in ("package", "advisory"))
+                    or not all(digest_ok(e[k]) for k in ("evidence_sha256", "statement_sha256", "history_sha256"))):
+                raise Refused("advisory correction history is malformed")
+            revision = _ts(e["modified"])
+            active[(e["package"], e["advisory"])] = (e, revision)
+            newest[e["advisory"]] = max(newest.get(e["advisory"], revision), revision)
+            floor = max(floor, e["observation_floor"])
+        elif kind == REOBSERVED_EVENT:
+            if (set(e) != {"event", "package", "advisory", "envelope_sha256"}
+                    or not all(isinstance(e[k], str) and e[k]
+                               for k in ("package", "advisory"))
+                    or not digest_ok(e["envelope_sha256"])):
+                raise Refused("advisory correction history is malformed")
+            active.pop((e["package"], e["advisory"]), None)
+    return {key: e for key, (e, revision) in active.items() if revision == newest[key[1]]}, floor
+
+
+def effective_dependency_observations(ledger: Path) -> dict:
+    """The committed record without the pairs a correction in force clears: the one derivation the host (admission,
+    under the ledger lock) and the gateway (lock-free, before review) both use. The record itself never changes."""
+    record = _read_committed_dependency_observations(ledger) or {}
+    active, _ = advisory_corrections(read_history(ledger))
+    return {p: left for p, ids in record.items() if (left := [i for i in ids if (p, i) not in active])}
+
+
+def advisory_evidence_statement(advisory: str, package: str, fetched_at: datetime, response: bytes) -> bytes:
+    """What the gateway signs (NS_ADVISORY_EVIDENCE) for one OSV single-advisory answer, response bytes included."""
+    if not isinstance(advisory, str) or not ADVISORY_ID.fullmatch(advisory):
+        raise Refused("advisory evidence needs an OSV advisory id")
+    return canonical({"kind": "advisory-evidence", "advisory": advisory, "package": package,
+                      "url": OSV_VULN_URL + advisory, "fetched_at": fetched_at.isoformat(),
+                      "response": base64.b64encode(response).decode("ascii")})
+
+
+def _signed_json(raw: bytes, signature: str, key: str, namespace: str, fields: set, kind: str) -> dict:
+    if len(raw) > 4 * MAX_OBSERVATION_BYTES or not verify(raw, signature, key, namespace):
+        raise Refused(f"{kind} is not signed by its key")
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise Refused(f"{kind} is not valid JSON") from None
+    if not isinstance(data, dict) or set(data) != fields or data.get("kind") != kind or canonical(data) != raw:
+        raise Refused(f"{kind} has the wrong shape or is not canonical")
+    return data
+
+
+def correct_advisory(ledger: Path, evidence: bytes, statement: bytes, signature: str, *, gateway_key: str,
+                     founder_key: str, host_id: str, repository: str, branch: str, now: datetime) -> dict:
+    """Append one correction: the founder's signature (NS_ADVISORY_CORRECTION) over this host, the exact history, the
+    exact gateway-signed evidence, advisory revision and basis, which the host re-derives from the evidence itself.
+    Needs no blocked release and never touches the record (recovery stays exact-digest corruption recovery only).
+    The authorization expires; the correction stays in force until contradicted (advisory_corrections)."""
+    with _locked(ledger):
+        if read_ledger(ledger).get("pending"):
+            raise Refused("a release is pending: the founder must reconcile it before correcting an advisory")
+        _finalize_pending_dependency_observations(ledger)
+        record = _read_committed_dependency_observations(ledger) or {}
+        ev_raw, ev_sig = _observation_envelope_file(evidence)
+        ev = _signed_json(ev_raw, ev_sig, gateway_key, NS_ADVISORY_EVIDENCE, ADVISORY_EVIDENCE_FIELDS,
+                          "advisory-evidence")
+        st = _signed_json(statement, signature, founder_key, NS_ADVISORY_CORRECTION, CORRECTION_FIELDS,
+                          "advisory-correction")
+        if (st["host_id"], st["repository"], st["branch"]) != (host_id, repository, branch):
+            raise Refused("advisory correction is for another host, repository or branch")
+        if not isinstance(st["nonce"], str) or not re.fullmatch(r"[0-9a-f]{32,64}", st["nonce"]):
+            raise Refused("advisory correction needs a random nonce")
+        issued, expires, fetched = _ts(st["issued_at"]), _ts(st["expires_at"]), _ts(ev["fetched_at"])
+        if issued.timestamp() > now.timestamp() + CLOCK_SKEW_S or now >= expires \
+                or (expires - issued).total_seconds() > MAX_LIFETIME_S:
+            raise Refused("advisory correction authorization is expired, future-dated or too long-lived")
+        if fetched.timestamp() > issued.timestamp() + CLOCK_SKEW_S or (now - fetched).total_seconds() > MAX_LIFETIME_S:
+            raise Refused("advisory evidence is stale or postdates its authorization")
+        history = history_path(ledger).read_bytes() if history_path(ledger).exists() else b""
+        if st["history_sha256"] != hashlib.sha256(history).hexdigest():
+            raise Refused("advisory correction names another history: stale or replayed, the founder signs again")
+        if (not isinstance(st["advisory"], str) or not ADVISORY_ID.fullmatch(st["advisory"]) or st["ecosystem"] != "PyPI"
+                or st["evidence_sha256"] != hashlib.sha256(ev_raw).hexdigest()
+                or (ev["advisory"], ev["package"], ev["url"]) != (st["advisory"], st["package"],
+                                                                   OSV_VULN_URL + st["advisory"])):
+            raise Refused("advisory correction names other evidence, advisory, package or ecosystem")
+        if not isinstance(st["package"], str) or st["advisory"] not in record.get(st["package"], []):
+            raise Refused("advisory correction names no observed advisory for this version")
+        imports = observation_imports(ledger)
+        if any(_ts(e["queried_at"]) >= fetched for e in imports if "queried_at" in e):
+            raise Refused("an observation newer than the advisory evidence exists: collect the evidence again")
+        try:
+            response = base64.b64decode(ev["response"], validate=True)
+        except (ValueError, TypeError):
+            raise Refused("advisory evidence response is malformed") from None
+        basis, modified = advisory_exclusion(response, st["advisory"], st["package"], fetched)
+        if (basis, modified) != (st["basis"], st["modified"]):
+            raise Refused("the evidence establishes another basis or revision than the founder authorized")
+        events = read_history(ledger)
+        advisory_corrections(events)                    # earlier corrections must themselves be well-formed
+        revision = _ts(modified)
+        if any(revision < _ts(e["modified"]) or e["package"] == st["package"] and revision <= _ts(e["modified"])
+               for e in events if e.get("event") == CORRECTION_EVENT and e["advisory"] == st["advisory"]):
+            raise Refused("advisory correction rolls back or repeats a corrected revision of this advisory")
+        event = {"event": CORRECTION_EVENT, "package": st["package"], "advisory": st["advisory"], "modified": modified,
+                 "basis": basis, "evidence_sha256": st["evidence_sha256"],
+                 "statement_sha256": hashlib.sha256(statement).hexdigest(), "history_sha256": st["history_sha256"],
+                 "observation_floor": imports[-1]["observation_sequence"] if imports else 0}
+        _append_history(ledger, event)
+        return event
+
+
 MOVES = ("bootstrap", "applied", "recovery", "reconcile", "rebase")
 
 
@@ -2221,7 +2455,7 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
                                 or (osv.get("queried_at"), osv.get("response_sha256"))
                                 != (receipt["queried_at"], receipt["response_sha256"])):
             raise Refused("the release's OSV evidence is not the observation the host acknowledged")
-        check_known_vulnerabilities(m, host_facts, _read_committed_dependency_observations(ledger))
+        check_known_vulnerabilities(m, host_facts, effective_dependency_observations(ledger))
         history_bytes = history_path(ledger).read_bytes() if history_path(ledger).exists() else b""
         archive_authority = dependency_archive_authority(
             policy, founder_key, manifest_sha256=digest, release_sha=m["sha"], sequence=m["sequence"],

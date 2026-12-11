@@ -120,7 +120,8 @@ def _provenance_evidence(lock_text: str, now: datetime, fetch, monotonic) -> dic
             raise ValueError(f"PyPI answered another project or version, or no files, for {name}=={version}")
         published = set()
         for item in files:
-            digest = (item.get("digests") or {}).get("sha256") if isinstance(item, dict) else None
+            digests = item.get("digests") if isinstance(item, dict) else None
+            digest = digests.get("sha256") if isinstance(digests, dict) else None
             if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise ValueError(f"PyPI answered a malformed digest for {name}=={version}")
             published.add(digest)
@@ -137,6 +138,15 @@ def _osv_fetch(path: str, body: dict) -> bytes:
 
 
 def _osv_result_ok(result) -> bool:
+    """Validate one complete POST /v1/querybatch result.
+
+    The documented batch API returns vulnerability IDs and modified
+    timestamps only, unlike /v1/query and /v1/vulns/{id}.
+    https://google.github.io/osv.dev/post-v1-querybatch/
+
+    Paginated responses are deliberately refused: a partial result
+    must never be treated as complete dependency evidence.
+    """
     if not isinstance(result, dict) or set(result) - {"vulns"}:
         return False
     vulns = result.get("vulns", [])
@@ -170,6 +180,17 @@ def _osv_evidence(facts: dict, now: datetime, fetch, monotonic) -> dict:
         raise ValueError("OSV named too many or malformed advisories")
     return {"source": rg.OSV_SOURCE, "queried_at": now.isoformat(), "response_sha256": digest,
             "vulnerable": vulnerable}
+
+
+def advisory_evidence(advisory: str, package: str, gateway_key: Path, now: datetime, fetch=_fetch) -> bytes:
+    """`advisory-evidence ID NAME==VERSION OUT`, run by the founder as the gateway user: the official OSV
+    single-advisory answer, collected (no redirect, size-capped, length-checked) and signed with the gateway key. The
+    signature says what the gateway fetched and when, not that OSV is right; the host re-reads the answer itself."""
+    if not rg.ADVISORY_ID.fullmatch(advisory):    # before any request: the id becomes part of the URL
+        raise rg.Refused("advisory evidence needs an OSV advisory id")
+    statement = rg.advisory_evidence_statement(
+        advisory, package, now, fetch(rg.OSV_VULN_URL + advisory, None, OSV_TIMEOUT_S, MAX_OSV_RESPONSE, "OSV"))
+    return rg.observation_envelope_file(statement, rg.sign(statement, gateway_key, rg.NS_ADVISORY_EVIDENCE))
 
 
 class Config:
@@ -591,8 +612,8 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
         return record("WAITING", sha=sha, reason="this release's api image has no founder build record for it with a "
                       "measured inventory: the founder must run prepare --founder (or --retry)")
     try:
-        scope = rg.observation_scope(build["installed"], inputs,
-                                     rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES),
+        lock = rg.git_blob_text(cfg.clone, sha, "requirements.txt", rg.MAX_LOCK_BYTES)
+        scope = rg.observation_scope(build["installed"], inputs, lock,
                                      rg.git_blob_text(cfg.clone, running, "requirements.txt", rg.MAX_LOCK_BYTES))
     except Exception as error:
         return _infra(cfg, state, sha, attempts, f"dependency scope failed: {type(error).__name__}: {str(error)[:200]}",
@@ -609,7 +630,7 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
     if (not isinstance(observed_candidate, dict) or observed_candidate.get("candidate_sha") != sha
             or not isinstance(observed_osv, dict) or observed_osv.get("candidate_sha") != sha
             or observed_osv.get("scope") != scope or observed_candidate.get("scope") != scope
-            or not _observation_current(observed_candidate, observed_osv, now)):
+            or not _observation_current(observed_candidate, observed_osv, now, cfg.ledger)):
         collector = collect_observations or collect_dependency_observations
         try:
             osv = collector(cfg, sha, running, installed, now)
@@ -622,6 +643,16 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
                           f"dependency observation failed: {type(error).__name__}: {str(error)[:200]}", now)
         return record("WAITING", sha=sha, reason="dependency observations published; awaiting host acknowledgement",
                       observation=path.name)
+
+    # The host's own derivation (rg.effective_dependency_observations: the record without corrections in force, plus
+    # this acknowledged observation, never cleared): a known vulnerable release waits, uncounted, for a replacement
+    # commit or a founder correction, before any check or reviewer call. The host decides again at admission.
+    try:
+        rg.check_known_vulnerabilities({"evidence": {"dependencies": {"vulnerable": observed_candidate["observations"]}}},
+                                       {"lock": lock, "build_record": build},
+                                       rg.effective_dependency_observations(cfg.ledger))
+    except rg.Refused as refused:
+        return record("WAITING", sha=sha, reason=str(refused))
 
     dependencies = None
     if recipe:
@@ -672,8 +703,9 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
         state = {**state, "rejected_on": {**state.get("rejected_on", {}), parent: state.get("rejected_on", {}).get(parent, 0) + 1}}
         return _decide(cfg, state, sha, "REVIEW_UNKNOWN", unknown, now)
     now = clock()   # the review may take many minutes: freshness and the manifest's lifetime start now
-    if not _observation_current(observed_candidate, observed_osv, now):
-        # Expired during the checks and review: never signed or queued; the next tick refreshes it (bounded attempts).
+    if not _observation_current(observed_candidate, observed_osv, now, cfg.ledger):
+        # Expired, or overtaken by an advisory correction, during the checks and review: never signed or queued; the
+        # next tick refreshes it (bounded attempts).
         return _infra(cfg, state, sha, attempts, "the dependency observation expired before signing", now)
     evidence = {"trusted_checks": {"runner": "gateway", "sha": sha, "payload_digest": digest, "passed": True},
                 "dependencies": {"envelope_sha256": observed_candidate["envelope_sha256"],
@@ -733,7 +765,8 @@ def _awaiting_entry(m) -> dict | None:
         return None
     return {"sha": m.get("sha"), "sequence": m.get("sequence"), "parent_sha": m.get("parent_sha"),
             "approver": m.get("approver"), "expires_at": m.get("expires_at"),
-            "record_sha256": receipt["record_sha256"], "queried_at": receipt["queried_at"]}
+            "record_sha256": receipt["record_sha256"], "queried_at": receipt["queried_at"],
+            "observation_sequence": receipt.get("sequence")}
 
 
 def _outstanding(cfg: Config, state: dict, ledger: dict, sha: str, now: datetime) -> tuple[str | None, list]:
@@ -764,12 +797,14 @@ def _outstanding(cfg: Config, state: dict, ledger: dict, sha: str, now: datetime
             except (OSError, ValueError, RecursionError):           # not even JSON: it cannot be judged
                 return f"unreadable queued release {path.name} awaits the founder", state.get("awaiting", [])
     skew = timedelta(seconds=rg.CLOCK_SKEW_S)
+    floor = rg.advisory_corrections(rg.read_history(cfg.ledger))[1]
 
     def until(entry):                      # when it stops being admissible; None once resolved or never admissible
         if not isinstance(entry, dict) or entry.get("sha") == sha \
                 or entry.get("parent_sha") != rg.chain_parent(ledger) or type(entry.get("sequence")) is not int \
-                or entry["sequence"] <= ledger.get("last_sequence", 0) or entry.get("record_sha256") != record:
-            return None
+                or entry["sequence"] <= ledger.get("last_sequence", 0) or entry.get("record_sha256") != record \
+                or floor and not (type(entry.get("observation_sequence")) is int and entry["observation_sequence"] > floor):
+            return None                    # the last: acknowledged before an advisory correction, never admitted
         try:                               # a receipt time the host could match is valid; an expiry it admits too
             end = rg._ts(entry.get("queried_at")) + timedelta(seconds=rg.MAX_LIFETIME_S) + skew
             if entry.get("approver") == "gateway":
@@ -787,9 +822,12 @@ def _outstanding(cfg: Config, state: dict, ledger: dict, sha: str, now: datetime
             f"{end.isoformat()} at the latest: no later candidate is observed meanwhile"), kept
 
 
-def _observation_current(receipt: dict, observed: dict, now: datetime) -> bool:
-    """The acknowledged receipt is of exactly the kept OSV answer, and its query is inside rg's freshness window."""
+def _observation_current(receipt: dict, observed: dict, now: datetime, ledger: Path) -> bool:
+    """The acknowledged receipt is of exactly the kept OSV answer, its query is inside rg's freshness window, and it
+    was acknowledged after the latest advisory correction (the host refuses an older one)."""
     osv = observed.get("osv")
+    if not receipt.get("sequence", 0) > rg.advisory_corrections(rg.read_history(ledger))[1]:
+        return False
     if not isinstance(osv, dict) or (receipt.get("queried_at"), receipt.get("response_sha256")) \
             != (osv.get("queried_at"), osv.get("response_sha256")):
         return False
@@ -836,6 +874,15 @@ def _infra(cfg, state, sha, attempts, detail, now) -> dict:
 def main() -> int:
     path = Path(os.environ.get("RELEASE_GATEWAY_CONFIG", "/etc/release-gateway/config.json"))
     try:
+        if len(sys.argv) == 5 and sys.argv[1] == "advisory-evidence":
+            cfg = Config(json.loads(path.read_text()))
+            try:
+                evidence = advisory_evidence(sys.argv[2], sys.argv[3], cfg.gateway_key,
+                                             datetime.now(timezone.utc))
+            except RuntimeError as error:
+                raise rg.Refused(str(error)) from error
+            _write_bytes(Path(sys.argv[4]), evidence)
+            return 0
         out = tick(Config(json.loads(path.read_text())))
     except (rg.Refused, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"release-gateway: refused: {type(error).__name__}: {error}", file=sys.stderr)

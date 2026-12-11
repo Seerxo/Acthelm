@@ -429,8 +429,9 @@ def test_company_merge_requires_the_sengi_frontend_run_on_the_exact_head(env):
     (company_runs(company_run(), total=-1), "incomplete"),
     (company_runs(company_run(), total=0), "incomplete"),
     (json.dumps({"workflow_runs": "x"}), "malformed"),
-], ids=lambda v: v.replace(" ", "-") if v in ("missing required workflow run", "not green", "incomplete", "malformed") else "")
-def test_company_merge_refuses_anything_short_of_a_green_sengi_run_on_the_head(env, runs, why):
+], ids=["other-sha", "push", "other-wf", "fork", "no-runs", "running", "failure", "cancelled", "rerun-fail",
+        "total-150", "total-neg", "total-0", "malformed"])
+def test_merge_refuses_short_of_green_sengi(env, runs, why):
     res = company_merge(env, FAKE_RUNS=runs)
     assert res.returncode != 0
     assert why in res.stderr
@@ -633,7 +634,7 @@ def test_actions_policy_merges_when_frontend_and_python_are_green_on_the_head(en
     ({"head_sha": "b" * 40}, "missing required workflow run"),
     ({"event": "push"}, "missing required workflow run"),
     ({"head_repo": "attacker/fork"}, "missing required workflow run"),
-])
+], ids=["no-run", "failure", "cancelled", "skipped", "running", "other-sha", "push", "fork"])
 def test_actions_policy_refuses_without_a_green_python_run_on_the_head(env, python_run, why):
     rows = [company_run()]
     if python_run is not None:

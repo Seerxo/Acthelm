@@ -382,7 +382,7 @@ def _kinds(db):
                                               ("target", "Infinity", "TARGET_INVALID"),
                                               ("target", "0", "TARGET_EQUALS_BASELINE")], ids=itertools.count())
 @pytest.mark.parametrize("reading", ["verified", "missing", "stale"], ids=itertools.count())
-def test_invalid_goal_configuration_opens_only_a_config_repair_task(field, value, code, reading):
+def test_invalid_goal_config_only_repair_task(field, value, code, reading):
     db = _db()
     g = _goal(db, days_in=50)
     setattr(g, field, value)

@@ -204,7 +204,7 @@ def test_an_attended_deploy_is_explicitly_not_automatic(tmp_path):
     ({"COMPANY_OS_AUTOMATIC_DEPLOY": "true", "ACK_COMPOSE": "abc"}, "contradictory"),
     ({"COMPANY_OS_AUTOMATIC_DEPLOY": "true", "ACK_OVERRIDES": "/x"}, "contradictory"),
     ({"COMPANY_OS_AUTOMATIC_DEPLOY": "true", "COMPANY_OS_DEPLOY_SHA": ""}, "exact commit"),
-])
+], ids=["auto-yes", "auto-TRUE", "mig-head", "mig-inject", "auto+compose", "auto+override", "auto-no-sha"])
 def test_unknown_or_contradictory_modes_stop_before_anything_reaches_the_host(tmp_path, env, why):
     out, sent, _ = run_local(tmp_path, env)
     assert out.returncode != 0 and why in out.stdout + out.stderr
@@ -263,7 +263,7 @@ def remote_function(name):
     ("e7c3a54d21b0\nabc123abc123", None),
     ("e7c3a54d21b0\n", None),
     ("not-a-revision", None),
-])
+], ids=["one-head", "empty", "two-heads", "trailing-nl", "not-rev"])
 def test_deployment_requires_exactly_one_valid_alembic_head(output, expected):
     result = alembic_head_gate(output)
     if expected is None:
@@ -285,7 +285,7 @@ def test_multihead_or_unknown_migration_plan_uses_fail_closed_restore_path():
     (0, 0, "ABORTED_RESTORED"),
     (1, 0, "ROLLBACK_FAILED"),
     (0, 1, "ROLLBACK_FAILED"),
-])
+], ids=["restored", "src-fail", "tag-fail"])
 def test_pre_migration_abort_never_claims_restored_when_restore_fails(tmp_path, source_status, tag_status, expected_phase):
     phases = tmp_path / "phases"
     fn = remote_function("abort_before_migration")
@@ -313,7 +313,7 @@ abort_before_migration "test refusal"
 @pytest.mark.parametrize("phase_failure, expected_attempts, recorded", [
     ("first", ["ABORTED_RESTORED", "ROLLBACK_FAILED"], "ROLLBACK_FAILED"),
     ("all", ["ABORTED_RESTORED", "ROLLBACK_FAILED"], None),
-])
+], ids=["first-fails", "all-fail"])
 def test_pre_migration_abort_reports_journal_write_failure_without_clean_success(
     tmp_path, phase_failure, expected_attempts, recorded
 ):
@@ -457,7 +457,7 @@ restore_tags
 @pytest.mark.parametrize("failed_images", [
     (), ("api",), ("worker",), ("reasoner",), ("egress",),
     ("api", "worker"), ("api", "worker", "reasoner", "egress"),
-])
+], ids=["none", "api", "worker", "reasoner", "egress", "api+worker", "all"])
 def test_release_rollback_requires_every_image_tag_restored_before_a_clean_journal(tmp_path, failed_images):
     backup = tmp_path / "backup"
     backup.mkdir()
@@ -557,7 +557,7 @@ restore_source "$1"
     ("c7d2e8a4f1b3", "b4f8a2d6c1e9", "c7d2e8a4f1b3", False),   # authorization for another revision
     ("c7d2e8a4f1b3", "", "", False),                           # unknown target (alembic failed): refuse
     ("", "b4f8a2d6c1e9", "b4f8a2d6c1e9", False),               # unknown current revision: refuse
-])
+], ids=["no-change", "exact-auth", "no-auth", "other-auth", "no-target", "no-current"])
 def test_a_schema_change_runs_only_with_authorization_for_that_exact_target(rev0, target, allow, authorized):
     assert (migration_gate(rev0, target, allow).returncode == 0) is authorized
 

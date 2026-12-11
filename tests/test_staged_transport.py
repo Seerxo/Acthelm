@@ -138,7 +138,8 @@ def test_a_staging_directory_owned_by_someone_else_is_refused(host):
 
 
 @pytest.mark.parametrize("name", ["company-os-deploy.short", "company-os-deploy.Ab3dE5gH9j/..", "other.Ab3dE5gH9j",
-                                  "company-os-deploy.Ab3dE5gH9!"])
+                                  "company-os-deploy.Ab3dE5gH9!"],
+                         ids=["short", "dotdot", "other-name", "bad-char"])
 def test_a_staging_path_that_is_not_the_expected_name_is_refused(host, name):
     refused(host(stage_path=str(host.parent / name)), host, "staging directory")
 
@@ -299,7 +300,7 @@ def test_the_deploy_mode_reaches_the_root_copy_unchanged(host):
     # Only the release host may combine automatic mode with an acknowledgement (B-7); the staged transport never does.
     ({"AUTOMATIC": "true", "ACK_COMPOSE": "0123456789ab"}, "contradictory"),
     ({"AUTOMATIC": "true", "ACK_COMPOSE": "", "ACK_OVERRIDES": "/x"}, "contradictory"),
-])
+], ids=["auto-empty", "auto-yes", "mig-head", "mig-inject", "ack-compose", "ack-override"])
 def test_an_unknown_mode_is_refused_before_the_upload_is_even_looked_at(host, env, why):
     refused(host(env=env), host, why)
 

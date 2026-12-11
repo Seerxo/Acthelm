@@ -133,7 +133,7 @@ def _installed(**over):
     ({"installed": _installed(packages=[["pip", "25.0.1"]])}, "missing: demo"),
     ({"installed": _installed(packages=[*PACKAGES, ["winonly", "2.0"]])}, "not in the lock: winonly==2.0"),
 ], ids=itertools.count())
-def test_a_recipe_change_fails_closed_without_complete_matching_inventory(keys, policy, rec, match):
+def test_recipe_change_no_inventory_closed(keys, policy, rec, match):
     refused(match, recipe_release, keys, policy, rec=record(**rec) if rec is not None else {"none": True})
 
 
@@ -150,7 +150,7 @@ def test_the_inventory_must_be_bound_to_the_api_image_the_manifest_names(keys, p
     (None, "could not read requirements.txt"),
     ("demo>=1.0\n", "not an exact == pin"),
     ("\n", "empty"),
-])
+], ids=["unreadable", "not-pinned", "empty"])
 def test_an_unreadable_or_malformed_lock_fails_closed(keys, policy, lock, match):
     refused(match, recipe_release, keys, policy, host_over={"lock": lock})
 
@@ -275,7 +275,7 @@ def test_a_legacy_review_cannot_stand_in_for_a_recipe_change(keys, policy):
     ({"lock": "demo==1.0\nwinonly==2.0 ; sys_platform == 'win32'\n"}, "without --hash"),
     ({"build_record": record(built_from_sha=PARENT)}, "prepared for another commit"),
     ({"build_record": record(attempt=2)}, "review is about another diff"),           # install copied from the record
-])
+], ids=["prev-lock", "inputs", "no-hash", "other-sha", "attempt"])
 def test_the_host_rebuilds_every_dependency_fact_itself(keys, policy, host_over, match):
     refused(match, recipe_release, keys, policy, host_over=host_over)
 
@@ -293,7 +293,7 @@ def test_missing_previous_lock_fact_refuses():
     (measured(provenance_over={"queried_at": (NOW - timedelta(days=2)).isoformat()}), "stale"),
     (measured(osv_over={"vulnerable": {"evil==1": ["X-1"]}}), "did not query"),
     (measured(osv_over={"source": "elsewhere"}), "another source"),
-])
+], ids=["empty", "osv-only", "hash-count", "stale", "unqueried", "other-src"])
 def test_the_gateways_measurements_are_checked_against_the_hosts_lock_and_inventory(keys, policy, measurements,
                                                                                      match):
     ev = evidence(record()) | {"dependency_measurements": measurements}

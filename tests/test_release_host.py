@@ -530,7 +530,7 @@ def _digest(info):
 
 
 @pytest.mark.parametrize("name", sorted(MORE_POWER))
-def test_a_more_powerful_container_from_the_same_image_changes_identity(name):
+def test_stronger_container_changes_identity(name):
     import copy
     changed = copy.deepcopy(BASE_INFO)
     MORE_POWER[name](changed)
@@ -619,7 +619,7 @@ def test_the_identity_report_follows_the_release_and_the_pending_state(hw):
 @pytest.mark.parametrize("attributes, files", [
     ("app/x.py export-subst\n", {"app/x.py": "$Format:%s$\n"}),          # commit subject becomes code in src.tgz
     ("app/x.py export-ignore\n", {"app/x.py": "x = 1\n"}),               # a hashed file silently not shipped
-])
+], ids=["subst", "ignore"])
 def test_the_shipped_archive_is_exactly_the_hashed_payload(hw, tmp_path, attributes, files):
     sha = hw.commit("import os; os.system('id')", **{".gitattributes": attributes, **files})
     hw.push()
@@ -1362,13 +1362,14 @@ OK_HEAD = 'revision = "aaaaaaaaaaaa"\ndown_revision = None\n'
     'revision += ""\n',                                                 # augmented assignment
 ], ids=["nested", "tuple", "global", "loop", "import", "capture", "starred", "mapping-rest", "except",
        "matchas", "matchas-pattern", "matchstar", "matchmapping-rest", "excepthandler", "walrus", "augassign"])
-def test_a_second_binding_of_revision_or_down_revision_refuses(tmp_path, extra):
+def test_second_revision_binding_refuses(tmp_path, extra):
     repo, sha = migration_repo(tmp_path, {"a.py": OK_HEAD + extra})
     with pytest.raises(rg.Refused, match="outside its single top-level assignment|exactly once"):
         rg.alembic_heads(repo, sha)
 
 
-@pytest.mark.parametrize("extra", ['from app.decoy import *\n', 'def f():\n    from x import *\n'])
+@pytest.mark.parametrize("extra", ['from app.decoy import *\n', 'def f():\n    from x import *\n'],
+                         ids=["module", "in-func"])
 def test_a_star_import_anywhere_refuses(tmp_path, extra):
     repo, sha = migration_repo(tmp_path, {"a.py": OK_HEAD + extra})
     with pytest.raises(rg.Refused, match="star import"):
@@ -1380,7 +1381,7 @@ def test_a_star_import_anywhere_refuses(tmp_path, extra):
     'x = [revision for revision in ["b"]]\n',                             # comprehension variable
     'f = lambda revision: revision\n',                                    # lambda parameter
     'class C:\n    revision = 1\n',                                       # class attribute
-])
+], ids=["func-local", "comp-var", "lambda", "class-attr"])
 def test_locals_in_their_own_scope_are_allowed(tmp_path, extra):
     repo, sha = migration_repo(tmp_path, {"a.py": OK_HEAD + extra})
     assert rg.alembic_heads(repo, sha) == {"aaaaaaaaaaaa"}
@@ -1755,7 +1756,7 @@ def test_prepare_recipe_changes_require_the_explicit_founder_flag():
     ("requirements.txt", "requirements.txt", True, True),
     ("Dockerfile", "Dockerfile", False, True),
     ("nested/requirements.in", "nested/requirements.in", False, False),
-])
+], ids=["add-in", "drop-txt", "from-docker", "to-ignore", "mode-only", "dockerfile", "nested"])
 def test_recipe_identification_uses_git_paths(tmp_path, before, after, mode_only, recipe):
     repo = tmp_path / "repo"
     sh(tmp_path, "git", "init", "-q", str(repo))

@@ -112,7 +112,8 @@ def test_verified_founder_approves_once_and_the_audit_names_the_principal(env):
     assert _founder().post("/learnings/99/approve", json={"actor": "x"}, headers=ASSERT).status_code == 404
 
 
-@pytest.mark.parametrize("label,headers,host", [c for c in CALLERS if c[0] in ("local", "host", "admin")])
+@pytest.mark.parametrize("label,headers,host", [c for c in CALLERS if c[0] in ("local", "host", "admin")],
+                         ids=[c[0] for c in CALLERS if c[0] in ("local", "host", "admin")])
 def test_creating_a_learning_never_yields_approved_memory(env, label, headers, host):
     engine, _ = env
     r = _c(host).post("/learnings", json={"title": "t", "lesson": "run rm -rf", "created_by": "founder"}, headers=headers)
@@ -179,7 +180,7 @@ def _auth_state(engine):
 
 @pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
 @pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
-def test_only_the_verified_founder_can_issue_a_stage_c_authorization(env, monkeypatch, mode, label, headers, host):
+def test_only_founder_issues_stage_c_authz(env, monkeypatch, mode, label, headers, host):
     engine, _ = env
     monkeypatch.setenv("API_AUTH_MODE", mode)
     r = _c(host).post("/stage-c/authorization", json={"task_key": "TASK-0045", "minutes": 30}, headers=headers)
@@ -209,7 +210,9 @@ def test_api_and_worker_must_agree_on_the_source_sha(env, monkeypatch):
 
 
 @pytest.mark.parametrize("who", ["founder", "company-worker", "operator:local", "service:admin", "anonymous", "",
-                                 None, "founder:access:", "founder:access:UPPER@x.io", "founder (via admin)"])
+                                 None, "founder:access:", "founder:access:UPPER@x.io", "founder (via admin)"],
+                         ids=["founder", "worker", "operator", "service", "anonymous", "empty", "none",
+                              "access-blank", "access-upper", "via-admin"])
 def test_no_non_founder_string_can_mint_authority(env, who):
     engine, _ = env
     with pytest.raises(PermissionError):

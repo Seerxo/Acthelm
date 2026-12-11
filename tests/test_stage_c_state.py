@@ -234,7 +234,8 @@ def test_a_blocked_task_blocks_with_a_fixed_failure_code(env, monkeypatch):
     assert out["metrics"]["tasks"]["stopped"] == 1
 
 
-@pytest.mark.parametrize("code", ["PRIVACY_GATE_BLOCKED", "PRIVACY_GATE_ERROR", "UNRECOGNIZED_OUTCOME"])
+@pytest.mark.parametrize("code", ["PRIVACY_GATE_BLOCKED", "PRIVACY_GATE_ERROR", "UNRECOGNIZED_OUTCOME"],
+                         ids=["blocked", "error", "unknown"])
 def test_privacy_gate_stops_keep_their_fixed_codes(env, monkeypatch, code):
     heartbeat(monkeypatch)
     with db(env) as s:
@@ -374,7 +375,7 @@ def test_a_standing_grant_without_an_api_sha_stays_invalid(env, monkeypatch):
     ("other sha", {"sha": "e" * 40}, "BLOCKED", "sha_mismatch"),
     ("writes off", {"flag": False, "stage": "B"}, "BLOCKED", "write_disabled"),
     ("worker not ready", {"stage": "B"}, "NOT_VERIFIED", "worker_not_ready"),
-])
+], ids=["no-beat", "stale", "other-sha", "writes-off", "not-ready"])
 def test_runtime_gates(env, monkeypatch, label, kw, state, blocker):
     heartbeat(monkeypatch, **kw)
     with db(env) as s:
@@ -424,7 +425,8 @@ def test_runtime_reader_exceptions_are_unverified(env, monkeypatch, source):
 
 
 @pytest.mark.parametrize("key,expected", [
-    ("A" * 25 + "-123456", "A" * 25 + "-123456"), ("A" * 26 + "-123456", None), ("TASK-１２３", None)])
+    ("A" * 25 + "-123456", "A" * 25 + "-123456"), ("A" * 26 + "-123456", None), ("TASK-１２３", None)],
+    ids=["max-len", "too-long", "non-ascii"])
 def test_task_keys_are_bounded_ascii_identifiers_in_every_view(env, monkeypatch, key, expected):
     heartbeat(monkeypatch)
     with db(env) as s:
@@ -735,7 +737,8 @@ def test_task_counts_do_not_count_attempts_and_unrecorded_model_splits_are_absen
 @pytest.mark.parametrize("blockers,action", [
     ([], "none"), (["sha_mismatch", "no_authorization"], "redeploy_one_sha"),
     (["preflight_stale", "task_needs_founder"], "run_preflight"), (["standing_expired"], "issue_authorization"),
-    (["one_task_consumed", "standing_daily_limit"], "wait_daily_reset")])
+    (["one_task_consumed", "standing_daily_limit"], "wait_daily_reset")],
+    ids=["none", "redeploy", "preflight", "authorize", "wait-reset"])
 def test_next_action_is_a_fixed_code_from_the_blockers(blockers, action):
     from app import stage_c_state
     assert stage_c_state._next_action(blockers) == action

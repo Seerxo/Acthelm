@@ -215,7 +215,7 @@ def test_an_interrupted_ci_repair_can_be_retried_once_stopped(engine):
     ("lease_held", "lease is still held"),
     ("consumed", "consumed"),
     ("open_run", "still open"),
-])
+], ids=["lease-held", "consumed", "open-run"])
 def test_an_interrupted_ci_repair_is_never_retried_while_it_may_still_run_or_twice(engine, setup, reason):
     _interrupted_repair(engine)
     _stage_c_ready(engine)
