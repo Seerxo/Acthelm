@@ -289,7 +289,7 @@ def _submodule(path):
     (lambda p: _commit(p, {"tests/test_metrics.py": None}), "unreadable"),
     (_submodule, "submodule"),
     (lambda p: _commit(p, {"big.py": "x = 1\n" * (stage_c_runner.coder_diff.MAX_FILE_BYTES // 6 + 1)}), "oversize"),
-], ids=["binary", "undecodable", "symlink", "mode-only", "unreadable", "submodule", "oversize"])
+])
 def test_unreviewable_content_is_blocked(repo, change, category):
     path, base = repo
     change(path)
@@ -369,7 +369,7 @@ def test_plain_python_names_in_the_objective_are_allowed(repo):
     "secret release key is stored on backup host in root home directory with old password",
     "pilot user email is admin at company domain and password reset token expires tomorrow",
     "Founder note: customer account status is blocked until the payment provider confirms the refund for the pilot task",
-], ids=["refund", "secret-key", "email-token", "account-status"])
+])
 def test_individual_base_names_never_exempt_private_sentences(repo, sentence):
     path, _ = repo
     words = stage_c_runner._WORD.findall(sentence.casefold())
@@ -406,8 +406,8 @@ def test_existing_base_function_signature_verbatim_is_allowed(repo):
     lambda text: "\n".join(f'x{i} = "{word}"' for i, word in enumerate(text.split())),
     lambda text: "\n".join(f'x{i} = f"{word}"' for i, word in enumerate(text.split())),
     lambda text: "\n".join(f'x{i} = b"{word}"' for i, word in enumerate(text.split())),
-], ids=["zero-width", "soft-hyphen", "fullwidth", "underscores", "camel-case", "per-literal",
-        "per-f-literal", "per-b-literal"])
+], ids=["zero-width", "soft-hyphen", "fullwidth", "underscores", "camel-case", "one-word-per-literal",
+        "one-word-per-f-literal", "one-word-per-bytes-literal"])
 def test_normalized_and_split_literal_private_text_is_blocked(repo, transform):
     path, base = repo
     note = "the founder needs a manual refund before the customer invoice is closed"
@@ -502,8 +502,7 @@ def test_unknown_remote_history_fails_closed(repo, tmp_path):
         stage_c_runner._privacy_gate(path, base, head, TASK, {}, str(remote), "file")
 
 
-@pytest.mark.parametrize("listing", ["garbage", "a" * 40 + "\trefs/heads/wrong", "a" * 40 + "\tx\na\ty"],
-                         ids=["garbage", "wrong-ref", "two-refs"])
+@pytest.mark.parametrize("listing", ["garbage", "a" * 40 + "\trefs/heads/wrong", "a" * 40 + "\tx\na\ty"])
 def test_malformed_remote_state_fails_closed(repo, monkeypatch, listing):
     path, base = repo
     head = _commit(path, {"note.py": "# clean\n"})

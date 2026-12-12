@@ -1,5 +1,4 @@
 """Experiment core integrity: goal consistency, evidence limits, identity, duplicates, rollback, learnings."""
-import itertools
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -113,8 +112,7 @@ def test_an_experiment_project_that_contradicts_the_goal_project_is_rejected():
 
 
 @pytest.mark.parametrize("field,value", [("subject", "youtube:other"), ("metric", "likes"), ("window", "7d"),
-                                         ("source", "youtube-data-api")],
-                         ids=["subject", "metric", "window", "source"])
+                                         ("source", "youtube-data-api")])
 def test_a_goal_measuring_a_different_series_is_rejected(field, value):
     db = _db()
     g = _goal(db, GOAL_SEL | {field: value})
@@ -300,13 +298,12 @@ def test_a_baseline_row_from_another_series_is_never_evidence():
     ("founder:access:a@example.com\nx", False), ("xfounder:access:a@example.com", False),
     ("founder:access:" + "a" * 90 + "@example.com", False),
     ("operator:local", False), ("operator:host", False), ("service:admin", False), ("anonymous", False),
-    ("Founder", False), ("ceo", False), ("", False), (None, False), (7, False)], ids=itertools.count())
-def test_founder_is_verified_principal_id(actor, ok):
+    ("Founder", False), ("ceo", False), ("", False), (None, False), (7, False)])
+def test_founder_identity_is_exactly_the_verified_principal_id(actor, ok):
     assert ex.is_founder(actor) is ok
 
 
-@pytest.mark.parametrize("actor", ["", " ", " ceo", "ceo ", "a\nb", "x" * 101, None],
-                         ids=["empty", "space", "lead-space", "trail-space", "newline", "too-long", "none"])
+@pytest.mark.parametrize("actor", ["", " ", " ceo", "ceo ", "a\nb", "x" * 101, None])
 def test_actors_must_be_clean_identities_that_fit_the_column(actor):
     db = _db()
     with pytest.raises(ex.ExperimentError, match="actor"):
@@ -360,8 +357,7 @@ def test_the_database_itself_refuses_a_second_open_experiment_per_fingerprint():
 
 
 @pytest.mark.parametrize("column,value", [("expected_direction", "SIDEWAYS"), ("min_effect", -1),
-                                          ("measurement_window_hours", 0)],
-                         ids=["direction", "min-effect", "window-0"])
+                                          ("measurement_window_hours", 0)])
 def test_the_database_refuses_invalid_rows(column, value):
     db = _db()
     exp = _propose(db)

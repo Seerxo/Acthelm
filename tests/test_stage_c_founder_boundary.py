@@ -1,6 +1,5 @@
 """Stage C may open PRs; it must not merge. Code can pin the inventory of merge-capable call sites and
 the worker token's identity and its upstream role as GitHub reports it. Anything unproven stays UNKNOWN."""
-import itertools
 import json
 import re
 import runpy
@@ -93,9 +92,9 @@ def test_coder_sandbox_environments_never_inherit_the_github_token():
     "subprocess.run(['gh', 'pr', 'merge', '1'])",
     'subprocess.run(["gh", "pr", "merge", "1"])',
     "subprocess.run(['gh',\n 'pr',\n 'review', '--approve'])",
-], ids=itertools.count())
-@pytest.mark.parametrize("rel", ["merge.py", "app/latest.py", "app/docs.py", ".github/workflows/test.yml"], ids=itertools.count())
-def test_merge_inventory_detects_argv_quotes(tmp_path, monkeypatch, command, rel):
+])
+@pytest.mark.parametrize("rel", ["merge.py", "app/latest.py", "app/docs.py", ".github/workflows/test.yml"])
+def test_merge_inventory_detects_literal_argv_with_either_quote_style(tmp_path, monkeypatch, command, rel):
     path = tmp_path / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(command)
@@ -112,7 +111,7 @@ def test_merge_inventory_detects_argv_quotes(tmp_path, monkeypatch, command, rel
     "permissions: {administration: write}\njobs: {}",
     "permissions: read-all\njobs:\n  ci:\n    permissions: write-all",
     "permissions: read-all\njobs:\n  ci:\n    permissions: {contents: write}",
-], ids=itertools.count())
+])
 def test_workflow_inventory_detects_shorthand_and_job_write_permissions(tmp_path, monkeypatch, permissions):
     (tmp_path / "workflow.yml").write_text(permissions)
     monkeypatch.setitem(globals(), "ROOT", tmp_path)
@@ -124,7 +123,7 @@ def test_workflow_inventory_detects_shorthand_and_job_write_permissions(tmp_path
 @pytest.mark.parametrize("permissions", [
     "", "permissions: null", "permissions: unknown", "permissions: []", "permissions: true",
     "permissions: 1", "permissions: {contents: unknown}",
-], ids=["absent", "null", "unknown", "list", "bool", "int", "unknown-key"])
+])
 def test_workflow_inventory_rejects_unknown_permission_defaults(tmp_path, monkeypatch, permissions):
     (tmp_path / "workflow.yml").write_text(permissions + "\njobs:\n  ci:\n    runs-on: ubuntu-latest\n")
     monkeypatch.setitem(globals(), "ROOT", tmp_path)
@@ -141,9 +140,9 @@ def test_workflow_jobs_can_inherit_explicit_read_or_empty_permissions(tmp_path, 
     test_actions_workflows_hold_no_write_token_for_pull_requests_merge()
 
 
-@pytest.mark.parametrize("kind", ["code", "checks"], ids=itertools.count())
-@pytest.mark.parametrize("variable", ["GH_TOKEN", "GITHUB_TOKEN"], ids=itertools.count())
-@pytest.mark.parametrize("delivery", ["variable", "env_file_equals", "env_file_separate"], ids=itertools.count())
+@pytest.mark.parametrize("kind", ["code", "checks"])
+@pytest.mark.parametrize("variable", ["GH_TOKEN", "GITHUB_TOKEN"])
+@pytest.mark.parametrize("delivery", ["variable", "env_file_equals", "env_file_separate"])
 def test_github_token_forwarding_in_the_actual_launcher_is_detected(tmp_path, monkeypatch, kind, variable, delivery):
     launcher = (ROOT / "scripts/company-coder-launch").read_text()
     assert launcher.count('argv = ["docker", "run",') == 1

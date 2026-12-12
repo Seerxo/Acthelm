@@ -185,8 +185,7 @@ def test_invalid_own_sha_fails(tmp_path):
     ("coder_image_present", "coder_image"), ("checks_image_present", "checks_image"),
     ("egress_running", "egress_proxy"), ("claude_env_ok", "coder_logins"),
     ("claude_auth_ok", "claude_auth"),
-    ("codex_reviewer_volume_mounted", "codex_reviewer_volume")],
-    ids=["launch-path", "launch-cfg", "coder-img", "checks-img", "egress", "claude-env", "claude-auth", "codex-vol"])
+    ("codex_reviewer_volume_mounted", "codex_reviewer_volume")])
 def test_host_fact_false_fails_and_null_is_unknown(tmp_path, fact, check):
     assert status(pf.evaluate(**world(tmp_path / "a", host={**HOST, fact: False})), check) == "FAIL"
     assert status(pf.evaluate(**world(tmp_path / "b", host={**HOST, fact: None})), check) == "UNKNOWN"
@@ -201,8 +200,7 @@ def test_missing_checks_command_proof_is_unknown(tmp_path, proof):
 
 
 @pytest.mark.parametrize("fingerprint", [123, "not-a-hash", [], False, {},
-    "A" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n"],
-    ids=["int", "not-hex", "list", "false", "dict", "upper", "short", "long", "newline"])
+    "A" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n"])
 def test_malformed_checks_command_fingerprint_is_unknown(tmp_path, fingerprint):
     report = pf.evaluate(**world(tmp_path, host={**HOST, "checks_command_fingerprints": {
         "sez-company": fingerprint}}))
@@ -551,7 +549,7 @@ def test_an_agent_later_granted_upstream_write_is_never_ready(tmp_path, granted)
     (lambda a: SimpleNamespace(returncode=0, stdout=json.dumps(
         {"full_name": "other/repo", "permissions": READ_ONLY})), "FAIL"),            # wrong repository
     (lambda a: role(pull=False), "FAIL"),
-], ids=["http-401", "http-403", "no-perms", "bad-json", "push-str", "pull-only", "other-repo", "no-pull"])
+])
 def test_an_unproven_upstream_role_is_never_ready(tmp_path, response, expected):
     report = pf.evaluate(**world(tmp_path, run=answering_role_with(response)))
     assert status(report, "worker_identity") == expected and report["ready"] is False
@@ -615,7 +613,7 @@ def test_host_facts_report_whether_the_coder_network_is_really_internal(tmp_path
     ("seerxo/seerxo-os", pf.enums.ProjectStatus.ACTIVE, None, "FAIL"),         # the name before the rename
     ("seerxo/acthelm", pf.enums.ProjectStatus.PAUSED, None, "FAIL"),
     ("seerxo/acthelm", pf.enums.ProjectStatus.ACTIVE, 101, "FAIL"),
-], ids=["ok", "other-repo", "old-name", "paused", "unit-set"])
+])
 def test_preflight_checks_real_database_project_identity(tmp_path, repository, status, unit_id, expected):
     args = world(tmp_path)
     project = args["db"].query(models.Project).filter_by(key="company-os").one()

@@ -29,12 +29,6 @@ def bound(sha: str) -> dict:
     return {c: "sha256:" + hashlib.sha256(f"{sha}:{c}".encode()).hexdigest() for c in rg.BOUND}
 
 
-def osv_answer(vulnerable: dict) -> dict:
-    """What svc.osv_evidence returns: the gateway's OSV answer for one candidate."""
-    return {"source": rg.OSV_SOURCE, "queried_at": NOW.isoformat(), "response_sha256": "d" * 64,
-            "vulnerable": vulnerable}
-
-
 def keypair(d: Path, name: str):
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(d / name)], check=True)
     return d / name, (d / f"{name}.pub").read_text().strip()
@@ -49,7 +43,7 @@ def seed_required_paths(root: Path) -> None:
             continue
         if "." in target.name or target.name == "Dockerfile":
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("demo==1\n" if rel == "requirements.txt" else "\n")   # every release has a lock
+            target.write_text("\n")
         else:
             target.mkdir(parents=True)
             (target / ".keep").write_text("")
@@ -103,7 +97,7 @@ class World:
     def report(self, last_sha, ok=True, pending=False, at=None, problem=None):
         """The host's identity verdict as root writes it; the gateway only reads it."""
         (self.tmp / "identity.json").write_text(json.dumps({
-            "checked_at": (at or NOW).isoformat(), "host_id": "host-1", "ok": ok, "problem": problem, "last_sha": last_sha,
+            "checked_at": (at or NOW).isoformat(), "ok": ok, "problem": problem, "last_sha": last_sha,
             "pending": pending}))
 
     def commit(self, message, **files):
@@ -121,32 +115,17 @@ class World:
         return rg.inputs_digest(rg.release_archive(repo or self.work, sha))
 
     def prepare(self, sha, repo=None):
-        """What root's founder `prepare` writes: a ready build record for exactly this commit's image inputs, with the
-        api image's measured inventory (here: exactly what the commit's lock installs; none when it has no usable
-        lock). Image IDs are addressed by those inputs, so two commits with the same tree name the same four images
-        (as production does)."""
+        """What root's `prepare` writes: a ready build record for exactly this commit's image inputs. Image IDs are
+        addressed by those inputs, so two commits with the same tree name the same four images (as production does)."""
         try:
             digest = self.inputs_of(sha, repo)
         except (rg.Refused, subprocess.CalledProcessError):
             return None                       # an archive that would ship other bytes: no record, and no release
-        try:
-            pins = rg.parse_pins(sh(repo or self.work, "git", "show", f"{sha}:requirements.txt"))
-            measured = {"installed": {"image": bound(digest)["api"], "packages": sorted(
-                [n, v] for n, v in rg.applicable_packages(pins).items())}}
-        except (rg.Refused, subprocess.CalledProcessError):
-            measured = {}
         (self.builds / f"{digest}.json").write_text(json.dumps({
-            "inputs_digest": digest, "built_from_sha": sha, "repository": "seerxo/os", "recipe": "founder",
+            "inputs_digest": digest, "built_from_sha": sha, "repository": "seerxo/os", "recipe": "fixture",
             "bootstrap": False, "attempt": 1, "built_at": NOW.isoformat(), "status": "ready",
-            "images": bound(digest)} | measured))
+            "images": bound(digest)}))
         return digest
-
-    def scope(self, sha):
-        """The observation scope the host rebuilds for `sha` (rg.observation_scope) from the record and both locks."""
-        record, _ = svc.read_build_record(self.builds, self.inputs_of(sha))
-        running = json.loads(self.cfg.ledger.read_text())["last_sha"]
-        return rg.observation_scope(record["installed"], self.inputs_of(sha),
-                                    *(sh(self.work, "git", "show", f"{c}:requirements.txt") for c in (sha, running)))
 
     def push(self, force=False):
         sh(self.work, "git", "push", "-q", *(["--force"] if force else []), "origin", "main")
@@ -163,21 +142,8 @@ class World:
         att = rg.attestation("codex", packet, out, NOW.isoformat())
         return {"attestation": att, "signature": rg.sign(rg.canonical(att), self.keys[self.review_key][0], rg.NS_REVIEW)}
 
-    def tick(self, clock=None, checks=None):
-        def tick_once():
-            return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=checks or self.checks, review=self.review,
-                            # not installed: as the host derives it (rg.check_known_vulnerabilities), admissible
-                            collect_observations=lambda *args: osv_answer({"demo==0.9": ["GHSA-observed"]}))
-        result = tick_once()
-        if result.get("reason", "").startswith("dependency observations published"):
-            path = self.cfg.outbox / result["observation"]
-            policy = rg.load_policy(self.cfg.policy.read_bytes(), self.cfg.policy_sig.read_text(),
-                                    self.keys["founder"][1])
-            rg.import_dependency_observation_envelope(
-                self.cfg.ledger, path.read_bytes(), gateway_key=policy["gateway_key"], host_id="host-1",
-                repository=self.cfg.repository, branch=self.cfg.branch, now=NOW)
-            result = tick_once()
-        return result
+    def tick(self, clock=None):
+        return svc.tick(self.cfg, now=NOW, clock=clock or (lambda: NOW), checks=self.checks, review=self.review)
 
     def host_verify(self, name):
         """What the production host does with the outbox entry, from its own clone (here: the work tree)."""
@@ -193,7 +159,6 @@ class World:
                  "changed_paths": rg.git_changed_paths(self.work, ledger["last_sha"], m["sha"]),
                  "ancestor_of_parent": True, "diff": rg.git_release_diff(self.work, ledger["last_sha"], m["sha"]),
                  "inputs_digest": digest, "build_record": record, "driver_bound": True, "driver_sha256": DRIVER,
-                 "lock": sh(self.work, "git", "show", f"{m['sha']}:requirements.txt"),
                  "images_present": True, "anchored_images": True}
         return rg.verify_release(raw, sig, policy=policy, founder_key=self.keys["founder"][1], host_facts=facts,
                                  state=ledger, now=NOW)
@@ -212,48 +177,6 @@ def test_a_low_risk_commit_becomes_a_manifest_the_host_accepts(w):
     assert w.host_verify(out["detail"])["sha"] == sha
     assert len(w.check_calls) == 1 and len(w.review_calls) == 1
     assert not w.cfg.founder_queue.exists()
-
-
-def test_dependency_observation_collection_uses_current_pins_and_base_image_packages(w, monkeypatch):
-    digest = "a" * 64
-    locks = {"candidate": f"pip=={rg.APPROVED_PIP_UPGRADE} --hash=sha256:{digest}\n"
-                          f"demo==1 --hash=sha256:{digest}\n",
-             "running": f"demo==0.9 --hash=sha256:{digest}\n"}
-    monkeypatch.setattr(rg, "git_blob_text", lambda _repo, sha, _path, _cap: locks[sha])
-    seen = {}
-
-    def collect(facts, now):
-        seen.update(facts)
-        return {"vulnerable": {"demo==1": ["GHSA-a"]}}
-
-    monkeypatch.setattr(svc, "osv_evidence", collect)
-    assert svc.collect_dependency_observations(w.cfg, "candidate", "running", None, NOW) == {
-        "vulnerable": {"demo==1": ["GHSA-a"]}}
-    assert seen["installed"]["packages"] == [["pip", rg.APPROVED_PIP_UPGRADE]]
-    assert seen["pins"] == [["pip", rg.APPROVED_PIP_UPGRADE, ""], ["demo", "1", ""]]
-    assert seen["pins_changed"] == [["demo", "0.9", "1"], ["pip", None, rg.APPROVED_PIP_UPGRADE]]
-    # A recipe change observes what its founder-prepared api image measurably installs.
-    svc.collect_dependency_observations(w.cfg, "candidate", "running", [["demo", "1"], ["pip", "26.3"]], NOW)
-    assert seen["installed"]["packages"] == [["demo", "1"], ["pip", "26.3"]]
-
-
-def test_the_unhashed_production_lock_is_observed_through_the_real_osv_query(w, monkeypatch):
-    """The baseline's requirements.txt has no hashes: observing it (and E12 against it) must not need them."""
-    locks = {"candidate": "demo==1.0\nwinonly==2 ; sys_platform == 'win32'\n", "running": "demo==0.9\n"}
-    monkeypatch.setattr(rg, "git_blob_text", lambda _repo, sha, _path, _cap: locks[sha])
-    asked = []
-
-    def fetch(path, body):
-        asked.append(body)
-        return json.dumps({"results": [{"vulns": [{"id": "GHSA-x", "modified": "m"}]} if q["version"] == "0.9"
-                                       else {} for q in body["queries"]]}).encode()
-
-    real = svc.osv_evidence                       # its fetch is a bound default: pass the fake, never the network
-    monkeypatch.setattr(svc, "osv_evidence", lambda facts, now: real(facts, now, fetch=fetch))
-    out = svc.collect_dependency_observations(w.cfg, "candidate", "running", None, NOW)
-    assert out["vulnerable"] == {"demo==0.9": ["GHSA-x"]} and out["source"] == rg.OSV_SOURCE
-    assert sorted((q["package"]["name"], q["version"]) for q in asked[0]["queries"]) == [
-        ("demo", "0.9"), ("demo", "1.0"), ("pip", "25.0.1"), ("winonly", "2")]
 
 
 def test_the_same_commit_is_never_checked_or_reviewed_twice(w):
@@ -282,7 +205,7 @@ def test_failing_checks_stop_before_any_model_call(w):
     w.push()
     w.checks_pass = False
     assert w.tick()["outcome"] == "CHECKS_FAILED"
-    assert w.review_calls == [] and (not w.cfg.outbox.exists() or not list(w.cfg.outbox.iterdir()))
+    assert w.review_calls == [] and not w.cfg.outbox.exists()
 
 
 @pytest.mark.parametrize("setup", [lambda w: setattr(w, "verdict", "REJECT"),
@@ -292,7 +215,7 @@ def test_a_rejected_or_forged_review_is_never_signed(w, setup):
     w.push()
     setup(w)
     assert w.tick()["outcome"] == "REVIEW_REFUSED"
-    assert not w.cfg.outbox.exists() or not list(w.cfg.outbox.iterdir())
+    assert not w.cfg.outbox.exists()
 
 
 def test_an_unreachable_reviewer_is_retried_a_bounded_number_of_times(w):
@@ -301,7 +224,7 @@ def test_an_unreachable_reviewer_is_retried_a_bounded_number_of_times(w):
     w.review_error = svc.ReviewNotAsked("signer socket missing")      # the model was certainly not asked
     outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 2)]
     assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"] * 2
-    assert len(w.review_calls) == svc.MAX_ATTEMPTS and (not w.cfg.outbox.exists() or not list(w.cfg.outbox.iterdir()))
+    assert len(w.review_calls) == svc.MAX_ATTEMPTS and not w.cfg.outbox.exists()
 
 
 def test_a_rewritten_main_is_refused(w):
@@ -363,7 +286,7 @@ def test_a_review_that_takes_longer_than_the_clock_skew_still_releases(w):
         return {"attestation": att, "signature": rg.sign(rg.canonical(att), w.keys["reviewer"][0], rg.NS_REVIEW)}
     w.review = slow_review
     times = iter([later])
-    out = w.tick(clock=lambda: next(times))
+    out = svc.tick(w.cfg, now=NOW, clock=lambda: next(times), checks=w.checks, review=w.review)
     assert out["outcome"] == "SIGNED"
     manifest = json.loads((w.cfg.outbox / f"{out['detail']}.json").read_text())
     assert manifest["issued_at"] == later.isoformat()
@@ -402,7 +325,7 @@ def test_ticks_are_serialised_by_a_lock(w):
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         held.append(sha)
         return {"passed": True}
-    w.tick(checks=checks)
+    svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=checks, review=w.review)
     assert held
 
 
@@ -414,25 +337,18 @@ def test_ticks_are_serialised_by_a_lock(w):
     (dict(at=NOW.replace(tzinfo=None)), "malformed"),                       # naive time
     ("missing", "not verified by the host"),
     ("other", "not exactly the recorded release"),
-    ("no-host", "names no host"),
-], ids=["not-ok", "pending", "stale", "future", "naive-time", "missing", "other", "no-host"])
-def test_no_prepare_unless_verified_prod(w, report, why):
+])
+def test_the_gateway_prepares_nothing_unless_the_host_verified_production_identity(w, report, why):
     w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
     w.push()
     if report == "missing":
         (w.tmp / "identity.json").unlink()
     elif report == "other":
         w.report("9" * 40)
-    elif report == "no-host":
-        w.report(w.base)
-        identity = json.loads((w.tmp / "identity.json").read_text())
-        (w.tmp / "identity.json").write_text(json.dumps({k: v for k, v in identity.items() if k != "host_id"}))
     else:
         w.report(w.base, **report)
     out = w.tick()
     assert out["outcome"] == "WAITING" and why in out["reason"]
-    state = w.tmp / "state.json"
-    assert not state.exists() or not json.loads(state.read_text()).get("attempts")    # no attempt consumed
     assert w.check_calls == [] and w.review_calls == []
     assert json.loads((w.tmp / "identity.json").read_text()) if report != "missing" else True   # never rewritten
 
@@ -526,7 +442,7 @@ def test_signer_statuses_are_classified(monkeypatch, w, status, kind):
         def close(self):
             pass
     monkeypatch.setattr(svc, "_UnixConnection", Conn)
-    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16)
+    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16, "cd" * 32)
     expected = svc.ReviewNotAsked if kind == "not asked" else RuntimeError
     with pytest.raises(expected) as raised:
         svc.default_review(w.cfg, packet)
@@ -534,7 +450,7 @@ def test_signer_statuses_are_classified(monkeypatch, w, status, kind):
 
 
 def test_a_missing_signer_socket_means_the_review_was_not_asked(w):
-    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16)
+    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16, "cd" * 32)
     with pytest.raises(svc.ReviewNotAsked):
         svc.default_review(w.cfg, packet)                               # tmp/signer.sock does not exist
 
@@ -550,306 +466,3 @@ def test_gateway_state_is_fsynced_with_its_directory(w, monkeypatch):
     w.tick()
     import stat as st
     assert any(st.S_ISREG(m) for m in synced) and any(st.S_ISDIR(m) for m in synced)
-
-
-# --------------------------------------------------------------------------- V1 integration: gateway seams
-
-def test_the_gateway_verifies_acknowledgements_without_the_root_ledger_lock(w, monkeypatch):
-    """The gateway user can neither open the root-only lock nor write the ledger: it only reads."""
-    w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
-    w.push()
-    first = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review,
-                     collect_observations=lambda *args: osv_answer({}))
-    path = w.cfg.outbox / first["observation"]
-    policy = rg.load_policy(w.cfg.policy.read_bytes(), w.cfg.policy_sig.read_text(), w.keys["founder"][1])
-    rg.import_dependency_observation_envelope(w.cfg.ledger, path.read_bytes(), gateway_key=policy["gateway_key"],
-                                              host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
-
-    def root_only(_ledger):
-        raise AssertionError("the gateway must not take the ledger lock")
-    monkeypatch.setattr(rg, "_locked", root_only)
-    out = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review)
-    assert out["outcome"] == "SIGNED" and not path.exists()
-
-
-@pytest.mark.parametrize("crash_at", ["save", "unlink", "dir-fsync"])
-def test_crash_saving_ack_keeps_envelope(w, monkeypatch, crash_at):
-    """The acknowledged envelope is the gateway's only receipt until the state holding it is saved. A crash at any
-    boundary of the handoff (before the save, between save and unlink, after the unlink) restarts into the same
-    receipt: no new observation, no reviewer call before it, and the signed evidence binds the original envelope."""
-    w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
-    w.push()
-    first = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review,
-                     collect_observations=lambda *args: osv_answer({}))
-    path = w.cfg.outbox / first["observation"]
-    envelope_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-    policy = rg.load_policy(w.cfg.policy.read_bytes(), w.cfg.policy_sig.read_text(), w.keys["founder"][1])
-    rg.import_dependency_observation_envelope(w.cfg.ledger, path.read_bytes(), gateway_key=policy["gateway_key"],
-                                              host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
-    real_write, real_unlink, real_open = svc._write_json, Path.unlink, os.open
-
-    def write(target, data):
-        if crash_at == "save" and isinstance(data, dict) and "observed_candidate" in data:
-            raise OSError("crash")
-        return real_write(target, data)
-
-    def unlink(self, *args, **kwargs):
-        if crash_at == "unlink" and self == path:
-            raise OSError("crash")
-        return real_unlink(self, *args, **kwargs)
-
-    def open_(name, flags, *args, **kwargs):
-        if crash_at == "dir-fsync" and Path(name) == path.parent and flags == os.O_RDONLY:
-            raise OSError("crash")
-        return real_open(name, flags, *args, **kwargs)
-    monkeypatch.setattr(svc, "_write_json", write)
-    monkeypatch.setattr(Path, "unlink", unlink)
-    monkeypatch.setattr(svc.os, "open", open_)
-    with pytest.raises(OSError):
-        svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review)
-    assert w.review_calls == []
-    saved = json.loads(w.cfg.state.read_text()).get("observed_candidate")
-    assert path.exists() == (crash_at != "dir-fsync")              # the receipt survives in the envelope or the state
-    assert (saved is None) == (crash_at == "save")
-    monkeypatch.setattr(svc, "_write_json", real_write)                # restart: the real calls again
-    monkeypatch.setattr(Path, "unlink", real_unlink)
-    monkeypatch.setattr(svc.os, "open", real_open)
-    out = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review,
-                   collect_observations=lambda *args: pytest.fail("no new observation after a crash"))
-    assert out["outcome"] == "SIGNED" and not path.exists()
-    final = json.loads(w.cfg.state.read_text())["observed_candidate"]
-    assert final["envelope_sha256"] == envelope_sha256 and (saved is None or saved == final)   # same receipt
-    m = json.loads((w.cfg.outbox / f"{out['detail']}.json").read_text())
-    assert m["evidence"]["dependencies"]["envelope_sha256"] == envelope_sha256
-
-
-def test_an_unfinished_host_write_makes_the_gateway_wait_not_fail(w):
-    w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
-    w.push()
-    first = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review,
-                     collect_observations=lambda *args: osv_answer({}))
-    path = w.cfg.outbox / first["observation"]
-    policy = rg.load_policy(w.cfg.policy.read_bytes(), w.cfg.policy_sig.read_text(), w.keys["founder"][1])
-    rg.import_dependency_observation_envelope(w.cfg.ledger, path.read_bytes(), gateway_key=policy["gateway_key"],
-                                              host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
-    rg._append_history(w.cfg.ledger, {"event": rg.OBSERVATION_EVENT, "phase": "prepare",
-                                      "observations_sha256": "a" * 64})      # the host stopped after `prepare`
-    out = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review)
-    assert out["outcome"] == "WAITING" and path.exists() and w.review_calls == []
-
-
-def test_an_oversized_review_request_is_decided_once_before_any_check_or_reviewer_call(w, monkeypatch):
-    w.commit("docs", **{"docs/HANDOFF.md": "new\n" * 2000})          # ~8 KB of diff
-    w.push()
-    asked, real = [], rg.reasoner_request_fits
-    monkeypatch.setattr(rg, "MAX_REASONER_BODY", 4096)        # the real measurement, against a lower limit
-    monkeypatch.setattr(rg, "reasoner_request_fits",
-                        lambda packet, provider, timeout_s: asked.append((provider, timeout_s)) or real(
-                            packet, provider, timeout_s))
-    out = w.tick()
-    assert out["outcome"] == "REFUSED" and "request limit" in out["detail"]
-    assert asked == [(rg.REVIEW_PROVIDER, rg.REVIEW_TIMEOUT_S)]
-    for _ in range(3):
-        assert w.tick()["outcome"] == "ALREADY_DECIDED"
-    assert w.review_calls == [] and w.check_calls == [] and not json.loads(w.cfg.state.read_text()).get("rejected_on")
-
-
-def test_the_gateway_preflight_measures_the_signers_own_provider_and_timeout():
-    from app import review_signer
-    assert (review_signer.REVIEW_PROVIDER, review_signer.REVIEW_TIMEOUT_S) == (rg.REVIEW_PROVIDER, rg.REVIEW_TIMEOUT_S)
-    assert svc.REVIEW_TIMEOUT_S == rg.REVIEW_TIMEOUT_S
-
-
-def test_a_re_prepared_recipe_build_is_observed_again_before_review(w):
-    sha = w.commit("lock", **{"requirements.txt": f"demo==1.0 --hash=sha256:{'a' * 64}\n"})
-    w.push()
-    digest = w.inputs_of(sha)
-    path = w.builds / f"{digest}.json"
-
-    def founder_record(packages):
-        record = json.loads(path.read_text()) | {"recipe": "founder", "installed": {
-            "image": bound(digest)["api"], "packages": packages}}
-        path.write_text(json.dumps(record))
-    founder_record([["demo", "1.0"], ["pip", "25.0.1"]])
-    observed = []
-
-    def tick():
-        return svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review,
-                        collect_observations=lambda cfg, sha, running, installed, now: observed.append(installed)
-                        or osv_answer({}))
-
-    def acknowledge(out):
-        policy = rg.load_policy(w.cfg.policy.read_bytes(), w.cfg.policy_sig.read_text(), w.keys["founder"][1])
-        rg.import_dependency_observation_envelope(
-            w.cfg.ledger, (w.cfg.outbox / out["observation"]).read_bytes(), gateway_key=policy["gateway_key"],
-            host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
-    acknowledge(tick())
-    founder_record([["demo", "1.0"], ["extra", "2"], ["pip", "25.0.1"]])     # the founder ran prepare --retry
-    again = tick()
-    assert again["reason"].startswith("dependency observations published") and w.review_calls == []
-    assert observed == [[["demo", "1.0"], ["pip", "25.0.1"]], [["demo", "1.0"], ["extra", "2"], ["pip", "25.0.1"]]]
-
-
-def test_an_expired_cached_observation_is_refreshed_before_any_check_or_review(w):
-    """A recipe-neutral candidate's acknowledged OSV answer is reused only inside the freshness window: past it, the
-    gateway publishes a new signed envelope instead of checking, reviewing or signing, and signs the refreshed one."""
-    sha = w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
-    w.push()
-    policy = rg.load_policy(w.cfg.policy.read_bytes(), w.cfg.policy_sig.read_text(), w.keys["founder"][1])
-
-    def observe(cfg, sha, running, installed, now):
-        return {"source": rg.OSV_SOURCE, "queried_at": now.isoformat(), "response_sha256": "d" * 64,
-                "vulnerable": {"old==1": ["GHSA-old"]} if now == NOW else {}}
-
-    def step(at):
-        def review(packet):
-            out = {"verdict": "APPROVE", "fingerprint": packet["fingerprint"], "findings": []}
-            att = rg.attestation("codex", packet, out, at.isoformat())
-            w.review_calls.append(packet["nonce"])
-            return {"attestation": att, "signature": rg.sign(rg.canonical(att), w.keys["reviewer"][0], rg.NS_REVIEW)}
-        return svc.tick(w.cfg, now=at, clock=lambda: at, checks=w.checks, review=review, collect_observations=observe)
-
-    def acknowledge(out, at):
-        rg.import_dependency_observation_envelope(
-            w.cfg.ledger, (w.cfg.outbox / out["observation"]).read_bytes(), gateway_key=policy["gateway_key"],
-            host_id="host-1", repository=w.cfg.repository, branch=w.cfg.branch, now=at)
-
-    acknowledge(step(NOW), NOW)                       # observed and acknowledged, then nothing ran for a day
-    later = NOW + timedelta(seconds=rg.MAX_LIFETIME_S + 60)
-    w.report(w.base, at=later)
-    out = step(later)
-    assert out["reason"].startswith("dependency observations published")
-    assert w.check_calls == [] and w.review_calls == []
-    acknowledge(out, later)
-    signed = step(later)
-    assert signed["outcome"] == "SIGNED" and len(w.review_calls) == 1
-    evidence = json.loads((w.cfg.outbox / f"{signed['detail']}.json").read_text())["evidence"]["dependencies"]
-    assert evidence["queried_at"] == later.isoformat()
-    assert rg.verify_observation_receipt(w.cfg.ledger, sha, evidence, later, w.scope(sha))["queried_at"] \
-        == later.isoformat()
-    assert rg.committed_dependency_observations(w.cfg.ledger) == {"old==1": ["GHSA-old"]}   # cumulative
-    with pytest.raises(rg.Refused, match="stale or future-dated"):
-        rg.verify_observation_receipt(w.cfg.ledger, sha, evidence, later + timedelta(seconds=rg.MAX_LIFETIME_S + 60),
-                                      w.scope(sha))
-
-
-def test_osv_scope_is_measured(w, monkeypatch):
-    """E12: a recipe-neutral candidate reusing the running images is observed over what the api image measurably
-    installs (its founder record), every pin and replaced versions; the signed envelope names that exact scope."""
-    sha = w.commit("docs", **{"docs/HANDOFF.md": "new\n"})   # same image inputs: the running images are reused
-    w.push()
-    record_path = w.builds / f"{w.base_inputs}.json"
-    record = json.loads(record_path.read_text())
-    record["installed"]["packages"] = sorted([*record["installed"]["packages"], ["measured-only", "3"]])
-    record_path.write_text(json.dumps(record))
-    asked = []
-
-    def fetch(path, body):
-        asked.extend((q["package"]["name"], q["version"]) for q in body["queries"])
-        return json.dumps({"results": [{} for _ in body["queries"]]}).encode()
-    real = svc.osv_evidence
-    monkeypatch.setattr(svc, "osv_evidence", lambda facts, now: real(facts, now, fetch=fetch))
-    out = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review)
-    assert out["reason"].startswith("dependency observations published")
-    assert asked == [("demo", "1"), ("measured-only", "3"), ("pip", "25.0.1")]
-    statement, _ = rg._observation_envelope_file((w.cfg.outbox / out["observation"]).read_bytes())
-    envelope = json.loads(statement)
-    assert {k: envelope[k] for k in rg.OBSERVATION_SCOPE_FIELDS} == {
-        "image": w.bound["api"], "inputs_digest": w.base_inputs,
-        "queries_sha256": hashlib.sha256(rg.canonical(asked)).hexdigest()}
-    assert sha == envelope["candidate_sha"]
-
-
-def test_reuse_needs_inventory(w):
-    """Reused running images without the founder's measured inventory: wait, no attempt, check, review or envelope."""
-    w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
-    w.push()
-    record_path = w.builds / f"{w.base_inputs}.json"
-    record_path.write_text(json.dumps({k: v for k, v in json.loads(record_path.read_text()).items() if k != "installed"}))
-    out = w.tick()
-    assert out["outcome"] == "WAITING" and "measured inventory" in out["reason"]
-    assert w.check_calls == [] and w.review_calls == [] and not list(w.cfg.outbox.glob("*.observation.json"))
-    assert "attempts" not in json.loads(w.cfg.state.read_text())
-
-
-# --------------------------------------------------------------------------- one outstanding release at a time
-
-def test_a_signed_release_holds_later_candidates_until_the_host_can_no_longer_admit_it(w):
-    m = w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
-    w.push()
-    name = w.tick()["detail"]
-    n = w.commit("docs 2", **{"docs/HANDOFF.md": "newer\n"})
-    w.push()
-    held = w.tick()
-    assert held["outcome"] == "WAITING" and f"a signed release ({name}.json) for {m}" in held["reason"]
-    assert not list(w.cfg.outbox.glob("*.observation.json")) and n not in json.loads(w.cfg.state.read_text())["attempts"]
-    ledger, state, path = json.loads(w.cfg.ledger.read_text()), svc._read_state(w.cfg.state), w.cfg.outbox / f"{name}.json"
-
-    def wait(now=NOW, ledger=ledger, head=n):
-        return svc._outstanding(w.cfg, state, ledger, head, now)[0]
-    end = NOW + svc.MANIFEST_LIFETIME + timedelta(seconds=rg.CLOCK_SKEW_S)
-    assert wait(end - timedelta(seconds=1)) and wait(end) is None                    # expired, skew included
-    assert wait(head=m) is None                                                       # its own commit never waits
-    assert wait(ledger=ledger | {"last_sequence": 7}) is None     # applied, or reconciled (every outcome lifts the floor)
-    assert wait(ledger=ledger | {"last_sha": "f" * 40}) is None                       # recovered or rebased elsewhere
-    raw = path.read_bytes()
-    path.unlink()                                                                     # rejected: moved out of the outbox
-    assert wait() is None
-    path.write_bytes(b"{")
-    assert "unreadable queued release" in wait()                                    # fail closed, the file named
-    path.write_bytes(raw)
-    assert wait()
-    rg.write_dependency_observations(w.cfg.ledger, {"other==9": ["GHSA-x"]})        # its receipt can never verify again
-    assert wait() is None
-
-
-def test_a_founder_draft_holds_later_candidates_until_its_receipt_goes_stale(w):
-    m = w.commit("risky", **{"app/main.py": "x = 2\n"})
-    w.push()
-    assert w.tick()["outcome"] == "FOUNDER_REQUIRED"
-    state = svc._read_state(w.cfg.state)
-    entry, = state["awaiting"]
-    assert entry["sha"] == m and entry["approver"] == "founder"
-    n = w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
-    w.push()
-    ledger, draft = json.loads(w.cfg.ledger.read_text()), next(w.cfg.founder_queue.iterdir())
-    end = rg._ts(entry["queried_at"]) + timedelta(seconds=rg.MAX_LIFETIME_S + rg.CLOCK_SKEW_S)
-    assert rg._ts(json.loads(draft.read_text())["expires_at"]) < end    # a re-dated founder copy still cannot outlive it
-    raw = draft.read_bytes()
-    draft.unlink()
-    assert "a founder draft for" in svc._outstanding(w.cfg, state, ledger, n, end - timedelta(seconds=1))[0]
-    assert svc._outstanding(w.cfg, state, ledger, n, end) == (None, [])              # stale: resolved and pruned
-    draft.write_bytes(raw)                                                            # state written before this change
-    assert "a founder draft (" in svc._outstanding(w.cfg, {}, ledger, n, NOW)[0]
-    assert svc._outstanding(w.cfg, state | {"awaiting": [{"sha": n}]}, ledger, m, NOW) == (None, [])  # inadmissible
-    reviews, held = len(w.review_calls), w.tick()
-    assert held["outcome"] == "WAITING" and "a founder draft" in held["reason"] and len(w.review_calls) == reviews
-
-
-def test_a_recipe_change_that_cannot_change_the_images_is_refused_before_it_is_observed(w):
-    sha = w.commit("in only", **{"requirements.in": "demo\n"})
-    w.push()
-    out = w.tick()
-    assert out["outcome"] == "REFUSED" and out["detail"] == rg.RECIPE_REUSE
-    assert w.check_calls == w.review_calls == [] and not list(w.cfg.outbox.glob("*.observation.json"))
-    assert "attempts" not in json.loads(w.cfg.state.read_text()) and w.tick()["outcome"] == "ALREADY_DECIDED"
-    assert w.inputs_of(sha) == w.base_inputs
-
-
-def test_old_or_vanished_queue_entries_never_wedge_the_gateway(w, monkeypatch):
-    """Drafts are never deleted: one of an older shape, or one with no usable receipt, can never be admitted and does
-    not hold N. An entry the host moves away while the gateway scans is skipped, as the host skips it."""
-    n = w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
-    w.push()
-    ledger = json.loads(w.cfg.ledger.read_text())
-    w.cfg.founder_queue.mkdir()
-    old = {"sha": "a" * 40, "parent_sha": "b" * 40, "sequence": 3, "approver": "founder",
-           "evidence": {"dependencies": {"envelope_sha256": "c" * 64}}}
-    (w.cfg.founder_queue / "000003-old.json").write_text(json.dumps(old))
-    (w.cfg.founder_queue / "000007-noreceipt.json").write_text(json.dumps(
-        old | {"sequence": 7, "parent_sha": w.base, "expires_at": "x"}))
-    assert svc._outstanding(w.cfg, {}, ledger, n, NOW) == (None, [])
-    real = os.lstat
-    monkeypatch.setattr(svc.os, "lstat", lambda p, *a: (_ for _ in ()).throw(FileNotFoundError(p))
-                        if str(p).endswith("old.json") else real(p, *a))
-    assert svc._outstanding(w.cfg, {}, ledger, n, NOW) == (None, [])

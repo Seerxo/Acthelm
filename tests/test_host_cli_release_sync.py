@@ -310,8 +310,7 @@ def test_malformed_pre_deploy_checksums_fail_the_restore(host, tmp_path):
 
 # --------------------------------------------------------------------------- fail-closed release checksum
 
-@pytest.mark.parametrize("value", ["", "abc", "G" * 64, "A" * 64, "a" * 63, "a" * 65],
-                         ids=["empty", "abc", "non-hex", "upper", "short", "long"])
+@pytest.mark.parametrize("value", ["", "abc", "G" * 64, "A" * 64, "a" * 63, "a" * 65])
 def test_install_refuses_a_missing_or_malformed_release_checksum_before_touching_anything(host, value):
     host.bin.write_bytes(OLD_CLI)
     result = host("install", "--expect-sha256", value)

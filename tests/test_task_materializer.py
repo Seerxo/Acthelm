@@ -187,7 +187,7 @@ def test_a_standing_grant_cannot_make_a_read_only_project_handoff_ready(monkeypa
     ("no file named", "Make the metrics module faster", [METRICS]),
     ("protected file", "Change app/main.py to loosen the auth check", [METRICS]),
     ("protected plus allowed", f"Edit {METRICS} and docker-compose.yml", [METRICS]),
-], ids=["not-covered", "other-sha", "no-file", "protected", "protected-plus"])
+])
 def test_handoff_is_never_ready_outside_the_founders_grant(monkeypatch, label, title, grant):
     if grant == "other-sha":
         db = _handoff_db(monkeypatch)

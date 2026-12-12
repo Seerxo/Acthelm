@@ -42,7 +42,6 @@ public source → CI runner → artifact → release gateway → production host
 | A low-risk release changes executable images | A gateway (non-founder) release may not change the running image identities | Tested: `tests/test_release_acceptance.py` (image drift refusals) |
 | Replay or rollback of an old manifest | Sequence numbers, parent SHA and expiry are part of the signed manifest; the ledger is append-only | Tested in the release host suite |
 | Interrupted release | Journalled phases, anchored rollback images, recovery refuses to continue on an inconsistent ledger | Tested: `tests/test_release_acceptance.py`, `tests/test_deploy_fence_and_rollback_anchor.py` |
-| A known vulnerable dependency is admitted, or an observed advisory is cleared by an empty or forged answer | The host's observation record only grows; one (version, advisory) pair is cleared only by a founder-authorized, history-bound correction over gateway-collected OSV evidence the host re-validates; a fresh or later positive observation blocks again | Tested: `tests/test_advisory.py`; design in `docs/security/RELEASE_GATEWAY.md` (advisory corrections) |
 
 ## 4. Agent sandbox → model provider
 
@@ -84,9 +83,5 @@ public source → CI runner → artifact → release gateway → production host
   permissions minimal.
 - **Release driver timeout.** The host verifier runs the deploy driver without its own time limit; a hung
   driver leaves the release `pending` until the owner reconciles it (fail-closed, but not self-healing).
-- **OSV is trusted as publisher.** The gateway signature on advisory evidence authenticates its collection,
-  not OSV. A wrong OSV withdrawal or range, once the founder authorizes it, clears that pair until a later
-  observation names it again. If OSV's batch query keeps returning a withdrawn advisory, every fresh
-  observation re-blocks the pair and a correction cannot help: replace the dependency.
 - **Model review is not a proof.** Independent review lowers, but does not remove, the risk of a
   harmful change in a scoped path.

@@ -79,8 +79,8 @@ DENIED = [  # (label, headers, client host, expected status)
 
 
 @pytest.mark.parametrize("mode", ["enforce", "log"])
-@pytest.mark.parametrize("label,headers,host,status", DENIED, ids=[d[0].split()[0] for d in DENIED])
-@pytest.mark.parametrize("route,body", [("/tasks/TASK-0001/status", DONE), ("/phases/7", COMPLETE)], ids=["task", "phase"])
+@pytest.mark.parametrize("label,headers,host,status", DENIED)
+@pytest.mark.parametrize("route,body", [("/tasks/TASK-0001/status", DONE), ("/phases/7", COMPLETE)])
 def test_forged_founder_actor_never_completes_work(env, monkeypatch, mode, label, headers, host, status, route, body):
     engine, _ = env
     monkeypatch.setenv("API_AUTH_MODE", mode)
@@ -90,7 +90,7 @@ def test_forged_founder_actor_never_completes_work(env, monkeypatch, mode, label
     assert r.status_code != 200 and _snap(engine) == before
 
 
-@pytest.mark.parametrize("route,body", [("/tasks/TASK-0001/status", DONE), ("/phases/7", COMPLETE)], ids=["task", "phase"])
+@pytest.mark.parametrize("route,body", [("/tasks/TASK-0001/status", DONE), ("/phases/7", COMPLETE)])
 def test_verified_founder_completes_and_is_audited_by_identity(env, route, body):
     engine, _ = env
     r = _founder().post(route, json={**body, "actor": "ceo-agent"}, headers=ASSERT)
@@ -109,7 +109,7 @@ def test_done_still_needs_evidence_and_a_valid_transition_for_the_founder(env):
     assert r.status_code == 422 and _snap(engine) == before
 
 
-@pytest.mark.parametrize("route,body", [("/tasks/TASK-0001/status", DONE), ("/phases/7", COMPLETE)], ids=["task", "phase"])
+@pytest.mark.parametrize("route,body", [("/tasks/TASK-0001/status", DONE), ("/phases/7", COMPLETE)])
 @pytest.mark.parametrize("assertion", ["revoked", "garbage", None])
 def test_revoked_or_invalid_founder_changes_nothing(env, route, body, assertion):
     engine, valid = env
@@ -128,7 +128,7 @@ def test_desk_token_cannot_use_the_founder_routes_even_with_an_assertion_attache
 
 
 @pytest.mark.parametrize("mode", ["enforce", "log"])
-@pytest.mark.parametrize("label,headers,host,status", DENIED, ids=[d[0].split()[0] for d in DENIED])
+@pytest.mark.parametrize("label,headers,host,status", DENIED)
 def test_notification_retry_requires_verified_founder(env, monkeypatch, mode, label, headers, host, status):
     engine, _ = env
     monkeypatch.setenv("API_AUTH_MODE", mode)

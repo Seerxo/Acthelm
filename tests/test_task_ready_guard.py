@@ -2,7 +2,6 @@
 it, a task with an open agent run is never re-queued, and a code-writing (Stage C) task becomes READY only when every
 Stage C condition holds now: agents not paused, host acceptance and a fresh preflight for this SHA, an unexpired
 authorization for it, an enabled owner. Every refusal names its reason and writes nothing."""
-import itertools
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -117,7 +116,7 @@ def test_a_task_with_an_open_agent_run_is_never_requeued(engine):
     ("no_authorization", "authorization"),
     ("expired", "authorization"),
     ("no_owner", "owner"),
-], ids=itertools.count())
+])
 def test_a_code_writing_task_needs_every_stage_c_condition_now(engine, setup, reason):
     _task(engine, "TASK-0010", T.BLOCKED, write=True, agent=None if setup == "no_owner" else "developer")
     if setup == "no_acceptance":
@@ -215,7 +214,7 @@ def test_an_interrupted_ci_repair_can_be_retried_once_stopped(engine):
     ("lease_held", "lease is still held"),
     ("consumed", "consumed"),
     ("open_run", "still open"),
-], ids=["lease-held", "consumed", "open-run"])
+])
 def test_an_interrupted_ci_repair_is_never_retried_while_it_may_still_run_or_twice(engine, setup, reason):
     _interrupted_repair(engine)
     _stage_c_ready(engine)
