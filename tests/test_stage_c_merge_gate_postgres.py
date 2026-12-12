@@ -77,7 +77,7 @@ def _task(db, facts):
     return stage_c_merge_gate.task_for_pr(db, 7, facts)
 
 
-def test_concurrent_merge_authorization_and_completion_are_idempotent(pg):
+def test_concurrent_merge_auth_idempotent(pg):
     facts = _ready(pg)
 
     def authorize_once():

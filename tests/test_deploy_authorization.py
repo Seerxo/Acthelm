@@ -5,6 +5,7 @@ Incident (2026-10-08): a push to main auto-deployed #168 and ran `alembic upgrad
 b4f8a2d6c1e9` although automatic deploys were meant to refuse schema changes: the workflow set
 COMPANY_OS_AUTOMATIC_DEPLOY=true but the ssh/sudo hop never carried it to the host.
 """
+import itertools
 import importlib.util
 import json
 import os
@@ -39,7 +40,7 @@ def test_a_push_or_pull_request_can_never_reach_a_deploy_job():
     assert CI["jobs"]["ci-gate"]["needs"] == ["deploy-authorization"]          # no code runs before the founder's dispatch
 
 
-def test_the_readiness_chain_requires_authorization_then_tests_then_provenance_and_deploys_nothing():
+def test_readiness_chain_order_deploys_nothing():
     assert set(CI["jobs"]["deploy-provenance"]["needs"]) == {"ci-gate", "deploy-authorization"}
     assert set(CI["jobs"]) == {"ci-gate", "deploy-authorization", "deploy-provenance"}   # the SSH deploy job is gone
 
@@ -62,7 +63,7 @@ def test_dispatch_inputs_bind_one_exact_commit_and_a_separate_migration_authoriz
     assert set(CI["permissions"].values()) == {"read"}                       # no write scope added
 
 
-def test_the_required_frontend_workflow_runs_on_pr_and_main_without_secrets_or_write_access():
+def test_frontend_workflow_no_secrets_no_write():
     policy = yaml.safe_load((ROOT / "agents/repository_guardian.yaml").read_text())
     for path in policy["workflows"]:
         text = (ROOT / path).read_text()
@@ -86,7 +87,7 @@ def test_provenance_checks_the_dispatched_commit_not_the_branch_head():
 
 
 @pytest.mark.parametrize("valid", [True, False])
-def test_readiness_job_fails_when_founder_pr_provenance_is_rejected(tmp_path, valid):
+def test_founder_pr_provenance_rejection_fails(tmp_path, valid):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     facts = tmp_path / "pr.json"
@@ -135,8 +136,8 @@ def test_the_founder_dispatching_a_main_commit_is_authorized():
     ({"allow_migration_to": "head"}, "12 lowercase hex"),
     ({"allow_migration_to": "b4f8a2d6c1e9 "}, "12 lowercase hex"),
     ({"allow_migration_to": "B4F8A2D6C1E9"}, "12 lowercase hex"),
-])
-def test_anything_else_is_refused_with_a_reason(over, why):
+], ids=itertools.count())
+def test_anything_else_refused_reason(over, why):
     allowed, reason = ok(**over)
     assert allowed is False and why in reason
 
@@ -203,8 +204,8 @@ def test_an_attended_deploy_is_explicitly_not_automatic(tmp_path):
     ({"COMPANY_OS_AUTOMATIC_DEPLOY": "true", "ACK_COMPOSE": "abc"}, "contradictory"),
     ({"COMPANY_OS_AUTOMATIC_DEPLOY": "true", "ACK_OVERRIDES": "/x"}, "contradictory"),
     ({"COMPANY_OS_AUTOMATIC_DEPLOY": "true", "COMPANY_OS_DEPLOY_SHA": ""}, "exact commit"),
-])
-def test_unknown_or_contradictory_modes_stop_before_anything_reaches_the_host(tmp_path, env, why):
+], ids=["auto-yes", "auto-TRUE", "mig-head", "mig-inject", "auto+compose", "auto+override", "auto-no-sha"])
+def test_unknown_modes_stop_before_host(tmp_path, env, why):
     out, sent, _ = run_local(tmp_path, env)
     assert out.returncode != 0 and why in out.stdout + out.stderr
     assert sent == ""                                                        # no scp, no ssh
@@ -229,7 +230,7 @@ def remote_mode_block():
     ({"AUTOMATIC": "true", "ACK_COMPOSE": "0123456789ab0", "RELEASE_DIR": "/run/company-os-deploy/x"}, False),
     ({"AUTOMATIC": "true", "ACK_OVERRIDES": "/x", "RELEASE_DIR": "/run/company-os-deploy/x"}, False),
 ])
-def test_the_host_rejects_a_missing_unknown_or_contradictory_mode(env, ok_):
+def test_host_rejects_unknown_or_missing_mode(env, ok_):
     base = {k: v for k, v in os.environ.items()
             if k not in ("AUTOMATIC", "ALLOW_MIGRATION", "ACK_COMPOSE", "ACK_OVERRIDES", "RELEASE_DIR")}
     out = subprocess.run(["bash", "-c", "set -euo pipefail\n" + remote_mode_block() + "echo MODE-OK"],
@@ -262,8 +263,8 @@ def remote_function(name):
     ("e7c3a54d21b0\nabc123abc123", None),
     ("e7c3a54d21b0\n", None),
     ("not-a-revision", None),
-])
-def test_deployment_requires_exactly_one_valid_alembic_head(output, expected):
+], ids=["one-head", "empty", "two-heads", "trailing-nl", "not-rev"])
+def test_deployment_requires_one_valid_head(output, expected):
     result = alembic_head_gate(output)
     if expected is None:
         assert result.returncode != 0
@@ -284,8 +285,8 @@ def test_multihead_or_unknown_migration_plan_uses_fail_closed_restore_path():
     (0, 0, "ABORTED_RESTORED"),
     (1, 0, "ROLLBACK_FAILED"),
     (0, 1, "ROLLBACK_FAILED"),
-])
-def test_pre_migration_abort_never_claims_restored_when_restore_fails(tmp_path, source_status, tag_status, expected_phase):
+], ids=["restored", "src-fail", "tag-fail"])
+def test_abort_never_claims_restored_on_failure(tmp_path, source_status, tag_status, expected_phase):
     phases = tmp_path / "phases"
     fn = remote_function("abort_before_migration")
     script = fn + '''
@@ -312,8 +313,8 @@ abort_before_migration "test refusal"
 @pytest.mark.parametrize("phase_failure, expected_attempts, recorded", [
     ("first", ["ABORTED_RESTORED", "ROLLBACK_FAILED"], "ROLLBACK_FAILED"),
     ("all", ["ABORTED_RESTORED", "ROLLBACK_FAILED"], None),
-])
-def test_pre_migration_abort_reports_journal_write_failure_without_clean_success(
+], ids=["first-fails", "all-fail"])
+def test_abort_journal_write_failure_reported(
     tmp_path, phase_failure, expected_attempts, recorded
 ):
     attempts = tmp_path / "attempts"
@@ -347,7 +348,7 @@ abort_before_migration "test refusal"
 
 
 @pytest.mark.parametrize("restore_statuses", [(1, 0, 0), (0, 1, 0), (0, 0, 1)])
-def test_host_cli_abort_requires_every_restore_to_succeed(tmp_path, restore_statuses):
+def test_host_cli_abort_needs_every_restore(tmp_path, restore_statuses):
     attempts = tmp_path / "attempts"
     state = tmp_path / "state"
     cli = tmp_path / "host-cli"
@@ -456,8 +457,8 @@ restore_tags
 @pytest.mark.parametrize("failed_images", [
     (), ("api",), ("worker",), ("reasoner",), ("egress",),
     ("api", "worker"), ("api", "worker", "reasoner", "egress"),
-])
-def test_release_rollback_requires_every_image_tag_restored_before_a_clean_journal(tmp_path, failed_images):
+], ids=["none", "api", "worker", "reasoner", "egress", "api+worker", "all"])
+def test_rollback_needs_all_tags_before_clean(tmp_path, failed_images):
     backup = tmp_path / "backup"
     backup.mkdir()
     for name in ("host-cli.sh", "release-health-gate.sh"):
@@ -556,8 +557,8 @@ restore_source "$1"
     ("c7d2e8a4f1b3", "b4f8a2d6c1e9", "c7d2e8a4f1b3", False),   # authorization for another revision
     ("c7d2e8a4f1b3", "", "", False),                           # unknown target (alembic failed): refuse
     ("", "b4f8a2d6c1e9", "b4f8a2d6c1e9", False),               # unknown current revision: refuse
-])
-def test_a_schema_change_runs_only_with_authorization_for_that_exact_target(rev0, target, allow, authorized):
+], ids=["no-change", "exact-auth", "no-auth", "other-auth", "no-target", "no-current"])
+def test_schema_change_needs_exact_target_authz(rev0, target, allow, authorized):
     assert (migration_gate(rev0, target, allow).returncode == 0) is authorized
 
 
@@ -808,7 +809,8 @@ def test_a_missing_or_unreadable_manifest_fails_closed_and_changes_nothing(tmp_p
 
 
 @pytest.mark.parametrize("line", ["b" * 64 + "  scripts/company-os.cron.bak", "b" * 64 + "  docs/scripts/company-os.cron",
-                                  "b" * 64 + " scripts/company-os.cron", "short  scripts/company-os.cron"])
+                                  "b" * 64 + " scripts/company-os.cron", "short  scripts/company-os.cron"],
+                         ids=["bak-suffix", "other-dir", "one-space", "short-digest"])
 def test_only_the_exact_manifest_entry_counts_as_the_schedule(tmp_path, line):
     live, release, backup = cron_env(tmp_path)
     (release / "main.sha256").write_text("a" * 64 + "  app/main.py\n" + line + "\n")
@@ -826,7 +828,7 @@ def _auth_run():
     return step["run"]
 
 
-def test_only_the_dispatched_main_tip_can_be_deployed_so_a_payload_is_never_historical():
+def test_only_main_tip_deployable_not_historical():
     """Codex P1: the host overlays the archive without deleting files an older commit lacks (a mixed release)."""
     run = _auth_run()
     assert '"$DEPLOY_SHA"' in run and '"$GITHUB_SHA"' in run
@@ -836,8 +838,9 @@ def test_only_the_dispatched_main_tip_can_be_deployed_so_a_payload_is_never_hist
 
 
 @pytest.mark.parametrize("deploy_sha, github_sha, ok_", [("a" * 40, "a" * 40, True), ("a" * 40, "b" * 40, False),
-                                                        ("", "b" * 40, False), ("b" * 39, "b" * 40, False)])
-def test_the_tip_only_check_refuses_anything_but_the_dispatched_commit(deploy_sha, github_sha, ok_):
+                                                        ("", "b" * 40, False), ("b" * 39, "b" * 40, False)],
+                         ids=["same", "other", "empty", "short"])
+def test_tip_check_refuses_non_dispatched_commit(deploy_sha, github_sha, ok_):
     line = 'test "$DEPLOY_SHA" = "$GITHUB_SHA"'
     out = subprocess.run(["bash", "-c", "set -euo pipefail\n" + line], env={**os.environ, "DEPLOY_SHA": deploy_sha,
                          "GITHUB_SHA": github_sha}, capture_output=True)

@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app import main, models
 
 
-def test_brief_reports_latest_successful_restore_separately_from_latest_backup():
+def test_brief_latest_restore_separate():
     engine = create_engine("sqlite://")
     models.Base.metadata.create_all(engine)
     restore_at = datetime(2026, 10, 11, 2, 30, tzinfo=timezone.utc)

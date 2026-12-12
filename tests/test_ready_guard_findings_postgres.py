@@ -42,7 +42,7 @@ def _set(engine, status):
         db.commit()
 
 
-def test_a_cancelled_report_closes_its_own_running_snapshot_and_requeues(engine):
+def test_cancelled_report_closes_requeues(engine):
     _task(engine)
     _set(engine, T.IN_PROGRESS)
     assert _report("running").status_code == 201
@@ -97,9 +97,10 @@ def test_an_unrelated_open_worker_run_still_blocks_the_requeue(engine):
     assert (HERDR, enums.AgentRunStatus.FAILED) in runs and ("claude", enums.AgentRunStatus.STARTED) in runs
 
 
-@pytest.mark.parametrize("headers", [{}, {"authorization": "Bearer " + "d" * 40}, {"Cf-Access-Jwt-Assertion": "forged"}])
+@pytest.mark.parametrize("headers", [{}, {"authorization": "Bearer " + "d" * 40}, {"Cf-Access-Jwt-Assertion": "forged"}],
+                         ids=["anon", "desk", "forged"])
 @pytest.mark.parametrize("route", ["status", "run-report"])
-def test_log_mode_never_lets_an_unverified_caller_requeue_a_task(engine, monkeypatch, headers, route):
+def test_log_mode_unverified_no_requeue(engine, monkeypatch, headers, route):
     """Finding 8: anonymous, the Desk token alone, or a forged assertion, in log mode: refused, nothing written."""
     monkeypatch.setenv("API_AUTH_MODE", "log")
     _task(engine)
@@ -176,8 +177,9 @@ def test_duplicate_open_rows_of_one_run_are_all_closed_by_one_cancellation(engin
     ("/metrics/observations", {"observations": []}),
     ("/goals", {"title": "x"}),
     ("/backups", {"target": "x", "ok": True}),
-])
-def test_log_mode_never_lets_an_unverified_caller_create_work_or_flip_the_kill_switch(engine, monkeypatch, path, body):
+], ids=["tasks", "command", "kill-switch", "events", "assign", "yt-webhook", "incidents", "metrics", "goals",
+        "backups"])
+def test_log_mode_unverified_no_work_kill(engine, monkeypatch, path, body):
     monkeypatch.setenv("API_AUTH_MODE", "log")
     _task(engine)
     tables = (models.Task, models.ControlState, models.Incident, models.Goal, models.Event, models.AuditLog)

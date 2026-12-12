@@ -1,6 +1,7 @@
 """Stage C standing authorization: the founder approves named files for a few days and runs a day, once.
 It widens the authority in time only. Break caught: any form of it that a non-founder can issue, that outlives a
 deploy, covers a file nobody named, exceeds its daily cap, or turns on code writing by itself."""
+import itertools
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -9,7 +10,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from app import control, models, stage_c_worker, worker
+from app import control, enums, models, stage_c_worker, worker
 from tests.test_coder_launch import CFG, FakeProcess, L  # noqa: F401 (fixture)
 from tests.test_founder_authorization import (ASSERT, CALLERS, FID, SHA, _c, _founder, env)  # noqa: F401 (fixture)
 from tests.test_stage_c_worker import (_same_repository_publishing, FOUNDER_ID, SHA_A, SHA_B, armed, assert_untouched, authorization, tick)
@@ -54,7 +55,7 @@ def test_the_daily_cap_stops_further_runs_and_resets_the_next_day(monkeypatch, t
     assert standing(db).value["used"] == {"day": tomorrow.date().isoformat(), "count": 1}
 
 
-def test_a_one_task_authorization_is_spent_first_and_leaves_the_standing_count_alone(monkeypatch, tmp_path):
+def test_one_task_authz_spent_first(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
     control.issue_standing(db, [PATH], SHA_A, founder=FOUNDER_ID)
     control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
@@ -62,8 +63,75 @@ def test_a_one_task_authorization_is_spent_first_and_leaves_the_standing_count_a
     assert authorization(db).value["consumed_at"] and standing(db).value["used"]["count"] == 0
 
 
+
+# ------------------------------------------------------------------- a worker armed for one task (R3 finding 1)
+def _second_task(db, first):
+    from tests.test_worker import _task
+    return _task(db, key="TASK-0999", project_id=first.project_id, assigned_agent_id=first.assigned_agent_id,
+                 context=dict(first.context))
+
+
+def test_armed_worker_never_writes_other(monkeypatch, tmp_path):
+    """The host arming component arms the worker for the one Start Pilot task (STAGE_C_ARMED_TASK). Another task that
+    holds a valid standing grant may neither claim nor spend a code write on that worker; nothing is consumed."""
+    db, x, ps = armed(monkeypatch, tmp_path)
+    y = _second_task(db, x)
+    control.issue_standing(db, [PATH], SHA_A, founder=FOUNDER_ID, max_per_day=3)
+    control.authorize_pilot(db, x.key, SHA_A, founder=FOUNDER_ID)
+    assert control.write_authorization_denial(db, y, SHA_A) is None          # the gap: standing alone admits Y
+    monkeypatch.setenv(control.ARMED_TASK_ENV, x.key)
+    assert control.write_authorization_denial(db, y, SHA_A) == "stage_c_armed_for_other_task"
+    assert control.consume_write_authorization(db, y, SHA_A, 5) == "stage_c_armed_for_other_task"
+    assert standing(db).value["used"]["count"] == 0 and authorization(db).value["consumed_at"] is None
+    assert control.write_authorization_denial(db, x, SHA_A) is None           # the armed task itself still runs
+    assert control.consume_write_authorization(db, x, SHA_A, 6) is None
+    assert authorization(db).value["consumed_by_run_id"] == 6 and standing(db).value["used"]["count"] == 0
+
+
+def test_armed_task_never_falls_to_standing(monkeypatch, tmp_path):
+    """R3 review finding 2: while the worker stays armed for X (between timer ticks), X itself must not claim another
+    run under a standing grant once its one-task grant is consumed or revoked. Armed = that task's pilot grant only."""
+    db, x, ps = armed(monkeypatch, tmp_path)
+    control.issue_standing(db, [PATH], SHA_A, founder=FOUNDER_ID, max_per_day=3)
+    control.authorize_pilot(db, x.key, SHA_A, founder=FOUNDER_ID)
+    monkeypatch.setenv(control.ARMED_TASK_ENV, x.key)
+    assert control.consume_write_authorization(db, x, SHA_A, 6) is None       # the pilot grant, spent once
+    db.commit()
+    assert control.write_authorization_denial(db, x, SHA_A) == "stage_c_authorization_consumed"
+    assert control.consume_write_authorization(db, x, SHA_A, 7) == "stage_c_authorization_consumed"
+    control.revoke_pilot_authorization(db, actor=FOUNDER_ID)
+    assert control.write_authorization_denial(db, x, SHA_A) == "stage_c_authorization_missing"
+    assert control.consume_write_authorization(db, x, SHA_A, 8) == "stage_c_authorization_missing"
+    assert standing(db).value["used"]["count"] == 0
+    assert "stage-c.standing.consume" not in audit_actions(db)
+    monkeypatch.delenv(control.ARMED_TASK_ENV)                                # unarmed: the standing grant is as before
+    assert control.write_authorization_denial(db, x, SHA_A) is None
+
+
+@pytest.mark.parametrize("value", ["", "task-0100", "TASK-0100 ", "TASK-0999"])
+def test_armed_value_not_exact_task_refuses(monkeypatch, tmp_path, value):
+    db, x, ps = armed(monkeypatch, tmp_path)
+    control.issue_standing(db, [PATH], SHA_A, founder=FOUNDER_ID)
+    monkeypatch.setenv(control.ARMED_TASK_ENV, value)
+    assert control.write_authorization_denial(db, x, SHA_A) == "stage_c_armed_for_other_task"
+    assert control.consume_write_authorization(db, x, SHA_A, 1) == "stage_c_armed_for_other_task"
+    assert standing(db).value["used"]["count"] == 0
+
+
+def test_tick_skips_other_task_when_armed(monkeypatch, tmp_path):
+    db, x, ps = armed(monkeypatch, tmp_path)
+    y = _second_task(db, x)
+    x.status = enums.TaskStatus.DONE                                          # only Y is admissible
+    db.commit()
+    control.issue_standing(db, [PATH], SHA_A, founder=FOUNDER_ID, max_per_day=3)
+    monkeypatch.setenv(control.ARMED_TASK_ENV, x.key)
+    out, skipped = tick(db, ps)
+    assert "stage_c_armed_for_other_task" in skipped
+    assert_untouched(db, y, out)
+    assert standing(db).value["used"]["count"] == 0
+
 @pytest.mark.parametrize("label", ["other file", "no paths", "wrong sha", "expired", "revoked", "no row"])
-def test_anything_outside_the_grant_is_denied_and_spends_nothing(monkeypatch, tmp_path, label):
+def test_outside_grant_denied_spends_nothing(monkeypatch, tmp_path, label):
     db, task, ps = armed(monkeypatch, tmp_path)
     issued = datetime.now(timezone.utc)
     if label == "expired":
@@ -120,7 +188,9 @@ def test_the_global_flag_and_host_acceptance_still_decide(monkeypatch, tmp_path)
 
 # ------------------------------------------------------------------------------------------- issuing it
 @pytest.mark.parametrize("who", ["founder", "company-worker", "operator:local", "service:admin", "anonymous", "", None,
-                                 "founder:access:", "founder:access:UPPER@x.io"])
+                                 "founder:access:", "founder:access:UPPER@x.io"],
+                         ids=["founder", "worker", "operator", "service", "anonymous", "empty", "none", "no-email",
+                              "upper-email"])
 def test_no_non_founder_string_can_issue_it(monkeypatch, tmp_path, who):
     db, task, ps = armed(monkeypatch, tmp_path)
     with pytest.raises(PermissionError):
@@ -132,7 +202,7 @@ def test_no_non_founder_string_can_issue_it(monkeypatch, tmp_path, who):
     {"paths": ["app/main.py"]}, {"paths": ["app/api_auth.py"]}, {"paths": ["docker-compose.yml"]},
     {"paths": ["../escape.py"]}, {"paths": []}, {"paths": [PATH, PATH]}, {"paths": "tests/test_metrics.py"},
     {"days": 8}, {"days": 0}, {"max_per_day": 4}, {"max_per_day": 0}, {"max_per_day": True}, {"sha": "short"}])
-def test_it_cannot_name_a_protected_file_or_exceed_the_bounds(monkeypatch, tmp_path, kwargs):
+def test_protected_file_or_bounds_refused(monkeypatch, tmp_path, kwargs):
     db, task, ps = armed(monkeypatch, tmp_path)
     args = {"paths": [PATH], "sha": SHA_A, "days": 3, "max_per_day": 1, **kwargs}
     with pytest.raises(ValueError):
@@ -163,8 +233,8 @@ def test_the_standing_grant_is_never_longer_than_a_week(monkeypatch, tmp_path):
 
 
 # ------------------------------------------------------------------------------------------- the route
-@pytest.mark.parametrize("label,headers,host", CALLERS)
-def test_only_the_verified_founder_can_issue_it_over_http(env, label, headers, host):   # noqa: F811
+@pytest.mark.parametrize("label,headers,host", CALLERS, ids=[c[0].split()[0] for c in CALLERS])
+def test_only_verified_founder_issues_http(env, label, headers, host):   # noqa: F811
     engine, _ = env
     r = _c(host).post("/stage-c/standing", json={"paths": [PATH], "days": 3, "max_per_day": 1}, headers=headers)
     assert r.status_code in (401, 403), label
@@ -293,7 +363,7 @@ def _cli_failures(L, monkeypatch, task, real_coder, outputs):
     ({"is_error": False, "result": "I updated the login form..."}, "stdout", "CODER_ERROR", False),
     ("catalog in use", "stderr", "CODER_ERROR", False),
     ("insufficient context", "stderr", "CODER_ERROR", False),
-], ids=lambda v: None if isinstance(v, (int, bool)) or v in ("CODER_ERROR", "QUOTA_EXHAUSTED", "RATE_LIMITED", "AUTH_REQUIRED", "TIMEOUT", "stdout", "stderr") else "")
+], ids=itertools.count())
 def test_cli_failure_refund(L, monkeypatch, tmp_path,
                                                                   message, channel, code, refunded):
     from app import enums, stage_c_runner
@@ -397,3 +467,24 @@ def test_denied_authorization_with_capacity_output_never_claims_or_refunds(L, mo
     assert results == [] and refunds == [] and standing(db).value["used"]["count"] == 0
     assert "stage-c.standing.consume" not in audit_actions(db)
     assert "stage-c.standing.refund" not in audit_actions(db)
+
+
+@pytest.mark.parametrize("how", ["revoked", "expired"])
+def test_restarted_worker_revoked_no_write(monkeypatch, tmp_path, how):
+    """R4a-1v4 review finding 2: a stopped armed worker that is `docker start`ed keeps STAGE_C_ARMED_TASK and the
+    write flag until the next tick. Its own checks still refuse the armed task once its one-task grant is revoked or
+    expired, whatever standing grant exists, and spend nothing."""
+    db, x, ps = armed(monkeypatch, tmp_path)
+    control.issue_standing(db, [PATH], SHA_A, founder=FOUNDER_ID, max_per_day=3)
+    control.authorize_pilot(db, x.key, SHA_A, founder=FOUNDER_ID)
+    monkeypatch.setenv(control.ARMED_TASK_ENV, x.key)
+    now = datetime.now(timezone.utc)
+    if how == "revoked":
+        control.revoke_pilot_authorization(db, actor=FOUNDER_ID)
+    else:
+        now += timedelta(minutes=31)
+    denial = control.write_authorization_denial(db, x, SHA_A, now)
+    assert denial is not None and denial.startswith("stage_c_authorization_")
+    assert control.consume_write_authorization(db, x, SHA_A, 9, now) == denial
+    assert standing(db).value["used"]["count"] == 0
+    assert "stage-c.standing.consume" not in audit_actions(db)

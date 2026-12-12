@@ -39,7 +39,7 @@ def test_accepts_the_exact_main_merge_by_the_founder():
     ([merged_pr(state="open")], "no merged PR is associated with this commit"),
     ([merged_pr(base=[]), {"merged": True}], "not main"),
     ([merged_pr(), merged_pr()], "ambiguous"),
-])
+], ids=["no-pr", "not-founder", "not-main", "other-sha", "unmerged", "open", "bad-base", "two-prs"])
 def test_refuses_direct_or_untrusted_main_pushes(prs, reason):
     allowed, actual = provenance.evaluate(prs, SHA, FOUNDER)
     assert allowed is False

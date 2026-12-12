@@ -54,7 +54,7 @@ def _fix(ws, job):
     (ws / "app" / "calc.py").write_text("def add(a, b):\n    return a + b\n")
 
 
-def test_a_scoped_fix_with_passing_checks_reaches_review_with_its_fingerprint(env):
+def test_passing_fix_reaches_review_fingerprint(env):
     db, task, job, work, git = env
     seen = {}
 
@@ -83,8 +83,8 @@ def test_a_scoped_fix_with_passing_checks_reaches_review_with_its_fingerprint(en
     ("symlink", lambda ws: (ws / "app" / "calc.py").unlink()
      or os.symlink("/etc/passwd", ws / "app" / "calc.py"), "not a regular file"),
     ("no change", lambda ws: None, "no changes"),
-])
-def test_out_of_scope_or_unreviewable_work_never_reaches_checks(env, name, act, reason):
+], ids=["governance", "workflow", "unscoped", "deleted", "symlink", "no-change"])
+def test_out_of_scope_work_never_reaches_checks(env, name, act, reason):
     db, task, job, work, git = env
     ran = []
     out = stage_c_runner.run(db, task, job, lambda ws, j: act(ws), lambda wt: ran.append(1) or PASS(wt), work)
@@ -213,8 +213,8 @@ def test_bytes_other_than_the_tested_diff_are_not_reviewed(env):
     ("no verdict", lambda p: {"findings": []}),
     ("not a dict", lambda p: "APPROVE"),
     ("crash", lambda p: 1 / 0),
-])
-def test_only_a_valid_verdict_on_this_fingerprint_counts(env, name, reviewer):
+], ids=["other-fp", "lowercase", "no-verdict", "not-dict", "crash"])
+def test_only_valid_verdict_on_tested_counts(env, name, reviewer):
     db, task, diff, _ = _ready(env)
     out = stage_c_runner.review(db, task, diff, reviewer, "claude")
     # Break caught: a stale, garbled or failed review is read as approval.
@@ -321,7 +321,7 @@ def test_no_approval_no_push(env, tmp_path):
 
 
 @pytest.mark.parametrize("tamper", ["diff", "approval"])
-def test_a_diff_other_than_the_approved_one_is_not_pushed(approved, tamper):
+def test_unapproved_diff_is_not_pushed(approved, tamper):
     db, task, job, out, wt, remote, _ = approved
     diff = out["diff"]
     if tamper == "diff":
@@ -339,8 +339,8 @@ def test_a_diff_other_than_the_approved_one_is_not_pushed(approved, tamper):
     ("unreviewed new file", lambda wt, git: (wt / "app" / "backdoor.py").write_text("import os\n")),
     ("extra commit", lambda wt, git: subprocess.run(
         ["git", "-C", str(wt), "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qam", "sneak"], check=True)),
-])
-def test_anything_the_reviewer_did_not_see_blocks_the_push(approved, name, drift):
+], ids=["edited", "new-file", "extra-commit"])
+def test_unseen_by_reviewer_blocks_push(approved, name, drift):
     db, task, job, out, wt, remote, git = approved
     drift(wt, git)
     res = stage_c_runner.publish(db, task, job, out["diff"], wt, remote, _opener([]))
@@ -488,7 +488,7 @@ def test_restarted_publication_only_reads_the_existing_exact_commit_and_pr(appro
 
 
 @pytest.mark.parametrize("tamper", ["remote missing", "remote moved", "extra parent", "wrong committed tree", "missing PR"])
-def test_restarted_publication_requires_complete_delivery_proof(approved, tamper):
+def test_restarted_publication_needs_proof(approved, tamper):
     db, task, job, out, wt, remote, _ = approved
     created, reads = [], []
 

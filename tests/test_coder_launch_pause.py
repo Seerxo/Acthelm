@@ -19,7 +19,8 @@ def fence(mod, tmp_path, monkeypatch):
     return path
 
 
-@pytest.mark.parametrize("reason", ["founder pause is active", "pause authority is unavailable"])
+@pytest.mark.parametrize("reason", ["founder pause is active", "pause authority is unavailable"],
+                         ids=["paused", "unavailable"])
 def test_a_queued_request_never_starts_without_pause_authority(L, monkeypatch, reason):
     job = _job(L)
     calls = []
@@ -47,7 +48,7 @@ def test_the_pause_query_is_valid_python():
     ('raise SystemExit(2)', False),
     ('print("PAUSED", flush=True)', False),
     ('print("READY", flush=True)', False),
-])
+], ids=["allow", "exit-2", "paused", "no-allow"])
 def test_pause_authority_protocol_fails_closed(tmp_path, monkeypatch, script, allowed):
     import subprocess
     import sys
@@ -130,7 +131,7 @@ def test_a_wrapper_without_root_permission_exits_without_running_code(tmp_path):
     assert not executed.exists()
 
 
-def test_a_pause_authority_lost_during_container_start_never_grants_execution(L, monkeypatch):
+def test_pause_lost_in_container_start_no_exec(L, monkeypatch):
     job = _job(L)
     calls = []
 
@@ -148,7 +149,7 @@ def test_a_pause_authority_lost_during_container_start_never_grants_execution(L,
     assert not (job / "done/started.json").exists()
 
 
-def test_cancellation_while_waiting_for_pause_authority_never_starts_the_coder(L, monkeypatch):
+def test_cancel_while_waiting_never_starts_coder(L, monkeypatch):
     job = _job(L)
     calls = []
 
@@ -181,7 +182,7 @@ def test_failed_permission_write_does_not_report_a_model_start(L, monkeypatch):
     assert not (job / "done/started.json").exists()
 
 
-def test_a_marker_cannot_release_task_ownership_before_the_launcher_grants_permission(L, monkeypatch):
+def test_marker_cannot_release_before_grant(L, monkeypatch):
     from app import stage_c_runner
     import fcntl
     job = _job(L)

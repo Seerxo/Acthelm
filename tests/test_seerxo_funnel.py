@@ -1,4 +1,5 @@
 """Seerxo funnel pull: aggregate counts in, nothing invented, internal-only source."""
+import itertools
 from datetime import datetime, timedelta, timezone
 import json
 
@@ -58,7 +59,7 @@ def test_generated_at_is_the_source_observation_time_and_offsets_normalize_to_ut
 
 
 @pytest.mark.parametrize("generated_at", [None, "", "not-a-time", "2026-10-06T12:00:00"])
-def test_missing_malformed_or_naive_source_time_records_nothing(generated_at):
+def test_bad_or_naive_source_time_no_record(generated_at):
     db = _db()
     out = seerxo_funnel.sync(db, "t" * 40, now=NOW, client=_client({"funnel": {
         "generated_at": generated_at, "signups_7d": 12}}))
@@ -67,7 +68,7 @@ def test_missing_malformed_or_naive_source_time_records_nothing(generated_at):
     assert db.execute(select(models.MetricObservation)).first() is None
 
 
-def test_old_successful_snapshot_stays_stale_and_the_same_snapshot_is_idempotent():
+def test_stale_snapshot_idempotent():
     db = _db()
     generated = NOW - metric_sources.freshness("seerxo-backend") - timedelta(seconds=1)
     body = {"funnel": {"generated_at": generated.isoformat(), "signups_7d": 12}}
@@ -123,7 +124,7 @@ def test_a_complete_consistent_snapshot_is_recorded_in_full():
     assert _sync(db, GOOD)["inserted"] == 13
 
 
-def test_source_aggregates_become_six_separate_seven_day_observations():
+def test_aggregates_become_six_obs():
     db = _db()
     out = _sync(db, {**GOOD, **NEW})
     rows = {(r.metric, r.window): r for r in _rows(db)}
@@ -156,7 +157,7 @@ def test_source_aggregates_become_six_separate_seven_day_observations():
      "signups_by_source_7d: expected four non-negative integer counts", False),
     (None, "signups_by_source_7d: expected four non-negative integer counts", False),
 ], ids=["sum", "neg", "bool", "float", "str", "huge", "extra", "missing", "null"])
-def test_invalid_source_breakdown_rejects_the_whole_snapshot(source, reason, known):
+def test_invalid_breakdown_rejects_snapshot(source, reason, known):
     db = _db()
     funnel = {**GOOD, "signups_attempted_first_generation_7d": 7, "signups_by_source_7d": source}
     if known:
@@ -193,7 +194,7 @@ def test_source_breakdown_without_known_is_recorded():
                          ids=["known", "attempted"])
 @pytest.mark.parametrize("bad", [-1, True, 6.0, "6", None, seerxo_funnel.MAX_COUNT + 1],
                          ids=["neg", "bool", "float", "str", "null", "huge"])
-def test_invalid_new_scalar_rejects_the_whole_snapshot(field, bad):
+def test_invalid_new_scalar_rejects_snapshot(field, bad):
     db = _db()
     out = _sync(db, {**GOOD, **NEW, field: bad})
     assert out["inserted"] == 0 and out["rejected"] == [f"{field}: not a non-negative integer count"]
@@ -204,7 +205,7 @@ def test_invalid_new_scalar_rejects_the_whole_snapshot(field, bad):
     {"signups_source_known_7d": 5},
     {"signups_attempted_first_generation_7d": 13},
 ], ids=["known", "attempted"])
-def test_contradictory_new_aggregates_reject_the_whole_snapshot(patch):
+def test_contradictory_new_aggregates_reject(patch):
     db = _db()
     out = _sync(db, {**GOOD, **NEW, **patch})
     assert out["inserted"] == 0 and out["rejected"] and _rows(db) == []
@@ -221,9 +222,9 @@ def test_legitimate_zeros_are_kept_and_an_undefined_rate_is_not_cross_checked():
 
 @pytest.mark.parametrize("field", ["total_users", "signups_1d", "signups_7d", "signups_30d", "activation_cohort",
                                    "activated_7d", "active_users_7d", "quota_hits_7d", "paid_users", "checkout_started_7d",
-                                   "new_signups_generated_7d", "new_signups_failed_only_7d"])
-@pytest.mark.parametrize("bad", [-1, 2.5, float("nan"), float("inf"), "12", True, 10**15, [1], {"n": 1}])
-def test_an_invalid_count_rejects_the_whole_snapshot(field, bad):
+                                   "new_signups_generated_7d", "new_signups_failed_only_7d"], ids=itertools.count())
+@pytest.mark.parametrize("bad", [-1, 2.5, float("nan"), float("inf"), "12", True, 10**15, [1], {"n": 1}], ids=itertools.count())
+def test_invalid_count_rejects_snapshot(field, bad):
     db = _db()
     out = _sync(db, {"generated_at": GOOD["generated_at"], field: bad})
     # Break caught: a negative or fractional count becomes a trusted observation.
@@ -232,7 +233,7 @@ def test_an_invalid_count_rejects_the_whole_snapshot(field, bad):
 
 
 @pytest.mark.parametrize("bad", [-0.1, 1.0001, 7, float("nan"), float("-inf"), "0.5", False])
-def test_an_invalid_activation_rate_rejects_the_snapshot(bad):
+def test_invalid_rate_rejects_snapshot(bad):
     db = _db()
     out = _sync(db, {**GOOD, "activation_rate_7d": bad})
     assert out["inserted"] == 0 and "activation_rate_7d" in out["rejected"][0] and _rows(db) == []
@@ -265,7 +266,7 @@ def test_cross_checks_only_apply_when_both_fields_are_present():
 
 
 @pytest.mark.parametrize("body", [[], "funnel", 5, {"funnel": []}, {"funnel": "x"}, {"funnel": 3}, {"funnel": None}, {}])
-def test_a_malformed_envelope_records_nothing_and_does_not_raise(body):
+def test_bad_envelope_no_record_no_raise(body):
     db = _db()
     out = seerxo_funnel.sync(db, "t" * 40, now=NOW, client=_client(body))
     assert out["inserted"] == 0 and out["rejected"] == ["upstream response is not a funnel object"]
@@ -284,7 +285,7 @@ def test_rejection_messages_never_echo_upstream_values():
     assert "t" * 20 not in json.dumps(out)
 
 
-def test_a_rejected_snapshot_keeps_the_older_valid_reading_and_a_retry_is_idempotent():
+def test_rejected_snapshot_keeps_older_valid():
     db = _db()
     _sync(db, {**GOOD, "generated_at": "2026-10-06T10:00:00Z"})
     bad = {**GOOD, "paid_users": -3}
@@ -309,7 +310,7 @@ def test_goal_evidence_never_calls_a_rejected_funnel_metric_verified():
 
 
 # --- final hardening: oversized integers and the CLI exit status ---------------------------
-@pytest.mark.parametrize("big", [10**400, -10**400, 10**13])
+@pytest.mark.parametrize("big", [10**400, -10**400, 10**13], ids=["1e400", "-1e400", "1e13"])
 def test_an_oversized_integer_is_rejected_not_a_crash(big):
     db = _db()
     # Break caught: math.isfinite(10**400) raises OverflowError and kills the collector.
@@ -355,7 +356,7 @@ def _run_main(monkeypatch, capsys, result=None, error=None, token="t" * 40):
     ({"inserted": 0, "unchanged": 0, "rejected": ["source timestamp missing or invalid"]}, 1),
     ({"inserted": 3, "unchanged": 0, "rejected": ["x: observed_at is in the future"]}, 1),
 ])
-def test_exit_status_reflects_a_rejected_snapshot(monkeypatch, capsys, result, code):
+def test_exit_status_reflects_rejection(monkeypatch, capsys, result, code):
     status, out = _run_main(monkeypatch, capsys, result)
     assert status == code and "seerxo-funnel:" in out.out + out.err
 
@@ -372,7 +373,7 @@ def test_missing_token_still_exits_2_and_http_errors_still_exit_1(monkeypatch, c
     assert status == 1 and "HTTP 401" in out.err
 
 
-def test_an_empty_cohort_leaves_the_old_rate_stale_per_series_and_never_becomes_zero():
+def test_empty_cohort_stale_never_zero():
     """Live 2026-10-09: no signups 7-14 days ago, so Seerxo omits activation_rate_7d. The Desk then shows the last
     rate as stale while every other series is current: honest per series, and no new zero is invented."""
     db = _db()
@@ -399,7 +400,7 @@ def test_checkout_started_is_recorded_as_its_own_series_never_as_a_purchase():
     assert "conversion" not in {m for m, _ in rows}                                  # no rate is derived from them
 
 
-def test_more_checkout_starters_than_users_is_a_contradiction_and_rejects_the_snapshot():
+def test_more_starters_than_users_rejects():
     db = _db()
     out = _sync(db, {**GOOD, "checkout_started_7d": 101})        # total_users is 100
     assert out["inserted"] == 0 and out["rejected"] and _rows(db) == []

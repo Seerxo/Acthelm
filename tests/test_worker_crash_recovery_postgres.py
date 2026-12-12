@@ -162,8 +162,9 @@ def _sweep(tmp_path, phase, engine, outputs):
     return rows
 
 
-@pytest.mark.parametrize("with_children", [False, True])
-@pytest.mark.parametrize("phase", ["commit_before", "commit_after", "provider_return"])
+@pytest.mark.parametrize("with_children", [False, True], ids=["alone", "kids"])
+@pytest.mark.parametrize("phase", ["commit_before", "commit_after", "provider_return"],
+                         ids=["pre-commit", "post-commit", "provider"])
 def test_sigkill_sweep_then_recovery(tmp_path, phase, with_children):
     engine = create_engine(URL, future=True)
     # The fake provider is deterministic: a re-invoked model returns the same answer, so both calls get one output.
@@ -191,7 +192,7 @@ TAMPERS = {
 
 
 @pytest.mark.parametrize("field", sorted(TAMPERS))
-def test_corrupt_saved_result_blocks_instead_of_finalizing(tmp_path, field):
+def test_corrupt_result_blocks_no_finalize(tmp_path, field):
     engine = create_engine(URL, future=True)
     _reset_and_seed(engine)
     run_dir = tmp_path / "corrupt"

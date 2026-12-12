@@ -89,3 +89,27 @@ def test_the_image_serves_the_desk_stage_build_not_the_git_copy(tmp_path):
     assert SERVED <= set(built) and any(name.startswith("icons/") for name in built), json.dumps(sorted(built))
     assert served == built                           # every served file is the desk stage's, nothing else
     assert served["desk.html"] != bad                # the altered git copy never reached the image
+
+
+# The committed app/static is never built into an image (see above); it is kept frozen so a release diff never
+# carries generated code. These are its six git blob ids: any change to that directory fails here, so it cannot
+# diverge unnoticed (a deliberate refresh updates this table in the same reviewed change).
+FROZEN_STATIC = {
+    "desk.html": "b7c6bf19d7c0c08cbc1e891fc2b27f9206f9625a",
+    "icons/apple-touch-icon.png": "3c2dddb16db3f26931c910b708aaf8b986b30a0e",
+    "icons/sez-192.png": "e6894be392c20101471a73db2ad32c3fd4e05a7a",
+    "icons/sez-512.png": "cc52c7a6722cd93e3f73bff31af0cf710fe2d59f",
+    "manifest.webmanifest": "e8829cd5b54b8cfaa2bf6bf670b2aad5728def64",
+    "sw.js": "fe63207efc6fd127fe7334e9d9111351eb0d3ed7",
+}
+
+
+def test_committed_static_copy_frozen():
+    static = ROOT / "app/static"
+    found = {}
+    for path in sorted(static.rglob("*")):
+        assert not path.is_symlink(), path
+        if path.is_file():
+            data = path.read_bytes()
+            found[path.relative_to(static).as_posix()] = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    assert found == FROZEN_STATIC

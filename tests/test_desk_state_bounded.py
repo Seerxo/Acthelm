@@ -35,7 +35,7 @@ def db(request):
         session.close()
 
 
-def test_closed_tasks_are_capped_while_counts_open_and_failed_tasks_stay_exact(db):
+def test_closed_tasks_capped_counts_exact(db):
     agent = models.Agent(key="research", role="Research", enabled=True)
     db.add(agent)
     db.flush()
@@ -94,8 +94,8 @@ def test_cost_total_matches_the_old_python_sum(db):
     assert desk.cost_view(_db())["new_autonomous_spend_usd"] == 0.0
 
 
-@pytest.mark.parametrize("value", ["garbage", "1.25oops", {"unexpected": 1}])
-def test_malformed_cost_is_never_silently_counted_as_zero(db, value):
+@pytest.mark.parametrize("value", ["garbage", "1.25oops", {"unexpected": 1}], ids=["garbage", "num-suffix", "dict"])
+def test_malformed_cost_never_counted_zero(db, value):
     agent = models.Agent(key="research", role="Research", enabled=True)
     db.add(agent)
     db.flush()

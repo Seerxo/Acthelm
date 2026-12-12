@@ -294,10 +294,41 @@ class ExperimentAction(BaseModel):
     reason: str | None = None
 
 
+class StageCTaskRevoke(BaseModel):
+    """POST /stage-c/tasks/{key}/revoke-authority: why, and optionally the one delivery head revoked."""
+    reason: str = Field(min_length=1, max_length=500)
+    delivery_head: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+
+
 class StageCAuthorize(BaseModel):
     """The SHA is never client-supplied: the server binds the authorization to the deployed source."""
     task_key: str = Field(pattern=r"^[A-Z]+-\d{1,6}$")
     minutes: int = Field(default=30, ge=1, le=60)
+    # Required for a task imported by the production handoff (app/stage_c_handoff.py), refused for any other.
+    handoff_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+    payload_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    # The SHA the founder was shown; a mismatch with the deployed source is a 409, never a silent rebind.
+    expected_source_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    # Imports only: the founder authorizes publishing exactly this delivery commit (its PR), not coding.
+    publish_commit: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    # R4a-2b, imports only: arm this coding grant to publish its delivery automatically (production permits each write).
+    auto_publish: bool = False
+
+
+class HandoffRelease(BaseModel):
+    """POST /tasks/{key}/handoff: names the task and, required, the digest of what the founder was shown
+    (stage_c_handoff.view_digest); any content field is refused (the packet is built server-side from the stored
+    task). The Desk screen that sends it ships with the Desk release (R4b, #110)."""
+    model_config = ConfigDict(extra="forbid")
+    source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+
+class StageCRefreshReconcile(BaseModel):
+    task_key: str = Field(pattern=r"^[A-Z]+-\d{1,6}$")
+    pr_number: int = Field(gt=0, le=9999999999)
+    final_head: str = Field(pattern=r"^[0-9a-f]{40}$")
+    merge_commit: str = Field(pattern=r"^[0-9a-f]{40}$")
 
 
 class StageCStanding(BaseModel):
@@ -307,5 +338,21 @@ class StageCStanding(BaseModel):
     max_per_day: int = Field(default=1, ge=1, le=3)
 
 
+class StageCTask(BaseModel):
+    """A Stage C code task's text and scope. Write paths are re-checked against the allowed Stage C files."""
+    title: str = Field(min_length=3, max_length=200)
+    objective: str = Field(min_length=3, max_length=2000)
+    success_criteria: str = Field(min_length=3, max_length=2000)
+    paths: list[str] = Field(min_length=1, max_length=20)
+    context: list[str] = Field(default_factory=list, max_length=10)
+
+
 class StageCRevoke(BaseModel):
     reason: str = Field(default="revoked", max_length=300)
+
+
+class MergeRequest(BaseModel):
+    """The founder's merge authority for exactly one head: the head, and the same head typed again (merge-pr's prompt)."""
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    typed_head: str = Field(pattern=r"^[0-9a-f]{40}$")
+    minutes: int = Field(default=15, ge=1, le=30)

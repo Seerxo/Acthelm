@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
-from app import approval_identity, control, enums, models, stage_c, stage_c_ci, stage_c_worker, worker
+from app import approval_identity, control, enums, models, stage_c, stage_c_ci, stage_c_close, stage_c_merge_executor, stage_c_scope, stage_c_worker, worker
 
 VERSION = 1
 MAX_TASKS = 20
@@ -29,14 +29,18 @@ WORKER_STATUSES = {"HEALTHY", "STALE", "PAUSED", "DEGRADED", "NO_DATA"}
 OUTCOMES = {"LEASE_BUSY", "CODER_FAILED", "REJECTED", "CHECKS_FAILED", "CHECKS_REPEATED", "LEASE_LOST",
             "READY_FOR_REVIEW", "REVIEW_FAILED", "NOT_INDEPENDENT", "TAMPERED", "APPROVED", "PR_OPEN", "PR_FAILED",
             "PUSH_FAILED", "DRIFT", "RUNTIME_ERROR", "LAUNCHER_REFUSED", "OWNER_CHANGED", "PUBLISHED_PR_REFUSED",
-            "WAITING_FOR_INDEPENDENT_PROVIDER", "WAITING_BEFORE_PUBLISH", "FAILED",
+            "WAITING_FOR_INDEPENDENT_PROVIDER", "WAITING_BEFORE_PUBLISH", "HELD_BEFORE_PUBLISH", "FAILED",
             "PRIVACY_GATE_BLOCKED", "PRIVACY_GATE_ERROR"}
 # task.error prefix -> fixed failure code (order matters: first match wins).
 ERROR_PREFIXES = (
     (stage_c_worker.REPAIR_INTERRUPTED, "REPAIR_INTERRUPTED"), (stage_c_worker.JOB_UNFINISHED, "JOB_UNFINISHED"),
+    (stage_c_ci.MERGE_NOT_RECORDED + stage_c_ci.LATE_BEFORE_READY, "MERGE_AFTER_AUTHORITY"),
     (stage_c_ci.MERGE_NOT_RECORDED, "MERGE_NOT_RECORDED"), (stage_c_worker.PR_CLOSED, "PR_CLOSED"),
+    (stage_c_ci.REFRESH_CONTEXT_NOT_REVIEWED, "REFRESH_CONTEXT_NOT_REVIEWED"),
+    (stage_c_ci.MERGE_AFTER_AUTHORITY, "MERGE_AFTER_AUTHORITY"),
     ("CHECKS_REPEATED", "CHECKS_REPEATED"), ("LAUNCHER_REFUSED", "LAUNCHER_REFUSED"),
-    ("upstream_role_not_read_only", "UPSTREAM_ROLE_NOT_READ_ONLY"), ("PR_FAILED", "PR_FAILED"),
+    ("upstream_role_not_read_only", "UPSTREAM_ROLE_NOT_READ_ONLY"),
+    ("upstream_role_unverified", "UPSTREAM_ROLE_UNVERIFIED"), ("PR_FAILED", "PR_FAILED"),
     ("CI failed after", "CI_REPAIRS_EXHAUSTED"), ("PR head moved", "PR_HEAD_MOVED"),
     ("Merge eligibility refused", "MERGE_ELIGIBILITY_REFUSED"), ("workflow approval required", "CI_APPROVAL_REQUIRED"),
     ("CI ended without a result", "CI_ENDED_WITHOUT_RESULT"), ("worker lost the Stage C run", "WORKER_INTERRUPTED"),
@@ -53,6 +57,14 @@ GRANT_STATUS = {None: "ACTIVE", "stage_c_authorization_consumed": "CONSUMED", "s
 _SHA = re.compile(r"[a-f0-9]{40}")
 _FP = re.compile(r"[a-f0-9]{64}")
 _TASK_KEY = re.compile(r"[A-Z]+-[0-9]{1,6}")
+PREFLIGHT_CHECKS = {
+    "source_sha", "api_worker_sha_agree", "acceptance_recorded", "acceptance_source_sha", "launcher",
+    "coder_image", "checks_image", "checks_command", "egress_proxy", "coder_logins", "codex_reviewer_volume",
+    "claude_auth", "jobs_directory", "repository_mirror", "github_credential", "independent_providers",
+    "guardian_policy", "allowed_repository", "allowed_branch", "project_profiles", "db_project_repository",
+    "worker_identity", "github_commit_statuses", "github_actions",
+    *(f"acceptance:{name}" for name in stage_c_worker.ACCEPTANCE_CHECKS),
+}
 
 
 def _sha(v):
@@ -135,6 +147,7 @@ def _runtime(db, api_sha, now):
                 preflight = "STALE"  # too old, another SHA, or not written by the watchdog
         except Exception:
             preflight = "STALE"
+    failed = r_value.get("failed")
     return {
         "api_sha": api_sha, "worker_sha": worker_sha,
         # Agreement across all three processes cannot be proven without the reasoner's SHA.
@@ -144,7 +157,10 @@ def _runtime(db, api_sha, now):
         "acceptance": {"source_sha": _sha(acc_value.get("source_sha")), "accepted_at": _ts(acc_value.get("issued_at")),
                        "valid": control.acceptance_valid(db, api_sha or "") if acc is not None else None},
         "preflight": {"status": preflight, "checked_at": _ts(r_value.get("checked_at")),
-                      "source_sha": _sha(r_value.get("source_sha"))},
+                      "source_sha": _sha(r_value.get("source_sha")),
+                      # The watchdog's failing check names (watchdog.record_stage_c_readiness): fixed codes only.
+                      "failed": [f if isinstance(f, str) and f in PREFLIGHT_CHECKS else "other" for f in failed[:10]]
+                      if isinstance(failed, list) else None},
         # No process records the reasoner's deployed source in the database: never guessed.
         "reasoner_sha": None,
         "host_facts": {"host_checks": "NOT_VERIFIED", "reasoner_sha": "NOT_VERIFIED",
@@ -197,7 +213,7 @@ def _standing(db, api_sha, now):
     today = used.get("day") == now.date().isoformat()
     used_today = (used.get("count") if type(used.get("count")) is int and used["count"] >= 0 else None) if today else 0
     return {"source_sha": _sha(value.get("source_sha")),
-            "paths": sorted({p for p in paths[:20] if isinstance(p, str) and p in stage_c_worker.SAFE_FILES}),
+            "paths": sorted({p for p in paths[:20] if stage_c_scope.path_allowed(p, stage_c_scope.allow_patterns())}),
             "expires_at": _ts(value.get("expires_at")), "max_per_day": cap, "used_today": used_today,
             "remaining_today": 0 if status != "ACTIVE"
             else max(cap - used_today, 0) if cap is not None and used_today is not None else None,
@@ -261,6 +277,7 @@ def _task(db, task, runs):
                 ci_state = "STALE"  # CI about other bytes than the published head is never success
 
     repairs = stage_c_ci.repairs_used(task) if intact and hist else None
+    late = stage_c_ci.late_merge(db, task)
     last = runs[0] if runs else None
     outcome = (last.tool_calls or {}).get("outcome") if last is not None and isinstance(last.tool_calls, dict) else None
     started = task.started_at or (runs[-1].started_at if runs else None)
@@ -275,8 +292,10 @@ def _task(db, task, runs):
         if opened_at is not None else None,
         "ci": {"state": ci_state, "sha": ci_sha} if opened_at is not None else None,
         "last_outcome": (outcome if isinstance(outcome, str) and outcome in OUTCOMES else "OTHER") if outcome else None,
-        "failure_category": _failure(task),
-        "needs_founder": (task.status in NEEDS_FOUNDER or stage == "READY_TO_MERGE") if task.status else None,
+        # A late merge (stage_c_ci.late_merge: durable, never task.error) stays visible whatever error comes later.
+        "failure_category": "MERGE_AFTER_AUTHORITY" if late else _failure(task),
+        "needs_founder": (late is not None or task.status in NEEDS_FOUNDER or stage == "READY_TO_MERGE")
+        if task.status else None,
         "history": [{"stage": h["stage"], "at": _ts(h.get("at"))} for h in hist if h["stage"] in stage_c.STAGES][-MAX_HISTORY:],
     }
 
@@ -419,4 +438,10 @@ def build(db, now: datetime | None = None) -> dict:
     return {"version": VERSION, "generated_at": now.isoformat(), "state": state, "blockers": blockers,
             "next_action": _next_action(blockers), "last_ready_pr": _last_ready_pr(db), "runtime": runtime,
             "authorizations": {"one_task": one_task, "standing": standing},
-            "tasks": tasks, "metrics": _metrics(all_tasks, runs, truncated)}
+            "tasks": tasks, "metrics": _metrics(all_tasks, runs, truncated),
+            # What the Desk's code-task form may offer as write scope (POST /stage-c/tasks re-checks it).
+            "code_task_paths": stage_c_worker.task_paths(),
+            # C6: failed installation-token revocations whose token has not expired yet (founder-visible warning).
+            "merge_warnings": stage_c_merge_executor.active_warnings(db, now),
+            # G3: withdrawn imports whose close waits for a reconcile or is blocked (explicit, never a silent wait).
+            "closures": stage_c_close.open_closures(db)}

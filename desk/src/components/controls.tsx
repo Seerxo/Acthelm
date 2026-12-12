@@ -1,10 +1,13 @@
 // The founder's controls, one implementation wherever they appear (Approvals, the Command Center, Automation), so a
 // decision always asks the same confirmation. Nothing is shown as done before the API answers; the refetch after it
 // (state.tsx kick) is the truth.
-import { useState } from "react"
+import { useEffect, useState } from "react"
+import { toast } from "sonner"
 import { AlertTriangle, Check, Loader2, Pause, Play, RotateCw, ShieldCheck, ShieldOff, X } from "lucide-react"
-import type { Approval } from "@/lib/api"
-import { standingRevokeMessage } from "@/lib/stage-c"
+import type { Approval, StageCHandoff } from "@/lib/api"
+import { authorizeBody, bindingKey, importDenial, standingRevokeMessage } from "@/lib/stage-c"
+import { closeBody, closeNote, standingRequest } from "@/lib/founder-actions"
+import { Textarea } from "@/components/ui/textarea"
 import { cn } from "@/lib/utils"
 import { useData, useDesk } from "@/state"
 import { Facts, Status } from "@/components/desk"
@@ -132,13 +135,26 @@ export function ApproveLearning({ id, title, lesson, onDone }: { id: number; tit
 /** Authorize one Stage C attempt for one task (POST /stage-c/authorization): high risk, so the task key is typed. The
  *  server binds it to the deployed SHA, caps it at 60 minutes and refuses if API and worker disagree. It enables
  *  nothing by itself: the global flag, host acceptance and readiness still apply. The answer is shown as returned. */
-export function AuthorizeStageC({ taskKey }: { taskKey: string }) {
+export function AuthorizeStageC({ taskKey, handoff: liveHandoff, sha: liveSha }: { taskKey: string; handoff?: StageCHandoff | null; sha?: string | null }) {
   const { act } = useDesk()
   const [typed, setTyped] = useState("")
   const [minutes, setMinutes] = useState(30)
   const [busy, setBusy] = useState(false)
+  // B5: an imported task's approval is bound to its exact handoff id, payload digest and the SHA shown here. The
+  // binding is frozen when the dialog opens: what is displayed and what is sent are that frozen binding, and if a
+  // refresh changes the live one the dialog closes, so the founder confirms again on what is then shown.
+  const [frozen, setFrozen] = useState<{ handoff?: StageCHandoff | null; sha?: string | null; key: string } | null>(null)
+  const liveKey = bindingKey(liveHandoff, liveSha)
+  useEffect(() => {
+    if (frozen !== null && frozen.key !== liveKey) {
+      setFrozen(null); setTyped("")
+      toast.error("The handoff binding changed while the dialog was open. Review it and confirm again.")
+    }
+  }, [frozen, liveKey])
+  const handoff = frozen ? frozen.handoff : liveHandoff, sha = frozen ? frozen.sha : liveSha
+  const body = authorizeBody(taskKey, minutes, handoff, sha)
   return (
-    <AlertDialog onOpenChange={() => setTyped("")}>
+    <AlertDialog open={frozen !== null} onOpenChange={o => { setTyped(""); setFrozen(o ? { handoff: liveHandoff, sha: liveSha, key: liveKey } : null) }}>
       <AlertDialogTrigger asChild><Button variant="outline" disabled={busy} className="h-9">{busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}Authorize Stage C</Button></AlertDialogTrigger>
       <AlertDialogContent className="border-warning/40">
         <AlertDialogHeader>
@@ -146,6 +162,13 @@ export function AuthorizeStageC({ taskKey }: { taskKey: string }) {
           <AlertDialogDescription asChild>
             <div className="grid gap-3 text-sm">
               <p>One attempt on <span className="font-mono text-foreground">{taskKey}</span>, bound to the deployed commit, for at most {minutes} minutes. It enables nothing on its own: the Stage C flag, host acceptance and readiness still decide.</p>
+              {handoff && <div className="grid gap-1 break-all text-xs">
+                <p>Handed off from production {handoff.origin_task_key ?? ""}. This approval is bound to exactly:</p>
+                <p>Handoff <span className="font-mono text-foreground">{handoff.id}</span></p>
+                <p>Digest <span className="font-mono text-foreground">{handoff.payload_sha256}</span></p>
+                <p>Deployed source <span className="font-mono text-foreground">{sha ?? "not reported"}</span></p>
+                {body === null && <p className="text-warning">{importDenial(handoff.denial) ?? "The handoff binding or the deployed source SHA is not reported."} It cannot be authorized.</p>}
+              </div>}
               <label className="grid gap-1.5 text-muted-foreground"><span>Minutes (1–60)</span>
                 <Input type="number" min={1} max={60} value={minutes} onChange={e => setMinutes(Math.max(1, Math.min(60, Number(e.target.value) || 30)))} aria-label="Minutes" /></label>
               <label className="grid gap-1.5 text-muted-foreground"><span>Type <span className="font-mono text-foreground">{taskKey}</span> to authorize</span>
@@ -155,8 +178,8 @@ export function AuthorizeStageC({ taskKey }: { taskKey: string }) {
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction disabled={typed.trim() !== taskKey}
-            onClick={() => { setBusy(true); void act("/stage-c/authorization", { task_key: taskKey, minutes }, `Stage C authorized for ${taskKey} (${minutes} min)`).finally(() => setBusy(false)) }}>
+          <AlertDialogAction disabled={typed.trim() !== taskKey || body === null}
+            onClick={() => { if (body === null) return; setBusy(true); void act("/stage-c/authorization", body, `Stage C authorized for ${taskKey} (${minutes} min)`).finally(() => setBusy(false)) }}>
             Authorize {taskKey}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -186,13 +209,13 @@ export function RevokeStageC() {
 
 /** Emergency stop for the standing Stage C authorization only (POST /stage-c/standing/revoke). Always offered while a
  *  grant may be live, even on stale data. The toast uses the API's {revoked: bool}; `onDone` re-reads the Stage C
- *  state. No issue or renew control exists on the Desk. */
+ *  state. Issuing a new grant is IssueStanding (offered only when none is active). */
 export function RevokeStanding({ onDone }: { onDone: () => void }) {
   const { act } = useDesk()
   const [busy, setBusy] = useState(false)
   return (
     <Confirm title="Revoke the standing Stage C authorization?" action="Revoke standing authorization" destructive
-      description={<p>No new autonomous coding attempt can start under the standing grant. A run already in progress is not stopped by this; pause agents for that. Re-issuing is done on the host, not here.</p>}
+      description={<p>No new autonomous coding attempt can start under the standing grant. A run already in progress is not stopped by this; pause agents for that. A new grant can be issued afterwards.</p>}
       onConfirm={() => { setBusy(true); void act("/stage-c/standing/revoke", { reason: "emergency revoke from Founder Desk" }, standingRevokeMessage)
         .then(ok => { if (ok) onDone() }).finally(() => setBusy(false)) }}>
       <Button variant="outline" disabled={busy} className="h-11 text-destructive hover:text-destructive">
@@ -217,5 +240,83 @@ export function MarkReady({ taskKey, status, codeWrite, note }: { taskKey: strin
       onConfirm={() => { setBusy(true); void act(`/tasks/${encodeURIComponent(taskKey)}/status`, { status: "READY", actor: "founder", reason: "Marked READY from Founder Desk" }, `${taskKey} is READY`).finally(() => setBusy(false)) }}>
       <Button size="sm" className="h-9" disabled={busy}>{busy ? <Loader2 className="animate-spin" /> : <Play />}Mark READY</Button>
     </Confirm>
+  )
+}
+
+/** Close a task: POST /tasks/{key}/status CANCELLED (verified founder only; lib/founder-actions.ts decides when it is
+ *  offered). For a task released to Stage C the dialog says what happens to the handoff; the Handoffs page shows the
+ *  withdrawal as PENDING until Stage C confirms it. The API's refusal is shown as returned, never as done. */
+export function CloseTask({ taskKey, status, released }: { taskKey: string; status: string; released: boolean }) {
+  const { act } = useDesk()
+  const [busy, setBusy] = useState(false)
+  const note = closeNote(released)
+  return (
+    <Confirm title={`Close ${taskKey}?`} action="Close task" destructive
+      description={<>
+        <Facts items={[["Task", <span key="k" className="font-mono">{taskKey}</span>], ["Now", <Status key="s" value={status} />], ["After", "CANCELLED: no further work starts on it"]]} />
+        <p>A run already in progress is not killed; it stops at its next step, when it re-reads the task.</p>
+        {note && <p className="text-warning">{note}</p>}
+      </>}
+      onConfirm={() => { setBusy(true); void act(`/tasks/${encodeURIComponent(taskKey)}/status`, closeBody(taskKey), `${taskKey} closed`).finally(() => setBusy(false)) }}>
+      <Button size="sm" variant="outline" className="h-9 text-destructive hover:text-destructive" disabled={busy}>
+        {busy ? <Loader2 className="animate-spin" /> : <X />}Close task</Button>
+    </Confirm>
+  )
+}
+
+/** Accept the Stage C host for the deployed commit: POST /stage-c/acceptance (verified founder only). Nothing is sent:
+ *  the API takes the fresh all-PASS candidate the host wizard recorded and refuses on any mismatch, shown as returned. */
+export function AcceptHost({ onDone }: { onDone: () => void }) {
+  const { act } = useDesk()
+  const [busy, setBusy] = useState(false)
+  return (
+    <Confirm title="Accept the Stage C host?" action="Accept host"
+      description={<p>Records your acceptance of the Stage C host for the deployed commit, from the fresh all-PASS check the host recorded. The API refuses if the API and worker report different commits or the check is missing, stale or partial.</p>}
+      onConfirm={() => { setBusy(true); void act("/stage-c/acceptance", {}, "Stage C host accepted for the deployed commit")
+        .then(ok => { if (ok) onDone() }).finally(() => setBusy(false)) }}>
+      <Button size="sm" variant="outline" className="h-9" disabled={busy}>{busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}Accept host</Button>
+    </Confirm>
+  )
+}
+
+/** Issue the standing Stage C grant: POST /stage-c/standing (verified founder only) with the named files and limits.
+ *  The form refuses what can never be a repository file (lib/founder-actions.ts); the API re-checks every path against
+ *  the allowed Stage C files and binds the grant to the deployed commit. */
+export function IssueStanding({ onDone }: { onDone: () => void }) {
+  const { act } = useDesk()
+  const [busy, setBusy] = useState(false)
+  const [paths, setPaths] = useState("")
+  const [days, setDays] = useState("3")
+  const [perDay, setPerDay] = useState("1")
+  const req = standingRequest(paths, Number(days), Number(perDay))
+  return (
+    <AlertDialog>
+      <AlertDialogTrigger asChild>
+        <Button size="sm" variant="outline" className="h-9" disabled={busy}>{busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}Issue standing grant</Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Issue a standing Stage C authorization?</AlertDialogTitle>
+          <AlertDialogDescription asChild><div className="grid gap-3 text-sm">
+            <p>Lets Stage C start autonomous code attempts on exactly these files, for the deployed commit only, a few times a day, until it expires or you revoke it. It enables nothing else.</p>
+            <label className="grid gap-1"><span className="text-xs font-medium">Files (one per line)</span>
+              <Textarea value={paths} onChange={e => setPaths(e.target.value)} rows={4} className="font-mono text-xs" placeholder="app/example.py" /></label>
+            <div className="flex gap-3">
+              <label className="grid gap-1"><span className="text-xs font-medium">Days (1–7)</span>
+                <Input type="number" min={1} max={7} value={days} onChange={e => setDays(e.target.value)} className="h-9 w-24" /></label>
+              <label className="grid gap-1"><span className="text-xs font-medium">Runs per day (1–3)</span>
+                <Input type="number" min={1} max={3} value={perDay} onChange={e => setPerDay(e.target.value)} className="h-9 w-24" /></label>
+            </div>
+            {!req.ok && paths.trim() !== "" && <p role="alert" className="text-warning">{req.error}</p>}
+          </div></AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel className="h-11">Cancel</AlertDialogCancel>
+          <AlertDialogAction className="h-11" disabled={!req.ok}
+            onClick={() => { if (!req.ok) return; setBusy(true); void act("/stage-c/standing", req.body, "Standing Stage C authorization issued")
+              .then(ok => { if (ok) onDone() }).finally(() => setBusy(false)) }}>Issue grant</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   )
 }

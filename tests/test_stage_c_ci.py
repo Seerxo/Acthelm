@@ -90,8 +90,8 @@ def test_green_ci_on_the_published_commit_is_ready_to_merge():
     ("forged_audit_id", REPOSITORY, None),
     ("mismatched_audit_record", REPOSITORY, None),
     ("github_commented_is_not_approval", REPOSITORY, [{"state": "COMMENTED", "login": "chatgpt-codex-connector"}]),
-])
-def test_green_ci_does_not_advance_without_exact_independent_approval(case, repository, external_review):
+], ids=["no-approval", "self-review", "stale", "pub-mismatch", "forged-audit", "audit-mismatch", "gh-comment"])
+def test_no_advance_without_exact_approval(case, repository, external_review):
     db, task = _task()
     improvement = deepcopy(task.context["improvement"])
     if case in ("missing_approval", "github_commented_is_not_approval"):
@@ -138,7 +138,7 @@ def test_closed_pr_with_another_head_does_not_abandon():
     assert task.context == before
 
 
-def test_green_ci_without_repository_and_target_identity_fails_closed():
+def test_ci_without_repo_id_fails_closed():
     db, task = _task()
 
     out = _ci_ingest(db, task, facts(OK))
@@ -196,8 +196,8 @@ def test_a_fork_run_awaiting_workflow_approval_waits_and_is_never_a_repair():
 
 
 @pytest.mark.parametrize("timestamp", ["expired", "missing", "invalid", "future"])
-@pytest.mark.parametrize("conclusion", ["action_required", "cancelled"])
-def test_a_human_dependent_ci_result_needs_an_unexpired_recorded_deadline(timestamp, conclusion):
+@pytest.mark.parametrize("conclusion", ["action_required", "cancelled"], ids=["action-req", "cancelled"])
+def test_human_ci_needs_unexpired_deadline(timestamp, conclusion):
     db, t = _task()
     check = {"name": "test", "status": "completed", "conclusion": conclusion}
     assert _ingest(db, t, facts(check))["outcome"] == "WAITING"
@@ -241,7 +241,7 @@ def test_a_republished_repair_gets_its_own_ci_wait_deadline():
 
 
 @pytest.mark.parametrize("conclusion", ["cancelled", "skipped", "neutral", "stale"])
-def test_a_run_that_ended_without_a_result_waits_a_bounded_time_then_blocks(conclusion):
+def test_no_result_run_waits_then_blocks(conclusion):
     """A required run that finished cancelled/skipped/neutral/stale proves nothing. A re-run may still come, so it
     waits, but only ENDED_GRACE after CI began: an unattended task must not hang forever. Never a repair."""
     db, t = _task()
@@ -278,7 +278,7 @@ def _ready():
     return db, t
 
 
-def test_the_founders_merge_of_the_published_commit_is_recorded_from_github_evidence():
+def test_founder_merge_recorded_from_gh():
     db, t = _ready()
     assert _ingest(db, t, facts(OK), founder_login=FOUNDER, tracked_branch="main")["outcome"] == "WAITING"
     out = _ingest(db, t, merged(), founder_login=FOUNDER, tracked_branch="main")
@@ -291,7 +291,7 @@ def test_the_founders_merge_of_the_published_commit_is_recorded_from_github_evid
     assert h["evidence"]["merge_authorization_id"] is None
 
 
-def test_founder_merge_is_not_recorded_if_review_eligibility_was_tampered_after_ci():
+def test_tampered_review_merge_not_recorded():
     db, task = _ready()
     improvement = deepcopy(task.context["improvement"])
     improvement["approval"]["review_stage_at"] = "old-review"
@@ -315,8 +315,8 @@ def test_founder_merge_is_not_recorded_if_review_eligibility_was_tampered_after_
     ("another base branch", {"base_ref": "release"}, FOUNDER),
     ("a different head than published", {"head": OTHER}, FOUNDER),
     ("no merge commit", {"merge_commit": None}, FOUNDER),
-])
-def test_a_merge_that_is_not_provably_the_founders_is_never_recorded(name, kw, founder):
+], ids=["other-login", "bot", "no-merged-by", "no-founder", "draft", "other-base", "other-head", "no-merge-sha"])
+def test_non_founder_merge_never_recorded(name, kw, founder):
     db, t = _ready()
     out = _ingest(db, t, merged(**kw), founder_login=founder, tracked_branch="main")
     # Break caught: automation declares a change merged on the founder's behalf without proof.
@@ -331,7 +331,7 @@ def test_a_merge_before_ci_passed_is_not_recorded():
     assert stage(t) == "PR_OPEN"
 
 
-def test_ci_completed_before_the_founders_merge_is_recognized_when_observed_late():
+def test_ci_before_merge_seen_when_late():
     db, task = _task()
     now = datetime.now(timezone.utc)
     evidence = {**merged(), "ci_completed_at": (now + timedelta(seconds=1)).isoformat(),
@@ -372,7 +372,7 @@ def test_system_merge_block_recovers_only_after_complete_premerge_proof_arrives(
 
 
 @pytest.mark.parametrize("case", ["missing_ci_time", "late_ci", "wrong_actor", "different_merge"])
-def test_system_merge_block_stays_blocked_without_the_same_premerge_proof(case):
+def test_system_block_stays_without_proof(case):
     db, task = _task()
     _ingest(db, task, merged(), founder_login=FOUNDER)
     now = datetime.now(timezone.utc)
@@ -459,8 +459,10 @@ def test_ready_to_merge_system_block_recovers_with_timestamped_proof():
 
 @pytest.mark.parametrize("case", ["missing_ci_time", "missing_merge_time", "naive_time", "ci_after_merge",
                                  "pending_ci", "wrong_head", "untrusted_status", "review_after_merge",
-                                 "forged_review", "wrong_actor", "blocked", "repair"])
-def test_late_observation_never_substitutes_for_premerge_proof(case):
+                                 "forged_review", "wrong_actor", "blocked", "repair"],
+                         ids=["no-ci-time", "no-merge-time", "naive-time", "ci-late", "pending-ci", "wrong-head",
+                              "untrusted", "review-late", "forged-rev", "wrong-actor", "blocked", "repair"])
+def test_late_obs_never_substitutes_proof(case):
     db, task = _task()
     now = datetime.now(timezone.utc)
     evidence = {**merged(), "ci_completed_at": (now + timedelta(seconds=1)).isoformat(),
@@ -529,7 +531,7 @@ def _status(context, state, id=1, creator=PUBLISHER):
 
 @pytest.mark.parametrize("workflows", [set(), {".github/workflows/ci.yml"}])
 @pytest.mark.parametrize("timestamps", [True, False])
-def test_github_ci_completion_time_comes_from_all_latest_required_checks(workflows, timestamps):
+def test_ci_time_from_all_latest_checks(workflows, timestamps):
     def run(argv, **kwargs):
         if "/pulls/" in argv[4]:
             return SimpleNamespace(returncode=0, stdout=json.dumps({**merged(), "merged_at": "2026-10-14T20:19:21Z"}))
@@ -552,7 +554,7 @@ def test_github_ci_completion_time_comes_from_all_latest_required_checks(workflo
         ("2026-10-14T20:19:17+00:00" if workflows else "2026-10-14T20:19:11+00:00") if timestamps else None)
 
 
-def test_gh_facts_reads_only_the_configured_workflow_and_trusted_statuses_on_the_pr_head():
+def test_gh_facts_reads_only_trusted_pr_head():
     calls = []
     def run(argv, **kw):
         calls.append(argv)
@@ -572,6 +574,8 @@ def test_gh_facts_reads_only_the_configured_workflow_and_trusted_statuses_on_the
             {"path": ".github/workflows/other.yml", "name": "x", "head_sha": SHA, "status": "completed", "conclusion": "failure", "run_number": 9, "run_attempt": 1, "head_repo": "o/r"}]}))
     out = stage_c_ci.gh_facts("o/r", 81, {".github/workflows/ci.yml"}, publisher=PUBLISHER,
                               status_contexts=REQUIRED, run=run)
+    receipts = out.pop("ci_receipts")
+    assert [r["name"] for r in receipts] == ["test", *REQUIRED]
     assert out == {"state": "open", "merged": False, "head_sha": SHA,
                    "head_ref": "task/TASK-0070", "head_repo": "o/r", "checks_complete": True,
                    "draft": False, "base_ref": "main", "merged_by": None, "merge_commit": None,
@@ -637,7 +641,7 @@ def test_circleci_only_pr_observation_does_not_need_actions_permission():
 
 
 @pytest.mark.parametrize("unused_statuses", [None, {"not": "a list"}, [None]])
-def test_actions_only_pr_observation_does_not_read_unused_commit_statuses(unused_statuses):
+def test_actions_only_skips_commit_statuses(unused_statuses):
     calls = []
     workflows = {".github/workflows/frontend.yml", ".github/workflows/python-tests.yml"}
 
@@ -669,7 +673,7 @@ def test_pr_observation_without_any_required_ci_source_is_refused():
 
 
 @pytest.mark.parametrize("total", [-1, 0, 2, True, 100])
-def test_pr_workflow_pages_must_be_complete_and_bounded(total):
+def test_workflow_pages_complete_and_bounded(total):
     rows = [{"path": ".github/workflows/ci.yml", "name": "test", "head_sha": SHA, "status": "completed",
              "conclusion": "success", "run_number": 1, "run_attempt": 1, "updated_at": "2026-10-14T20:19:17Z"}]
     if total == 100:
@@ -683,7 +687,7 @@ def test_pr_workflow_pages_must_be_complete_and_bounded(total):
     assert result["checks_complete"] is False and result["ci_completed_at"] is None
 
 
-def test_latest_status_is_chosen_by_id_so_a_newer_pending_or_failure_invalidates_success():
+def test_newer_status_invalidates_success():
     raw = [_status(REQUIRED[0], "success", id=5), _status(REQUIRED[0], "pending", id=9),
            _status(REQUIRED[1], "success", id=2), _status(REQUIRED[1], "failure", id=7)]
     out = stage_c_ci.latest_statuses(raw, REQUIRED, PUBLISHER)
@@ -759,7 +763,7 @@ def test_a_valid_founder_merge_after_green_ci_is_still_recorded():
     assert out == {"outcome": "MERGED"} and stage(t) == "MERGED"
 
 
-def test_direct_founder_merge_after_pre_authorization_does_not_claim_script_execution():
+def test_direct_merge_no_script_execution():
     db, t = _ready()
     approval = t.context["improvement"]["approval"]
     authorization = audit.record(db, actor="scripts/merge-pr", action="improvement.merge_authorized",
@@ -776,7 +780,7 @@ def test_direct_founder_merge_after_pre_authorization_does_not_claim_script_exec
     assert evidence["merge_authorization_id"] == authorization.id
 
 
-def test_a_missing_or_pending_circleci_status_waits_even_when_actions_is_green():
+def test_missing_circleci_status_waits():
     db, t = _task()
     assert _ci_ingest(db, t, facts(OK, statuses={REQUIRED[0]: "success"}), repository=REPOSITORY,
                       tracked_branch="main") == {"outcome": "WAITING",
@@ -867,7 +871,7 @@ def test_b5_a_fork_pr_counts_only_the_forks_runs():
     {"event": "push"},
     {"event": None},
 ])
-def test_b5_same_sha_green_run_with_wrong_or_missing_identity_is_not_evidence(changed):
+def test_b5_wrong_id_green_not_evidence(changed):
     pr = {**facts(), "head_repo": "seerxo-agent/os", "draft": False,
           "merged_by": None, "merge_commit": None}
     row = {"path": ".github/workflows/ci.yml", "name": "test", "head_sha": SHA,
@@ -955,7 +959,7 @@ def test_ready_whose_approval_no_longer_binds_is_blocked_even_while_ci_reruns():
 
 
 @pytest.mark.parametrize("changed", ["tested_fingerprint", "published_fingerprint", "review_at", "branch", "coder"])
-def test_ready_rechecks_full_review_binding_while_ci_reruns(changed):
+def test_ready_rechecks_review_while_rerun(changed):
     db, task = _ready()
     imp = deepcopy(task.context["improvement"])
     review = next(h for h in reversed(imp["history"]) if h["stage"] == "INDEPENDENT_REVIEW")

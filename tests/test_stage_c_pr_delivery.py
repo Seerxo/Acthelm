@@ -42,8 +42,8 @@ def transport(monkeypatch, result, candidates):
     subprocess.TimeoutExpired("gh", 60),
     subprocess.CalledProcessError(1, "gh", stderr="private response"),
     "", "unexpected response", "https://github.com/other/repo/pull/101",
-])
-def test_lost_or_invalid_create_response_recovers_one_exact_open_pr(monkeypatch, result):
+], ids=["timeout", "gh-error", "empty", "unexpected", "other-repo"])
+def test_lost_create_response_recovers_one_pr(monkeypatch, result):
     writes, reads = transport(monkeypatch, result, [pull()])
     opener = stage_c_runner.gh_pr_opener("Fixture/Repo", "main")
     assert opener("task/TASK-0101", "title", "body", SHA) == URL
@@ -73,7 +73,7 @@ def test_valid_create_response_does_not_poll_or_create_again(monkeypatch):
     lambda p: p.update(html_url="https://github.com/fixture/repo/pull/999"),
     lambda p: p.update(html_url="https://github.com/fixture/repo/pull/101?unknown=1"),
 ])
-def test_unproven_pr_identity_fails_closed_without_repeating_create(monkeypatch, mutate):
+def test_unproven_pr_identity_fails_closed(monkeypatch, mutate):
     candidate = deepcopy(pull())
     mutate(candidate)
     writes, reads = transport(monkeypatch, subprocess.TimeoutExpired("gh", 60), [candidate])
@@ -84,7 +84,7 @@ def test_unproven_pr_identity_fails_closed_without_repeating_create(monkeypatch,
 
 @pytest.mark.parametrize("candidates", [[], [pull(), pull()], {}, None, [None],
                                         RuntimeError("private API response")])
-def test_missing_ambiguous_or_unavailable_lookup_does_not_authorize_delivery(monkeypatch, candidates):
+def test_ambiguous_lookup_not_authorize_delivery(monkeypatch, candidates):
     writes, reads = transport(monkeypatch, subprocess.TimeoutExpired("gh", 60), candidates)
     with pytest.raises(RuntimeError, match="publication could not be verified") as error:
         stage_c_runner.gh_pr_opener("fixture/repo", "main")("task/TASK-0101", "t", "b", SHA)
@@ -92,7 +92,8 @@ def test_missing_ambiguous_or_unavailable_lookup_does_not_authorize_delivery(mon
     assert len(writes) == len(reads) == 1
 
 
-@pytest.mark.parametrize("sha", [None, "", "main", "A" * 40, "a" * 39])
+@pytest.mark.parametrize("sha", [None, "", "main", "A" * 40, "a" * 39],
+                         ids=["none", "empty", "branch", "upper", "short"])
 def test_creation_requires_the_exact_publish_commit(monkeypatch, sha):
     writes, reads = transport(monkeypatch, URL, [])
     with pytest.raises(ValueError):
@@ -116,7 +117,7 @@ def test_b5_fork_pr_is_created_from_owner_branch_and_recovered_only_from_that_fo
 
 
 @pytest.mark.parametrize("head_repo", ["Fixture/Repo", "attacker/repo", "agent/other"])
-def test_b5_lookup_refuses_a_pr_whose_head_is_not_the_configured_fork(monkeypatch, head_repo):
+def test_b5_lookup_refuses_pr_not_from_fork(monkeypatch, head_repo):
     transport(monkeypatch, subprocess.TimeoutExpired("gh", 60), [fork_pull(head_repo)])
     with pytest.raises(RuntimeError, match="publication could not be verified"):
         stage_c_runner.gh_pr_opener("fixture/repo", "main", "agent/repo")("task/TASK-0101", "t", "b", SHA)

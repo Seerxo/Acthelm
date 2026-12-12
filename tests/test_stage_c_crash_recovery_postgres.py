@@ -108,7 +108,9 @@ def _task_state(engine):
 
 
 @pytest.mark.parametrize("point,reviewers_down", [(p, False) for p in POINTS] +
-                         [("before_publish", True), ("during_open_pr", True)])
+                         [("before_publish", True), ("during_open_pr", True)],
+                         ids=["coder-start", "after-start", "coder-run", "pre-publish", "open-pr",
+                              "pre-pub-down", "open-pr-down"])
 def test_kill_at_stage_c_boundary_then_recovery(tmp_path, point, reviewers_down):
     fixture = tmp_path / "fixture"
     fixture.mkdir()
@@ -164,7 +166,7 @@ def test_ambiguous_pr_publication_stays_blocked_even_if_the_remote_branch_disapp
 
 
 @pytest.mark.parametrize("missing_remote", [False, True])
-def test_terminal_publication_failure_is_observed_after_a_read_only_restart(tmp_path, missing_remote):
+def test_terminal_publication_failure_seen(tmp_path, missing_remote):
     fixture = tmp_path / "fixture"
     fixture.mkdir()
     schema = _new_schema(fixture)

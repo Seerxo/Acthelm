@@ -42,7 +42,7 @@ from urllib.parse import quote
 
 from sqlalchemy.orm import Session
 
-from app import (audit, coder_diff, coder_source, merge_authorization, models, providers, repo_guardian,
+from app import (audit, coder_diff, coder_source, control, merge_authorization, models, providers, repo_guardian,
                  repo_guardian_github, stage_c)
 from app.redact import (_CREDENTIAL, _CREDENTIAL_SHAPES, _ENV_ASSIGN, _KV_BASE, _WITHHELD,  # noqa: F401 (re-exported)
                         _has_credential, _has_jose_header, _jwts, _must_withhold, _redact, _redact_secrets)
@@ -156,15 +156,28 @@ class CoderFailed(RuntimeError):
 
 
 def run(db: Session, task: models.Task, job: Job, coder: Coder, checks: Checks, workdir: Path,
-        ttl: timedelta = timedelta(minutes=30), *, before_write: Callable[[], None] | None = None) -> dict:
+        ttl: timedelta = timedelta(minutes=30), *, before_write: Callable[[], None] | None = None,
+        run_id: int | None = None, keep_lease: bool = False, lease_token: int | None = None) -> dict:
     """One attempt. Outcomes: LEASE_BUSY, CODER_FAILED, REJECTED, CHECKS_FAILED, LEASE_LOST,
     READY_FOR_REVIEW. Only READY_FOR_REVIEW leaves the task at INDEPENDENT_REVIEW; failures
-    leave it at IMPLEMENTING for a bounded repair the caller decides on."""
+    leave it at IMPLEMENTING for a bounded repair the caller decides on.
+
+    The lease is released on every outcome, except that with keep_lease a READY_FOR_REVIEW hands it to the caller
+    (out["lease_token"]): the run's review and publication stay under the same lease, and the caller releases it.
+    With lease_token (the caller's own lease, reserved before the attempt) that token is renewed, never rotated or
+    released here: the caller releases it in the run's final commit, whatever the outcome."""
+    kept = lease_token is not None
     root = Path(workdir) / job.task_key
     if root.exists():
         raise FileExistsError(f"{root} exists; clean up the previous attempt first")
-    token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl)
-    db.commit()
+    if lease_token is not None:
+        token = lease_token if stage_c.renew(db, job.repository, lease_token, ttl) else None
+        db.commit()
+        if token is None:
+            return {"outcome": "LEASE_LOST", "detail": f"{job.repository} lease not held by this run"}
+    else:
+        token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl, run_id=run_id)
+        db.commit()
     if token is None:
         return {"outcome": "LEASE_BUSY", "detail": f"{job.repository} is leased by another task"}
     try:
@@ -201,6 +214,10 @@ def run(db: Session, task: models.Task, job: Job, coder: Coder, checks: Checks, 
                                                job.allowed_new)
             if changed_context := sorted(set(change["modified"]) - set(job.paths)):
                 raise coder_diff.RejectedChange(f"read-only context changed: {', '.join(changed_context)}")
+            # The write scope is the task's granted paths and nothing else, and never a hard-denied file (stage_c_scope).
+            from app import stage_c_scope   # late: the scope module reads the project profile
+            if outside := stage_c_scope.outside([*change["modified"], *change["added"]], [*job.paths, *job.allowed_new]):
+                raise coder_diff.RejectedChange(f"change outside the granted write scope: {', '.join(outside)}")
             worktree = stage_c.prepare_worktree(job.mirror, root / "worktrees", job.task_key, job.base)
             coder_diff.apply_to_worktree(worktree, change["diff"], change["fingerprint"])
         except coder_diff.RejectedChange as e:
@@ -254,13 +271,15 @@ def run(db: Session, task: models.Task, job: Job, coder: Coder, checks: Checks, 
             stage_c.advance(db, task, "IMPLEMENTING", HOLDER, evidence)
             return _stop(db, "CHECKS_REPEATED" if repeated else "CHECKS_FAILED", summary, fingerprint=fingerprint)
         stage_c.advance(db, task, "INDEPENDENT_REVIEW", HOLDER, evidence)
+        kept = kept or keep_lease
         return _stop(db, "READY_FOR_REVIEW", summary, fingerprint=fingerprint,
-                     diff=change["diff"], worktree=str(worktree))
+                     diff=change["diff"], worktree=str(worktree), **({"lease_token": token} if kept else {}))
     finally:
-        try:
-            stage_c.release(db, job.repository, token)
-        except stage_c.LeaseLost:
-            pass  # someone else holds it now; theirs to release
+        if not kept:
+            try:
+                stage_c.release(db, job.repository, token)
+            except stage_c.LeaseLost:
+                pass  # someone else holds it now; theirs to release
         db.commit()
 
 
@@ -273,6 +292,109 @@ def discard(job: Job, workdir: Path) -> None:
     git = ["git", "-C", str(job.mirror)]
     subprocess.run([*git, "worktree", "prune"], check=True, capture_output=True, timeout=60)
     subprocess.run([*git, "branch", "-D", "-q", f"task/{job.task_key}"], capture_output=True, timeout=60)
+
+
+# --------------------------------------------------------------------------- durable delivery bundle (B5)
+# A delivered commit lives in the job directory and the mirror's task/<KEY> branch until publication, and discard()
+# removes both. The bundle is the durable copy: written at DELIVERY_READY under a root outside the job directory, its
+# sha256, base and commit recorded in the delivery evidence. Publication verifies the bytes against that record.
+
+DELIVERY_REF = "refs/stage-c/delivery/{key}"
+_FULL_SHA = r"^[0-9a-f]{40}$"
+
+
+class DeliveryBundleRefused(Exception):
+    """The durable delivery bundle cannot be trusted for publication. `code` is the named stop state."""
+
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+
+
+def write_delivery_bundle(mirror: Path, base: str, commit: str, root: Path, key: str) -> dict:
+    """Write `base..commit` as a git bundle at `root/<KEY>-<commit>.bundle` and return its evidence. The bundle is
+    created from a temporary named ref (a bare SHA range carries no ref and yields no bundle), which is removed again.
+    An existing bundle for the same commit is kept only if its bytes are identical."""
+    if not stage_c.TASK_KEY.fullmatch(key):
+        raise ValueError(f"invalid task key {key!r}")
+    if not (re.fullmatch(_FULL_SHA, base) and re.fullmatch(_FULL_SHA, commit)):
+        raise ValueError("delivery bundle needs full commit SHAs")
+    ref = DELIVERY_REF.format(key=key)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{key}-{commit}.bundle"
+    tmp = root / f".{key}-{commit}.{os.getpid()}.tmp"
+    _git(mirror, "update-ref", ref, commit)
+    try:
+        _git(mirror, "bundle", "create", str(tmp), ref, f"^{base}")
+    finally:
+        _git(mirror, "update-ref", "-d", ref)
+    try:
+        if _git(mirror, "bundle", "list-heads", str(tmp)).split()[:2] != [commit, ref]:
+            raise DeliveryBundleRefused("bundle_commit_mismatch", "the bundle does not carry exactly the commit")
+        _git(mirror, "bundle", "verify", str(tmp))
+        digest = hashlib.sha256(tmp.read_bytes()).hexdigest()
+        if path.exists():
+            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise DeliveryBundleRefused("bundle_hash_mismatch", "an existing bundle for this commit differs")
+        else:
+            os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"path": str(path), "sha256": digest, "base": base, "commit": commit}
+
+
+def verify_delivery_bundle(mirror: Path, evidence: dict, key: str) -> None:
+    """Publication's check before it uses a durable bundle: the file's bytes match the recorded sha256, it carries
+    exactly the recorded commit under the task's ref, its prerequisite is present, and the commit's parent is the
+    recorded base. Raises DeliveryBundleRefused with a named code; never writes a ref."""
+    b = evidence.get("bundle") if isinstance(evidence, dict) else None
+    if not isinstance(b, dict) or not isinstance(b.get("path"), str) or not isinstance(b.get("sha256"), str):
+        raise DeliveryBundleRefused("bundle_missing", "no bundle in the delivery evidence")
+    commit, base = evidence.get("commit"), evidence.get("base")
+    if b.get("commit") != commit or b.get("base") != base:
+        raise DeliveryBundleRefused("bundle_commit_mismatch", "bundle and evidence name different commits")
+    try:
+        data = Path(b["path"]).read_bytes()
+    except OSError as e:
+        raise DeliveryBundleRefused("bundle_missing", type(e).__name__) from e
+    if hashlib.sha256(data).hexdigest() != b["sha256"]:
+        raise DeliveryBundleRefused("bundle_hash_mismatch", "bundle bytes differ from the recorded sha256")
+    ref = DELIVERY_REF.format(key=key)
+    try:
+        heads = _git(mirror, "bundle", "list-heads", b["path"]).split()[:2]
+        _git(mirror, "bundle", "verify", b["path"])
+        if heads != [commit, ref]:
+            raise DeliveryBundleRefused("bundle_commit_mismatch", "the bundle carries another commit")
+        if not isinstance(commit, str) or not re.fullmatch(_FULL_SHA, commit):
+            raise DeliveryBundleRefused("bundle_commit_mismatch", "recorded commit is not a full SHA")
+        if _present(mirror, commit):   # else ensure_delivery_commit checks the parent once the commit is fetched
+            _check_parent(mirror, commit, base)
+    except subprocess.CalledProcessError as e:
+        raise DeliveryBundleRefused("bundle_invalid", (e.stderr or b"").decode(errors="replace")[:200]) from e
+
+
+def ensure_delivery_commit(mirror: Path, evidence: dict, key: str) -> None:
+    """After verify_delivery_bundle: put the recorded commit back into the mirror when discard() removed it. Its
+    objects come only from the verified bundle file; the caller has already checked the bundle against the evidence."""
+    commit, base = evidence.get("commit"), evidence.get("base")
+    if not _present(mirror, commit):
+        try:
+            _git(mirror, "bundle", "unbundle", evidence["bundle"]["path"])   # imports objects only; writes no ref
+        except subprocess.CalledProcessError as e:
+            raise DeliveryBundleRefused("bundle_invalid", (e.stderr or b"").decode(errors="replace")[:200]) from e
+        if _git(mirror, "cat-file", "-t", commit).strip() != "commit":
+            raise DeliveryBundleRefused("bundle_missing", "the recorded commit is not in the bundle")
+    _check_parent(mirror, commit, base)
+
+
+def _present(mirror: Path, commit: str) -> bool:
+    return subprocess.run(["git", "-C", str(mirror), "cat-file", "-e", f"{commit}^{{commit}}"],
+                          capture_output=True).returncode == 0
+
+
+def _check_parent(mirror: Path, commit: str, base: str) -> None:
+    if _git(mirror, "rev-parse", "--verify", f"{commit}^") != base:
+        raise DeliveryBundleRefused("bundle_base_mismatch", "the commit's parent is not the recorded base")
 
 
 # --------------------------------------------------------------------------- independent review
@@ -477,7 +599,14 @@ def _outgoing_credentials(diff: bytes) -> list[str]:
             added.setdefault(path, []).append(line[1:])
     # Per file, each added line and all added lines joined: a token split over adjacent literals is caught too.
     for path, lines in added.items():
-        if any(_CREDENTIAL.search(line) or _jwts(line) for line in lines) or _has_credential("\n".join(lines)):
+        if len(lines) == 1:
+            found = _has_credential(lines[0])
+        else:
+            found = any(
+                _CREDENTIAL.search(line) or _jwts(line)
+                for line in lines
+            ) or _has_credential("\n".join(lines))
+        if found:
             leaked.append(path)
     return leaked
 
@@ -504,6 +633,69 @@ class PrivacyGateError(Exception):
 
 class PushLeaseConflict(PrivacyGateError):
     """A readable remote task branch conflicts with the expected publication lease."""
+
+
+class RefreshRefused(ValueError):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def refresh_chain(mirror: Path, number: int, published: str, final_head: str, merge_commit: str, *,
+                  repository: str = "seerxo/acthelm", remote: str | None = None,
+                  pr_commits: list[str] | None = None) -> dict:
+    """Prove every moved PR commit is a clean merge of target-branch history."""
+    if (type(number) is not int or number <= 0 or
+            any(not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
+                for sha in (published, final_head, merge_commit))):
+        raise RefreshRefused("REQUEST_MISMATCH")
+    remote = remote or f"https://github.com/{repository}.git"
+    protocol = "file" if Path(remote).is_absolute() else "https"
+    _git_bytes(mirror, "fetch", "--no-tags", remote,
+               f"+refs/pull/{number}/head:refs/e1/pr/{number}",
+               "+refs/heads/main:refs/e1/main", protocol=protocol)
+    git = lambda *args: _git_bytes(mirror, *args).decode().strip()
+    if git("rev-parse", f"refs/e1/pr/{number}") != final_head:
+        raise RefreshRefused("REQUEST_MISMATCH")
+    if pr_commits is None:
+        out = subprocess.run(["gh", "api", "--method", "GET",
+                              f"repos/{repository}/pulls/{number}/commits?per_page=100", "--jq", ".[].sha"],
+                             capture_output=True, text=True, timeout=20)
+        if out.returncode:
+            raise RuntimeError("PR commit list unavailable")
+        pr_commits = out.stdout.splitlines()
+    main = git("rev-list", "--first-parent", "refs/e1/main").splitlines()
+    if merge_commit not in main:
+        raise RefreshRefused("MERGE_FACTS")
+    merge_parents = git("rev-list", "--parents", "-n", "1", merge_commit).split()
+    if len(merge_parents) != 2:
+        raise RefreshRefused("MERGE_FACTS")
+    landed_base = merge_parents[1]
+    commits = git("rev-list", "--first-parent", "--reverse", f"{published}..{final_head}").splitlines()
+    if not commits or pr_commits != [published, *commits]:
+        raise RefreshRefused("EXTRA_COMMIT")
+    branch_only = set(git("rev-list", final_head, f"^{published}", f"^{landed_base}").splitlines())
+    if branch_only != set(commits):
+        raise RefreshRefused("EXTRA_COMMIT")
+    updates = []
+    previous = published
+    for sha in commits:
+        parents = git("rev-list", "--parents", "-n", "1", sha).split()
+        if len(parents) != 3 or parents[1] != previous or parents[2] not in main:
+            raise RefreshRefused("EXTRA_COMMIT")
+        expected = subprocess.run(["git", "--no-pager", "-C", str(mirror), "merge-tree", "--write-tree",
+                                   parents[1], parents[2]], env=coder_diff._env(), capture_output=True, timeout=30)
+        tree = git("rev-parse", f"{sha}^{{tree}}")
+        if expected.returncode not in (0, 1):
+            raise RuntimeError("merge-tree unavailable")
+        if expected.returncode == 1 or expected.stdout.decode().strip() != tree:
+            raise RefreshRefused("CONFLICT_RESOLVED")
+        updates.append({"sha": sha, "p1": parents[1], "p2": parents[2], "tree": tree})
+        previous = sha
+    if updates[-1]["p2"] != landed_base or git("rev-parse", f"{merge_commit}^{{tree}}") != git("rev-parse", f"{final_head}^{{tree}}"):
+        raise RefreshRefused("NOT_UP_TO_DATE")
+    return {"published_head": published, "refreshed_heads": commits, "update_merges": updates,
+            "fingerprint_base": landed_base}
 
 
 def _git_bytes(repo: Path, *args: str, protocol: str = "") -> bytes:
@@ -804,6 +996,17 @@ def _privacy_gate(worktree: Path, base: str, sha: str, task: models.Task, public
         raise PrivacyGateError("unreadable") from None
 
 
+def _unpublished_back_to_base(worktree: Path, base: str, remote: str, branch: str, protocol: str) -> None:
+    """After a refused push: if the fork has no such branch, un-commit (the change stays staged), so the retry takes the
+    normal scanned push path instead of the recovery path, which assumes a pushed commit (TASK-0007, 2026-11-09).
+    A branch that exists, or an unreadable remote, keeps the commit: recovery then verifies it as before."""
+    try:
+        if _git(worktree, "ls-remote", remote, f"refs/heads/{branch}", protocol=protocol).strip() == "":
+            _git(worktree, "reset", "-q", "--soft", base)
+    except Exception:
+        pass
+
+
 def _privacy_stop(db: Session, worktree: Path, base: str, sha: str, task: models.Task, texts: dict[str, str],
                   remote: str | None = None, protocol: str = "", expected_remote: str | None = None) -> dict | None:
     """None when `sha` may be published; else the BLOCKED outcome, naming categories, paths and lines only."""
@@ -842,7 +1045,8 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             open_pr: PrOpener, ttl: timedelta = timedelta(minutes=10),
             before_publish: Callable[[], None] | None = None,
             find_pr: Callable[[str, str], str] | None = None,
-            pr_absent: Callable[[str], bool] | None = None) -> dict:
+            pr_absent: Callable[[str], bool] | None = None, existing: str | None = None,
+            run_id: int | None = None, lease_token: int | None = None) -> dict:
     """Push task/<KEY> and open its PR. Outcomes: NOT_APPROVED, LEASE_BUSY, DRIFT, LEASE_LOST,
     PUSH_FAILED, PR_FAILED (branch pushed, delivery unverified), PR_OPEN.
 
@@ -851,7 +1055,13 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
     reviewer did not see can ride along). An existing reviewed commit is recovered read-only.
     The refspec is built here from the validated task key:
     task/<KEY> is only created, or after a repair replaced at exactly the commit this task last
-    published, so no one else's work, main or any other ref can be written."""
+    published, so no one else's work, main or any other ref can be written.
+    `existing` (B5, an import's founder-authorized publication): the recorded delivery commit, already on task/<KEY>.
+    It is published as is, never re-committed (its SHA is what the merge gate binds), through the same privacy scan,
+    lease, push and PR_OPEN record; `before_publish` runs again right before its push.
+
+    With lease_token (the caller's lease, kept since run()) publication renews that exact lease instead of taking a
+    new one, LEASE_LOST if it is no longer current, and leaves releasing it to the caller."""
     imp = dict((task.context or {}).get("improvement") or {})
     if imp.get("stage") != "INDEPENDENT_REVIEW" or task.key != job.task_key:
         raise ValueError(f"{task.key}: publish needs INDEPENDENT_REVIEW for its own job")
@@ -862,7 +1072,12 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
     if protocol is None:
         raise ValueError("remote must be an https URL or an absolute local path")
     branch = f"task/{task.key}"
-    token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl)
+    if lease_token is not None:
+        token = lease_token
+        if not stage_c.renew(db, job.repository, token, ttl):
+            return _stop(db, "LEASE_LOST", "lease expired or was taken before publication")
+    else:
+        token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl, run_id=run_id)
     db.commit()
     if token is None:
         return {"outcome": "LEASE_BUSY", "detail": f"{job.repository} is leased by another task"}
@@ -897,7 +1112,16 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             return _stop(db, "DRIFT", _redact(e.stderr.decode(errors="replace")))
         if on_branch != branch or actual != expected:
             return _stop(db, "DRIFT", f"worktree is not {branch} at base + the approved diff")
-        if head != job.base:
+        if existing is not None and head != existing:
+            # B5: only the recorded delivery commit is ever published for an import, never a new commit of its tree.
+            return _stop(db, "DRIFT", "worktree HEAD is not the recorded delivery commit; not published")
+        fresh = False   # the recorded delivery commit, not yet on the remote: published below, never re-committed
+        if existing is not None:
+            try:
+                fresh = _git(worktree, "ls-remote", remote, f"refs/heads/{branch}", protocol=protocol) == ""
+            except subprocess.CalledProcessError:
+                return _stop(db, "PUSH_FAILED", "the publish remote could not be read")
+        if head != job.base and not fresh:
             # A process may have died after the push/create but before PR_OPEN committed.
             # Recognize only the exact reviewed commit; this path never writes to GitHub.
             parents = _git(worktree, "rev-list", "--parents", "-n", "1", head).split()
@@ -938,6 +1162,8 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
                         raise PrivacyGateError("unreadable")
                 except Exception:
                     return _stop(db, PRIVACY_ERROR, "privacy publication binding changed; not published")
+                if existing is not None:
+                    before_publish("pr")   # B5: the import's authority is re-checked right before the PR is created
                 try:
                     url = open_pr(branch, pr_title, pr_body, head)
                 except Exception:
@@ -945,8 +1171,11 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             stage_c.advance(db, task, "PR_OPEN", HOLDER, {"branch": branch, "commit": head,
                               "fingerprint": approved, "pr": url, "recovered": True})
             return _stop(db, "PR_OPEN", url, branch=branch, commit=head, pr=url)
-        _git(worktree, "commit", "-q", "--no-verify", "-m", commit_message)
-        commit = _git(worktree, "rev-parse", "HEAD")
+        if not fresh:
+            _git(worktree, "commit", "-q", "--no-verify", "-m", commit_message)
+        # An import publishes exactly the recorded commit the authority check names, never a re-read HEAD: every later
+        # check (privacy binding, HEAD == commit) and the push name this SHA.
+        commit = existing if fresh else _git(worktree, "rev-parse", "HEAD")
         # Both initial publication and repairs use this single push site. The remote lease must match the scan.
         previous = _last(imp["history"], "PR_OPEN").get("evidence", {})
         remote_expected = previous.get("commit", "")
@@ -955,7 +1184,8 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
                 "<pr title>": pr_title, "<pr body>": pr_body, "<commit message>": commit_message},
                 remote=remote, protocol=protocol, expected_remote=remote_expected):
             try:   # back to base + the approved change uncommitted, so a founder retry takes this path again
-                _git(worktree, "reset", "-q", "--soft", job.base)
+                if not fresh:   # a recorded delivery commit is kept: re-committing would change the SHA bound to it
+                    _git(worktree, "reset", "-q", "--soft", job.base)
             except Exception:
                 pass
             return blocked
@@ -969,10 +1199,14 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             moved = True
         if moved:
             try:   # restore the same retry state as a blocked scan
-                _git(worktree, "reset", "-q", "--soft", job.base)
+                if not fresh:
+                    _git(worktree, "reset", "-q", "--soft", job.base)
             except Exception:
                 pass
             return _stop(db, PRIVACY_ERROR, "the scanned commit changed before the push; not published")
+        if existing is not None:
+            # B5: the import's authority is re-checked last, after every probe: nothing but the push follows it.
+            before_publish("push")
         try:
             # The lease is checked atomically by the remote. First publish: an empty expected
             # value, so task/<KEY> is created only if it does not exist (even a fast-forward of
@@ -984,9 +1218,12 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             remote_head = _git(worktree, "ls-remote", remote, f"refs/heads/{branch}",
                                protocol=protocol).split("\t")[0]
         except subprocess.CalledProcessError as e:
+            _unpublished_back_to_base(worktree, job.base, remote, branch, protocol)
             return _stop(db, "PUSH_FAILED", _redact(e.stderr.decode(errors="replace")))
         if remote_head != commit:
             return _stop(db, "PUSH_FAILED", f"remote {branch} is {remote_head!r}, not {commit}")
+        if existing is not None and not previous.get("pr"):
+            before_publish("pr")   # B5: the import's authority is re-checked right before the PR is created
         try:
             url = previous.get("pr") or open_pr(branch, pr_title, pr_body, commit)
         except Exception as e:
@@ -995,10 +1232,11 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
                                                       "fingerprint": approved, "pr": url})
         return _stop(db, "PR_OPEN", url, branch=branch, commit=commit, pr=url)
     finally:
-        try:
-            stage_c.release(db, job.repository, token)
-        except stage_c.LeaseLost:
-            pass
+        if lease_token is None:   # a caller's lease is the caller's to release
+            try:
+                stage_c.release(db, job.repository, token)
+            except stage_c.LeaseLost:
+                pass
         db.commit()
 
 
@@ -1057,6 +1295,69 @@ def gh_pr_absent(repository: str, base_branch: str, head_repository: str | None 
     return absent
 
 
+def _branch_pulls(repository: str, base_branch: str, head_repository: str, branch: str) -> list:
+    """Every PR (any state) of `branch` from `head_repository` into `base_branch`, all pages; raises when unreadable."""
+    _validate_pr_identity(branch, "0" * 40)
+    head = quote(f"{head_repository.split('/')[0]}:{branch}", safe="")
+    out = subprocess.run(["gh", "api", "--paginate", "--method", "GET",
+                          f"repos/{repository}/pulls?state=all&head={head}&base={quote(base_branch, safe='')}"
+                          "&per_page=100", "--jq", ".[] | {number, state, merged_at, head_sha: .head.sha}"],
+                         capture_output=True, text=True, timeout=60)
+    if out.returncode or len(out.stdout) > 2_000_000:
+        raise RuntimeError("GitHub read failed")
+    pulls = [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
+    if any(not isinstance(p, dict) or type(p.get("number")) is not int or p["number"] <= 0 for p in pulls):
+        raise RuntimeError("unreadable PR list")
+    return [{**p, "state": "merged" if p.get("merged_at") else p.get("state")} for p in pulls]
+
+
+def gh_pr_lister(repository: str, base_branch: str, head_repository: str | None = None) -> Callable[[str], list | None]:
+    """R4a-2b, production's own cleanup check (stage_c_handoff.verify_cleanup): every PR of a task branch, all pages,
+    any state; None when GitHub could not be read."""
+    repository = repo_guardian.repository_name(repository)
+    head_repository = repo_guardian.repository_name(head_repository or repository)
+    if not repository or not head_repository or not repo_guardian_github.BRANCH.fullmatch(base_branch):
+        raise ValueError("PR listing requires a repository and tracked base branch")
+
+    def pulls(branch: str) -> list | None:
+        try:
+            return _branch_pulls(repository, base_branch, head_repository, branch)
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, json.JSONDecodeError):
+            return None
+    return pulls
+
+
+def gh_pr_closer(repository: str, base_branch: str,
+                 head_repository: str | None = None) -> Callable[[str, set], dict | None]:
+    """R4a-2b cleanup of a withdrawn import: close the OPEN PRs of its task branch that this service opened (head
+    commit one it was permitted to publish, from the publish fork), then re-read ALL the branch's PRs (all pages).
+    Returns those owned PRs (number -> state) once none is open; None when GitHub could not be read, a close failed or
+    an owned PR is still open. A PR of the branch this service did not open is never touched. Closes with the PR-only
+    token (GH_PR_TOKEN, Pull requests: write on the upstream) that creates them, when configured: no broader rights."""
+    repository = repo_guardian.repository_name(repository)
+    head_repository = repo_guardian.repository_name(head_repository or repository)
+    if not repository or not head_repository or not repo_guardian_github.BRANCH.fullmatch(base_branch):
+        raise ValueError("PR cleanup requires a repository and tracked base branch")
+
+    def close(branch: str, changes: set) -> dict | None:
+        env = {**os.environ, "GH_TOKEN": os.environ["GH_PR_TOKEN"]} if os.environ.get("GH_PR_TOKEN") else None
+        try:
+            owned = [p for p in _branch_pulls(repository, base_branch, head_repository, branch)
+                     if p.get("head_sha") in changes]
+            for pr in owned:
+                if pr["state"] == "open":
+                    done = subprocess.run(["gh", "api", "--method", "PATCH", f"repos/{repository}/pulls/{pr['number']}",
+                                           "-f", "state=closed"], capture_output=True, text=True, timeout=30, env=env)
+                    if done.returncode:
+                        return None
+            left = {p["number"]: p["state"] for p in _branch_pulls(repository, base_branch, head_repository, branch)
+                    if p.get("head_sha") in changes}
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, json.JSONDecodeError):
+            return None
+        return None if any(state == "open" for state in left.values()) else left
+    return close
+
+
 def _validate_pr_identity(branch: str, commit: str) -> None:
     if (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit)
             or not isinstance(branch, str) or not branch.startswith("task/")
@@ -1111,7 +1412,11 @@ def coder_prompt(job: Job) -> str:
             f"{read_only}"
             "Read the code you depend on before writing against it. Make the smallest correct change; do not add, "
             "rename or delete files. You cannot run anything; independent tests and a review "
-            "by another model follow.")
+            "by another model follow.\n"
+            # The pre-push privacy gate treats the task text as private: a name or comment that repeats 8+ of its
+            # words blocks publication (TASK-0006, 2026-11-09). Asking for own wording avoids that false stop.
+            "The objective and criteria are private notes: name tests and write comments in your own words; "
+            "never copy phrases from them into the files.")
 
 
 def _launch_lock(job_dir: Path, timeout_s: int = LAUNCH_LOCK_TIMEOUT) -> int:

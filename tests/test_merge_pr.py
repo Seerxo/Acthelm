@@ -28,13 +28,31 @@ import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["GH_LOG"], "a") as log:
     log.write(json.dumps(args) + "\n")
+if os.environ.get("ORDER_LOG"):   # one log across gh and ssh: the order of external calls
+    with open(os.environ["ORDER_LOG"], "a") as log:
+        log.write("gh " + " ".join(args[:2]) + "\n")
 def count(name):
     path = os.environ["GH_LOG"]
     return sum(1 for line in open(path) if json.loads(line)[:2] == name)
 if args[:2] == ["pr", "view"]:
     field = args[args.index("--json") + 1]
     if field == "state":
-        print(os.environ.get("FAKE_PR_STATE", "MERGED"))
+        if os.environ.get("FAKE_STATE_SLEEP"):   # a hanging state read
+            import time
+            time.sleep(float(os.environ["FAKE_STATE_SLEEP"]))
+        if os.environ.get("FAKE_PR_STATE_FAIL"):   # GitHub outage for state reads: these read numbers fail
+            n = sum(1 for line in open(os.environ["GH_LOG"]) if json.loads(line)[:2] == ["pr", "view"]
+                    and "state" in json.loads(line))
+            if str(n) in os.environ["FAKE_PR_STATE_FAIL"].split(","):
+                sys.exit(1)
+        seq = os.environ.get("FAKE_PR_STATE_SEQ")   # one state per state read, the last one repeats
+        if seq:
+            n = sum(1 for line in open(os.environ["GH_LOG"]) if json.loads(line)[:2] == ["pr", "view"]
+                    and "state" in json.loads(line))
+            states = seq.split(",")
+            print(states[min(n, len(states)) - 1])
+        else:   # default: GitHub merges on the merge call
+            print(os.environ.get("FAKE_PR_STATE", "MERGED" if count(["pr", "merge"]) else "OPEN"))
     elif field == "headRefOid":
         # second read simulates a push during the CI wait
         second = os.environ.get("FAKE_HEAD_AFTER_WAIT")
@@ -53,6 +71,9 @@ elif args[:2] == ["pr", "checks"]:
         sys.exit(0)
     print(os.environ.get("FAKE_CHECKS", "[]"))
 elif args[:2] == ["pr", "merge"]:
+    if os.environ.get("FAKE_MERGE_SLEEP"):   # a slow GitHub: the call outlives the script's bound
+        import time
+        time.sleep(float(os.environ["FAKE_MERGE_SLEEP"]))
     if os.environ.get("FAKE_ALREADY_MERGED"):
         print("! Pull request seerxo/acthelm#7 was already merged", file=sys.stderr)
     sys.exit(int(os.environ.get("FAKE_MERGE_RC", "0")))
@@ -104,6 +125,9 @@ import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["SSH_LOG"], "a") as log:
     log.write(json.dumps(args) + "\n")
+if os.environ.get("ORDER_LOG"):
+    with open(os.environ["ORDER_LOG"], "a") as log:
+        log.write("ssh " + next((a for a in args if a.startswith(("merge-", "identify-"))), "?") + "\n")
 if os.environ.get("FAKE_SSH_FAIL"):
     sys.exit(1)
 if "identify-pr" in args:
@@ -119,15 +143,34 @@ if "merge-complete" in args and os.environ.get("FAKE_SSH_FAIL_COMPLETE_ONCE"):
     if count == 0:
         sys.exit(1)
 if "merge-authorize" in args:
+    if os.environ.get("FAKE_SSH_TTY_LOG"):   # whether this call could read the founder's terminal
+        with open(os.environ["FAKE_SSH_TTY_LOG"], "a") as log:
+            log.write(("tty" if os.isatty(0) else "no-tty") + "\n")
     if os.environ.get("FAKE_BRANCH") != "task/TASK-0070":
         sys.exit(1)
+    if os.environ.get("FAKE_SSH_RECHECK_SLEEP"):   # a slow last re-check: its answer would be too old
+        count_file = os.environ["SSH_LOG"] + ".slow-count"
+        count = int(open(count_file).read()) if os.path.exists(count_file) else 0
+        open(count_file, "w").write(str(count + 1))
+        if count == 1:
+            import time
+            time.sleep(float(os.environ["FAKE_SSH_RECHECK_SLEEP"]))
+    if os.environ.get("FAKE_SSH_REFUSE_REAUTHORIZE"):   # authority lost while the prompt waited
+        count_file = os.environ["SSH_LOG"] + ".authorize-count"
+        count = int(open(count_file).read()) if os.path.exists(count_file) else 0
+        open(count_file, "w").write(str(count + 1))
+        if count == 1:
+            sys.exit(1)
     authorization_id = json.loads(os.environ.get("FAKE_AUTHORIZATION_ID", "71"))
     pr_number = json.loads(os.environ.get("FAKE_AUTHORIZATION_PR_NUMBER", "7"))
     print(json.dumps({"authorization_id": authorization_id, "pr_number": pr_number,
                       "head_sha": os.environ["FAKE_HEAD"]}))
 elif "merge-complete" in args:
     print(json.dumps({"completed": True, "authorization_id": 71, "head_sha": os.environ["FAKE_HEAD"],
-                      "merge_commit": "d" * 40, "merged_by": "semihbugrasezer"}))
+                      "merge_commit": "d" * 40, "merged_by": "semihbugrasezer",
+                      **({"handoff": True, "observed_with_authority_standing": False}
+                         if os.environ.get("FAKE_SSH_COMPLETE_LATE") else
+                         {"handoff": True} if os.environ.get("FAKE_SSH_COMPLETE_UNKNOWN") else {})}))
 else:
     sys.exit(2)
 '''
@@ -162,6 +205,7 @@ def env(tmp_path):
         "FAKE_POLICY": COMPANY_POLICY,
         "FAKE_STATUSES": company_statuses(),
         "FAKE_RUNS": company_runs(),
+        "MERGE_PR_VERIFY_INTERVAL": "0",   # the bounded re-reads after a failed merge call, without waiting
     }
     return {"base": base, "repo": repo, "log": tmp_path / "gh.log"}
 
@@ -307,6 +351,30 @@ def test_merge_command_failure_is_not_reported_as_success(env):
     assert "merged at" not in res.stdout
 
 
+def test_an_unreadable_pr_state_is_unknown(env):
+    """A failed state lookup is never read as "not merged" and never aborts the report: before the merge call it
+    refuses (no merge call); after it, the outcome is UNKNOWN (exit 3), nothing recorded."""
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_PR_STATE_FAIL": "1"})
+    assert res.returncode == 1 and "cannot be read; refusing merge" in res.stderr and not merged(env), res.stderr
+    env["log"].unlink()
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_MERGE_RC": "1", "FAKE_PR_STATE_SEQ": "OPEN",
+                    "FAKE_PR_STATE_FAIL": "2,3,4,5,6,7,8"})
+    assert res.returncode == 3 and "merge outcome UNKNOWN" in res.stderr and "unreadable" in res.stderr, res.stderr
+    assert len(merged(env)) == 1 and _ssh_calls(env, "merge-complete") == 0
+
+
+def test_a_non_timeout_failure_is_unknown_never_not_merged(env):
+    """A merge call that fails with any error (a dropped connection after GitHub accepted it) is never read as "not
+    merged": the PR state is re-read; still open, the outcome is UNKNOWN (exit 3) and nothing is recorded; merged
+    afterwards, it is verified and recorded."""
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_MERGE_RC": "1", "FAKE_PR_STATE_SEQ": "OPEN"})
+    assert res.returncode == 3 and "merge outcome UNKNOWN" in res.stderr and "rc=1" in res.stderr, res.stderr
+    assert _ssh_calls(env, "merge-complete") == 0
+    env["log"].unlink()
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_MERGE_RC": "1", "FAKE_PR_STATE_SEQ": "OPEN,OPEN,MERGED"})
+    assert res.returncode == 0 and _ssh_calls(env, "merge-complete") == 1, res.stderr
+
+
 def company_statuses(states=None, publisher_id=127350680, publisher_login="circleci-app[bot]"):
     states = states or ["success", "success"]
     return json.dumps([{"id": i + 1, "context": context, "state": state,
@@ -357,8 +425,8 @@ def test_company_merge_strict_path_applies_to_github_casing(env):
     ("Seerxo/seerxo-os", "R_squatter", "not the company repository"),        # a new repository under the old name
     ("seerxo/os", "R_archived", "not the company repository"),
     ("Seerxo/Acthelm", "R_other", "not the company repository"),             # the name without the id
-])
-def test_company_merge_refuses_an_old_unknown_or_mismatched_identity(env, owner_repo, repo_id, message):
+], ids=["renamed", "squatter", "archived", "name-without-id"])
+def test_old_unknown_mismatched_id_refused(env, owner_repo, repo_id, message):
     """The Stage C gates are never skipped because the name GitHub reports changed: every mismatch refuses."""
     res = run(env, {"FAKE_OWNER_REPO": owner_repo, "FAKE_REPO_ID": repo_id, "MERGE_PR_DELETE_BRANCH": "0"})
     assert res.returncode != 0
@@ -429,8 +497,9 @@ def test_company_merge_requires_the_sengi_frontend_run_on_the_exact_head(env):
     (company_runs(company_run(), total=-1), "incomplete"),
     (company_runs(company_run(), total=0), "incomplete"),
     (json.dumps({"workflow_runs": "x"}), "malformed"),
-], ids=lambda v: v.replace(" ", "-") if v in ("missing required workflow run", "not green", "incomplete", "malformed") else "")
-def test_company_merge_refuses_anything_short_of_a_green_sengi_run_on_the_head(env, runs, why):
+], ids=["other-sha", "push", "other-wf", "fork", "no-runs", "running", "failure", "cancelled", "rerun-fail",
+        "total-150", "total-neg", "total-0", "malformed"])
+def test_merge_refuses_short_of_green_sengi(env, runs, why):
     res = company_merge(env, FAKE_RUNS=runs)
     assert res.returncode != 0
     assert why in res.stderr
@@ -465,8 +534,8 @@ def test_circleci_only_base_policy_needs_no_workflow_run(env):
     COMPANY_POLICY.replace('".github/workflows/frontend.yml"', '"../evil.yml"'),
     COMPANY_POLICY.replace('  - ".github/workflows/frontend.yml"\n',
                            '  - ".github/workflows/frontend.yml"\n  - ".github/workflows/frontend.yml"\n'),
-])
-def test_company_merge_refuses_a_malformed_workflow_policy(env, policy):
+], ids=["absent", "traversal", "duplicate"])
+def test_malformed_workflow_policy_refused(env, policy):
     res = company_merge(env, FAKE_POLICY=policy)
     assert res.returncode != 0
     assert not merged(env)
@@ -490,6 +559,121 @@ def test_stage_c_task_merges_require_control_plane_receipts_before_and_after_mer
     assert "merge verified by the control plane" in res.stdout
 
 
+def test_stage_c_merge_reauthorizes_right_before_the_merge_call(env):
+    """The handoff lease may lapse, or the import be withdrawn or its grant revoked, while the prompt waits: the
+    control plane authorizes again after the typed confirmation, and a refusal then means no merge call."""
+    res = run(env, {"FAKE_OWNER_REPO": "seerxo/acthelm", "FAKE_BRANCH": "task/TASK-0070",
+                    "FAKE_IS_STAGE_C": "1", "MERGE_PR_DELETE_BRANCH": "0", "FAKE_SSH_REFUSE_REAUTHORIZE": "1"})
+    assert res.returncode != 0 and "no longer authorized" in res.stderr
+    assert not merged(env) and not deleted(env)
+
+
+STAGE_C = {"FAKE_OWNER_REPO": "seerxo/acthelm", "FAKE_BRANCH": "task/TASK-0070", "FAKE_IS_STAGE_C": "1",
+           "MERGE_PR_DELETE_BRANCH": "0", "MERGE_PR_CALL_TIMEOUT": "1", "MERGE_PR_VERIFY_INTERVAL": "0",
+           "FAKE_MERGE_SLEEP": "3"}
+
+
+def _ssh_calls(env, what):
+    path = Path(env["base"]["SSH_LOG"])
+    return sum(what in json.loads(line) for line in path.read_text().splitlines()) if path.exists() else 0
+
+
+def test_merge_timeout_then_remote_success_is_verified_and_completed(env):
+    """The merge call times out but GitHub completes it: the PR state (read again, bounded) decides, and the control
+    plane records the completion. Never a second merge call."""
+    res = run(env, {**STAGE_C, "FAKE_PR_STATE_SEQ": "OPEN,OPEN,OPEN,MERGED"})
+    assert res.returncode == 0, res.stderr
+    assert len(merged(env)) == 1 and _ssh_calls(env, "merge-complete") == 1
+    assert "GitHub confirmed the merge after a command error" in res.stdout
+
+
+def test_merge_timeout_with_remote_not_merged_stays_unknown(env):
+    """A timeout never means "not merged": GitHub still shows OPEN after the bounded checks, so the outcome is UNKNOWN,
+    nothing is recorded either way (no completion) and nothing is cleaned up."""
+    res = run(env, {**STAGE_C, "FAKE_PR_STATE_SEQ": "OPEN", "MERGE_PR_DELETE_BRANCH": "1"})
+    assert res.returncode == 3 and "merge outcome UNKNOWN" in res.stderr, res.stderr
+    assert len(merged(env)) == 1 and _ssh_calls(env, "merge-complete") == 0 and not deleted(env)
+
+
+def test_unknown_merge_that_completed_later_is_never_merged_again(env):
+    """After an UNKNOWN outcome GitHub completed the merge: the next run finds the PR merged before its merge call,
+    makes no second merge call and only verifies and records the completion."""
+    first = run(env, {**STAGE_C, "FAKE_PR_STATE_SEQ": "OPEN"})
+    assert first.returncode == 3
+    env["log"].unlink()
+    second = run(env, {**STAGE_C, "FAKE_PR_STATE_SEQ": "MERGED"})
+    assert second.returncode == 0, second.stderr
+    assert merged(env) == [] and _ssh_calls(env, "merge-complete") == 1
+
+
+def test_merge_call_bound_matches_the_gate_margin():
+    """scripts/merge-pr bounds the re-check and the merge call by the time the merge gate keeps in reserve."""
+    from app import stage_c_handoff as h
+    text = SCRIPT.read_text()
+    assert "MERGE_CALL_TIMEOUT=${MERGE_PR_CALL_TIMEOUT:-%d}" % h.MERGE_CALL_TIMEOUT.total_seconds() in text
+    assert "RECHECK_TIMEOUT=%d\n" % h.MERGE_RECHECK_TIMEOUT.total_seconds() in text
+    assert "KILL_GRACE=%d\n" % h.MERGE_KILL_GRACE.total_seconds() in text
+    assert text.count('timeout -k "$KILL_GRACE"') == 3   # the re-check, the merge call, every state read
+    assert h.MERGE_LEASE_MARGIN >= (h.CLOCK_SKEW + h.MERGE_RECHECK_TIMEOUT + h.MERGE_CALL_TIMEOUT
+                                    + 2 * h.MERGE_KILL_GRACE)
+
+
+def test_authority_recheck_cannot_read_the_terminal(env, tmp_path):
+    """The last re-check runs with stdin closed (ssh -n): it can never consume what the founder types."""
+    tty = tmp_path / "tty.log"
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_SSH_TTY_LOG": str(tty)})
+    assert res.returncode == 0, res.stderr
+    assert tty.read_text().splitlines()[-1] == "no-tty"
+
+
+def test_pr_state_reads_are_bounded(env):
+    """Every PR-state read is bounded (timeout -k 2 20, the same values as the Python constants)."""
+    from app import stage_c_handoff as h
+    text = SCRIPT.read_text()
+    assert "STATE_READ_TIMEOUT=%d\n" % h.MERGE_STATE_READ_TIMEOUT.total_seconds() in text
+    assert 's=$(timeout -k "$KILL_GRACE" "$STATE_READ_TIMEOUT" gh pr view "$pr" --json state' in text
+    res = run(env, {**STAGE_C, "MERGE_PR_DELETE_BRANCH": "0", "FAKE_MERGE_SLEEP": "0", "FAKE_STATE_SLEEP": "30",
+                    "MERGE_PR_STATE_READ_TIMEOUT": "1"})
+    assert res.returncode == 1 and "cannot be read; refusing merge" in res.stderr, res.stderr
+
+
+def test_an_unknown_standing_is_reported_as_not_standing(env):
+    """An import's receipt whose standing is missing or unknown is never treated as standing: merge-pr warns."""
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_SSH_COMPLETE_UNKNOWN": "1"})
+    assert res.returncode == 0 and "observed after the Stage C handoff's authority ended" in res.stderr, res.stderr
+
+
+def test_an_unexpected_pr_state_is_unreadable(env):
+    """Only exactly OPEN or MERGED is a readable PR state: anything else refuses before the merge call."""
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_PR_STATE": "OPE"})
+    assert res.returncode == 1 and "cannot be read; refusing merge" in res.stderr and not merged(env), res.stderr
+
+
+def test_a_merge_observed_after_authority_ended_is_reported(env):
+    """Stage C records the merge it observed (facts); when the handoff's authority no longer stood then, merge-pr says
+    so: recorded, flagged MERGE_AFTER_AUTHORITY for the founder (the merge already happened)."""
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "FAKE_SSH_COMPLETE_LATE": "1"})
+    assert res.returncode == 0 and "observed after the Stage C handoff's authority ended" in res.stderr, res.stderr
+    assert "MERGE_AFTER_AUTHORITY" in res.stderr
+
+def test_a_slow_authority_recheck_refuses_the_merge(env):
+    """The last re-check is bounded too: an answer that arrives too late is never acted on."""
+    res = run(env, {**STAGE_C, "MERGE_PR_RECHECK_TIMEOUT": "1", "FAKE_SSH_RECHECK_SLEEP": "3"})
+    assert res.returncode != 0 and "no longer authorized" in res.stderr
+    assert not merged(env)
+
+
+def test_authority_recheck_immediately_precedes_the_merge_call(env, tmp_path):
+    """Nothing external runs between the last authority re-check and the merge call: the re-check is the call right
+    before it, after every GitHub read (the merged-state pre-check included)."""
+    order = tmp_path / "order.log"
+    res = run(env, {**STAGE_C, "FAKE_MERGE_SLEEP": "0", "ORDER_LOG": str(order)})
+    assert res.returncode == 0, res.stderr
+    calls = order.read_text().splitlines()
+    i = calls.index("gh pr merge")
+    assert calls[i - 1] == "ssh merge-authorize" and calls[i - 2] == "gh pr view", calls
+
+
 def test_stage_c_task_refuses_merge_when_control_plane_is_unavailable(env):
     res = run(env, {"FAKE_OWNER_REPO": "seerxo/acthelm", "FAKE_BRANCH": "task/TASK-0070",
                     "FAKE_SSH_FAIL": "1"})
@@ -499,7 +683,7 @@ def test_stage_c_task_refuses_merge_when_control_plane_is_unavailable(env):
 
 
 @pytest.mark.parametrize("receipt", ["true", "7.0", "8"])
-def test_malformed_stage_c_classification_receipt_refuses_before_merge(env, receipt):
+def test_malformed_classification_refused(env, receipt):
     res = run(env, {"FAKE_OWNER_REPO": "seerxo/acthelm", "FAKE_BRANCH": "feat/example",
                     "FAKE_IDENTIFY_PR_NUMBER": receipt})
     assert res.returncode != 0
@@ -521,7 +705,7 @@ def test_stage_c_task_merge_is_founder_only_before_the_merge_call(env):
     {"FAKE_AUTHORIZATION_ID": "-1"},
     {"FAKE_AUTHORIZATION_PR_NUMBER": "true"},
 ])
-def test_malformed_stage_c_authorization_receipt_refuses_before_merge(env, extra):
+def test_malformed_authz_receipt_refused(env, extra):
     res = run(env, {"FAKE_OWNER_REPO": "seerxo/acthelm", "FAKE_BRANCH": "task/TASK-0070",
                     "FAKE_IS_STAGE_C": "1", "MERGE_PR_DELETE_BRANCH": "0", **extra})
     assert res.returncode != 0
@@ -564,7 +748,9 @@ def test_stage_c_merge_completion_can_be_retried_after_github_merge(env):
     second = run(env, common)
     assert second.returncode == 0, second.stderr
     ssh_calls = [json.loads(line) for line in Path(env["base"]["SSH_LOG"]).read_text().splitlines()]
-    assert sum("merge-authorize" in call for call in ssh_calls) == 2
+    # The first run authorizes before the prompt and again right before its merge call; the retry finds the PR merged,
+    # makes no merge call and so needs no re-check (recording a merge needs no current authority).
+    assert sum("merge-authorize" in call for call in ssh_calls) == 3
     assert sum("merge-complete" in call for call in ssh_calls) == 2
     assert "merge verified by the control plane" in second.stdout
 
@@ -633,8 +819,8 @@ def test_actions_policy_merges_when_frontend_and_python_are_green_on_the_head(en
     ({"head_sha": "b" * 40}, "missing required workflow run"),
     ({"event": "push"}, "missing required workflow run"),
     ({"head_repo": "attacker/fork"}, "missing required workflow run"),
-])
-def test_actions_policy_refuses_without_a_green_python_run_on_the_head(env, python_run, why):
+], ids=["no-run", "failure", "cancelled", "skipped", "running", "other-sha", "push", "fork"])
+def test_actions_policy_refuses_no_green_python(env, python_run, why):
     rows = [company_run()]
     if python_run is not None:
         rows.append(company_run(id=2, path=PYTHON_WORKFLOW, **python_run))
@@ -684,7 +870,7 @@ def fork_runs(head_repo=FORK, head_branch="feat/example"):
 STAGE_C_FORK_PR = {"FAKE_IS_STAGE_C": "1", "FAKE_BRANCH": "task/TASK-0070"}
 
 
-def test_b5_stage_c_pr_from_the_trusted_publish_fork_merges_through_merge_authorize(env):
+def test_b5_trusted_fork_pr_merges(env):
     res = actions_merge(env, *fork_runs("Seerxo-Agent/seerxo-os", "task/TASK-0070"), policy=FORK_POLICY,
                         FAKE_HEAD_REPO="Seerxo-Agent/seerxo-os", **STAGE_C_FORK_PR)
     assert res.returncode == 0, res.stderr
@@ -704,8 +890,8 @@ def test_b5_fork_pr_without_a_stage_c_publication_never_takes_the_generic_path(e
 @pytest.mark.parametrize("policy, head_repo", [
     (FORK_POLICY, "attacker/os"),                 # any other fork
     (ACTIONS_POLICY, FORK),                       # no fork declared in the trusted base policy
-])
-def test_b5_pr_from_an_untrusted_head_repository_is_refused_before_ci_is_judged(env, policy, head_repo):
+], ids=["other-fork", "no-fork-declared"])
+def test_b5_untrusted_head_repo_refused(env, policy, head_repo):
     res = actions_merge(env, *fork_runs(head_repo), policy=policy, FAKE_HEAD_REPO=head_repo)
     assert res.returncode != 0 and "is not trusted" in res.stderr
     assert not merged(env)
@@ -721,7 +907,7 @@ def test_b5_upstream_runs_do_not_count_for_a_fork_pr(env):
     {"head_branch": "task/TASK-9999"}, {"head_branch": None},
     {"run_repo": "attacker/os"}, {"run_repo": None},
 ])
-def test_b5_merge_refuses_same_sha_runs_with_wrong_or_missing_upstream_or_branch(env, changed):
+def test_b5_same_sha_wrong_upstream_refused(env, changed):
     rows = [company_run(head_repo=FORK, **changed), company_run(id=2, path=PYTHON_WORKFLOW, head_repo=FORK)]
     res = actions_merge(env, *rows, policy=FORK_POLICY, FAKE_HEAD_REPO=FORK)
     assert res.returncode != 0
@@ -756,8 +942,8 @@ def test_b5_a_second_or_self_publish_fork_makes_the_policy_untrusted(env):
     "publish_forks:\n  seerxo/acthelm: seerxo-agent/seerxo-os\npublish_forks:\n  seerxo/acthelm: other/os\n",
     "publish_forks:\n  seerxo/acthelm: seerxo-agent/seerxo-os\n  seerxo/acthelm: Other/os\n",
     "\"publish_forks\":\n  seerxo/acthelm: seerxo-agent/seerxo-os\n",
-])
-def test_b5_present_malformed_fork_policy_never_falls_back_to_upstream(env, declaration):
+], ids=["fork-case", "other-upstream", "flow-map", "false", "duplicate-key", "duplicate-entry", "quoted-key"])
+def test_b5_malformed_policy_never_falls_back(env, declaration):
     result = actions_merge(env, policy=ACTIONS_POLICY + declaration)
     assert result.returncode != 0 and "policy" in result.stderr
     merge_calls = merged(env)

@@ -67,7 +67,7 @@ def test_the_workflow_set_is_known():
                                            "prowler.yml", "python-tests.yml", "secret-scan.yml", "workflow-lint.yml"}
 
 
-@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.stem)
 def test_secrets_are_named_only_where_allowed(path):
     text, workflow, _ = load(path)
     assert "secrets: inherit" not in text and "toJSON(secrets)" not in text.replace(" ", "")
@@ -84,8 +84,8 @@ def test_the_deploy_workflow_has_no_deploy_job_and_never_runs_the_driver():
             assert "deploy-company-os.sh" not in run and "ssh" not in run.split(), f"{name}: {run[:60]}"
 
 
-@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
-def test_every_workflow_runs_on_a_github_hosted_runner(path):
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.stem)
+def test_every_workflow_on_github_hosted(path):
     # Public repository: code from a pull request must never run on a persistent runner connected to company
     # infrastructure. Every job uses a fresh GitHub-hosted VM, and no workflow may name a self-hosted label.
     text, workflow, _ = load(path)
@@ -126,7 +126,7 @@ def test_ci_has_no_provider_action_dependency():
         assert "blacksmith" not in text and "sengi" not in text, path.name
 
 
-@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.stem)
 def test_no_privileged_trigger(path):
     _, _, on = load(path)
     triggers = {on} if isinstance(on, str) else set(on or ())
@@ -138,8 +138,8 @@ def test_the_deploy_workflow_runs_only_on_a_dispatch():
     assert set(on) == {"workflow_dispatch"}
 
 
-@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
-def test_every_action_is_pinned_to_a_full_commit(path):
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.stem)
+def test_every_action_pinned_full_commit(path):
     _, workflow, _ = load(path)
     for name, job in jobs(workflow):
         if "uses" in job:                                         # reusable workflow call
@@ -150,8 +150,8 @@ def test_every_action_is_pinned_to_a_full_commit(path):
                 assert PINNED.match(uses), f"{path.name}:{name}: {uses}"
 
 
-@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
-def test_write_scopes_are_only_the_allowed_ones(path):
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.stem)
+def test_write_scopes_only_allowed_ones(path):
     _, workflow, _ = load(path)
     scopes = [workflow.get("permissions")] + [job.get("permissions") for _, job in jobs(workflow)]
     granted = set()

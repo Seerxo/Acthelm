@@ -47,7 +47,7 @@ def test_rereporting_the_same_checkpoint_is_idempotent():
     assert _rows(db) == 1
 
 
-def test_same_source_timestamp_with_a_different_value_is_rejected_not_unchanged():
+def test_same_timestamp_new_value_rejected():
     db = _db()
     assert metrics_store.record(db, _views(120, NOW), now=NOW)["inserted"] == 1
     result = metrics_store.record(db, _views(121, NOW), now=NOW)
@@ -60,7 +60,7 @@ def test_same_source_timestamp_with_a_different_value_is_rejected_not_unchanged(
     assert metrics_store.record(db, _views(120, NOW), now=NOW)["unchanged"] == 1
 
 
-def test_duplicate_at_the_same_timestamp_must_agree_on_unit_and_business_unit():
+def test_dup_must_agree_unit_business_unit():
     db = _db()
     original = _views(120, NOW)
     original.observations[0].unit = "views"
@@ -80,7 +80,7 @@ def test_duplicate_at_the_same_timestamp_must_agree_on_unit_and_business_unit():
     )
 
 
-def test_conflicting_duplicate_does_not_hide_other_good_readings_in_the_same_batch():
+def test_conflicting_dup_keeps_other_readings():
     db = _db()
     metrics_store.record(db, _views(120, NOW), now=NOW)
     body = schemas.MetricsIn(business_unit="youtube", observations=[
@@ -150,7 +150,7 @@ def test_future_skew_boundary_is_inclusive_to_the_second():
     assert _rows(db) == 1
 
 
-def test_future_skew_boundary_is_exactly_five_minutes_at_microsecond_resolution():
+def test_future_skew_exactly_five_minutes():
     db = _db()
     edge = NOW + timedelta(minutes=5)
     just_inside = metrics_store.record(db, _views(1, edge - timedelta(microseconds=1)), now=NOW)
@@ -280,7 +280,7 @@ def test_revenue_is_verified_when_every_series_is_fresh():
 
 
 @pytest.mark.parametrize("stale", range(len(REVENUE_SERIES)))
-def test_revenue_is_stale_when_any_one_series_is_stale(stale):
+def test_revenue_stale_when_any_series_stale(stale):
     db = _db()
     # Break caught: one fresh series masked a dead Polar sync on another.
     _polar(db, [(m, w, NOW - timedelta(hours=4) if i == stale else NOW)
@@ -310,7 +310,58 @@ def test_revenue_unit_is_none_when_the_stored_reading_has_no_unit():
     assert metrics_store.revenue(db, now=NOW)["unit"] is None
 
 
-def test_series_is_one_series_oldest_first_within_the_window():
+def _mrr(db, value, at, source="polar-api", subject="polar"):
+    metrics_store.record(db, schemas.MetricsIn(business_unit="seerxo", observations=[
+        schemas.MetricIn(subject=subject, metric="mrr", value=value, source=source, observed_at=at)]), now=NOW)
+
+
+def test_mrr_change_compares_two_newest():
+    db = _db()
+    _mrr(db, 50, NOW - timedelta(days=3))
+    _mrr(db, 200, NOW - timedelta(days=2))
+    _mrr(db, 250, NOW - timedelta(hours=1))
+    assert metrics_store.mrr_change(db, now=NOW) == {
+        "current": 250.0, "previous": 200.0, "change": 50.0, "percent_change": 25.0,
+        "source": "polar-api",
+        "current_observed_at": (NOW - timedelta(hours=1)).isoformat(),
+        "previous_observed_at": (NOW - timedelta(days=2)).isoformat()}
+
+
+def test_mrr_change_handles_drop():
+    db = _db()
+    _mrr(db, 200, NOW - timedelta(days=1))
+    _mrr(db, 150, NOW)
+    out = metrics_store.mrr_change(db, now=NOW)
+    assert out["change"] == -50.0 and out["percent_change"] == -25.0
+
+
+def test_mrr_change_needs_two_readings():
+    db = _db()
+    assert metrics_store.mrr_change(db, now=NOW) is None
+    _mrr(db, 100, NOW)
+    assert metrics_store.mrr_change(db, now=NOW) is None
+
+
+def test_mrr_change_zero_no_percent():
+    db = _db()
+    _mrr(db, 0, NOW - timedelta(days=1))
+    _mrr(db, 80, NOW)
+    out = metrics_store.mrr_change(db, now=NOW)
+    assert out["change"] == 80.0 and out["percent_change"] is None
+    assert out["previous"] == 0.0 and out["current"] == 80.0
+
+
+def test_mrr_change_skips_other_sources():
+    db = _db()
+    _mrr(db, 100, NOW - timedelta(days=2))
+    _mrr(db, 999, NOW - timedelta(days=1), source="seerxo-backend")
+    assert metrics_store.mrr_change(db, now=NOW) is None
+    _mrr(db, 110, NOW)
+    out = metrics_store.mrr_change(db, now=NOW)
+    assert out["previous"] == 100.0 and out["current"] == 110.0 and out["change"] == 10.0
+
+
+def test_series_oldest_first_within_window():
     db = _db()
     metrics_store.record(db, _views(10, NOW - timedelta(days=2)), now=NOW)
     metrics_store.record(db, _views(30, NOW - timedelta(days=1)), now=NOW)
@@ -359,7 +410,24 @@ def test_series_is_oldest_first_regardless_of_insertion_order():
     assert stamps == sorted(stamps)
 
 
-def test_a_series_with_no_readings_is_empty_never_zero():
+def test_series_only_requested_source():
+    db = _db()
+    metrics_store.record(db, _views(10, NOW - timedelta(days=1)), now=NOW)
+    other = _views(500, NOW - timedelta(hours=12))
+    other.observations[0].source = "youtube-auto"  # same subject, metric and window, different source
+    metrics_store.record(db, other, now=NOW)
+    assert _rows(db) == 2
+    mine = _series(db, 30)
+    assert mine["source"] == "youtube-data-api" and [p["value"] for p in mine["points"]] == [10.0]
+    theirs = metrics_store.series(db, source="youtube-auto", subject="youtube:abc123", metric="views",
+                                  window="24h", days=30, now=NOW)
+    assert [p["value"] for p in theirs["points"]] == [500.0]
+    nobody = metrics_store.series(db, source="polar-api", subject="youtube:abc123", metric="views",
+                                  window="24h", days=30, now=NOW)
+    assert nobody["points"] == []
+
+
+def test_series_no_readings_empty_never_zero():
     db = _db()
     out = metrics_store.series(db, source="polar-api", subject="polar", metric="mrr", now=NOW)
     assert out["points"] == [] and out["unit"] is None
@@ -374,3 +442,14 @@ def test_series_endpoint_passes_its_parameters_to_the_reader():
     assert [p["value"] for p in out["points"]] == [7.0] and out["days"] == 1
     assert main.desk_metric_series(source="youtube-data-api", subject="youtube:abc123", metric="views",
                                    window="7d", days=1, db=db)["points"] == []
+
+
+def test_mrr_change_one_subject():
+    """R4a-3 review finding 5: two polar-api MRR series (subjects) were compared as successive readings of one."""
+    db = _db()
+    _mrr(db, 100, NOW - timedelta(days=2), subject="a")
+    _mrr(db, 500, NOW - timedelta(days=1), subject="b")
+    assert metrics_store.mrr_change(db, now=NOW) is None
+    _mrr(db, 550, NOW, subject="b")
+    out = metrics_store.mrr_change(db, now=NOW)
+    assert (out["previous"], out["current"], out["change"]) == (500.0, 550.0, 50.0)

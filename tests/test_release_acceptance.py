@@ -125,7 +125,7 @@ def test_every_file_in_the_image_matches_the_manifest_byte_for_byte(host):
     assert img == want
 
 
-def test_a_payload_that_differs_from_its_manifest_never_builds(host):
+def test_manifest_mismatch_never_builds(host):
     running(host)
     before = host.tree()
 
@@ -186,7 +186,7 @@ def snapshot_state(host):
             os.readlink(host.cli_link))
 
 
-def test_a_failed_migration_leaves_the_running_services_and_the_previous_release_in_place(host):
+def test_failed_migration_keeps_previous(host):
     running(host)
     before = snapshot_state(host)
     host.set_knobs(fail_migrate=True)
@@ -198,7 +198,7 @@ def test_a_failed_migration_leaves_the_running_services_and_the_previous_release
     assert "docker compose up" not in " ".join(host.log.read_text().split("\n")) and "\nup " not in "\n" + host.log.read_text()
 
 
-def test_a_failed_build_leaves_the_running_services_and_the_previous_release_in_place(host):
+def test_failed_build_keeps_previous_release(host):
     running(host)
     before = snapshot_state(host)
     host.set_knobs(fail_build=True)
@@ -222,7 +222,7 @@ def test_the_compose_normalized_default_dockerfile_is_a_plain_build(host):
     {"dockerfile": "Dockerfile", "target": "api", "args": {"X": "1"}},
     {"dockerfile": "Dockerfile"},                                   # no target
 ])
-def test_a_build_option_the_clean_build_cannot_reproduce_still_stops_the_deploy(host, build):
+def test_unreproducible_option_stops_deploy(host, build):
     running(host)
     before = snapshot_state(host)
     host.set_knobs(compose_build=build)
@@ -232,7 +232,7 @@ def test_a_build_option_the_clean_build_cannot_reproduce_still_stops_the_deploy(
     assert host.phase() == "ABORTED_RESTORED"
 
 
-def test_a_pre_deploy_dump_that_does_not_read_back_stops_the_deploy_before_any_change(host):
+def test_dump_not_read_back_stops_deploy(host):
     running(host)
     before = snapshot_state(host)
     host.set_knobs(bad_dump=True)
@@ -244,7 +244,7 @@ def test_a_pre_deploy_dump_that_does_not_read_back_stops_the_deploy_before_any_c
 
 
 @pytest.mark.parametrize("allow", ["", "cccccccccccc", "bbbbbbbbbbbbb", "BBBBBBBBBBBB"])
-def test_a_schema_change_needs_its_own_exact_authorization(host, allow):
+def test_schema_change_needs_own_exact_authz(host, allow):
     running(host)
     before = snapshot_state(host)
     out = host.deploy(with_schema_change(release_v2()), allow_migration=allow)
@@ -282,7 +282,7 @@ def test_a_failed_deployment_restores_source_images_cli_and_cron(host):
     assert all(c["health"] == "healthy" for n, c in s["containers"].items())
 
 
-def test_a_release_that_removes_the_schedule_does_not_touch_it_unless_verified(host):
+def test_removed_schedule_kept_unverified(host):
     running(host)
     no_cron = release_v2()
     files = {p: v for p, v in no_cron.files.items() if p != "scripts/company-os.cron"}
@@ -301,7 +301,7 @@ def test_a_verified_release_replaces_the_schedule_from_its_own_manifest(host):
     assert host.cron.read_text() == CRON2
 
 
-def test_a_rollback_that_cannot_be_verified_blocks_every_later_deploy_until_recovered(host):
+def test_unverified_rollback_blocks_deploys(host):
     running(host)
     host.set_knobs(unhealthy_for=[V2, V1])
     out = host.deploy(release_v2())
@@ -321,8 +321,9 @@ def test_a_rollback_that_cannot_be_verified_blocks_every_later_deploy_until_reco
 
 # --------------------------------------------------------------------------- interrupted deploys
 
-@pytest.mark.parametrize("crash, phase", [("build", "BUILDING"), ("migrate", "MIGRATING"), (f"switch:{V2}", "SWITCHING")])
-def test_an_interrupted_deploy_is_visible_blocks_the_next_one_and_recovers_deterministically(host, crash, phase):
+@pytest.mark.parametrize("crash, phase", [("build", "BUILDING"), ("migrate", "MIGRATING"), (f"switch:{V2}", "SWITCHING")],
+                         ids=["build", "migrate", "switch"])
+def test_interrupted_deploy_blocks_next(host, crash, phase):
     running(host)
     before = (host.tree(), {n: c[0] for n, c in host.containers().items()}, os.readlink(host.cli_link), host.cron.read_text())
     host.set_knobs(crash=crash)
@@ -384,7 +385,7 @@ def test_a_half_switched_host_is_really_mixed_before_recovery(host):
     assert set(c[0] for c in host.containers().values()) == {V1}
 
 
-def test_recovery_refuses_anything_that_is_not_a_deploy_backup_with_a_journal(host):
+def test_recovery_refuses_non_deploy_backup(host):
     running(host)
     host.set_knobs(crash=f"switch:{V2}")
     host.deploy(release_v2())
@@ -416,7 +417,7 @@ def test_a_tampered_journal_value_is_rejected_and_never_executed(host):
 
 # --------------------------------------------------------------------------- concurrency
 
-def test_two_deploys_cannot_overlap_and_the_second_changes_nothing(host):
+def test_two_deploys_cannot_overlap(host):
     running(host)
     gate = host.parent / "hold-build"
     gate.touch()
@@ -486,9 +487,9 @@ def pending(sha, rel, **over):
     (lambda h: pending(7, next_dir(h, V2)), True, {}),                               # malformed field
     (lambda h: "{not json", True, {}),                                               # malformed ledger
     (lambda h: "[]", True, {}),                                                      # not an object
-], ids=["no-pending", "empty-pending", "other-sha", "legacy-transport", "no-release-dir", "other-upload-same-sha",
-        "no-digest", "no-release-dir-binding", "automatic", "bad-field", "bad-json", "not-object"])
-def test_a_bootstrapped_host_refuses_an_apply_the_verifier_did_not_verify(host, ledger, staged, extra):
+], ids=["no-pending", "empty-sha", "other-sha", "legacy", "no-dir-env", "other-upload",
+        "no-digest", "no-dir-bind", "automatic", "bad-field", "bad-json", "not-object"])
+def test_bootstrapped_refuses_unverified(host, ledger, staged, extra):
     running(host)
     bootstrapped(host, ledger(host))
     before = snapshot(host)
@@ -584,7 +585,7 @@ def test_a_bound_apply_never_builds_anything(host):
     assert running_binding(host) == ids
 
 
-def test_a_pending_release_without_images_is_not_the_bootstrap_release(host):
+def test_pending_no_images_not_bootstrap(host):
     v1 = gateway_host(host)
     running_ids = v1_binding(host)
     before = snapshot(host)
@@ -721,7 +722,7 @@ def test_nothing_sourced_after_the_gate_can_change_what_it_decided(host):
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_first_bound_bootstrap_recovers_old_tag_shaped_compose_and_exact_configuration(host, interrupted):
+def test_bootstrap_recovers_old_compose(host, interrupted):
     import gzip
     from app import release_gateway as rg
     v1 = running(host, release_v1(**{"docker-compose.yml": ("x-test-legacy-tags: true\nservices: {}\n", 0o644)}))
@@ -772,7 +773,7 @@ def _legacy_bootstrap_candidate(host):
     return v1, Release(V2, candidate.files | {"docker-compose.yml": (compose, 0o644)}), ids, digest, record
 
 
-def test_legacy_host_state_applies_the_pins_only_bootstrap_without_rebuilding(host):
+def test_legacy_pins_only_no_rebuild(host):
     import hashlib
 
     v1, candidate, ids, digest, record = _legacy_bootstrap_candidate(host)
@@ -795,7 +796,7 @@ def test_legacy_host_state_applies_the_pins_only_bootstrap_without_rebuilding(ho
 
 
 @pytest.mark.parametrize("record_present", [False, True])
-def test_legacy_host_refuses_bootstrap_pins_not_matching_the_ready_build_record(host, record_present):
+def test_legacy_pins_not_matching_refused(host, record_present):
     import hashlib
 
     v1, candidate, _, digest, record = _legacy_bootstrap_candidate(host)

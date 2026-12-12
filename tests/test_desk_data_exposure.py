@@ -137,7 +137,94 @@ def test_task_detail_serves_only_the_fields_the_desk_reads(env):
     assert "context_policy" not in a and a["last_error"] and a["errors"]
 
 
-def test_provider_error_is_redacted_before_it_is_bounded():
+def test_pr_link_mismatch(env):
+    """The task-PR link is only the verified publication: this upstream and task.artifacts agreeing with it."""
+    url = "https://github.com/seerxo/acthelm/pull/77"
+    with Session(env) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0101"))
+        history = [{"stage": "PR_OPEN", "at": "x", "evidence": {"pr": url, "commit": "b" * 40}},
+                   {"stage": "MERGED", "at": "y", "evidence": {"pr_number": 77, "commit": "b" * 40,
+                                                                "merge_commit": "e" * 40}}]
+        task.context = {**task.context, "improvement": {"stage": "MERGED", "history": history}}
+        task.artifacts = {"pr": url, "commit": "b" * 40}
+        s.commit()
+    pr = _desk().get("/tasks/TASK-0101", headers=ASSERT).json()["pull_request"]
+    assert pr == {"verified": True, "merged": True, "number": 77, "url": url, "commit": "b" * 40, "merge_commit": "e" * 40}
+    assert _desk().get("/desk/state", headers=ASSERT).json()["improvements"][0]["pr_verified"] is True
+    for art in ({"pr": url.replace("77", "78"), "commit": "b" * 40}, {"pr": url, "commit": "c" * 40}):
+        with Session(env) as s:
+            s.scalar(select(models.Task).where(models.Task.key == "TASK-0101")).artifacts = art
+            s.commit()
+        pr = _desk().get("/tasks/TASK-0101", headers=ASSERT).json()["pull_request"]
+        assert pr["verified"] is False and "url" not in pr and "number" not in pr, art
+        assert _desk().get("/desk/state", headers=ASSERT).json()["improvements"][0]["pr_verified"] is False
+    # The fixture's mixed-case URL is not this deployment's upstream (published_pr_number): never a link.
+    with Session(env) as s:
+        s.scalar(select(models.Task).where(models.Task.key == "TASK-0101")).context = {
+            "improvement": {"stage": "PR_OPEN", "history": [{"stage": "PR_OPEN", "evidence": {"pr": PR}}]}}
+        s.commit()
+    assert _desk().get("/tasks/TASK-0101", headers=ASSERT).json()["pull_request"]["verified"] is False
+
+
+@pytest.mark.parametrize("case", ["ok", "open", "old", "head", "short", "hex", "type", "art", "pr", "sha",
+                                 "merge", "nohead", "number"], ids=str)
+def test_pr_id(env, case):
+    url, sha = "https://github.com/seerxo/acthelm/pull/77", "b" * 40
+    pub = {"stage": "PR_OPEN", "at": "2026-11-09T10:00:00+00:00", "evidence": {"pr": url, "commit": sha}}
+    merge = {"stage": "MERGED", "at": "2026-11-09T10:01:00+00:00", "evidence": {"pr_number": 77, "commit": sha}}
+    history, art = [pub, merge], {"pr": url, "commit": sha}
+    if case == "open":
+        history = [pub]
+    elif case == "old":
+        history = [dict(pub), merge, pub]
+    elif case in ("head", "short", "hex", "type"):
+        pub["evidence"]["commit"] = {"head": None, "short": "b" * 39, "hex": "g" * 40, "type": []}[case]
+        art["commit"] = pub["evidence"]["commit"]
+        history = [pub]
+    elif case == "art":
+        art = None
+    elif case in ("pr", "sha"):
+        art.pop("pr" if case == "pr" else "commit")
+    elif case == "merge":
+        merge["evidence"]["commit"] = "a" * 40
+    elif case == "nohead":
+        merge["evidence"].pop("commit")
+    elif case == "number":
+        merge["evidence"]["pr_number"] = 88
+    with Session(env) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0101"))
+        task.context = {"improvement": {"stage": history[-1]["stage"], "history": history}}
+        task.artifacts = art
+        s.commit()
+    pr = _desk().get("/tasks/TASK-0101", headers=ASSERT).json()["pull_request"]
+    assert pr["verified"] is (case in ("ok", "open", "old"))
+    assert pr["merged"] is (case == "ok")
+    if pr["verified"]:
+        assert (pr["number"], pr["url"]) == (77, url)
+    else:
+        assert "number" not in pr and "url" not in pr
+
+
+@pytest.mark.parametrize("later", [{}, {"pr_number": 88}, {"repository": "Other/repo"},
+                                  {"pr_number": 88, "repository": "Other/repo"}, {"pr_number": None}],
+                         ids=["ok", "num", "repo", "both", "null"])
+def test_row_id(env, later):
+    url, sha = "https://github.com/seerxo/acthelm/pull/77", "b" * 40
+    with Session(env) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0101"))
+        task.context = {"improvement": {"stage": "VERIFYING", "history": [
+            {"stage": "PR_OPEN", "evidence": {"pr": url, "commit": sha}},
+            {"stage": "MERGED", "evidence": {"pr_number": 77, "commit": sha}},
+            {"stage": "VERIFYING", "at": "2026-11-09T10:00:00+00:00", "evidence": later}]}}
+        task.artifacts = {"pr": url, "commit": sha}
+        s.commit()
+    row = _desk().get("/desk/state", headers=ASSERT).json()["improvements"][0]
+    assert row["pr_verified"] is (not later)
+    # R4a-3 review finding 4: a number is shown only while pr_verified holds; later contrary evidence hides it.
+    assert (row["pr_number"], row["repository"]) == (None if later else 77, "seerxo/acthelm")
+
+
+def test_provider_error_redacted_first():
     # The URL's `@` falls past the 500-character cut: truncating first would keep the password unmatched.
     stderr = "x" * 475 + f" https://u:{PASSWORD}@git.example " + "y" * 40
     assert stderr.index("@") >= providers.MAX_ERROR_CHARS
@@ -158,7 +245,7 @@ def _boundary_url(boundary):
     return "x" * (boundary - url.index("@")) + url
 
 
-def test_the_scan_boundary_withholds_whole_text_and_never_exposes_a_jwt_tail(monkeypatch):
+def test_scan_withholds_text_no_jwt_tail(monkeypatch):
     url = _boundary_url(8000)
     jwt = _b64({"alg": "HS256"}) + "." + "A" * 8500 + "." + JWT_SIG
     assert url.index("@") == redact.MAX_SCAN_CHARS
@@ -176,20 +263,21 @@ def test_a_jwt_is_redacted_whole_before_taking_a_short_tail():
     _no_leak(providers.provider_error(jwt, tail=True))
 
 
-def test_quota_reset_text_is_redacted_before_extraction_and_truncation():
+def test_quota_text_redacted_first():
     message = "quota: try again at " + _boundary_url(providers.MAX_ERROR_CHARS)
     _no_leak(providers.quota_message(message))
     jwt = "quota: try again at " + JWT
     _no_leak(providers.quota_message(jwt))
 
 
-def test_improvement_evidence_drops_containers_but_keeps_scalars(env):
+def test_evidence_drops_containers(env):
     improvement = _desk().get("/desk/state", headers=ASSERT).json()["improvements"][0]
     assert improvement["risk"] is None and improvement["expected_effect"] is None
-    assert improvement["pr_number"] == 7 and improvement["ci_state"] == "failed"
+    assert improvement["pr_number"] is None and improvement["ci_state"] == "failed"
+    assert improvement["pr_verified"] is False   # the fixture's mixed-case URL is not this upstream
 
 
-def test_legacy_learning_lessons_are_redacted_on_both_desk_reads(env):
+def test_legacy_lessons_redacted(env):
     client = _desk()
     recent = client.get("/agents/research", headers=ASSERT).json()["recent_learnings"]
     memory = client.get("/desk/memory", headers=ASSERT).json()["learnings"]
@@ -269,9 +357,10 @@ CROSS_SITE = [{"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}
               {"Origin": "null"}, {"Origin": f"http://{DESK_HOST}"}]
 
 
-@pytest.mark.parametrize("path", ["/dispatch/run", "/stage-c/acceptance", "/desk/command"])
-@pytest.mark.parametrize("headers", CROSS_SITE, ids=["cross-site", "same-site", "null", "http"])
-def test_a_cross_site_write_on_the_desk_host_is_refused(env, path, headers):
+@pytest.mark.parametrize("path", ["/dispatch/run", "/stage-c/acceptance", "/desk/command"],
+                         ids=["dispatch", "accept", "command"])
+@pytest.mark.parametrize("headers", CROSS_SITE, ids=["cross", "same", "null", "http"])
+def test_cross_site_write_desk_host_refused(env, path, headers):
     r = _desk().post(path, headers={**ASSERT, **headers}, json={"text": "do the thing"})
     assert r.status_code == 403 and r.json()["detail"] == "cross-site request refused"
     with Session(env) as db:
@@ -312,7 +401,7 @@ def sent(monkeypatch):
     return payloads
 
 
-def test_a_model_reported_failure_is_redacted_in_every_stored_row_and_the_notification(sent):
+def test_model_failure_redacted_everywhere(sent):
     db = _db()
     task = _task(db)
     worker.run_once(db, {"claude": FakeProvider("claude", [_good(task.key, status="failed",
@@ -326,7 +415,7 @@ def test_a_model_reported_failure_is_redacted_in_every_stored_row_and_the_notifi
     _no_leak("\n".join(sent))   # Telegram is its own egress channel
 
 
-def test_an_approved_summary_is_redacted_in_the_result_and_the_notification_title(sent):
+def test_summary_redacted_result_title(sent):
     db = _db()
     task = _task(db)
     worker.run_once(db, {"claude": FakeProvider("claude", [_good(task.key, summary=f"done {GH}")])}, SPECS)
@@ -337,7 +426,7 @@ def test_an_approved_summary_is_redacted_in_the_result_and_the_notification_titl
 
 
 @pytest.mark.parametrize("boundary", [worker.MAX_ACTION_CHARS, redact.MAX_SCAN_CHARS], ids=["storage", "scan-cap"])
-def test_approved_actions_are_redacted_before_storage_truncation(sent, boundary):
+def test_actions_redacted_before_truncate(sent, boundary):
     db = _db()
     task = _task(db)
     action = _boundary_url(boundary)
@@ -350,7 +439,7 @@ def test_approved_actions_are_redacted_before_storage_truncation(sent, boundary)
     assert ("***" in stored) if boundary == worker.MAX_ACTION_CHARS else (stored == redact.TOO_LARGE)
 
 
-def test_approved_output_is_redacted_in_artifacts_child_tasks_checkpoints_and_nested_audits(sent, monkeypatch):
+def test_approved_output_redacted_all(sent, monkeypatch):
     db = _db()
     task = _task(db, artifacts={"legacy": {"nested": [{"detail": GH, GH: "keep this text"}]}})
     original_materialize = worker.task_materializer.materialize
@@ -419,7 +508,7 @@ def test_provider_run_redacts_any_providers_error():
 
 
 @pytest.mark.parametrize("word", ["token", "bearer", "authorization"])
-def test_raw_verification_survives_redacted_checkpoint_recovery(sent, monkeypatch, word):
+def test_raw_verification_survives_recovery(sent, monkeypatch, word):
     db = _db()
     key = worker.create_selftest(db)
     task = db.scalar(select(models.Task).where(models.Task.key == key))
@@ -472,8 +561,8 @@ def test_company_brief_redacts_legacy_task_titles(env):
 @pytest.mark.parametrize("route,body,action", [
     ("status", {"status": "BLOCKED", "actor": "founder", "reason": "hold"}, "task.status"),
     ("assign", {"agent": "research", "actor": "founder"}, "task.assign"),
-])
-def test_task_mutations_redact_legacy_values_in_both_audit_snapshots(env, route, body, action):
+], ids=["status", "assign"])
+def test_mutations_redact_legacy_audits(env, route, body, action):
     response = _desk().post(f"/tasks/TASK-0101/{route}", headers=ASSERT, json=body)
     assert response.status_code == 200, response.text
     with Session(env) as db:
@@ -483,7 +572,7 @@ def test_task_mutations_redact_legacy_values_in_both_audit_snapshots(env, route,
 
 
 @pytest.mark.parametrize("source", ["event", "stderr"])
-def test_codex_error_is_redacted_before_its_head_or_tail_is_truncated(source):
+def test_codex_error_redacted_first(source):
     raw = "failure " + _boundary_url(providers.MAX_ERROR_CHARS)
     provider = providers.CodexProvider(environ={})
     out = json.dumps({"type": "error", "message": raw}) if source == "event" else ""
@@ -556,7 +645,7 @@ ORDINARY = ["codex run refused: its login could not be snapshotted or its output
 
 
 @pytest.mark.parametrize("text", ORDINARY, ids=range(len(ORDINARY)))
-def test_ordinary_text_passes_through_unchanged(text):
+def test_ordinary_text_unchanged(text):
     from app import desk
     assert desk._clean(text) == text
     assert providers.provider_error(text) == text and providers.provider_error(text, tail=True) == text

@@ -29,7 +29,7 @@ def pytest_collection_modifyitems(config, items):
     # (--dist loadgroup) they all run serially on one worker while the rest run in parallel.
     for item in items:
         if getattr(item, "module", None) and _uses_shared_postgres(item.module):
-            item.add_marker(pytest.mark.xdist_group("shared-postgres"))
+            item.add_marker(pytest.mark.xdist_group("pg"))  # kept short: xdist appends "@pg" to each node id
     if (ROOT / ".git").exists():
         return
     skip = pytest.mark.skip(reason="needs a git repository (Stage C checks run on an exported tree)")
@@ -50,3 +50,16 @@ def _fake_tmpfs(monkeypatch):
     monkeypatch.setattr(providers, "_fs_type", fs_type)
     monkeypatch.setattr(providers, "swap_off", lambda: True)   # tests with swap on set it back explicitly
     return real
+
+
+@pytest.fixture(autouse=True)
+def _owner_lock_per_test():
+    """app.worker holds one owner lock per process for its life; each test acts as its own worker process, so the
+    lock (and its fd) taken in a test is dropped after it, as at process exit."""
+    yield
+    import sys
+    worker = sys.modules.get("app.worker")
+    if worker is not None and worker._held is not None:
+        import os
+        os.close(worker._held[4])
+        worker._held = None

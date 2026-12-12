@@ -2,6 +2,7 @@
 
 A fake GitHub API serves runs and jobs with pagination and counts calls; no network is used.
 """
+import itertools
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -127,13 +128,13 @@ def test_pagination_reads_every_page():
     assert {p["page"] for path, p in gh.calls if path.endswith("/runs")} == {1, 2}
 
 
-@pytest.mark.parametrize("key", ["workflow_runs", "jobs"])
+@pytest.mark.parametrize("key", ["workflow_runs", "jobs"], ids=itertools.count())
 @pytest.mark.parametrize("pages", [
     [(-1, [1])], [(True, [1])], [(0, [1])], [(2, [1])], [(1, [1, 2])],
     [(3, [1, 2, 3])], [(3, [1, 2]), (4, [3, 4])], [(3, [1, 2]), (2, [])],
     [(4, [1, 2]), (4, [3])], [(2, [1, 1])], [(3, [1, 2]), (3, [1])],
-])
-def test_incomplete_or_contradictory_pages_never_prove_usage(monkeypatch, key, pages):
+], ids=itertools.count())
+def test_incomplete_pages_never_prove_usage(monkeypatch, key, pages):
     monkeypatch.setattr(ci_usage, "PAGE", 2)
     def fetch(path, params):
         total, ids = pages[params["page"] - 1]
@@ -143,7 +144,7 @@ def test_incomplete_or_contradictory_pages_never_prove_usage(monkeypatch, key, p
 
 
 @pytest.mark.parametrize("truncated", ["workflow_runs", "jobs"])
-def test_incomplete_inventory_preserves_known_usage_without_fresh_proof(truncated):
+def test_incomplete_inventory_keeps_usage(truncated):
     db = _db()
     previous = ci_usage.collect(db, FakeGitHub([run(1), run(2)], {
         1: [job(10, 120), job(11, 240)], 2: [job(20, 180)]}), NOW)
@@ -160,7 +161,7 @@ def test_incomplete_inventory_preserves_known_usage_without_fresh_proof(truncate
 
 
 @pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ReadTimeout])
-def test_transport_failure_preserves_usage_and_records_only_a_sanitized_error(monkeypatch, error):
+def test_transport_failure_sanitized_error(monkeypatch, error):
     db = _db()
     previous = ci_usage.collect(db, FakeGitHub([run(1)], {1: [job(10, 60)]}), NOW)
     class Client:
@@ -186,7 +187,7 @@ def test_a_list_beyond_the_page_limit_is_an_error_not_a_partial_count(monkeypatc
 
 
 @pytest.mark.parametrize("body", [{"workflow_runs": "x", "total_count": 1}, {"total_count": 1}, ["not", "a", "dict"]])
-def test_malformed_github_data_is_an_error_and_keeps_previous_data(body):
+def test_malformed_data_error_keeps_previous(body):
     db = _db()
     ci_usage.collect(db, FakeGitHub([run(1)], {1: [job(10, 60)]}), NOW)
     state = ci_usage.collect(db, lambda path, params: body, NOW + timedelta(hours=1))
@@ -227,7 +228,7 @@ def test_stale_or_failing_data_pauses_budget_alerts():
 
 
 @pytest.mark.parametrize("seconds", [61, 86400])
-def test_future_collection_time_is_not_fresh_budget_evidence(seconds):
+def test_future_collection_time_not_fresh(seconds):
     db = _db()
     seed_state(db, [bs(10)], collected_at=NOW + timedelta(seconds=seconds))
     [finding] = ci_usage.findings(db, NOW)
@@ -235,7 +236,7 @@ def test_future_collection_time_is_not_fresh_budget_evidence(seconds):
 
 
 @pytest.mark.parametrize("seconds", [0, 60])
-def test_small_collection_clock_skew_does_not_invalidate_usage(seconds):
+def test_small_clock_skew_keeps_usage_valid(seconds):
     db = _db()
     seed_state(db, [bs(10)], collected_at=NOW + timedelta(seconds=seconds))
     assert not any(f.event_type == "CI_USAGE_STALE" for f in ci_usage.findings(db, NOW))
@@ -246,8 +247,8 @@ def test_small_collection_clock_skew_does_not_invalidate_usage(seconds):
     (86, "high", enums.Severity.HIGH),          # 2580 >= 2550
     (96, "critical", enums.Severity.CRITICAL),  # 2880 >= 2850
     (100, "exhausted", enums.Severity.CRITICAL),
-])
-def test_threshold_alerts_are_labelled_estimates_and_deduplicated_per_cycle(jobs, level, severity):
+], ids=["warning", "high", "critical", "exhausted"])
+def test_threshold_alerts_estimates_deduped(jobs, level, severity):
     db = _db()
     seed_state(db, [bs(30)] * jobs)
     risk = [f for f in ci_usage.findings(db, NOW) if f.event_type == "CI_BUDGET_ESTIMATED_RISK"]

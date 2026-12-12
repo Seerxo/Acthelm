@@ -243,7 +243,7 @@ def test_other_repository_progresses_while_one_checkpoint_is_locked(engine):
 
 
 @pytest.mark.parametrize("change", ["repository", "business_unit"])
-def test_guardian_rechecks_project_scope_after_real_lock_wait(engine, monkeypatch, change):
+def test_guardian_rechecks_scope_after_wait(engine, monkeypatch, change):
     from app import repo_guardian
     token = uuid.uuid4().hex
     repository = f"fixture/repo-{token}"

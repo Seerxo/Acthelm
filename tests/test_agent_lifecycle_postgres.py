@@ -243,7 +243,7 @@ def test_duplicate_triggers_create_one_open_task(engine):
         assert db.scalar(select(func.count()).select_from(models.Task)) == 1
 
 
-def test_restart_recovery_requeues_lost_runs_and_unstarted_claims_without_inventing_success(engine):
+def test_restart_requeues_lost_runs_no_success(engine):
     key = _task(engine)
     _tick(engine, {"claude": FakeProvider("claude", [{"nonsense": True}])})  # attempt 1 fails -> READY, retry 1
     assert _state(engine, key) == (T.READY, 1)
@@ -285,8 +285,8 @@ def test_restart_recovery_requeues_lost_runs_and_unstarted_claims_without_invent
     assert _state(engine, key2)[0] == T.IN_PROGRESS
 
 
-@pytest.mark.parametrize("error", ["timeout after 600s", "exit 1: provider crashed"])
-def test_provider_failures_retry_a_bounded_number_of_times_and_end_failed_never_done(engine, error):
+@pytest.mark.parametrize("error", ["timeout after 600s", "exit 1: provider crashed"], ids=["timeout", "crash"])
+def test_provider_failures_bounded_never_done(engine, error):
     key = _task(engine)
     fake = FakeProvider("claude", [ProviderResult("claude", Health.AVAILABLE, error=error)] * 5)
     for _ in range(5):
@@ -316,7 +316,7 @@ def test_quota_exhaustion_cools_down_spends_no_retry_and_never_completes(engine)
     (lambda k: _good("TASK-9999"), T.READY, 1),                           # result for another task
     (lambda k: _good(k, status="failed", error="boom"), T.READY, 1),      # self-reported failure
     (lambda k: _good(k, status="needs_approval", approval_request="may I deploy?"), T.BLOCKED, 0),  # escalation reaches a human
-])
+], ids=["no-evidence", "no-token", "other-task", "failed", "escalate"])
 def test_supervisor_rejections_never_reach_review_or_done(engine, output, expected_status, retry):
     key = _task(engine)
     _tick(engine, {"claude": FakeProvider("claude", [output(key)])})

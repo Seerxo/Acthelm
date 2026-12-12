@@ -79,7 +79,7 @@ def test_restart_finishes_the_saved_result_without_another_model_call(saved_resu
 
 
 @pytest.mark.parametrize("bookkeeping", ["cooldown", "cli_version"])
-def test_post_provider_bookkeeping_cannot_lose_a_completed_answer(monkeypatch, bookkeeping):
+def test_post_provider_bookkeeping_keeps_answer(monkeypatch, bookkeeping):
     from tests.test_worker import _db
 
     db = _db()
@@ -141,7 +141,7 @@ def saved_result(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("status", [enums.TaskStatus.BLOCKED, enums.TaskStatus.CANCELLED, enums.TaskStatus.DONE])
-def test_recovery_never_overwrites_a_founder_state_change(saved_result, status):
+def test_recovery_keeps_founder_state_change(saved_result, status):
     engine, task_id, run_id, _ = saved_result()
     with Session(engine) as db:
         task = db.get(models.Task, task_id)
@@ -165,8 +165,8 @@ def test_changed_task_contract_is_blocked_without_reusing_the_old_answer(saved_r
 
 
 @pytest.mark.parametrize("expire_on_commit", [True, False])
-@pytest.mark.parametrize("change", ["objective", "agent_disabled"])
-def test_result_uses_the_original_contract_and_current_permission(tmp_path, expire_on_commit, change):
+@pytest.mark.parametrize("change", ["objective", "agent_disabled"], ids=["objective", "disabled"])
+def test_result_original_contract_current_perm(tmp_path, expire_on_commit, change):
     engine = create_engine(f"sqlite:///{tmp_path / 'concurrent-change.db'}")
     models.Base.metadata.create_all(engine)
     with Session(engine, expire_on_commit=expire_on_commit) as db:
@@ -315,7 +315,7 @@ def test_result_memory_and_one_child_commit_together_after_restart(saved_result,
         assert len(db.scalars(select(models.Task)).all()) == 2
 
 
-def test_notification_crash_cannot_erase_the_completed_transition_audit(monkeypatch):
+def test_notification_crash_keeps_audit(monkeypatch):
     from tests.test_worker import _db
 
     db = _db()

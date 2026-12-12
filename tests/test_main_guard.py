@@ -64,7 +64,7 @@ def test_founder_merged_prs_pass_and_advance_the_checkpoint(db):
     ({}, "direct push"),                                            # no PR at all
     ({10: (sha(2), "seerxo-agent")}, "merged by seerxo-agent"),     # the agent merged its own PR
     ({10: (sha(2), None)}, "merged by unknown"),                    # no merged_by recorded
-])
+], ids=["direct-push", "agent-merge", "no-merger"])
 def test_anything_but_a_founder_merge_alerts_critically(db, prs, why):
     main_guard.run(db, GitHub([sha(1)], {}))
     out = main_guard.run(db, GitHub([sha(2), sha(1)], prs))
@@ -87,7 +87,7 @@ def test_one_bad_commit_among_good_ones_is_named(db):
     GitHub([sha(2), sha(1)], {}, fail="/commits/"),                 # GitHub error while checking
     GitHub([], {}),                                                 # empty answer
 ])
-def test_an_unrunnable_check_is_degraded_never_a_silent_pass(db, gh):
+def test_unrunnable_check_degraded_not_pass(db, gh):
     main_guard.run(db, GitHub([sha(1)], {}))
     out = main_guard.run(db, gh)
     assert out["status"] == "DEGRADED"
