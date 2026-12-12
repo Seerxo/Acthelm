@@ -329,7 +329,7 @@ def test_each_verdict_is_recorded_without_the_diff_and_signing_stops_if_it_canno
     status, answer = signer(k, reasoner, findings_log=str(log)).handle(request(k))
     assert status == 200 and answer["attestation"]["verdict"] == "REJECT"
     entry = json.loads(log.read_text().splitlines()[-1])
-    assert entry["findings"] == [json.dumps(finding("why: x"))] and entry["verdict"] == "REJECT" and entry["reviewer"] == "codex"
+    assert entry["findings"] == ["DEFECT"] and entry["verdict"] == "REJECT" and entry["reviewer"] == "codex"
     assert entry["fingerprint"] == packet()["fingerprint"] and "diff" not in entry and "prompt" not in entry
     assert DIFF not in log.read_text() and oct(log.stat().st_mode & 0o777) == "0o600"
     log.chmod(0o644)                                           # a log others can read is never used
@@ -373,20 +373,48 @@ def test_a_log_that_is_not_a_private_single_file_is_never_used(k, tmp_path, kind
     assert status == 502 and "attestation" not in answer
 
 
-def test_recorded_findings_are_redacted_whole_before_they_are_capped(k, tmp_path):
-    """Findings may quote the diff: a credential-shaped string never reaches the log, not even a prefix the size cap
-    would cut out of one. Redaction masks credentials only; task text is protected by the log's 0600 mode."""
-    token = "ghp_" + "A1b2C3d4" * 5
-    at_cap = "x" * (rs.MAX_FINDING_CHARS - 10) + " " + token
-    findings = [finding(f"leaks {token} here"), finding(at_cap), finding("plain finding")]
+def test_valid_findings_never_persist_free_text(k, tmp_path):
+    sentinel = "PRIVATE_SOURCE_SENTINEL"
+
+    findings = [
+        finding(sentinel),
+        {
+            "kind": "INSUFFICIENT_CONTEXT",
+            "path": sentinel,
+            "line": 0,
+            "claim": sentinel,
+        },
+    ]
+
     log = tmp_path / "findings.jsonl"
-    reasoner = Reasoner(output={"verdict": "REJECT", "fingerprint": packet()["fingerprint"], "findings": findings})
-    status, _ = signer(k, reasoner, findings_log=str(log)).handle(request(k))
+
+    output = {
+        "verdict": "REJECT",
+        "fingerprint": packet()["fingerprint"],
+        "findings": findings,
+    }
+
+    status, answer = signer(
+        k, Reasoner(output=output), findings_log=str(log)
+    ).handle(request(k))
+
     assert status == 200
-    text, entry = log.read_text(), json.loads(log.read_text())
-    assert "ghp_" not in text and "A1b2C3d4" not in text
-    assert "leaks *** here" in entry["findings"][0] and entry["findings"][2] == json.dumps(finding("plain finding"))
-    assert all(len(f) <= rs.MAX_FINDING_CHARS for f in entry["findings"])
+    assert answer["attestation"]["verdict"] == "REJECT"
+
+    raw = log.read_text()
+    entry = json.loads(raw)
+
+    assert entry["findings"] == [
+        "DEFECT", "INSUFFICIENT_CONTEXT"
+    ]
+    assert entry["finding_locations"] == [
+        sorted(rg.diff_paths(packet()["diff"])).index(
+            finding()["path"]
+        ),
+        None,
+    ]
+    assert sentinel not in raw
+    assert sentinel not in json.dumps(answer)
 
 
 def test_an_invalid_answer_is_recorded_as_invalid_and_never_signed(k, tmp_path):
