@@ -269,8 +269,9 @@ CROSS_SITE = [{"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}
               {"Origin": "null"}, {"Origin": f"http://{DESK_HOST}"}]
 
 
-@pytest.mark.parametrize("path", ["/dispatch/run", "/stage-c/acceptance", "/desk/command"])
-@pytest.mark.parametrize("headers", CROSS_SITE, ids=["cross-site", "same-site", "null", "http"])
+@pytest.mark.parametrize("path", ["/dispatch/run", "/stage-c/acceptance", "/desk/command"],
+                         ids=["dispatch", "accept", "command"])
+@pytest.mark.parametrize("headers", CROSS_SITE, ids=["cross", "same", "null", "http"])
 def test_a_cross_site_write_on_the_desk_host_is_refused(env, path, headers):
     r = _desk().post(path, headers={**ASSERT, **headers}, json={"text": "do the thing"})
     assert r.status_code == 403 and r.json()["detail"] == "cross-site request refused"
@@ -472,7 +473,7 @@ def test_company_brief_redacts_legacy_task_titles(env):
 @pytest.mark.parametrize("route,body,action", [
     ("status", {"status": "BLOCKED", "actor": "founder", "reason": "hold"}, "task.status"),
     ("assign", {"agent": "research", "actor": "founder"}, "task.assign"),
-])
+], ids=["status", "assign"])
 def test_task_mutations_redact_legacy_values_in_both_audit_snapshots(env, route, body, action):
     response = _desk().post(f"/tasks/TASK-0101/{route}", headers=ASSERT, json=body)
     assert response.status_code == 200, response.text

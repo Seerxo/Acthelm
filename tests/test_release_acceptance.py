@@ -321,7 +321,8 @@ def test_a_rollback_that_cannot_be_verified_blocks_every_later_deploy_until_reco
 
 # --------------------------------------------------------------------------- interrupted deploys
 
-@pytest.mark.parametrize("crash, phase", [("build", "BUILDING"), ("migrate", "MIGRATING"), (f"switch:{V2}", "SWITCHING")])
+@pytest.mark.parametrize("crash, phase", [("build", "BUILDING"), ("migrate", "MIGRATING"), (f"switch:{V2}", "SWITCHING")],
+                         ids=["build", "migrate", "switch"])
 def test_an_interrupted_deploy_is_visible_blocks_the_next_one_and_recovers_deterministically(host, crash, phase):
     running(host)
     before = (host.tree(), {n: c[0] for n, c in host.containers().items()}, os.readlink(host.cli_link), host.cron.read_text())
@@ -486,8 +487,8 @@ def pending(sha, rel, **over):
     (lambda h: pending(7, next_dir(h, V2)), True, {}),                               # malformed field
     (lambda h: "{not json", True, {}),                                               # malformed ledger
     (lambda h: "[]", True, {}),                                                      # not an object
-], ids=["no-pending", "empty-pending", "other-sha", "legacy-transport", "no-release-dir", "other-upload-same-sha",
-        "no-digest", "no-release-dir-binding", "automatic", "bad-field", "bad-json", "not-object"])
+], ids=["no-pending", "empty-sha", "other-sha", "legacy", "no-dir-env", "other-upload",
+        "no-digest", "no-dir-bind", "automatic", "bad-field", "bad-json", "not-object"])
 def test_a_bootstrapped_host_refuses_an_apply_the_verifier_did_not_verify(host, ledger, staged, extra):
     running(host)
     bootstrapped(host, ledger(host))

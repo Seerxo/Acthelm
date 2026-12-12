@@ -139,7 +139,7 @@ def test_apply_cleans_once_and_preserves_evidence(db):
     ({"ended": False}, "own_lease_execution_not_verified_inactive"),  # expired, but no proof the run ended
     ({"runs": ()}, "own_lease_execution_not_verified_inactive"),  # expired, and no run recorded at all
     ({"lease": "malformed"}, "lease_malformed"),
-])
+], ids=["not-ready", "not-testing", "run-started", "other-lease", "own-live", "not-ended", "no-runs", "malformed"])
 def test_refusals_are_exact_and_nothing_changes(db, kw, reason):
     _seed(db, **kw)
     before = _snap(db) if kw.get("lease") != "none" else None

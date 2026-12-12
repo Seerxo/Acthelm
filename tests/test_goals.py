@@ -221,7 +221,8 @@ def test_number_rejects_non_numeric_and_non_finite_text(raw):
     ({"subject": "youtube:channel", "metric": "views", "window": 7}, False),
     ({"subject": "youtube:channel", "metric": "views", "source": ""}, False),
     ({"subject": "youtube:channel", "metric": "views", "source": 5}, False),
-])
+], ids=["minimal", "window", "null-source", "full", "none", "string", "list", "no-subject", "empty-subj",
+        "int-subject", "no-metric", "empty-metric", "int-metric", "int-window", "empty-source", "int-source"])
 def test_selector_valid_accepts_only_well_formed_selectors(selector, expected):
     assert goals.selector_valid(selector) is expected
 
