@@ -75,224 +75,28 @@ path or a migration, because the host re-classifies the change from its own diff
    binding reviewer, packet digest (diff, commits, nonce), instruction digest, verdict and fingerprint. A caller can
    send no verdict, no prompt and no extra field. The gateway builds the manifest and calls `gateway_approve`.
    Low risk → signs with namespace `seerxo-release`. High risk → queues for the founder.
-   Dependency evidence (a release that changes `Dockerfile` or `requirements.txt`; the packet field `dependencies`,
-   null otherwise, also copied to `manifest.evidence.dependencies`, bound by the attestation's `packet_sha256`).
-   What each part proves, and what it does not:
-   - `pins` / `pins_changed`: the commit's `requirements.txt`, every logical line one `==` pin with optional
-     `--hash=sha256:` options (uv's `--generate-hashes` format; anything else refused), and its difference from the
-     running release (version or environment marker; hashes are left out, a hash-only change shows in the diff). The
-     host re-parses both blobs from its own clone and refuses any difference. The release's lock must carry a hash on
-     every pin (`parse_pins(hashed=True)`, gateway and host).
-   - `installed`: the name and version each `*.dist-info/METADATA` states in the bound api image's
-     `/usr/local/lib/python3.12/site-packages`, read by root in `prepare --founder` only (never by the timer)
-     (`release_host.api_inventory`: `docker create`, a streamed, size-bounded (also in entries kept,
-     `MAX_SITE_MEMBERS`, RECORD text, `MAX_RECORD_TOTAL`, and RECORD rows, `MAX_RECORD_ROWS` per RECORD and
-     `MAX_RECORD_CLAIMS` in total)
-     `docker cp`, `docker rm`; never started). Every file streamed is hashed: each must match the sha256 and size
-     of one row of a pip `RECORD` in the same image (the RECORD itself and the base's `README.txt`, pinned by
-     hash, excepted). Any `.pyc`, link, unrecorded file, member outside site-packages or named twice, egg or
-     top-level `.pth` is refused (the current lock installs no `.pth`: observed 2026-12-02); recorded bytecode may
-     only be absent. The running Dockerfile installs with bytecode compilation, so the first recipe-changing release
-     must install with `--no-compile` (and hash checking) or its inventory is refused. This proves only consistency
-     inside the image: RECORDs and METADATA come from the same image and are not authenticated against the wheels or
-     PyPI, so a build step can change a package's files together with its RECORD and METADATA. It must be exactly the
-     pins whose markers hold on the target
-     (CPython 3.12.15 Linux, x86_64 and aarch64 alike; an unknown marker is refused) plus `BASE_PACKAGES` (pip
-     25.0.1, taken from the pinned `python:3.12-slim` digest). A record without it waits (the next prepare or
-     founder preparation measures it, never a timer tick); a mismatch is refused before any attempt is counted.
-   - `install`: the gateway's copy of the build record's status (must be `ready`), recipe, attempt and times; the
-     host verifier independently checks `inputs_digest`, `installed` and every install field against the build record.
-   - MEASURED per release (gateway and host, each refused on failure): every pin hashed; site-packages RECORD
-     consistency (above); installed == lock + base pip; `provenance`; `osv` (below).
-   - `provenance`: `release_gateway_service.provenance_evidence`, after the checks pass, fetches
-     `https://pypi.org/pypi/<name>/<version>/json` for every pin (stdlib, `PYPI_TIMEOUT_S`, `MAX_PYPI_RESPONSE`,
-     at most `MAX_PROVENANCE_PINS`) and requires every lock hash to be one of that release's published sha256
-     digests, from an answer about that project (`info.name`) and version served by `https://pypi.org/pypi/` (a
-     redirect is refused before it is followed, for OSV too), within `PROVENANCE_BUDGET_S` for all requests together
-     (OSV: `OSV_BUDGET_S`); every read waits at most what is left of that budget and an answer that completes after
-     it is not used. Hard bound: the whole evidence phase (OSV + PyPI) runs under a SIGALRM timer in the gateway's
-     main thread (`EVIDENCE_HARD_DEADLINE_S`) that interrupts even a blocked socket read. A genuine transport timeout
-     refunds the attempt; a local persistence timeout or verification failure consumes it. `requirements.txt` is read only after Git
-     reports its size (`cat-file -s`, at most `MAX_LOCK_BYTES`), by the gateway and the host, and the host reads the
-     lock blobs only for a recipe-changing release. The inventory container is removed with its volumes
-     (`docker rm -v`). Lock lines are capped (`MAX_LOCK_LINE`) and split by a linear token scan (no backtracking).
-   - Recipe change: one rule, `rg.recipe_paths_changed` / `rg.recipe_changed`, decides it for the gateway, the
-     verifier and the host's prepare and inventory alike: any git change (content, exec bit, add, delete) to
-     `Dockerfile`, `requirements.txt`, `requirements.in` or `.dockerignore` (it decides what COPY sees), with the same diff
-     scope everywhere.
-   - Capacity: the gateway measures the exact request the signer sends to company-reasoner
-     (`rg.reasoner_request_bytes`, the reasoner's `MAX_BODY` = `rg.REASONER_MAX_BODY`) before asking. Too large: a
-     final PACKET_TOO_LARGE for the founder, not sent; a 413 from the signer or reasoner before any model is asked is
-     the same outcome. Neither counts as a reviewer rejection on the base. A #113-shaped packet measured 125,456
-     bytes.
-   - Each `*.dist-info` directory must name the distribution and version its METADATA states, once: a METADATA with a
-     duplicate `Name` or `Version` header refuses the inventory. OSV and PyPI answers with a duplicate JSON key are not
-     understood (infrastructure retry), and every OSV batch entry is exactly `{id, modified}` strings.
-   - OSV: one fail-closed batch query; the evidence is the advisory IDs per name==version (see the OSV paragraph
-     below). No advisory detail is fetched and no fixed version or affected range is stated or parsed.
-   - The connect, the header wait, the chunk framing and every body receive of an evidence fetch each wait at most
-     what is left of the check's deadline (the socket timeout is set from it before every blocking call), and
-     `scripts/verify-lock-hashes.py` (PyPI only) runs under a hard deadline of `PROVENANCE_BUDGET_S` + 60 s
-     (660 s); the gateway's evidence phase (PyPI and OSV) under `EVIDENCE_HARD_DEADLINE_S` (960 s).
-   - The host's timer never archives, builds or measures a recipe-changing candidate: `prepare --founder` is the
-     only place that builds and measures. Every release read from git (`git archive`, `ls-tree`, `cat-file`)
-     is streamed through a bounded loop: the bytes actually transferred are counted (`MAX_PAYLOAD_BYTES`, git is
-     killed past it), one wall-clock budget (`ARCHIVE_BUDGET_S`) kills a stalled git, and the entry count is capped
-     (`MAX_PAYLOAD_ENTRIES`); neither the tree listing nor the tar is held, so memory does not grow with the input.
-   - A failed build record carries its reason (`problem`); the gateway shows it as FOUNDER_ACTION_REQUIRED, never
-     as "still preparing".
-     A hash PyPI does not publish is REFUSED (never reviewed). Genuine transient network failures wait without
-     spending an attempt; permanent HTTP, TLS, size or format failures consume the attempt budget. The evidence states `pins`, `hashes`, `queried_at` and a digest of
-     the answers; the host recounts pins and hashes from its own clone. `scripts/verify-lock-hashes.py` runs the
-     same function by hand after the lock is regenerated.
-   - NOT MEASURED, no guarantee (diff text for the reviewer): that PyPI's published artifacts are benign; the
-     Dockerfile (including whether the install uses `--require-hashes --only-binary=:all:`), the base image, apt
-     packages, the desk stage, the interpreter and whether it uses that directory, everything outside site-packages
-     in the api image (standard library, console scripts, `/app`), the worker and other images, and any rebuild
-     without a recipe change. Where pip checks the hashes they prove only that downloaded artifacts are
-     byte-identical to the locked ones: not the absence of vulnerabilities, not post-install integrity, not
-     whole-image evidence.
-   - `osv`: the gateway's own query of `api.osv.dev` (stdlib, bounded) at `queried_at`, after the checks pass; an
-     error blocks review; transient transport failures wait, other verification failures consume attempts.
-   Cutover without a deadlock: a packet with no dependency evidence keeps the running format byte for byte (no
-   `dependencies` key) and the running instructions (`RELEASE_REVIEW_PROMPT_V1`, sha256 `ce99da18…`). So this
-   transition release (reviewed by the running gateway and signer) and every release that does not change the
-   recipe pass any mix of old and new gateway, signer and host verifier. A recipe-changing release carries evidence:
-   the new packet shape and the full prompt, and the verifier derives the expected prompt from the packet it
-   rebuilds, so a downgraded attestation is refused. A signer that predates that shape refuses it before asking the
-   model, and the gateway recognises this from an explicit signal, not from the status code: HTTP 400 with exactly
-   the older signer's refusal (`OLD_SIGNER_REFUSAL`, no `packet_formats`), for a packet with dependency evidence that
-   the gateway's own `rg.valid_packet` accepts (`SignerLagging`). A missing or not-ready signer (`SignerUnavailable`:
-   no socket, connect error, 503) is treated the same way. Then the commit waits for the signer
-   (`WAITING_FOR_SIGNER`, with the number of declines and since when, both stamped at the decline itself): the
-   attempt is refunded (MAX_ATTEMPTS is not
-   spent), the signer is asked again at most every `SIGNER_RETRY_INTERVAL` (1 h, each try re-runs the checks), and
-   after `SIGNER_WAIT_WINDOW` (72 h) from the first decline the commit is GIVEN_UP for the founder. Rebuilding the
-   signer within that window lets the same commit proceed. Any other decline (a 400 from a signer that states its
-   `packet_formats`, i.e. a malformed request; 403; 409) is counted as before: MAX_ATTEMPTS retries, then GIVEN_UP.
-   Nothing passes silently.
-   Install order for the release that introduces this. It changes no recipe file: its Dockerfile, requirements.txt
-   and requirements.in are byte-identical to production 6f6bd9a, so it carries no dependency evidence, is reviewed in
-   the running packet format, and both the old and the new verifier accept it (also when it is re-verified later).
-   Then: (1) the running host verifier applies it (old-format review, no dependency check); (2)
-   `scripts/install-release-bundle.py` installs the new host and gateway bundles, and it refuses any SHA that is not
-   already applied, so the new verifier is never in place first; (3) the founder rebuilds the signer at any time (it
-   accepts both formats). The new verifier never accepts a recipe change without evidence. A new gateway facing an
-   old signer waits for it (`WAITING_FOR_SIGNER`, above), bounded by `SIGNER_WAIT_WINDOW`.
-   Prerequisite for the first recipe-changing release: production's signer (image built from b90b008) predates
-   dependency evidence, and the release deploy never rebuilds the signer. Before that release, the founder rebuilds
-   the signer from a commit that has the enrolled identity (`REVIEWER_ID = "codex"`, redaction) and per-packet prompt
-   selection (`rg.review_prompt(packet)`), by the founder-GO manual procedure
-   (`artifacts/e2e-2026-11-19/observability/DEPLOY_PROCEDURE.md`; `SIGNER_REBUILD_FOR_113.md`). The image is built
-   from the branch `signer-build` (not main): this release's signer plus findings redaction and the signer COPY of
-   `app/redact.py`. In main now: `REVIEWER_ID = "codex"` (as production's b90b008 signer and policy v6),
-   `rg.review_prompt(packet)` and `packet_formats` in every 400; this release changes no recipe file, so the signer
-   stage of the Dockerfile is production's. Redaction and the COPY line reach main with #109; from then on main's
-   signer files (`app/review_signer.py`, `app/redact.py`, the Dockerfile `review-signer` stage) must equal
-   `signer-build`'s.
-   Signer identity (what is proven and what the founder re-verifies). The identity switch is tested in both
-   directions (`tests/test_release_gateway.py::test_signer_identity`, and the
-   cutover tests whose old-signer fixture signs `claude-reviewer`): a policy enrolling only `codex` accepts the new
-   signer's attestation and refuses `claude-reviewer`; a policy enrolling only `claude-reviewer` refuses the new
-   signer's. `docs/security/evidence/signer-identity-2026-12-03.txt` holds the read-only production facts the
-   founder collected on 2026-12-02/03 (policy v6 enrols only `codex`; the running signer image tag
-   `company-os-review-signer:b90b008d09d86b27d9a125a28cb2ce6b7372d30c` reports `codex`), copied exactly. That file
-   proves only what was read on those days; it is not live. The founder can re-verify any time, read-only, on the
-   host with `scripts/check-signer-identity.sh` (policy identities, container image and state, the signer's
-   REVIEWER_ID/PROVIDER; no key material is printed). The rebuilt signer image is built from the branch
-   `signer-build`, outside this diff; its identity is the same `codex` as the running one, so enrolled policy v6
-   keeps accepting it. A host whose policy enrolled `claude-reviewer` would refuse it (fail closed).
-   Signer deployment constraint (historical rollback packets). The installed b90b008 signer, and the signer
-   commits on the fork branches `release-prep/signer-2stage` (b9d49db) and `release-prep/signer-findings`
-   (130a205), are V1-only: for any packet with dependency evidence they answer exactly `OLD_SIGNER_REFUSAL`, so the
-   gateway waits (`SignerLagging`, uncounted, 72 h). A signer built from main between 6089dd2 and b1a9d88 states
-   `packet_formats` but its `rg.valid_packet` predates `historical_source`: it would refuse a historical rollback
-   packet as malformed, which is counted (GIVEN_UP after MAX_ATTEMPTS). The signer must therefore never be built
-   from those commits; the rebuild source must accept historical packets (this release's `rg.valid_packet`
-   or later). The branch `signer-build` was not found on any remote read on 2026-12-06; the founder confirms the
-   rebuild source before the first recipe-changing release.
-   A recipe-changing rollback remains a new forward commit requiring trusted checks,
-   independent review, founder approval and host verification. Previously applied,
-   fully hashed recipes may reuse verified archived evidence only with identical
-   build inputs and bound image IDs. Legacy unhashed recipes are not eligible.
-   Fresh OSV and PyPI queries are mandatory for every rollback candidate.
-   For all recipe-changing releases, the host refuses query evidence older than two hours or future-dated beyond clock skew.
-   Normal releases and rollbacks share the same evidence collection path.
-   Genuine transport outages wait without spending an attempt.
-   Transient classes (`transient_evidence_error`): timeouts (including the budgets and the hard deadline while querying), connection refused/reset/aborted, DNS failure, a connection closed mid-stream (`ssl.SSLEOFError`, `ssl.SSLZeroReturnError`, `http.client.IncompleteRead`) and HTTP 408, 429 and 5xx; certificate and other TLS failures and every other HTTP status (including 400) are counted.
-   Permanent HTTP, TLS and local persistence failures (`ObservationPersistenceError`: a fresh OSV answer that
-   cannot be added to the gateway's record) count toward MAX_ATTEMPTS.
-   Archived inventory is reusable; archived query results are not.
-   Signed gateway observations are accumulated in a host-protected monotonic
-   record. Older observations cannot remove recorded advisories.
-   A rollback is a recipe change whose build inputs (`inputs_digest`) equal those of an applied release, whether
-   it reuses archived evidence (historical path) or was prepared fresh (`prepare --founder <sha> --retry`). Both
-   paths get the same safeguards, at the gateway and at the host: the host record must exist; a target pair already
-   recorded as vulnerable is a final refusal; every archived applied release's evidence is checked for recorded
-   advisories. Only a rollback waits for host acknowledgement of the gateway's observations before review; no
-   other release waits for it. An observation already pending when the rollback is first seen:
-   `WAITING_FOR_OBSERVATIONS`, re-checked on every tick before any checks, network query or counted attempt (the
-   re-check reads the host record and republishes the signed envelope locally), `founder_attention` 72 h after
-   the first wait. An observation found by this rollback's own fresh OSV query: `WAITING_FOR_EVIDENCE`, the
-   attempt refunded, retried at most every `EVIDENCE_RETRY_INTERVAL` (1 h), `founder_attention` after 72 h. A gateway crash between recording an observation and publishing it is repaired
-   by the next tick, which republishes the record.
-   The host imports observation envelopes at the start of every step. An invalid envelope (link, non-regular file,
-   oversized, malformed JSON or shape, a signature that does not verify under the current gateway key) is not
-   imported, is reported on stderr, and blocks nothing. A missing, unreadable or invalid root record, or a failed
-   write of it, fails closed: BLOCKED, the manifest stays in its inbox. In a rollback, a record or archive failure
-   is BLOCKED (host, manifest kept) or FOUNDER_ACTION_REQUIRED (gateway, uncounted, commit not decided); only a
-   known vulnerable target is a final refusal. A historical build record prepared for another commit is
-   FOUNDER_ACTION_REQUIRED naming `prepare --founder <sha> --retry`.
-   Malformed historical evidence responses count toward MAX_ATTEMPTS.
-   Ordinary evidence outages retain hourly retries and escalation after 72 h.
-   A REJECT is never overridden. There is no emergency bypass.
-   Observation envelopes are scoped to the active gateway public key.
-   Previously accepted observations remain in the root-protected record.
-   Before key rotation, the founder must drain unacknowledged observations
-   and preserve gateway state. Old envelopes cannot authorize new observations.
-   An archive that cannot be verified under the current policy fails closed.
-   Limitation: after a rebase or a founder key change, an archive that no longer verifies blocks every rollback
-   (BLOCKED / FOUNDER_ACTION_REQUIRED) until the founder resolves it; there is no automated recovery and it is
-   never skipped.
-   Residual risk: the gateway checks the advisory IDs of its own OSV answers before recording them, but the host
-   import checks only shape (non-empty strings, size cap) and signature, not the pair or ID format and not OSV;
-   the record has no removal mechanism. Whoever holds a valid gateway key (including a compromised one)
-   can record advisories that persist after rotation and refuse rollbacks to the named pairs (fail closed, never
-   an approval).
-   Limitations: recipe-changing rollback waits during OSV or PyPI outages. The initial
-   transition from an unhashed recipe has no eligible historical hashed
-   rollback target.
-   Distinct from rollback: recovery of an interrupted or failed apply. The anchored rollback images only restore the
-   previous release's images when an apply is interrupted or fails (journalled phases, founder recovery of the
-   ledger); they do not undo an applied release.
-   OSV fails closed: only `{}` (the API's empty answer) or `{"vulns": [...]}` of `{id, modified}` entries count;
-   an unexpected field, page token or missing entry is counted infrastructure, a transport outage waits uncounted
-   (transient classes above); neither is ever "no vulnerabilities".
-   The OSV evidence is the advisory IDs per pinned or installed name==version from that one batch query (at most
-   `MAX_OSV_VULNS` IDs, each a plain identifier); the reviewer judges any listed ID itself. Advisory details, affected
-   ranges and fixed versions are not fetched, so none is stated or implied: an unlisted pair means "OSV knows of no
-   advisory", nothing about fixes.
-   Invariants of the dependency evidence (each backed by a fail-closed check and a test): (I1) every claim in the
-   review prompt and here is enforced by the gateway or host, or stated as not measured; (I2) no OSV answer the
-   gateway does not fully understand yields "no vulnerability"; (I3) every file in the api image's
-   site-packages matches a RECORD row in the same image, except the RECORD files themselves and the pinned base-image
-   README.txt (exempt from the hash comparison) (consistency only, not authenticity), or the inventory is
-   refused; (I4) the installed set is exactly
-   the lock (markers for CPython 3.12.15 Linux) plus the base image's pip, or the release is refused.
-   Inventory: `prepare --founder` is the single place that measures it, synchronously and only for a recipe-changing
-   release (only they carry dependency evidence), before the build record says `ready`. A Docker failure (create/cp/rm
-   exit, cp timeout, transport) or a content refusal (.pth, egg, bad METADATA) exits non-zero and fails the record with
-   its reason; nothing is recorded as success, and nothing re-measures later (no timer path, no attempt counter, no
-   index). The founder reruns `prepare --founder <sha> --retry`. A recipe-changing release proceeds only with a
-   `ready` record, written by prepare for exactly this commit (`built_from_sha`) and image inputs, that carries a
-   successful inventory equal to the lock; the gateway (FOUNDER_ACTION_REQUIRED naming `prepare --founder`, uncounted)
-   and the host verifier (refusal) both require it.
 5. `release_transaction` on the host, under one exclusive lock: refuse unless bootstrapped and production runs
    exactly the ledger's release (BLOCKED, nothing written); load the founder-signed policy (no older than the
    newest applied), `verify_release` against the host's own fetch (`git_changed_paths`: `--no-renames -z`, so a
    rename lists both paths and no name is C-quoted), mark the ledger `pending`, apply with the existing driver,
    require production to run exactly the new release, append to the history, record. A crash, a failed apply or a
    wrong post-apply identity leaves `pending`: every later release is refused until the founder reconciles.
+
+All new image preparation requires explicit `prepare --founder`.
+Unattended pre-sign builds are disabled because repository-controlled build
+inputs can execute code even when the dependency recipe is unchanged.
+
+Recipe classification covers `Dockerfile`, `requirements.txt`,
+`requirements.in` and `.dockerignore`, including renames and mode changes.
+Existing image binding, trusted checks, independent review and manifest
+verification remain mandatory.
+
+After a rebase, the release review scope includes the deployed payload
+and all four recipe paths, including `requirements.in`. Recipe changes
+outside the deployed payload are therefore still independently reviewed
+and require founder authorization.
+On the normal chain all paths count. For the first release after a rebase, the comparison starts at the
+running commit and covers the deployed payload plus all recipe paths.
 
 ## What the host verifier refuses (each has a test)
 
@@ -309,7 +113,6 @@ path or a migration, because the host re-classifies the change from its own diff
 | Shadowing module, import-reachable file, test or skill change, odd or quoted path, rename hiding a file | allow-list + normalisation + host diff with both sides of a rename |
 | Forged or replayed review: agent/founder key, reviewer not enrolled or a coder identity, another diff/commit/base/nonce, REJECT, wrong fingerprint, other instructions, stale or future attestation, extra fields, signature swapped between attestations | `verify_review`: enrolled reviewer key in the founder-signed policy, packet rebuilt from the verifier's own diff, fixed instruction digest |
 | Founder-signed release without a review | the signed independent review is required for every approver |
-| Recipe change without dependency evidence, evidence on a release that changes no recipe, evidence for another commit or image inputs, an inventory other than the host's own build record or of another api image, an installed set other than the lock plus the base packages, evidence changed or stripped after review | `_check_dependencies` against the host's own changed paths, `inputs_digest` and build record; `packet_sha256` |
 | Ill-typed policy (`"false"`, `"40"`, `[]`, `null`) or ill-typed manifest (`True` as 1, numbers as timestamps) | strict types; refused, never coerced |
 | Reorder / roll back / fork | `parent_sha` must equal the applied release and the commit must descend from it |
 | Edit the manifest after signing | signature over canonical bytes fails; non-canonical encodings refused |
@@ -479,9 +282,7 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   but its parents must pass the same check (the founder pre-creates the outbox inside a root-owned parent so the
   gateway cannot replace it with a link). Any failure answers BLOCKED with nothing touched, not even the identity
   report. Inbox entries: only regular files with one hard link, at most 1 MiB, opened without following links; a
-  directory, FIFO or symlink entry is skipped and never moved. Dependency observation envelopes in the inboxes are
-  read the same way; an invalid one is reported and not imported, and never blocks a step (release flow, step 4).
-  The ledger lock is root-only (0600).
+  directory, FIFO or symlink entry is skipped and never moved. The ledger lock is root-only (0600).
 - H9 (install) The timer and the `bootstrap`/`recover` commands run with `WorkingDirectory` set to the root-owned
   install directory: `python3 -m app.release_host` resolves `app` from the current directory, so running it from
   `/opt/company-os` would import the deploy payload as root.
@@ -509,25 +310,18 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   (`payload_listing`, the deploy script's exact file list) from its own clone; its own checks; a signed review with
   a fresh nonce; LOW → `gateway_approve` + sign → outbox (`.json` renamed in last); HIGH, migration or auto-release
   off → unsigned draft in the founder queue. Each commit is decided once (no repeated checks or model calls);
-  counted infrastructure failures retry at most `MAX_ATTEMPTS` times; genuine evidence transport outages follow their separate hourly wait policy; a pending host release or no applied release stops it.
+  infrastructure failures retry at most `MAX_ATTEMPTS` times; a pending host release or no applied release stops it.
   After the reviewer rejects a candidate, every later candidate on the same release base goes to the founder (a
   trivial new commit does not buy a new review). A review whose outcome is unknown (a transport error or a 502/500 after the signer may have
   asked the model) counts the same as a rejection on that base and decides the commit (REVIEW_UNKNOWN); only a review
-  that was certainly not asked (no socket, connect error, signer 400/403/409/503) is retried, bounded: a missing,
-  not-ready or lagging signer waits uncounted within SIGNER_WAIT_WINDOW, anything else counts toward MAX_ATTEMPTS.
-  The state file
+  that was certainly not asked (no socket, connect error, signer 400/403/409/503) is retried, bounded. The state file
   is fsynced with its directory, and the attempt is counted before checks and review run. Ticks hold an exclusive lock; a malformed state file refuses;
   freshness of the review and the manifest's lifetime start after the review, not at the start of the tick; git
   runs without hooks or textconv. The systemd timer, the gateway user, its clone credential (the
   clone must be the gateway user's own, mode 0700) and its checks container are set up by the owner on the host (H2, H4, H5). A signed manifest the host has not applied before it expires needs the founder.
 - Host liveness (F2–F4, founder-approved 2026-10-18, done in code): F2 every failure once `pending` names the
   manifest is APPLY_FAILED with the manifest and signature kept; an invalid entry is REJECTED; infrastructure before
-  pending (fetch, git, unreadable policy) is RETRY_LATER with nothing moved. Admission (`rg.admit_manifest`: JSON
-  of any nesting depth, shape, canonical form, approver, signature, pending, replay, sequence, bootstrap, parent)
-  runs before `host_facts`, so an unsigned, malformed, replayed, reordered or stale manifest is REJECTED before
-  anything consults host state and is never kept as BLOCKED at the head of the queue; `verify_release` repeats it
-  under the ledger lock. An inbox file whose JSON cannot be parsed (nesting included) sorts last and is rejected in
-  its turn; it never stops a step. F3 the release directory is
+  pending (fetch, git, unreadable policy) is RETRY_LATER with nothing moved. F3 the release directory is
   `<sha>.<8 hex>` under the pinned `run_root` `/run/company-os-deploy`, exactly what the driver accepts. F4 founder
   reconcile (above).
 - Documented, not fixed (founder decision pending): `release_host.default_run` runs the driver with no timeout, so a
