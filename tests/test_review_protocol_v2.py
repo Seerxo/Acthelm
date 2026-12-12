@@ -14,7 +14,7 @@ NOW = datetime(2026, 10, 17, 12, 0, tzinfo=timezone.utc)
 DIFF = ("diff --git a/app/x.py b/app/x.py\n--- a/app/x.py\n+++ b/app/x.py\n@@ -1 +1 @@\n-a\n+b\n"
         "diff --git a/docs/a b.md b/docs/a b.md\n+x\n")
 DIGEST = "cd" * 32
-PACKET = rg.review_packet("seerxo/os", "1" * 40, "2" * 40, DIFF, "ab" * 16, DIGEST)
+PACKET = rg.review_packet("seerxo/os", "1" * 40, "2" * 40, DIFF, "ab" * 16, payload_digest=DIGEST)
 
 
 def out(verdict, *findings):
@@ -97,7 +97,7 @@ def test_the_verifier_refuses_another_model_effort_or_v1_attestation(tmp_path, o
         rg.verify_review(sign(att | over), PACKET, policy, NOW)
     # the host rebuilds the packet with the manifest's payload digest: a review of other trusted-checks evidence fails
     with pytest.raises(rg.Refused, match="another diff"):
-        rg.verify_review(sign(att), rg.review_packet("seerxo/os", "1" * 40, "2" * 40, DIFF, "ab" * 16, "ef" * 32),
+        rg.verify_review(sign(att), rg.review_packet("seerxo/os", "1" * 40, "2" * 40, DIFF, "ab" * 16, payload_digest="ef" * 32),
                          policy, NOW)
 
 
