@@ -523,14 +523,16 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, collect_observation
         if observed_candidate is None:
             return record("WAITING", reason="host has not acknowledged the dependency observation envelope",
                           observation=path.name)
+        # The receipt is saved before its only other copy goes: a crash in between leaves the envelope, which the
+        # next tick verifies again (idempotent), never a lost receipt and a fresh observation.
+        state = {**state, "observed_candidate": observed_candidate}
+        _write_json(cfg.state, state)
         path.unlink()
         dfd = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(dfd)
         finally:
             os.close(dfd)
-        state = {**state, "observed_candidate": observed_candidate}
-        _write_json(cfg.state, state)
 
     if ledger.get("pending"):
         return record("WAITING", reason="host has an unreconciled pending release")

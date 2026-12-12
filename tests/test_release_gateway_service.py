@@ -572,6 +572,57 @@ def test_the_gateway_verifies_acknowledgements_without_the_root_ledger_lock(w, m
     assert out["outcome"] == "SIGNED" and not path.exists()
 
 
+@pytest.mark.parametrize("crash_at", ["save", "unlink", "dir-fsync"])
+def test_crash_saving_ack_keeps_envelope(w, monkeypatch, crash_at):
+    """The acknowledged envelope is the gateway's only receipt until the state holding it is saved. A crash at any
+    boundary of the handoff (before the save, between save and unlink, after the unlink) restarts into the same
+    receipt: no new observation, no reviewer call before it, and the signed evidence binds the original envelope."""
+    w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+    first = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review,
+                     collect_observations=lambda *args: osv_answer({}))
+    path = w.cfg.outbox / first["observation"]
+    envelope_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    policy = rg.load_policy(w.cfg.policy.read_bytes(), w.cfg.policy_sig.read_text(), w.keys["founder"][1])
+    rg.import_dependency_observation_envelope(w.cfg.ledger, path.read_bytes(), gateway_key=policy["gateway_key"],
+                                              host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
+    real_write, real_unlink, real_open = svc._write_json, Path.unlink, os.open
+
+    def write(target, data):
+        if crash_at == "save" and isinstance(data, dict) and "observed_candidate" in data:
+            raise OSError("crash")
+        return real_write(target, data)
+
+    def unlink(self, *args, **kwargs):
+        if crash_at == "unlink" and self == path:
+            raise OSError("crash")
+        return real_unlink(self, *args, **kwargs)
+
+    def open_(name, flags, *args, **kwargs):
+        if crash_at == "dir-fsync" and Path(name) == path.parent and flags == os.O_RDONLY:
+            raise OSError("crash")
+        return real_open(name, flags, *args, **kwargs)
+    monkeypatch.setattr(svc, "_write_json", write)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(svc.os, "open", open_)
+    with pytest.raises(OSError):
+        svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review)
+    assert w.review_calls == []
+    saved = json.loads(w.cfg.state.read_text()).get("observed_candidate")
+    assert path.exists() == (crash_at != "dir-fsync")              # the receipt survives in the envelope or the state
+    assert (saved is None) == (crash_at == "save")
+    monkeypatch.setattr(svc, "_write_json", real_write)                # restart: the real calls again
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    monkeypatch.setattr(svc.os, "open", real_open)
+    out = svc.tick(w.cfg, now=NOW, clock=lambda: NOW, checks=w.checks, review=w.review,
+                   collect_observations=lambda *args: pytest.fail("no new observation after a crash"))
+    assert out["outcome"] == "SIGNED" and not path.exists()
+    final = json.loads(w.cfg.state.read_text())["observed_candidate"]
+    assert final["envelope_sha256"] == envelope_sha256 and (saved is None or saved == final)   # same receipt
+    m = json.loads((w.cfg.outbox / f"{out['detail']}.json").read_text())
+    assert m["evidence"]["dependencies"]["envelope_sha256"] == envelope_sha256
+
+
 def test_an_unfinished_host_write_makes_the_gateway_wait_not_fail(w):
     w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
     w.push()
