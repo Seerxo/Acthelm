@@ -3,6 +3,7 @@ counts as checks having run. Break caught: reviewer findings stored unredacted; 
 masked; task title / success criteria in the public PR or commit; a credential-shaped added line published; a changed
 test file that never ran passing on the rest of the suite.
 Fake credentials are assembled at runtime so no literal credential shape sits in the repository."""
+import itertools
 import json
 import os
 import subprocess
@@ -142,7 +143,7 @@ def test_recovery_opens_the_missing_pr_with_the_same_public_text(monkeypatch, tm
     ("TASK-0100", {"fingerprint": "f" * 64, "reviewer": ["codex"]}),
     ("TASK-0100", {"fingerprint": "F" * 64, "reviewer": "codex"}),
     ("TASK-0100", {"fingerprint": None, "reviewer": "codex"}),
-])
+], ids=["bad-key", "gemini", "list-rev", "upper-fp", "no-fp"])
 def test_public_text_refuses_unvalidated_identifiers(key, approval):
     with pytest.raises(ValueError):
         stage_c_runner._public_text(key, approval)
@@ -181,7 +182,7 @@ ODD_JWTS = [_b64({"alg": "HS256"}) + "." + _b64({"a": 1}) + ".c2ln",
             _b64({"alg": "none"}) + "." + _b64({"sub": "x"}) + "."]
 
 
-@pytest.mark.parametrize("jwt", ODD_JWTS)
+@pytest.mark.parametrize("jwt", ODD_JWTS, ids=["tiny", "empty", "formatted", "alg-none"])
 def test_any_valid_jwt_is_masked_and_stops_publication(jwt):
     assert jwt not in stage_c_runner._redact_secrets(f"found x.{jwt} here")
     assert stage_c_runner._outgoing_credentials(f"diff --git a/t.py b/t.py\n+X = '{jwt}'\n".encode()) == ["t.py"]
@@ -241,7 +242,7 @@ def test_jwt_header_with_leading_json_whitespace_is_detected():
     assert jwt not in stage_c_runner._redact_secrets(text)
 
 
-@pytest.mark.parametrize("name", ["task-repository-guardian", "task-notification-worker"])
+@pytest.mark.parametrize("name", ["task-repository-guardian", "task-notification-worker"], ids=["guardian", "notifier"])
 def test_ordinary_task_names_are_not_credentials(name):
     text = f'branch = "{name}"'
     assert stage_c_runner._outgoing_credentials(f"diff --git a/t.py b/t.py\n+{text}\n".encode()) == []
@@ -270,7 +271,8 @@ def test_jwt_scanning_stays_linear_on_hostile_megabyte_inputs(text):
 
 
 @pytest.mark.parametrize("literal", ['(r"{h}."\n+ r"{r}")', '(b"{h}."\n+ b"{r}")', '(f"{h}."\n+ f"{r}")',
-                                     '("{h}." + "{r}")', "'{h}=.' \\\n+ '{r}'"])
+                                     '("{h}." + "{r}")', "'{h}=.' \\\n+ '{r}'"],
+                         ids=["raw", "bytes", "fstring", "plus", "backslash"])
 def test_a_jwt_written_as_any_split_literal_is_caught(literal):
     head, rest = ODD_JWTS[0].split(".", 1)
     diff = ("diff --git a/t.py b/t.py\n+VALUE = " + literal.format(h=head, r=rest) + "\n").encode()
@@ -283,7 +285,8 @@ def test_text_holding_a_jwt_header_is_withheld_whole():
     assert head not in out and rest not in out
 
 
-@pytest.mark.parametrize("name", ["task-repository-guardian", "task-notification-worker-abcdef", "disk-usage-report-abc"])
+@pytest.mark.parametrize("name", ["task-repository-guardian", "task-notification-worker-abcdef", "disk-usage-report-abc"],
+                         ids=["guardian", "notifier", "disk-usage"])
 def test_ordinary_names_do_not_block_publication(name):
     diff = f'diff --git a/t.py b/t.py\n+branch = "{name}"\n'.encode()
     assert stage_c_runner._outgoing_credentials(diff) == []
@@ -350,7 +353,8 @@ def test_a_large_x5c_jwt_header_is_detected():
 
 @pytest.mark.parametrize("text", ['PASSWORD="myStrong@Password#2026"', '"DB_PASSWORD": "' + "abcdefgh" + "ijklmnopqrstuvwx" + '"',
                                   "AWS_SECRET_" + "ACCESS_KEY=" + "wJalrXUt" + "nFEMIK7MDENGbPxRfiCYzz9q8a7b6c5d",
-                                  "API_" + "KEY=" + "abcdefgh" + "ijklmnop", "TOKEN=testingProduction2026"])
+                                  "API_" + "KEY=" + "abcdefgh" + "ijklmnop", "TOKEN=testingProduction2026"],
+                         ids=["password", "json-key", "aws-secret", "api-key", "token"])
 def test_credential_assignments_are_masked_with_their_whole_value(text):
     value = text.split("=", 1)[1] if "=" in text and ":" not in text.split("=", 1)[0] else text.split(":", 1)[1]
     assert value.strip(' "') not in stage_c_runner._redact_secrets(text)
@@ -361,7 +365,8 @@ PG = "postgresql" + "://"   # built, so no URL-shaped literal sits in the public
 
 @pytest.mark.parametrize("line", ['url = f"' + PG + '{user}:{password}@{host}/{db}"',
                                   'url = "' + PG + '$USER:$PASSWORD@db/app"', 'url = "redis://%(user)s:%(pw)s@h"',
-                                  'url = "' + PG + '<user>:<password>@db/app"'])
+                                  'url = "' + PG + '<user>:<password>@db/app"'],
+                         ids=["fstring", "shell-var", "percent", "angle"])
 def test_url_templates_publish(line):
     assert _scan(line) == []
 
@@ -412,7 +417,7 @@ def test_no_prefix_hides_the_coder_token_or_a_jwt(prefix):
 
 
 @pytest.mark.parametrize("line", ['u = "http://localhost:8000?email=user@example.com"',
-                                  'u = "https://example.com:443/#contact=a@b.c"'])
+                                  'u = "https://example.com:443/#contact=a@b.c"'], ids=["query", "fragment"])
 def test_query_and_fragment_urls_publish(line):
     assert _scan(line) == []
 
@@ -425,14 +430,16 @@ def test_a_token_assembled_from_adjacent_literals_is_caught():
 
 
 @pytest.mark.parametrize("line", ["def validate_github_pat_permissions(token):", "ghp_settings_cache = {}",
-                                  'assert token.startswith("' + _b64({"alg": "HS256"}) + '.")'])
+                                  'assert token.startswith("' + _b64({"alg": "HS256"}) + '.")'],
+                         ids=["pat-name", "ghp-name", "jwt-header"])
 def test_names_and_public_headers_publish(line):
     assert _scan(line) == []
 
 
 @pytest.mark.parametrize("line", ["def validate_github_pat_permissions_for_v2(token):",
                                   'assert token.startswith("' + _b64({"alg": "HS256"}) + '.eyJ")',
-                                  'URL = "postgresql+psycopg://company:company@company-postgres:5432/company"'])
+                                  'URL = "postgresql+psycopg://company:company@company-postgres:5432/company"'],
+                         ids=["pat-name", "jwt-prefix", "pg-url"])
 def test_base_scanner_accepted_code_still_publishes(line):
     assert _scan(line) == []
 
@@ -468,7 +475,7 @@ def test_credential_rejection_is_recorded_as_a_worker_actor():
     assert "stage-c-runner" in stage_c_worker.NOT_AN_OWNER_CHANGE
 
 
-@pytest.mark.parametrize("name", ["task-ant-job01-build-Linux-amd64", "task-ant-oat01-short"])
+@pytest.mark.parametrize("name", ["task-ant-job01-build-Linux-amd64", "task-ant-oat01-short"], ids=["job01", "oat01"])
 def test_job_names_shaped_like_the_token_prefix_publish(name):
     assert _scan(f'BRANCH = "{name}"') == []
 
@@ -478,7 +485,7 @@ def test_a_descriptive_branch_with_a_real_token_kind_publishes():
 
 
 @pytest.mark.parametrize("text", ["DB_PASSWORD=hunter2hunter2,Tr0ub4dor3xyz", "my_token: val1234567,second987",
-                                  "(db_password:abcdefgh;qrstuvwxyz"])
+                                  "(db_password:abcdefgh;qrstuvwxyz"], ids=["comma", "colon", "semicolon"])
 def test_masking_keeps_the_base_scanners_whole_value(text):
     tail = text.replace(";", ",").split(",")[-1]
     assert tail not in stage_c_runner._redact_secrets(text)
@@ -618,9 +625,9 @@ def _leaks(secret: str) -> dict[str, tuple[str | None, str, str]]:
     }
 
 
-@pytest.mark.parametrize("where", list(_leaks("x" * 40)))
-@pytest.mark.parametrize("secret", [REFRESH_TOKEN, ACCESS_SIG], ids=["refresh", "access"])
-def test_codex_output_holding_a_slice_of_its_login_is_refused(tmp_path, where, secret):
+@pytest.mark.parametrize("where", list(_leaks("x" * 40)), ids=itertools.count())
+@pytest.mark.parametrize("secret", [REFRESH_TOKEN, ACCESS_SIG], ids=itertools.count())
+def test_codex_output_with_login_slice_refused(tmp_path, where, secret):
     from app import providers
     final, events, err = _leaks(secret)[where]
     p, _ = _codex(tmp_path, _answers(final, events, err))
@@ -836,7 +843,8 @@ def test_codex_transform_filter_does_not_replace_the_no_tools_boundary(tmp_path,
     assert r.ok and r.output["findings"] == [transformed]
 
 
-@pytest.mark.parametrize("auth", [None, "{not json", json.dumps({"auth_mode": "chatgpt", "tokens": {}})])
+@pytest.mark.parametrize("auth", [None, "{not json", json.dumps({"auth_mode": "chatgpt", "tokens": {}})],
+                         ids=["missing", "bad-json", "no-tokens"])
 def test_codex_without_a_readable_login_snapshot_fails_closed(tmp_path, auth):
     calls = []
     p, home = _codex(tmp_path, lambda *a, **k: calls.append(a) or (0, "", ""))
@@ -956,7 +964,7 @@ def test_codex_refuses_when_its_memory_could_be_swapped(tmp_path, monkeypatch):
     ("Filename Type Size Used Priority\n/swap.img file 1 1 -2\n", "0::/sys/a\n", "0", True),
     ("Filename Type Size Used Priority\n/swap.img file 1 1 -2\n", "0::/\n", "max", False),
     ("Filename Type Size Used Priority\n/swap.img file 1 1 -2\n", "0::/\n", None, False),  # unreadable: refused
-])
+], ids=["no-swap", "max-0", "max-0-nested", "max-unlimited", "unreadable"])
 def test_swap_off_reads_swaps_and_the_cgroup_swap_limit(tmp_path, swaps, cgroup, swap_max, expected):
     from app import providers
     proc, cg = tmp_path / "proc", tmp_path / "cgroup"
@@ -1129,7 +1137,7 @@ def test_a_switch_to_an_api_key_after_the_health_check_never_reaches_the_run(tmp
     assert r.health == providers.Health.METERED_BLOCKED and r.error == providers.CODEX_METERED and not calls
 
 
-@pytest.mark.parametrize("secret", [REFRESH_TOKEN, ACCESS_SIG])
+@pytest.mark.parametrize("secret", [REFRESH_TOKEN, ACCESS_SIG], ids=["refresh", "access-sig"])
 def test_a_json_encoded_string_in_an_error_message_is_decoded_before_release(tmp_path, secret):
     """Repro: an event message whose value is a JSON-encoded string ('"\\u00.."'); json.loads(result.error) would
     recover the slice. Decoded with the other JSON layers, so the run is refused."""

@@ -1,6 +1,7 @@
 """Stage C standing authorization: the founder approves named files for a few days and runs a day, once.
 It widens the authority in time only. Break caught: any form of it that a non-founder can issue, that outlives a
 deploy, covers a file nobody named, exceeds its daily cap, or turns on code writing by itself."""
+import itertools
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -120,7 +121,9 @@ def test_the_global_flag_and_host_acceptance_still_decide(monkeypatch, tmp_path)
 
 # ------------------------------------------------------------------------------------------- issuing it
 @pytest.mark.parametrize("who", ["founder", "company-worker", "operator:local", "service:admin", "anonymous", "", None,
-                                 "founder:access:", "founder:access:UPPER@x.io"])
+                                 "founder:access:", "founder:access:UPPER@x.io"],
+                         ids=["founder", "worker", "operator", "service", "anonymous", "empty", "none", "no-email",
+                              "upper-email"])
 def test_no_non_founder_string_can_issue_it(monkeypatch, tmp_path, who):
     db, task, ps = armed(monkeypatch, tmp_path)
     with pytest.raises(PermissionError):
@@ -163,7 +166,7 @@ def test_the_standing_grant_is_never_longer_than_a_week(monkeypatch, tmp_path):
 
 
 # ------------------------------------------------------------------------------------------- the route
-@pytest.mark.parametrize("label,headers,host", CALLERS)
+@pytest.mark.parametrize("label,headers,host", CALLERS, ids=[c[0].split()[0] for c in CALLERS])
 def test_only_the_verified_founder_can_issue_it_over_http(env, label, headers, host):   # noqa: F811
     engine, _ = env
     r = _c(host).post("/stage-c/standing", json={"paths": [PATH], "days": 3, "max_per_day": 1}, headers=headers)
@@ -293,7 +296,7 @@ def _cli_failures(L, monkeypatch, task, real_coder, outputs):
     ({"is_error": False, "result": "I updated the login form..."}, "stdout", "CODER_ERROR", False),
     ("catalog in use", "stderr", "CODER_ERROR", False),
     ("insufficient context", "stderr", "CODER_ERROR", False),
-], ids=lambda v: None if isinstance(v, (int, bool)) or v in ("CODER_ERROR", "QUOTA_EXHAUSTED", "RATE_LIMITED", "AUTH_REQUIRED", "TIMEOUT", "stdout", "stderr") else "")
+], ids=itertools.count())
 def test_cli_failure_refund(L, monkeypatch, tmp_path,
                                                                   message, channel, code, refunded):
     from app import enums, stage_c_runner
