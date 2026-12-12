@@ -396,7 +396,41 @@ def test_an_invalid_answer_is_recorded_as_invalid_and_never_signed(k, tmp_path):
     status, answer = signer(k, Reasoner(output=output), findings_log=str(log)).handle(request(k))
     entry = json.loads(log.read_text())
     assert status == 502 and "attestation" not in answer
-    assert entry["verdict"] == "INVALID" and entry["packet_sha256"] is None and "not_in_this_diff" in entry["findings"][0]
+    assert entry["verdict"] == "INVALID"
+    assert entry["packet_sha256"] is None
+    assert entry["findings"] == ["invalid_review_output"]
+    assert entry["model"] is None
+    assert "not_in_this_diff" not in log.read_text()
+
+
+@pytest.mark.parametrize("output", [
+    {"echo": "PRIVATE_SOURCE_SENTINEL"},
+    {"findings": "PRIVATE_SOURCE_SENTINEL"},
+    {"findings": [{"claim": "PRIVATE_SOURCE_SENTINEL"}]},
+    {"findings": [], "extra": "PRIVATE_SOURCE_SENTINEL"},
+    "PRIVATE_SOURCE_SENTINEL",
+    ["PRIVATE_SOURCE_SENTINEL"],
+])
+def test_invalid_output_never_leaks_raw_content(k, tmp_path, output):
+    log = tmp_path / "findings.jsonl"
+
+    status, answer = signer(
+        k, Reasoner(output=output), findings_log=str(log)
+    ).handle(request(k))
+
+    assert status == 502
+    assert "attestation" not in answer
+    assert "signature" not in answer
+
+    raw = log.read_text()
+    entry = json.loads(raw)
+
+    assert entry["verdict"] == "INVALID"
+    assert entry["findings"] == ["invalid_review_output"]
+    assert entry["packet_sha256"] is None
+    assert entry["model"] is None
+    assert entry["fingerprint"] == packet()["fingerprint"]
+    assert "PRIVATE_SOURCE_SENTINEL" not in raw
 
 
 def test_the_record_names_the_model_that_answered(k, tmp_path):
@@ -474,3 +508,53 @@ def test_concurrent_records_never_cut_each_other(k, tmp_path, monkeypatch):
     assert results == {"a": 502, "b": 200}
     lines = log.read_text().splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["nonce"] == "cd" * 16   # whole, and not cut by the failure
+
+
+def test_v2_signer_refuses_legacy_packet_before_model_call(k):
+    legacy = dict(packet())
+    legacy.pop("trusted_checks")
+
+    reasoner = Reasoner()
+    body = {
+        "packet": legacy,
+        "issued_at": NOW.isoformat(),
+        "request_signature": rg.sign(
+            rg.review_request(legacy, NOW.isoformat()),
+            k["gateway"][0],
+            rg.NS_REVIEW_REQUEST,
+        ),
+    }
+
+    status, answer = signer(k, reasoner).handle(body)
+
+    assert status == 400
+    assert not reasoner.calls
+    assert "attestation" not in answer
+
+
+def test_v2_verifier_rejects_even_correctly_signed_v1_attestation(k):
+    p = packet()
+    att = rg.attestation("codex", p, VALID, NOW.isoformat())
+
+    att["version"] = 1
+    att.pop("model")
+    att.pop("effort")
+
+    signature = rg.sign(
+        rg.canonical(att),
+        k["reviewer"][0],
+        rg.NS_REVIEW,
+    )
+
+    policy = {
+        "reviewer_keys": {"codex": k["reviewer"][1]},
+        "coders": ["claude"],
+    }
+
+    with pytest.raises(rg.Refused):
+        rg.verify_review(
+            {"attestation": att, "signature": signature},
+            p,
+            policy,
+            NOW,
+        )

@@ -16,8 +16,9 @@ accepted only if it comes from the reviewer provider, matches the schema and cop
 The reviewer is fixed in this reviewed code, never chosen on the host (a root-chosen reviewer was withdrawn on
 2026-10-23): the provider asked is REVIEW_PROVIDER and the identity signed is REVIEWER_ID, which must be enrolled in
 the founder-signed policy and differ from every coder identity (release_gateway.verify_review). Each verdict's
-findings are appended, credential-redacted (app/redact), to FINDINGS_LOG (0600, the signer's own volume), never the
-prompt, diff or any key; if that record cannot be written, nothing is signed. Standard library only.
+findings are appended, credential-redacted (app/redact), to FINDINGS_LOG (0600, the signer's own volume).
+Valid findings may quote source excerpts. Invalid responses retain metadata and a fixed diagnostic only.
+If a valid verdict cannot be recorded, nothing is signed. Standard library only.
 
 Usage (container): python -m app.review_signer
 """
@@ -137,9 +138,8 @@ class Signer:
               and result.get("model") == rg.REVIEW_MODEL and result.get("effort") == rg.REVIEW_EFFORT)
         output = result.get("output") if ok else None
         if not rg.valid_review_output(output, packet):
-            if isinstance(output, dict):   # keep why it answered (a REJECT citing a file the diff does not change)
-                self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
-                                     "verdict": "INVALID", "packet_sha256": None}, output, result.get("model"))
+            self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
+                                 "verdict": "INVALID", "packet_sha256": None}, {}, None)
             return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"}
         att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())
         if not self.record(packet, att, output, result.get("model")):
@@ -148,14 +148,19 @@ class Signer:
 
     def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
         """Append why the reviewer decided (verdict, findings size-capped, the model that answered) to the signer's
-        own 0600 log, before any signature: it lists verdicts given, not only attestations signed. The diff, the
-        prompt and keys are never written. No log configured (tests) records nothing."""
+        own 0600 log, before any signature. Invalid answers retain metadata and a fixed diagnostic only.
+        Valid findings may quote source text; raw prompts and response envelopes are not logged.
+        No log configured (tests) records nothing."""
         if self.findings_log is None:
             return True
         # Redact whole, then cap: a cut first could leave a credential prefix too short to be recognised. redact()
         # masks credential shapes and fails closed (a placeholder, never raw text); task text stays 0600-only.
-        raw = output.get("findings") if isinstance(output.get("findings"), list) else [output]
-        findings = [redact(json.dumps(f))[:MAX_FINDING_CHARS] for f in raw[:MAX_FINDINGS]]
+        if att["verdict"] == "INVALID":
+            findings = ["invalid_review_output"]
+            model = None
+        else:
+            findings = [redact(json.dumps(f))[:MAX_FINDING_CHARS]
+                        for f in output["findings"][:MAX_FINDINGS]]
         entry = {"at": att["issued_at"], "reviewer": att["reviewer"], "verdict": att["verdict"],
                  "base": packet["base"], "sha": packet["sha"], "nonce": packet["nonce"],
                  "fingerprint": packet["fingerprint"], "packet_sha256": att["packet_sha256"], "findings": findings,
