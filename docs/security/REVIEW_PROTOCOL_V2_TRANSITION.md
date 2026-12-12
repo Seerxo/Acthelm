@@ -103,9 +103,19 @@ An incompatible packet or attestation must fail closed.
 Invalid reviewer responses record fixed diagnostics and packet
 metadata only. Raw invalid outputs are never retained.
 
-Valid findings may contain source excerpts; credential-shape
-redaction is not a general confidentiality guarantee. The
-findings log remains private and size-capped.
+Valid findings retain only fixed finding categories and
+zero-based indices into the sorted changed-path inventory.
+Unknown locations are recorded as null. Reviewer claims,
+raw paths and line numbers are never persisted.
+
+The operator can reconstruct the changed-path inventory
+from the exact release diff identified by the fingerprint.
+This locates a finding without trusting or storing arbitrary
+reviewer-controlled strings.
+
+Detailed natural-language explanations are intentionally
+not retained. The log remains private and size-capped.
+Finding metadata is diagnostic, not release authorization.
 
 ## Acceptance boundary
 
