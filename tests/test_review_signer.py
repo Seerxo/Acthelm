@@ -389,6 +389,16 @@ def test_recorded_findings_are_redacted_whole_before_they_are_capped(k, tmp_path
     assert all(len(f) <= rs.MAX_FINDING_CHARS for f in entry["findings"])
 
 
+def test_an_invalid_answer_is_recorded_as_invalid_and_never_signed(k, tmp_path):
+    log = tmp_path / "findings.jsonl"
+    output = {"verdict": "REJECT", "fingerprint": packet()["fingerprint"],
+              "findings": [finding() | {"path": "app/not_in_this_diff.py"}]}
+    status, answer = signer(k, Reasoner(output=output), findings_log=str(log)).handle(request(k))
+    entry = json.loads(log.read_text())
+    assert status == 502 and "attestation" not in answer
+    assert entry["verdict"] == "INVALID" and entry["packet_sha256"] is None and "not_in_this_diff" in entry["findings"][0]
+
+
 def test_the_record_names_the_model_that_answered(k, tmp_path):
     log = tmp_path / "findings.jsonl"
     status, _ = signer(k, Reasoner(), findings_log=str(log)).handle(request(k))

@@ -137,6 +137,9 @@ class Signer:
               and result.get("model") == rg.REVIEW_MODEL and result.get("effort") == rg.REVIEW_EFFORT)
         output = result.get("output") if ok else None
         if not rg.valid_review_output(output, packet):
+            if isinstance(output, dict):   # keep why it answered (a REJECT citing a file the diff does not change)
+                self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
+                                     "verdict": "INVALID", "packet_sha256": None}, output, result.get("model"))
             return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"}
         att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())
         if not self.record(packet, att, output, result.get("model")):
@@ -151,7 +154,8 @@ class Signer:
             return True
         # Redact whole, then cap: a cut first could leave a credential prefix too short to be recognised. redact()
         # masks credential shapes and fails closed (a placeholder, never raw text); task text stays 0600-only.
-        findings = [redact(json.dumps(f))[:MAX_FINDING_CHARS] for f in (output.get("findings") or [])[:MAX_FINDINGS]]
+        raw = output.get("findings") if isinstance(output.get("findings"), list) else [output]
+        findings = [redact(json.dumps(f))[:MAX_FINDING_CHARS] for f in raw[:MAX_FINDINGS]]
         entry = {"at": att["issued_at"], "reviewer": att["reviewer"], "verdict": att["verdict"],
                  "base": packet["base"], "sha": packet["sha"], "nonce": packet["nonce"],
                  "fingerprint": packet["fingerprint"], "packet_sha256": att["packet_sha256"], "findings": findings,
