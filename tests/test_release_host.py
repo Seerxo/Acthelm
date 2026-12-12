@@ -248,10 +248,10 @@ def test_a_stolen_gateway_key_cannot_understate_the_change_to_ship_high_risk_cod
     sha = hw.commit("mixed", **{"docs/HANDOFF.md": "new\n", "app/main.py": "x = 666\n"})
     hw.push()
     diff = rg.git_release_diff(hw.work, hw.base, sha)
-    packet = rg.review_packet("seerxo/os", hw.base, sha, diff, "ef" * 16)
+    digest = rg.payload_digest(rg.payload_listing(hw.work, sha))
+    packet = rg.review_packet("seerxo/os", hw.base, sha, diff, "ef" * 16, digest)
     att = rg.attestation("codex", packet, {"verdict": "APPROVE", "fingerprint": packet["fingerprint"],
                                            "findings": []}, NOW.isoformat())
-    digest = rg.payload_digest(rg.payload_listing(hw.work, sha))
     manifest = {"version": rg.MANIFEST_VERSION, "repository": "seerxo/os", "branch": "main", "sha": sha,
                 "parent_sha": hw.base,
                 "payload_digest": digest, "changed_paths": ["docs/HANDOFF.md"], "sequence": 7,
@@ -1006,7 +1006,8 @@ def test_a_rollback_is_only_a_new_reviewed_founder_signed_release(hw):
     assert "founder" in out["reason"]
 
     rejected = dict(draft)                                              # founder-signed, reviewer REJECT
-    packet = rg.review_packet("seerxo/os", bad, revert, rg.git_release_diff(hw.work, bad, revert), "cd" * 16)
+    packet = rg.review_packet("seerxo/os", bad, revert, rg.git_release_diff(hw.work, bad, revert), "cd" * 16,
+                              draft["payload_digest"])
     att = rg.attestation("codex", packet, {"verdict": "REJECT", "fingerprint": packet["fingerprint"],
                                            "findings": ["no"]}, NOW.isoformat())
     rejected["evidence"] = {**draft["evidence"], "review": {"nonce": "cd" * 16, "attestation": att, "signature": rg.sign(

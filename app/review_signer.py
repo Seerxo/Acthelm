@@ -125,13 +125,16 @@ class Signer:
             self.nonces[packet["nonce"]] = stamp
         try:
             result = self.ask({"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
-                               "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1})
+                               "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1,
+                               "model": rg.REVIEW_MODEL, "effort": rg.REVIEW_EFFORT})
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
         # derive it exactly as ProviderResult.ok does (app/providers.py, keep in step): AVAILABLE and output present.
         ok = (isinstance(result, dict) and result.get("health") == "AVAILABLE" and result.get("output") is not None
-              and result.get("provider") == self.provider)        # the answer comes from the reviewer's own CLI
+              and result.get("provider") == self.provider         # the answer comes from the reviewer's own CLI
+              # run with the model and effort this file fixes (the reasoner echoes the flags it gave the CLI)
+              and result.get("model") == rg.REVIEW_MODEL and result.get("effort") == rg.REVIEW_EFFORT)
         output = result.get("output") if ok else None
         if not rg.valid_review_output(output, packet):
             return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"}
@@ -148,7 +151,7 @@ class Signer:
             return True
         # Redact whole, then cap: a cut first could leave a credential prefix too short to be recognised. redact()
         # masks credential shapes and fails closed (a placeholder, never raw text); task text stays 0600-only.
-        findings = [redact(str(f))[:MAX_FINDING_CHARS] for f in (output.get("findings") or [])[:MAX_FINDINGS]]
+        findings = [redact(json.dumps(f))[:MAX_FINDING_CHARS] for f in (output.get("findings") or [])[:MAX_FINDINGS]]
         entry = {"at": att["issued_at"], "reviewer": att["reviewer"], "verdict": att["verdict"],
                  "base": packet["base"], "sha": packet["sha"], "nonce": packet["nonce"],
                  "fingerprint": packet["fingerprint"], "packet_sha256": att["packet_sha256"], "findings": findings,

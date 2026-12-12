@@ -46,7 +46,7 @@ def _keys(keys):
 def signed_review(*, reviewer="codex", key="reviewer", diff=DIFF, nonce=NONCE, sha=SHA, base=PARENT,
                   output=None, issued=NOW, att_over=None):
     """What company-reasoner returns for one release review: an attestation signed with its reviewer key."""
-    packet = rg.review_packet("seerxo/os", base, sha, diff, nonce)
+    packet = rg.review_packet("seerxo/os", base, sha, diff, nonce, DIGEST)
     out = output or {"verdict": "APPROVE", "fingerprint": packet["fingerprint"], "findings": []}
     att = rg.attestation(reviewer, packet, out, issued.isoformat()) | (att_over or {})
     return {"nonce": nonce, "attestation": att, "signature": rg.sign(rg.canonical(att), KEYS[key][0], rg.NS_REVIEW)}
@@ -314,7 +314,7 @@ def test_without_passing_trusted_checks_for_this_exact_payload_nothing_ships(key
     (lambda: signed_review(sha=OTHER), "another diff"),
     (lambda: signed_review(base=OTHER), "another diff"),
     (lambda: signed_review(output={"verdict": "REJECT", "fingerprint": rg.review_packet(
-        "seerxo/os", PARENT, SHA, DIFF, NONCE)["fingerprint"], "findings": ["no"]}), "does not approve"),
+        "seerxo/os", PARENT, SHA, DIFF, NONCE, DIGEST)["fingerprint"], "findings": ["no"]}), "does not approve"),
     (lambda: signed_review(output={"verdict": "APPROVE", "fingerprint": "f" * 64, "findings": []}), "does not approve"),
     (lambda: signed_review(att_over={"prompt_sha256": "0" * 64}), "other instructions"),
     (lambda: signed_review(issued=NOW - timedelta(days=2)), "stale"),
@@ -821,7 +821,7 @@ def test_nothing_the_release_ships_is_low_risk_under_the_proposed_policy():
 # --------------------------------------------------------------------------- P1-3: the reviewer judges, policy classifies
 
 HIGH = ["migrations/versions/x.py", "app/api_auth.py", "scripts/deploy-company-os.sh"]
-REJECTED = {"verdict": "REJECT", "fingerprint": rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)["fingerprint"],
+REJECTED = {"verdict": "REJECT", "fingerprint": rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, DIGEST)["fingerprint"],
             "findings": ["drops a column without a backup"]}
 
 
@@ -831,8 +831,8 @@ def test_the_reviewer_is_told_to_judge_the_diff_not_its_category_or_its_approval
     assert "migration" in prompt and "rollback" in prompt               # ...but named for extra care
     assert "signature" in prompt and "never a reason to approve" in prompt
     assert rg.REVIEW_PROMPT_SHA256 == __import__("hashlib").sha256(rg.RELEASE_REVIEW_PROMPT.encode()).hexdigest()
-    # The packet carries no approval or risk state the reviewer could lean on.
-    assert rg.PACKET_FIELDS == {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff"}
+    # The packet carries no approval or risk state the reviewer could lean on; trusted_checks is test evidence only.
+    assert rg.PACKET_FIELDS == {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff", "trusted_checks"}
 
 
 def test_high_risk_with_founder_signature_and_reviewer_approve_is_accepted(keys, policy):
@@ -1170,7 +1170,7 @@ def test_a_rollback_needs_the_founder_and_the_reviewer(keys, policy):
     refused("rollback needs the founder", rg.gateway_approve, manifest(rollback_to=OTHER), policy, now=NOW,
             diff=DIFF)
     evidence = manifest()["evidence"] | {"review": signed_review(output={"verdict": "REJECT", "fingerprint": rg.review_packet(
-        "seerxo/os", PARENT, SHA, DIFF, NONCE)["fingerprint"], "findings": ["no"]})}
+        "seerxo/os", PARENT, SHA, DIFF, NONCE, DIGEST)["fingerprint"], "findings": ["no"]})}
     refused("does not approve", rollback, keys, policy, lambda: [applied_event()], evidence=evidence)
 
 
@@ -1234,7 +1234,7 @@ def do_rebase(keys, ledger, prod, raw_sig, *, policy=None, facts_over=None):
 
 def new_chain_manifest(keys, sha=OTHER, approver="founder"):
     """A release from the new repository: its parent is the rebase base, its review covers the host's diff."""
-    packet = rg.review_packet(NEW_REPO, SHA, sha, DIFF, NONCE)            # the diff starts from what runs (SHA)
+    packet = rg.review_packet(NEW_REPO, SHA, sha, DIFF, NONCE, DIGEST)            # the diff starts from what runs (SHA)
     att = rg.attestation("codex", packet, {"verdict": "APPROVE", "fingerprint": packet["fingerprint"],
                                            "findings": []}, NOW.isoformat())
     m = manifest(repository=NEW_REPO, parent_sha=BASE, sha=sha, sequence=2, policy_version=2, approver=approver)
@@ -1429,7 +1429,7 @@ def test_a_release_recorded_by_an_applied_reconcile_can_still_be_rebased(keys, t
     ledger, prod = applied_once(keys, tmp_path)
     m = manifest(sequence=2, parent_sha=SHA, sha=OTHER, approver="founder")
     m["evidence"]["trusted_checks"]["sha"] = OTHER
-    packet = rg.review_packet("seerxo/os", SHA, OTHER, DIFF, NONCE)
+    packet = rg.review_packet("seerxo/os", SHA, OTHER, DIFF, NONCE, DIGEST)
     att = rg.attestation("codex", packet, {"verdict": "APPROVE", "fingerprint": packet["fingerprint"],
                                            "findings": []}, NOW.isoformat())
     m["evidence"]["review"] = {"nonce": NONCE, "attestation": att,

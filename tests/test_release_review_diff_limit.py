@@ -7,7 +7,7 @@ BASE, SHA, NONCE = "1" * 40, "2" * 40, "ab" * 16
 
 
 def packet(size: int) -> dict:
-    return rg.review_packet("seerxo/os", BASE, SHA, "x" * size, NONCE)
+    return rg.review_packet("seerxo/os", BASE, SHA, "x" * size, NONCE, "cd" * 32)
 
 
 def test_a_diff_exactly_at_the_cap_is_a_valid_packet():

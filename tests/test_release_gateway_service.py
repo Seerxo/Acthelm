@@ -442,7 +442,7 @@ def test_signer_statuses_are_classified(monkeypatch, w, status, kind):
         def close(self):
             pass
     monkeypatch.setattr(svc, "_UnixConnection", Conn)
-    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16)
+    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16, "cd" * 32)
     expected = svc.ReviewNotAsked if kind == "not asked" else RuntimeError
     with pytest.raises(expected) as raised:
         svc.default_review(w.cfg, packet)
@@ -450,7 +450,7 @@ def test_signer_statuses_are_classified(monkeypatch, w, status, kind):
 
 
 def test_a_missing_signer_socket_means_the_review_was_not_asked(w):
-    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16)
+    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16, "cd" * 32)
     with pytest.raises(svc.ReviewNotAsked):
         svc.default_review(w.cfg, packet)                               # tmp/signer.sock does not exist
 

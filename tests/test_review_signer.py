@@ -28,10 +28,14 @@ def keypair(d: Path, name: str):
 
 
 def packet(**over):
-    return rg.review_packet("seerxo/os", "1" * 40, "2" * 40, DIFF, "ab" * 16) | over
+    return rg.review_packet("seerxo/os", "1" * 40, "2" * 40, DIFF, "ab" * 16, "cd" * 32) | over
 
 
 VALID = {"verdict": "APPROVE", "fingerprint": packet()["fingerprint"], "findings": []}
+
+
+def finding(claim="docs/a.md adds x without a reason"):
+    return {"kind": "DEFECT", "path": "docs/a.md", "line": 1, "claim": claim}
 
 
 class Reasoner:
@@ -47,9 +51,11 @@ class Reasoner:
             raise self.fail
         p = json.loads(body["prompt"][len(rg.RELEASE_REVIEW_PROMPT):])
         out = self.output if self.output is not None else {
-            "verdict": self.verdict, "fingerprint": p["fingerprint"], "findings": []}
+            "verdict": self.verdict, "fingerprint": p["fingerprint"],
+            "findings": [] if self.verdict == "APPROVE" else [finding()]}
         # The real company-reasoner /run payload: asdict(ProviderResult) + health, with no "ok" key.
-        return {"provider": self.provider, "health": "AVAILABLE" if self.ok else "QUOTA_EXHAUSTED", "output": out}
+        return {"provider": self.provider, "health": "AVAILABLE" if self.ok else "QUOTA_EXHAUSTED", "output": out,
+                "model": body.get("model"), "effort": body.get("effort")}   # company-reasoner echoes what it ran
 
 
 @pytest.fixture
@@ -273,7 +279,8 @@ def test_it_signs_the_payload_company_reasoner_really_returns(k):
         def _run(self, prompt, schema, *, cwd, timeout_s, max_turns):
             p = json.loads(prompt[len(rg.RELEASE_REVIEW_PROMPT):])
             verdict = {"verdict": "APPROVE", "fingerprint": p["fingerprint"], "findings": []}
-            return providers.ProviderResult("codex", providers.Health.AVAILABLE, output=verdict)
+            # model: what the real CodexProvider reports, the -m it was given (company-reasoner sets it per run)
+            return providers.ProviderResult("codex", providers.Health.AVAILABLE, output=verdict, model=self.model)
 
     def via_reasoner(body):
         status, payload = rsn.run({"codex": Codex()}, body)
@@ -318,11 +325,11 @@ def test_the_attestation_is_refused_unless_the_policy_enrolls_the_codex_reviewer
 
 def test_each_verdict_is_recorded_without_the_diff_and_signing_stops_if_it_cannot_be(k, tmp_path):
     log = tmp_path / "findings.jsonl"
-    reasoner = Reasoner(output={"verdict": "REJECT", "fingerprint": packet()["fingerprint"], "findings": ["why: x"]})
+    reasoner = Reasoner(output={"verdict": "REJECT", "fingerprint": packet()["fingerprint"], "findings": [finding("why: x")]})
     status, answer = signer(k, reasoner, findings_log=str(log)).handle(request(k))
     assert status == 200 and answer["attestation"]["verdict"] == "REJECT"
     entry = json.loads(log.read_text().splitlines()[-1])
-    assert entry["findings"] == ["why: x"] and entry["verdict"] == "REJECT" and entry["reviewer"] == "codex"
+    assert entry["findings"] == [json.dumps(finding("why: x"))] and entry["verdict"] == "REJECT" and entry["reviewer"] == "codex"
     assert entry["fingerprint"] == packet()["fingerprint"] and "diff" not in entry and "prompt" not in entry
     assert DIFF not in log.read_text() and oct(log.stat().st_mode & 0o777) == "0o600"
     log.chmod(0o644)                                           # a log others can read is never used
@@ -371,24 +378,33 @@ def test_recorded_findings_are_redacted_whole_before_they_are_capped(k, tmp_path
     would cut out of one. Redaction masks credentials only; task text is protected by the log's 0600 mode."""
     token = "ghp_" + "A1b2C3d4" * 5
     at_cap = "x" * (rs.MAX_FINDING_CHARS - 10) + " " + token
-    findings = [f"leaks {token} here", at_cap, "plain finding"]
+    findings = [finding(f"leaks {token} here"), finding(at_cap), finding("plain finding")]
     log = tmp_path / "findings.jsonl"
     reasoner = Reasoner(output={"verdict": "REJECT", "fingerprint": packet()["fingerprint"], "findings": findings})
     status, _ = signer(k, reasoner, findings_log=str(log)).handle(request(k))
     assert status == 200
     text, entry = log.read_text(), json.loads(log.read_text())
     assert "ghp_" not in text and "A1b2C3d4" not in text
-    assert entry["findings"][0] == "leaks *** here" and entry["findings"][2] == "plain finding"
+    assert "leaks *** here" in entry["findings"][0] and entry["findings"][2] == json.dumps(finding("plain finding"))
     assert all(len(f) <= rs.MAX_FINDING_CHARS for f in entry["findings"])
 
 
 def test_the_record_names_the_model_that_answered(k, tmp_path):
-    class WithModel(Reasoner):
-        def __call__(self, body):
-            return super().__call__(body) | {"model": "sonnet"}
     log = tmp_path / "findings.jsonl"
-    status, _ = signer(k, WithModel(), findings_log=str(log)).handle(request(k))
-    assert status == 200 and json.loads(log.read_text())["model"] == "sonnet"
+    status, _ = signer(k, Reasoner(), findings_log=str(log)).handle(request(k))
+    assert status == 200 and json.loads(log.read_text())["model"] == rg.REVIEW_MODEL
+
+
+@pytest.mark.parametrize("echo", [{"model": "sonnet"}, {"effort": "low"}, {"model": None}, {"effort": None}])
+def test_an_answer_run_with_another_model_or_effort_is_never_signed(k, tmp_path, echo):
+    """Protocol v2: the signer asks for REVIEW_MODEL and REVIEW_EFFORT and signs only an answer the reasoner says ran
+    with exactly them (an old reasoner that ignores the request echoes none: refused, fail closed)."""
+    class Other(Reasoner):
+        def __call__(self, body):
+            assert (body["model"], body["effort"]) == (rg.REVIEW_MODEL, rg.REVIEW_EFFORT)
+            return super().__call__(body) | echo
+    status, answer = signer(k, Other()).handle(request(k))
+    assert status == 502 and "attestation" not in answer
 
 
 def test_a_failed_write_leaves_no_partial_line_and_signs_nothing(k, tmp_path, monkeypatch):
