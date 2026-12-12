@@ -16,8 +16,8 @@ accepted only if it comes from the reviewer provider, matches the schema and cop
 The reviewer is fixed in this reviewed code, never chosen on the host (a root-chosen reviewer was withdrawn on
 2026-10-23): the provider asked is REVIEW_PROVIDER and the identity signed is REVIEWER_ID, which must be enrolled in
 the founder-signed policy and differ from every coder identity (release_gateway.verify_review). Each verdict's
-findings are appended, credential-redacted (app/redact), to FINDINGS_LOG (0600, the signer's own volume).
-Valid findings may quote source excerpts. Invalid responses retain metadata and a fixed diagnostic only.
+verdict and fixed finding categories are appended to FINDINGS_LOG (0600, the signer's own volume).
+Reviewer-controlled free text is not persisted.
 If a valid verdict cannot be recorded, nothing is signed. Standard library only.
 
 Usage (container): python -m app.review_signer
@@ -35,7 +35,6 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from app import release_gateway as rg
-from app.redact import redact
 
 MAX_BODY = 4_000_000
 REVIEW_TIMEOUT_S = 900
@@ -149,19 +148,37 @@ class Signer:
     def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
         """Append why the reviewer decided (verdict, findings size-capped, the model that answered) to the signer's
         own 0600 log, before any signature. Invalid answers retain metadata and a fixed diagnostic only.
-        Valid findings may quote source text; raw prompts and response envelopes are not logged.
+        Only fixed finding categories are recorded; claims, paths and raw responses are not logged.
         No log configured (tests) records nothing."""
         if self.findings_log is None:
             return True
-        # Redact whole, then cap: a cut first could leave a credential prefix too short to be recognised. redact()
-        # masks credential shapes and fails closed (a placeholder, never raw text); task text stays 0600-only.
+        # Never persist reviewer-controlled free text.
+        # Only fixed finding categories may enter the audit log.
         if att["verdict"] == "INVALID":
             findings = ["invalid_review_output"]
             model = None
         else:
-            findings = [redact(json.dumps(f))[:MAX_FINDING_CHARS]
-                        for f in output["findings"][:MAX_FINDINGS]]
-        entry = {"at": att["issued_at"], "reviewer": att["reviewer"], "verdict": att["verdict"],
+            findings = [
+                "DEFECT" if f["kind"] == "DEFECT"
+                else "INSUFFICIENT_CONTEXT"
+                for f in output["findings"][:MAX_FINDINGS]
+            ]
+            model = rg.REVIEW_MODEL
+        locations = []
+        if att["verdict"] != "INVALID":
+            paths = {
+                path: index
+                for index, path in enumerate(
+                    sorted(rg.diff_paths(packet["diff"]))
+                )
+            }
+            locations = [
+                paths.get(f["path"])
+                for f in output["findings"][:MAX_FINDINGS]
+            ]
+
+        entry = {"finding_locations": locations,
+                 "at": att["issued_at"], "reviewer": att["reviewer"], "verdict": att["verdict"],
                  "base": packet["base"], "sha": packet["sha"], "nonce": packet["nonce"],
                  "fingerprint": packet["fingerprint"], "packet_sha256": att["packet_sha256"], "findings": findings,
                  "model": model if isinstance(model, str) else None}
