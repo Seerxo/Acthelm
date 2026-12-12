@@ -436,7 +436,9 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   `docker` (H1), since a Docker-socket holder could recreate a container with the recorded image ID.
   Not covered by identity: `company-review-signer`, `company-reasoner-egress`, `company-postgres`, `cloudflared`,
   the host's `.env` and cron. The deploy driver does not recreate `company-review-signer`, so how the signer image is
-  updated and pinned is UNKNOWN (H6 relies on it).
+  updated and pinned requires a separate founder-controlled installation.
+  See [Review protocol transition](REVIEW_PROTOCOL_V2_TRANSITION.md).
+  The signer is not included in the four-image manifest binding.
 - H8 (root-side layout) Before anything is read or written, every step and every founder bootstrap/recover
   command checks (`untrusted_layout`) that each of these is a real directory (no symlink in any existing component),
   owned by root and not group- or world-writable, as are all its parents: the ledger's directory
