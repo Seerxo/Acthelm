@@ -114,3 +114,63 @@ def test_installer_uses_the_active_public_or_private_host_clone(installation):
     config.chmod(0o666)
     with pytest.raises(ValueError, match="untrusted"):
         installer.configured_clone(config)
+
+
+def test_interrupted_switch_can_resume_forward_with_timers_stopped(
+    installation, monkeypatch
+):
+    root, sha = installation
+    raw = installer.LEDGER.read_bytes()
+    calls = []
+    original_point = installer.point
+
+    def run(args, **kwargs):
+        if args[:3] == ["systemctl", "is-active", "--quiet"]:
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 3)
+        return controls(calls)(args, **kwargs)
+
+    def interrupted_point(library, bundle):
+        if library == installer.GATEWAYLIB:
+            raise OSError("simulated interrupted gateway switch")
+        return original_point(library, bundle)
+
+    monkeypatch.setattr(installer, "point", interrupted_point)
+
+    with pytest.raises(OSError, match="interrupted"):
+        installer.install(sha, root / "clone", run=run)
+
+    assert (installer.HOSTLIB / "current/BUNDLE.json").is_file()
+    assert not (installer.GATEWAYLIB / "current").exists()
+    assert installer.LEDGER.read_bytes() == raw
+    assert not any(c[:2] == ["systemctl", "start"] for c in calls)
+
+    monkeypatch.setattr(installer, "point", original_point)
+
+    installer.install(sha, root / "clone", run=run)
+
+    for library in (installer.HOSTLIB, installer.GATEWAYLIB):
+        doc = json.loads(
+            (library / "current/BUNDLE.json").read_text()
+        )
+        assert doc["source_sha"] == sha
+        assert (library / "app").is_symlink()
+
+    assert installer.LEDGER.read_bytes() == raw
+    assert not any(c[:2] == ["systemctl", "start"] for c in calls)
+
+
+def test_unfinished_switch_requires_inspection(installation):
+    root, sha = installation
+    raw = installer.LEDGER.read_bytes()
+    calls = []
+
+    unfinished = installer.GATEWAYLIB / "current.new"
+    unfinished.symlink_to(root / "unknown")
+
+    with pytest.raises(ValueError, match="unfinished"):
+        installer.install(sha, root / "clone", run=controls(calls))
+
+    assert unfinished.is_symlink()
+    assert installer.LEDGER.read_bytes() == raw
+    assert not any(c[:2] == ["systemctl", "start"] for c in calls)
