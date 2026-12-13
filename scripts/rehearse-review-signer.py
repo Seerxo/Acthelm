@@ -53,7 +53,7 @@ class Reasoner(BaseHTTPRequestHandler):
                 "kind": "DEFECT",
                 "path": "docs/a.md",
                 "line": 1,
-                "claim": SENTINEL,
+                "claim": "ordinary diagnostic; password=" + SENTINEL,
             }]
 
         if packet["nonce"] == "ef" * 16:
@@ -243,6 +243,8 @@ def main():
 
             assert entries[1]["findings"] == ["DEFECT"]
             assert entries[1]["finding_locations"] == [0]
+            assert entries[1]["finding_lines"] == [1]
+            assert "ordinary diagnostic" in entries[1]["finding_claims"][0]
             assert SENTINEL not in raw
             assert len(Reasoner.calls) == 3
 

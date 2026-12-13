@@ -100,22 +100,32 @@ An incompatible packet or attestation must fail closed.
 
 ## Logging
 
-Invalid reviewer responses record fixed diagnostics and packet
-metadata only. Raw invalid outputs are never retained.
+Invalid reviewer responses retain fixed diagnostics and
+packet metadata only.
 
-Valid findings retain only fixed finding categories and
-zero-based indices into the sorted changed-path inventory.
-Unknown locations are recorded as null. Reviewer claims,
-raw paths and line numbers are never persisted.
+Valid findings retain fixed categories, changed-path
+indices, line numbers and bounded redacted claims.
+Unknown paths are represented by null indices.
 
-The operator can reconstruct the changed-path inventory
-from the exact release diff identified by the fingerprint.
-This locates a finding without trusting or storing arbitrary
-reviewer-controlled strings.
+The signer scans each complete claim before truncation.
+Scanner errors and oversized claims produce fixed
+placeholders. The total finding count and truncation
+indicator make omitted findings explicit.
 
-Detailed natural-language explanations are intentionally
-not retained. The log remains private and size-capped.
-Finding metadata is diagnostic, not release authorization.
+The redaction implementation is visible in review_signer.py.
+It recognizes supported credential patterns and assignments,
+including supported split credentials, key material and JWTs.
+
+Pattern-based redaction cannot identify every arbitrary
+secret. The audit log therefore remains private, owner-only,
+and must never be exposed through public interfaces.
+
+The raw prompt, diff and response envelope are not retained
+in this log. Audit findings remain diagnostic and do not
+authorize a release.
+
+The existing signed attestation contract is unchanged.
+A valid verdict must be recorded before signing.
 
 ## Acceptance boundary
 
