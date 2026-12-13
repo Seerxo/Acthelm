@@ -169,3 +169,169 @@ remain unchanged.
     COORDINATED ACCEPTANCE: PASS
     SCHEDULING RESTORATION: PASS
     BUNDLE REHEARSAL: PASS
+
+## Hardened signer image rehearsal
+
+The signer Dockerfile now pins the selected Debian
+package updates and removes installed pip.
+
+All timestamps are UTC.
+
+    SNAPSHOT=5551c3d63e5c721663eefb311e39fc83723432f4
+    TREE=ca8fa0df814b1186a7db440e0b32bca2dd8a498d
+    IMAGE=sha256:d046353b8a636e8c3ec9eea0025a6df30db504c663ffc2b7133bf46e03037da2
+    STARTED=2026-12-13T10:47:43Z
+    COMPLETED=2026-12-13T10:47:48Z
+
+### Evidence hashes
+
+- Image archive: ac705522930216bb9a6ce58c9011efeb64dfb16a70c167a8070dc85f1f18340b
+- Vulnerability report: 8b880f554eca00bd607c7c6b4f7fe08a337737eaf07fa318d93a6528419c3a8d
+- Package inventory: 570101219ef28e02a456326378b88a5ebb44dc7dafbcc6d1db761192bd50386e
+- Rehearsal transcript: 275d8d983e93ce9c0d151399a184db98accc4eaf36eb34ca8d9b49eef2f325b6
+
+### Vulnerability scan
+
+Trivy 0.77.0, Debian 13.8, cached vulnerability database.
+
+- CRITICAL: 1
+- HIGH: 52
+- MEDIUM: 77
+- LOW: 94
+- UNKNOWN: 16
+
+- Total findings: 240.
+- Findings with a reported fixed version: 0.
+- No vulnerability suppression was applied.
+
+These counts are scanner findings, not unique CVEs.
+Remaining vulnerabilities are not declared resolved.
+Production risk acceptance remains outstanding.
+
+### Remaining critical and high findings
+
+- HIGH | CVE-2026-76642 | bsdutils | 1:2.41.5-0+deb13u1
+- HIGH | CVE-2026-78408 | bsdutils | 1:2.41.5-0+deb13u1
+- HIGH | CVE-2026-78409 | bsdutils | 1:2.41.5-0+deb13u1
+- HIGH | CVE-2026-78410 | bsdutils | 1:2.41.5-0+deb13u1
+- HIGH | CVE-2026-54369 | libacl1 | 2.3.2-2+b1
+- HIGH | CVE-2026-76642 | libblkid1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78408 | libblkid1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78409 | libblkid1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78410 | libblkid1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-76642 | liblastlog2-2 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78408 | liblastlog2-2 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78409 | liblastlog2-2 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78410 | liblastlog2-2 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-76642 | libmount1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78408 | libmount1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78409 | libmount1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78410 | libmount1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2025-69720 | libncursesw6 | 6.5+20250216-2
+- HIGH | CVE-2026-76642 | libsmartcols1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78408 | libsmartcols1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78409 | libsmartcols1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78410 | libsmartcols1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-119373 | libsqlite3-0 | 3.46.1-7+deb13u2
+- HIGH | CVE-2026-119374 | libsqlite3-0 | 3.46.1-7+deb13u2
+- HIGH | CVE-2026-119379 | libsqlite3-0 | 3.46.1-7+deb13u2
+- HIGH | CVE-2026-16742 | libsystemd0 | 257.13-1~deb13u1
+- HIGH | CVE-2025-69720 | libtinfo6 | 6.5+20250216-2
+- HIGH | CVE-2026-16742 | libudev1 | 257.13-1~deb13u1
+- HIGH | CVE-2026-76642 | libuuid1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78408 | libuuid1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78409 | libuuid1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78410 | libuuid1 | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-76642 | login | 1:4.16.0-2+really2.41.5-0+deb13u1
+- HIGH | CVE-2026-78408 | login | 1:4.16.0-2+really2.41.5-0+deb13u1
+- HIGH | CVE-2026-78409 | login | 1:4.16.0-2+really2.41.5-0+deb13u1
+- HIGH | CVE-2026-78410 | login | 1:4.16.0-2+really2.41.5-0+deb13u1
+- HIGH | CVE-2026-76642 | mount | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78408 | mount | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78409 | mount | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78410 | mount | 2.41.5-0+deb13u1
+- HIGH | CVE-2025-69720 | ncurses-base | 6.5+20250216-2
+- HIGH | CVE-2025-69720 | ncurses-bin | 6.5+20250216-2
+- CRITICAL | CVE-2026-60002 | openssh-client | 1:10.0p1-7+deb13u4
+- HIGH | CVE-2026-106553 | openssh-client | 1:10.0p1-7+deb13u4
+- HIGH | CVE-2026-106555 | openssh-client | 1:10.0p1-7+deb13u4
+- HIGH | CVE-2026-106583 | openssh-client | 1:10.0p1-7+deb13u4
+- HIGH | CVE-2026-59999 | openssh-client | 1:10.0p1-7+deb13u4
+- HIGH | CVE-2026-60000 | openssh-client | 1:10.0p1-7+deb13u4
+- HIGH | CVE-2026-9538 | perl-base | 5.40.1-6+deb13u1
+- HIGH | CVE-2026-76642 | util-linux | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78408 | util-linux | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78409 | util-linux | 2.41.5-0+deb13u1
+- HIGH | CVE-2026-78410 | util-linux | 2.41.5-0+deb13u1
+
+The selected signer uses local ssh-keygen signing
+and verification, not remote SSH sessions.
+CVE-2026-60002 concerns remote SSH client key re-exchange.
+Reference: https://security-tracker.debian.org/tracker/CVE-2026-60002
+
+This distinction does not establish blanket
+non-exploitability of the remaining findings.
+
+### Acceptance results
+
+- V1 BASELINE BUNDLES: PASS
+- REAL SYSTEMD FENCE: PASS
+- INTERRUPTED MIXED STATE: PASS
+- FORWARD RECOVERY: PASS
+- EXACT BUNDLE SOURCE PARITY: PASS
+- LEDGER PRESERVATION: PASS
+- WRONG SIGNER BLOCKED: PASS
+- LEGACY PACKET REFUSAL: PASS
+- SIGNED V2 APPROVAL: PASS
+- NONCE REPLAY REFUSAL: PASS
+- SIGNED REJECTION ENFORCEMENT: PASS
+- INVALID OUTPUT REFUSAL: PASS
+- LOG CONFIDENTIALITY: PASS
+- SIGNER INTEGRATION REHEARSAL: PASS
+- COORDINATED ACCEPTANCE: PASS
+- SCHEDULING RESTORATION: PASS
+- BUNDLE REHEARSAL: PASS
+
+The reasoner was simulated and the ledger was a fixture.
+Production acceptance, live reasoner compatibility,
+independent approval and residual risk authorization
+are not established by this rehearsal.
+
+### Transcript
+
+    pack	2a45d297b70cd07200346aba06401b569d85860b
+    V1 BASELINE BUNDLES: PASS
+    REAL SYSTEMD FENCE: PASS
+    INTERRUPTED MIXED STATE: PASS
+    FORWARD RECOVERY: PASS
+    EXACT BUNDLE SOURCE PARITY: PASS
+    LEDGER PRESERVATION: PASS
+    WRONG SIGNER BLOCKED: PASS
+    {
+      "architecture": "amd64",
+      "container_executed": false,
+      "files": {
+        "app/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "app/redact.py": "55982df58de65d2d7a203f40b4b6445f55204fb7f160bd1964ac825c63239a53",
+        "app/release_gateway.py": "4aaed6cc0d9bc586a643358e52db4e5eba5b94b46a9370ea8edbf5762642ac50",
+        "app/review_signer.py": "a01e8987e4d60680a9fb9704e6c796a7933ba57a6acb9f7e47d7418ea04e2ed9"
+      },
+      "image_id": "sha256:d046353b8a636e8c3ec9eea0025a6df30db504c663ffc2b7133bf46e03037da2",
+      "source_parity": true,
+      "source_sha": "5551c3d63e5c721663eefb311e39fc83723432f4"
+    }
+    review-signer POST /review 400
+    LEGACY PACKET REFUSAL: PASS
+    review-signer POST /review 200
+    SIGNED V2 APPROVAL: PASS
+    review-signer POST /review 409
+    NONCE REPLAY REFUSAL: PASS
+    review-signer POST /review 200
+    SIGNED REJECTION ENFORCEMENT: PASS
+    review-signer POST /review 502
+    INVALID OUTPUT REFUSAL: PASS
+    LOG CONFIDENTIALITY: PASS
+    SIGNER INTEGRATION REHEARSAL: PASS
+    COORDINATED ACCEPTANCE: PASS
+    SCHEDULING RESTORATION: PASS
+    BUNDLE REHEARSAL: PASS

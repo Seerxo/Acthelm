@@ -95,9 +95,29 @@ CMD ["python", "-m", "app.reasoner"]
 # The only holder of the release reviewer key (docs/security/RELEASE_GATEWAY.md, F1): no model CLI, no npm, its own
 # uid. It asks company-reasoner for the review itself and signs only a strictly valid answer for the gateway.
 FROM python:3.12-slim@sha256:02108f5d322dd89f1c9e552442c25acb0543dfdbc455693a5599624f20d9155d AS review-signer
-RUN apt-get update && apt-get install -y --no-install-recommends openssh-client \
+RUN apt-get -o APT::Update::Error-Mode=any update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        'apt=3.0.4' \
+        'base-files=13.8+deb13u8' \
+        'ca-certificates=20250419+deb13u1' \
+        'libapt-pkg7.0:amd64=3.0.4' \
+        'libc-bin=2.41-12+deb13u6' \
+        'libc6:amd64=2.41-12+deb13u6' \
+        'liblzma5:amd64=5.8.1-1+deb13u2' \
+        'libpcre2-8-0:amd64=10.46-1~deb13u3' \
+        'libssl3t64:amd64=3.5.10-1~deb13u1' \
+        'libzstd1:amd64=1.5.7+dfsg-1+deb13u1' \
+        'login.defs=1:4.17.4-2+deb13u1' \
+        'openssh-client=1:10.0p1-7+deb13u4' \
+        'openssl=3.5.10-1~deb13u1' \
+        'openssl-provider-legacy=3.5.10-1~deb13u1' \
+        'passwd=1:4.17.4-2+deb13u1' \
+        'tzdata=2026f-0+deb13u1' \
+        'zlib1g:amd64=1:1.3.dfsg+really1.3.1-1+deb13u1' \
+    && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --no-create-home --uid 10002 signer
+RUN python -m pip uninstall -y pip
 WORKDIR /app
 COPY app/__init__.py app/redact.py app/release_gateway.py app/review_signer.py ./app/
 USER signer
