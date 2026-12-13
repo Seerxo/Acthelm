@@ -46,9 +46,11 @@ independent reviewer enrollment and valid signed attestations.
 
 1. Verify the exact candidate, CI evidence, signed policy,
    current ledger, empty queues and healthy baseline.
-2. Build the candidate signer from a clean source export.
-   Record its immutable image ID, architecture and source
-   hashes. Preserve the currently installed signer image.
+2. Build the candidate signer on the trusted founder-controlled
+   builder using a clean Git-derived context with normalized
+   source permissions. Verify native non-root startup and
+   retain exact build, image, scan and runtime evidence.
+   Preserve the currently installed signer image.
 3. Obtain a normal independent V1 approval and founder
    authorization for the exact transition candidate.
 4. Establish a persistent release scheduling fence.
@@ -61,8 +63,10 @@ independent reviewer enrollment and valid signed attestations.
    support using a harmless non-review smoke request.
 7. Install the applied host and gateway bundles through
    scripts/install-release-bundle.py install FULL_SHA.
-8. Recreate only the signer from the verified image.
-   Preserve the enrolled key, requester key, private state,
+8. Activate only through the founder-controlled
+   scripts/activate-review-signer.py procedure described
+   below. Unsigned provenance or failed preflight forbids
+   activation. Preserve the enrolled keys, private state,
    socket directory, dedicated user and security isolation.
 9. Verify both bundle inventories, signer image identity,
    socket permissions, network isolation and key enrollment.
@@ -177,3 +181,60 @@ scheduling state; do not automatically enable new timers.
 This fence governs systemd scheduling. It is not a security
 boundary against root and does not replace founder-controlled
 serialization of manual release commands.
+
+
+## Mandatory signed signer provenance
+
+After independent V1 approval, and before signer activation,
+the founder must authorize the exact final release SHA,
+immutable signer image and evidence using the separate
+acthelm-signer-provenance-v1 signature namespace.
+
+The provenance signature is not a release approval and
+does not replace the normal founder release manifest.
+
+Use a root-owned, private evidence directory and scripts
+exported directly from the approved Git commit into a
+trusted root-controlled directory. Verify script contents
+against that commit before executing them as root.
+
+The trusted public key is the founder key configured by
+the installed release host, not a key supplied by the
+candidate or evidence producer.
+
+Invoke the activation wrapper only after the approved
+release is applied, both bundles are installed and the
+persistent release fence is active:
+
+    /usr/bin/python3 -I -B activate-review-signer.py \\
+        --sha FULL_APPLIED_SHA \\
+        --image IMMUTABLE_IMAGE_ID \\
+        --evidence TRUSTED_EVIDENCE_DIRECTORY \\
+        --statement FOUNDER_SIGNED_STATEMENT \\
+        --signature FOUNDER_SIGNATURE
+
+A verification failure forbids signer activation.
+Do not substitute a manual Docker or Compose recreation.
+
+The wrapper retains the previous signer container stopped
+and disables automatic restart during transition.
+Do not restart the old V1 signer after the V2 ledger apply.
+
+This is a founder-controlled operational gate, not a
+security boundary against a malicious root or Docker
+administrator.
+
+On any interruption retain the fence and inspect the
+actual containers, ledger and evidence. Do not remove
+the previous container, regenerate enrolled keys or
+automatically roll back the ledger.
+
+After activation verify socket access, enrolled public
+keys, actual image identity, runtime isolation, bundle
+integrity and live reasoner compatibility.
+
+Only after complete acceptance may the founder restore
+the intended signer restart policy and release scheduling.
+
+Future maintenance must preserve the separately authorized
+signer image. Unverified Compose replacement is forbidden.

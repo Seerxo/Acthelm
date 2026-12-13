@@ -335,3 +335,127 @@ are not established by this rehearsal.
     COORDINATED ACCEPTANCE: PASS
     SCHEDULING RESTORATION: PASS
     BUNDLE REHEARSAL: PASS
+
+
+## Trusted signer build and live reasoner evidence
+
+This section records evidence collected on 2026-12-13
+after the rejection of candidate 3bcd2d25.
+
+### Final signer identity
+
+    BUILD_SHA=3bcd2d25f868411619ea85baec57f9788fcd21da
+    BUILD_TREE=19811cbf2470b66116c454d8e543bd848e3610ab
+    IMAGE=sha256:7cccc72c168fb855552444faf72f4f0440154284d47e0835bfd85c5fddeb18bc
+
+The founder-controlled native Linux AMD64 builder used
+an isolated Git-derived build context, with directories
+normalized to 0755 and source files to 0644.
+
+An earlier build was rejected during runtime rehearsal
+because restrictive source permissions prevented the
+non-root signer from importing its Python modules.
+
+The corrected build retains identical source contents.
+
+### Artifact hashes
+
+- BUILD_FINISHED_UTC: 973e861e6953d507f6e1d8696826fbf59d657af188244a5c2f8de42b624c4c9c
+- BUILD_INPUTS.sha256: 24a48d63dc72003882c37464d6c3b491150ed2f5e9f8b0b08334c9448fb5ece3
+- BUILD_STARTED_UTC: e6986e10fd811d893bb1b51d4a0255d5f3a59a25e6c86db9906d319b1a0198c3
+- IMAGE_ID: 2ea76c187cf76d8d1862bbeb81790a3743d2eaec22a969c06e43302f41bea490
+- PROVENANCE_ARTIFACTS.sha256: ac3f4e693aac5b6b2a3b4a35dc01960aeb303fa1b75e157f7d4d75cbcfd80acc
+- SHA256SUMS: a57a4c87943060f5726735e637afb161a2f1a4ca36cdb3c0feb92d1e7a851c2f
+- SOURCE_SHA: bacce8fa738982cf2936a94632ea300ca19e5e3bddcd00e63af0f470f333d9f9
+- SOURCE_TREE: e521a50324521637117770af73aca93818589be5a3d4cad9fec9318031043ab0
+- build.log: e61eca782d46bb812fb67085851401a42d5d8d17db75e8cfa0ca96b00a199e53
+- docker-version.txt: 18880d11862dc8d7456fe797ee9259f829d38fb88ac90b665045d85ad7370427
+- image-inspect.json: ac38552718bb990a0b4e4e2cb24c3555e35b6f02629be6b9e753642e13e76cc2
+- native-smoke.log: b5d01872fd4a755f9cb0db761f7f6975d7e54fb563651a30a3433d49e4127ced
+- review-signer.tar: 2d79915a5a246380802b5af238536144439ba76c28e28d3c3d994136c906e863
+- scanner-version.txt: 64caed6718743218f50047f88bfcef86e1d8d489db7735b4962116830054a91f
+- vulnerability-report.json: e9ea1fec575a5d03e93d9151adbd1a4f016fc461418afa02ea2f2178596ca246
+
+
+### Native signer runtime
+
+Observed at 2026-12-13T19:09:08Z:
+
+- Non-root module import: PASS.
+- Native Unix socket startup: PASS.
+- Invalid request refusal: PASS (HTTP 400).
+- Effective and bounding capabilities: zero.
+- NoNewPrivs: 1.
+- Memory limit: 256 MiB.
+- Disposable test keys only.
+- No production deployment or signer replacement.
+
+The native test establishes startup, isolation and
+invalid-request behavior. It is not a full live signed
+release review or production cutover.
+
+### Live reasoner compatibility
+
+Observed synthetic transport tests against the transferred
+candidate reasoner and egress image contents in isolated
+Colima Linux on 2026-12-13:
+
+- V1, 13:39:46 UTC: Codex AVAILABLE, exit 0,
+  expected output matched.
+- V2, 13:39:58 UTC: Codex AVAILABLE, exit 0,
+  explicit gpt-6.1-terra and high effort,
+  expected structured output matched.
+
+The observations establish live transport and schema
+compatibility for these synthetic requests.
+
+Model and effort metadata reflect the requested CLI
+configuration; they are not independent model attestation.
+Production credentials and the production review path
+were not tested.
+
+The earlier simulated coordinated rehearsal remains
+separate evidence.
+
+### Provenance and activation enforcement
+
+The new verifier binds the signer image, source inputs,
+release commit and evidence artifacts to a founder
+signature in a dedicated SSH signature namespace.
+
+The verifier checks the archive configuration digest and
+every uncompressed filesystem layer digest.
+
+The cutover preflight checks the applied ledger SHA,
+persistent systemd fence, exact bundle inventory,
+trusted files and enrolled founder public key.
+
+The activation wrapper runs verification before Docker
+activation operations and checks the created container
+before starting it.
+
+42 focused regression tests passed, including negative
+signature, layer, fence and activation cases.
+
+These tests are not a real production activation of
+the wrapper. Trusted host, builder and Docker daemon
+integrity remain explicit assumptions.
+
+### Final image vulnerability scan
+
+- CRITICAL: 1
+- HIGH: 52
+- MEDIUM: 77
+- LOW: 94
+- UNKNOWN: 16
+- Total findings: 240
+- Findings with a reported fixed version: 0
+
+No blanket non-exploitability claim is made.
+The previous residual-risk analysis remains relevant,
+but founder risk authorization must bind the final image
+and its exact scan report.
+
+Independent V1 approval, founder authorization,
+production acceptance and the post-apply live reasoner
+smoke remain mandatory.
