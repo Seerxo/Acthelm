@@ -16,7 +16,7 @@ accepted only if it comes from the reviewer provider, matches the schema and cop
 The reviewer is fixed in this reviewed code, never chosen on the host (a root-chosen reviewer was withdrawn on
 2026-10-23): the provider asked is REVIEW_PROVIDER and the identity signed is REVIEWER_ID, which must be enrolled in
 the founder-signed policy and differ from every coder identity (release_gateway.verify_review). Each verdict's
-finding categories, path indices, line numbers and redacted claims are appended to the private 0600 log.
+finding categories, path indices, line numbers and fixed placeholders are appended to the private 0600 log.
 Raw response envelopes and prompts are not persisted.
 If a valid verdict cannot be recorded, nothing is signed. Standard library only.
 
@@ -260,7 +260,7 @@ class Signer:
         return 200, {"attestation": att, "signature": rg.sign(rg.canonical(att), self.key_path, rg.NS_REVIEW)}
 
     def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
-        """Persist bounded, redacted audit findings before signing."""
+        """Persist metadata-only audit findings before signing."""
         if self.findings_log is None:
             return True
 
@@ -287,17 +287,7 @@ class Signer:
             locations = [paths.get(f["path"]) for f in selected]
             lines = [f["line"] for f in selected]
 
-            for finding in selected:
-                claim = redact(finding["claim"])
-
-                if len(claim) > MAX_FINDING_CHARS:
-                    suffix = " [truncated]"
-                    claim = (
-                        claim[:MAX_FINDING_CHARS - len(suffix)]
-                        + suffix
-                    )
-
-                claims.append(claim)
+            claims = ["[withheld]"] * len(selected)
 
             model = rg.REVIEW_MODEL
 

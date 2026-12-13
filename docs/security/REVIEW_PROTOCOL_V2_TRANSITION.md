@@ -108,21 +108,12 @@ Invalid reviewer responses retain fixed diagnostics and
 packet metadata only.
 
 Valid findings retain fixed categories, changed-path
-indices, line numbers and bounded redacted claims.
+indices, line numbers and fixed claim placeholders.
 Unknown paths are represented by null indices.
 
-The signer scans each complete claim before truncation.
-Scanner errors and oversized claims produce fixed
-placeholders. The total finding count and truncation
-indicator make omitted findings explicit.
-
-The redaction implementation is visible in review_signer.py.
-It recognizes supported credential patterns and assignments,
-including supported split credentials, key material and JWTs.
-
-Pattern-based redaction cannot identify every arbitrary
-secret. The audit log therefore remains private, owner-only,
-and must never be exposed through public interfaces.
+Free-text reviewer claims are never persisted.
+Finding counts and truncation indicators remain.
+The audit log remains private and owner-only.
 
 The raw prompt, diff and response envelope are not retained
 in this log. Audit findings remain diagnostic and do not
