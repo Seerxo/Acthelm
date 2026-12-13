@@ -244,7 +244,8 @@ def main():
             assert entries[1]["findings"] == ["DEFECT"]
             assert entries[1]["finding_locations"] == [0]
             assert entries[1]["finding_lines"] == [1]
-            assert "ordinary diagnostic" in entries[1]["finding_claims"][0]
+            assert entries[1]["finding_claims"] == ["[withheld]"]
+            assert "ordinary diagnostic" not in raw
             assert SENTINEL not in raw
             assert len(Reasoner.calls) == 3
 

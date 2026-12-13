@@ -373,11 +373,11 @@ def test_a_log_that_is_not_a_private_single_file_is_never_used(k, tmp_path, kind
     assert status == 502 and "attestation" not in answer
 
 
-def test_valid_findings_preserve_redacted_claims(k, tmp_path):
+def test_valid_findings_never_persist_free_text_claims(k, tmp_path):
     sentinel = "PRIVATE_SOURCE_SENTINEL"
 
     findings = [
-        finding("ordinary diagnostic"),
+        finding(sentinel),
         {
             "kind": "INSUFFICIENT_CONTEXT",
             "path": sentinel,
@@ -414,7 +414,7 @@ def test_valid_findings_preserve_redacted_claims(k, tmp_path):
         None,
     ]
     assert entry["finding_lines"] == [1, 0]
-    assert entry["finding_claims"][0] == "ordinary diagnostic"
+    assert entry["finding_claims"] == ["[withheld]", "[withheld]"]
     assert entry["finding_count"] == 2
     assert entry["findings_truncated"] is False
     assert sentinel not in raw
