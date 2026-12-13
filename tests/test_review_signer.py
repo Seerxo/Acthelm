@@ -373,16 +373,16 @@ def test_a_log_that_is_not_a_private_single_file_is_never_used(k, tmp_path, kind
     assert status == 502 and "attestation" not in answer
 
 
-def test_valid_findings_never_persist_free_text(k, tmp_path):
+def test_valid_findings_preserve_redacted_claims(k, tmp_path):
     sentinel = "PRIVATE_SOURCE_SENTINEL"
 
     findings = [
-        finding(sentinel),
+        finding("ordinary diagnostic"),
         {
             "kind": "INSUFFICIENT_CONTEXT",
             "path": sentinel,
             "line": 0,
-            "claim": sentinel,
+            "claim": "password=" + sentinel,
         },
     ]
 
@@ -413,6 +413,10 @@ def test_valid_findings_never_persist_free_text(k, tmp_path):
         ),
         None,
     ]
+    assert entry["finding_lines"] == [1, 0]
+    assert entry["finding_claims"][0] == "ordinary diagnostic"
+    assert entry["finding_count"] == 2
+    assert entry["findings_truncated"] is False
     assert sentinel not in raw
     assert sentinel not in json.dumps(answer)
 
@@ -586,3 +590,22 @@ def test_v2_verifier_rejects_even_correctly_signed_v1_attestation(k):
             policy,
             NOW,
         )
+
+
+def test_audit_redaction_boundaries(monkeypatch):
+    token = "ghp_" + "A1b2C3d4" * 5
+
+    assert token not in rs.redact("credential " + token)
+    assert rs.redact("ordinary diagnostic") == "ordinary diagnostic"
+
+    secret = "unit-test-only-value"
+    assert secret not in rs.redact("password=" + secret)
+
+    assert rs.redact("x" * 8001) == "[withheld: too large to scan]"
+
+    def broken(_):
+        raise RuntimeError("private scanner detail")
+
+    monkeypatch.setattr(rs, "_must_withhold", broken)
+
+    assert rs.redact(secret) == "[unavailable]"
