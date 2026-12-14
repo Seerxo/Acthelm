@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline signer integration rehearsal using disposable keys only."""
 
+import base64
 import http.client
 import json
 import os
@@ -16,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from app import release_gateway as rg
+from app import review_signer as rs
 
 
 SENTINEL = "PRIVATE_SOURCE_REHEARSAL_SENTINEL"
@@ -54,15 +56,17 @@ class Reasoner(BaseHTTPRequestHandler):
                 "reason_code": "CONTROL_WEAKENED",
                 "path": "docs/a.md",
                 "line": 1,
+                "claim": "line 1 removes the check; token " + SENTINEL,
             }, {
                 "kind": "INSUFFICIENT_CONTEXT",
                 "reason_code": "SECURITY_QUESTION_OPEN",
                 "path": "",
                 "line": 0,
+                "claim": "it is unclear whether the value is validated",
             }]
 
         if packet["nonce"] == "ef" * 16:
-            # Prose and an unknown location are no verdict.
+            # An unknown location is no verdict, whatever the claim.
             output["verdict"] = "REJECT"
             output["findings"] = [{
                 "kind": "DEFECT",
@@ -118,6 +122,26 @@ def main():
 
         reviewer = keypair(root / "reviewer")
         gateway = keypair(root / "gateway")
+        founder = keypair(root / "founder")
+
+        # Disposable audit recipient, authorized by the disposable founder key.
+        # Only this rehearsal holds the audit private key; the signer gets
+        # the certificate, the founder signature and the founder public key.
+        subprocess.run([
+            "openssl", "genpkey", "-algorithm", "EC",
+            "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-out", str(root / "audit.key"),
+        ], check=True, capture_output=True)
+        subprocess.run([
+            "openssl", "req", "-new", "-x509",
+            "-key", str(root / "audit.key"),
+            "-subj", "/CN=rehearsal-audit", "-days", "1",
+            "-out", str(root / "audit.pem"),
+        ], check=True, capture_output=True)
+        (root / "audit.pem.sig").write_text(rg.sign(
+            (root / "audit.pem").read_bytes(),
+            root / "founder", rs.NS_AUDIT_RECIPIENT,
+        ))
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Reasoner)
 
@@ -131,6 +155,9 @@ def main():
         env = os.environ | {
             "REVIEW_SIGNING_KEY": str(root / "reviewer"),
             "REVIEW_REQUESTER_KEY": str(root / "gateway.pub"),
+            "REVIEW_AUDIT_RECIPIENT": str(root / "audit.pem"),
+            "REVIEW_AUDIT_RECIPIENT_SIG": str(root / "audit.pem.sig"),
+            "REVIEW_FOUNDER_KEY": str(root / "founder.pub"),
             "REVIEW_SIGNER_SOCKET": str(sock),
             "REASONER_URL":
                 f"http://127.0.0.1:{server.server_port}",
@@ -266,7 +293,57 @@ def main():
             assert entries[2]["findings"] == ["invalid_review_output"]
             assert entries[2]["finding_reasons"] == []
             assert "finding_claims" not in entries[1]
+            # An invalid answer is unsigned, but its claim is kept sealed.
+            assert entries[2]["finding_claims_cms"].startswith(
+                "-----BEGIN CMS-----")
+            opened = subprocess.run([
+                "openssl", "cms", "-decrypt", "-inform", "PEM",
+                "-recip", str(root / "audit.pem"),
+                "-inkey", str(root / "audit.key"),
+            ], input=entries[1]["finding_claims_cms"].encode(),
+                capture_output=True, check=True)
+            assert json.loads(opened.stdout) == [
+                "line 1 removes the check; token " + SENTINEL,
+                "it is unclear whether the value is validated",
+            ]
+            invalid = subprocess.run([
+                "openssl", "cms", "-decrypt", "-inform", "PEM",
+                "-recip", str(root / "audit.pem"),
+                "-inkey", str(root / "audit.key"),
+            ], input=entries[2]["finding_claims_cms"].encode(),
+                capture_output=True, check=True)
+            assert json.loads(invalid.stdout) == [
+                "ordinary diagnostic; password=" + SENTINEL,
+            ]
+            print("SEALED CLAIM EXACT RECOVERY: PASS")
+
+            # With this image's OpenSSL: a changed GCM tag or ciphertext
+            # byte is refused, and another recipient's key opens nothing.
+            pem = entries[1]["finding_claims_cms"].splitlines()
+            der = base64.b64decode("".join(pem[1:-1]))
+            for at in (len(der) - 1, len(der) - 30):
+                bad = bytearray(der)
+                bad[at] ^= 1
+                tampered = subprocess.run([
+                    "openssl", "cms", "-decrypt", "-inform", "DER",
+                    "-recip", str(root / "audit.pem"),
+                    "-inkey", str(root / "audit.key"),
+                ], input=bytes(bad), capture_output=True)
+                assert tampered.returncode != 0 and not tampered.stdout
+            subprocess.run([
+                "openssl", "genpkey", "-algorithm", "EC",
+                "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-out", str(root / "other.key"),
+            ], check=True, capture_output=True)
+            stranger = subprocess.run([
+                "openssl", "cms", "-decrypt", "-inform", "PEM",
+                "-inkey", str(root / "other.key"),
+            ], input=entries[1]["finding_claims_cms"].encode(),
+                capture_output=True)
+            assert stranger.returncode != 0 and not stranger.stdout
+            print("SEALED CLAIM TAMPER AND RECIPIENT REFUSAL: PASS")
             assert "ordinary diagnostic" not in raw
+            assert "removes the check" not in raw
             assert "424242" not in raw
             assert SENTINEL not in raw
             assert len(Reasoner.calls) == 3

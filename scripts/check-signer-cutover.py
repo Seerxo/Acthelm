@@ -9,10 +9,15 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 CONFIG = Path("/etc/release-host/config.json")
 FENCE = Path("/var/lib/release-host/review-v2-cutover")
+# The signer's founder-only audit recipient (app/review_signer.seal_claims), mounted read-only into the signer.
+AUDIT_DIR = Path("/etc/review-signer")
+AUDIT_FILES = ("audit-recipient.pem", "audit-recipient.pem.sig", "founder.pub")
+AUDIT_NAMESPACE = "acthelm-review-audit-recipient-v1"   # = app/review_signer.NS_AUDIT_RECIPIENT
 
 UNITS = (
     "release-host.service",
@@ -54,6 +59,60 @@ def trusted_file(path):
         and info.st_nlink == 1
         and not info.st_mode & 0o022,
         "untrusted file: " + str(path),
+    )
+
+
+def check_audit_recipient(directory, host_founder_key):
+    """The audit recipient is anchored to the release host's own founder key, not to a key beside it: the signer's
+    founder.pub must be that key, and the certificate's signature must verify against it in AUDIT_NAMESPACE."""
+    host = host_founder_key.split()[:2]
+    beside = (directory / "founder.pub").read_text().split()[:2]
+
+    require(
+        len(host) == 2 and beside == host,
+        "signer founder key differs from the release host founder key",
+    )
+
+    with tempfile.TemporaryDirectory() as d:
+        signers = Path(d) / "allowed_signers"
+        signers.write_text(f'founder namespaces="{AUDIT_NAMESPACE}" {host[0]} {host[1]}\n')
+        result = subprocess.run([
+            "ssh-keygen", "-Y", "verify", "-f", str(signers),
+            "-I", "founder", "-n", AUDIT_NAMESPACE,
+            "-s", str(directory / "audit-recipient.pem.sig"),
+        ], input=(directory / "audit-recipient.pem").read_bytes(), capture_output=True, timeout=30)
+
+    require(
+        result.returncode == 0,
+        "audit recipient certificate is not signed by the release host founder key",
+    )
+
+
+# Run inside the candidate signer image: its own audit_recipient and seal_claims, with its own OpenSSL, on the
+# installed files. A founder-signed certificate that is expired, not yet valid, unparseable or cannot encrypt fails.
+USABLE_PROBE = (
+    "import sys; sys.path.insert(0, '/app'); from app import review_signer as rs; d = sys.argv[1]; "
+    "r = rs.audit_recipient(d + '/audit-recipient.pem', d + '/audit-recipient.pem.sig', "
+    "open(d + '/founder.pub').read().strip()); "
+    "sys.exit(1 if r is None else 0 if rs.seal_claims(['preflight'], r[0]).startswith('-----BEGIN CMS-----') else 1)"
+)
+
+
+def check_audit_recipient_usable(image, directory, run=subprocess.run):
+    """The candidate signer must accept the installed recipient and seal with it before the working signer is
+    replaced; otherwise the replacement would refuse every review."""
+    result = run([
+        "docker", "run", "--rm", "--pull", "never", "--network", "none",
+        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--user", "10002:10002", "--tmpfs", "/tmp:size=16m",
+        "--mount", f"type=bind,src={directory},dst=/run/review-signer,readonly",
+        "--entrypoint", "python", image, "-c", USABLE_PROBE, "/run/review-signer",
+    ], capture_output=True, timeout=120)
+
+    require(
+        result.returncode == 0,
+        "the candidate signer does not accept the audit recipient "
+        "(expired, not yet valid, unparseable or unusable for encryption)",
     )
 
 
@@ -279,6 +338,11 @@ def verify(sha, image, evidence, statement, signature):
             "cutover script source mismatch: " + name,
         )
 
+    for name in AUDIT_FILES:
+        trusted_file(AUDIT_DIR / name)
+
+    check_audit_recipient(AUDIT_DIR, founder_key.read_text())
+
     trusted_dir(evidence)
     trusted_file(statement)
     trusted_file(signature)
@@ -307,6 +371,9 @@ def verify(sha, image, evidence, statement, signature):
         "--signature", str(signature),
         "--founder-key", str(founder_key),
     ], check=True, timeout=600)
+
+    # Only after the image is verified: the exact candidate signer checks the recipient it will use.
+    check_audit_recipient_usable(image, AUDIT_DIR)
 
     print("SIGNER CUTOVER PREFLIGHT: PASS")
 

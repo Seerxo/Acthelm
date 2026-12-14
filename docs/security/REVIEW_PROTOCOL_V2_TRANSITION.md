@@ -68,6 +68,9 @@ independent reviewer enrollment and valid signed attestations.
    below. Unsigned provenance or failed preflight forbids
    activation. Preserve the enrolled keys, private state,
    socket directory, dedicated user and security isolation.
+   Install the founder-signed audit recipient first (see
+   Founder audit key procedure); without it the V2 signer
+   answers 503 and signs nothing.
 9. Verify both bundle inventories, signer image identity,
    socket permissions, network isolation and key enrollment.
 10. Remove the maintenance fence only after all components
@@ -104,56 +107,172 @@ An incompatible packet or attestation must fail closed.
 
 ## Logging
 
-Invalid reviewer responses retain fixed diagnostics and
-packet metadata only.
+Invalid reviewer responses are never signed. Their records
+keep fixed diagnostics and packet metadata in plaintext and,
+when the answer still gives string claims, those claims
+sealed as below (at most 50, each cut to 1000 characters).
+In the live test of 2026-12-14 the reviewer sometimes cited
+the line just past a hunk; such an answer is invalid and
+unsigned, and its reasons are kept this way.
 
-Reviewer findings carry no prose. RELEASE_REVIEW_SCHEMA
-requires exactly kind, reason_code, path and line, and
-release_gateway.valid_review_output accepts only these
-reason codes:
+Each finding has exactly kind, reason_code, path, line and
+claim (RELEASE_REVIEW_SCHEMA). release_gateway.
+valid_review_output requires a reason code allowlisted for
+the kind, a location that resolves in the reviewed diff
+(a changed path, line 0 or a line inside one of its hunks;
+only INSUFFICIENT_CONTEXT may give "" with line 0) and a
+non-empty claim of at most MAX_CLAIM_CHARS (1000).
+Otherwise the response is invalid, logged as
+invalid_review_output, and nothing is signed.
 
-- DEFECT: INCORRECT_BEHAVIOUR, CONTROL_WEAKENED,
-  CREDENTIAL_EXPOSURE, DATA_LOSS, PRIVILEGE_ESCALATION,
-  EVIDENCE_INCONSISTENCY.
-- INSUFFICIENT_CONTEXT: CONTEXT_MISSING,
-  SECURITY_QUESTION_OPEN.
+The prompt asks the reviewer to state the concrete problem
+and its evidence, to name code by the diff's own identifiers
+and paths and lines by number, and never to copy a value,
+string literal, credential or secret from the packet.
 
-A location must resolve in the reviewed diff. The path is a
-file the diff changes; only INSUFFICIENT_CONTEXT may give ""
-with line 0. A non-zero line must lie inside one of that
-file's hunks, as its after-change header numbers them.
+### Encrypted claim retention
 
-A response with a prose field, an unknown or mismatched
-reason code, or an unresolved location is invalid. It is
-logged as invalid_review_output and nothing is signed.
+Plaintext in the findings log: verdict, finding kinds,
+reason codes, changed-path indices, lines, counts, base,
+sha, nonce, fingerprint, packet digest and model.
 
-Valid findings retain kinds, reason codes, changed-path
-indices and lines. A path index refers to the sorted changed
-paths of the diff from base to sha, so it resolves from the
-logged commits. A finding without a path logs a null index
-and a null line. The signer checks each code against the
-allowlist again before writing; a failed check signs nothing.
+The reviewer's claims are kept exactly as given, but only
+as finding_claims_cms: an OpenSSL CMS AuthEnvelopedData
+(AES-256-GCM, RFC 5083) encrypted to the founder's audit
+recipient certificate. app/review_signer.seal_claims runs
+the image's pinned /usr/bin/openssl; there is no local
+cryptography. Each entry names audit_recipient_sha256, the
+SHA-256 of the exact certificate used.
 
-The signer contains no claim redaction code. app/redact.py
-remains in the signer image and its provenance inputs.
-Finding counts and truncation indicators remain.
-The audit log remains private and owner-only.
+An entry keeps at most the first 50 findings (MAX_FINDINGS)
+of an answer, valid or not: kinds, locations, reason codes
+and sealed claims alike, so one answer cannot grow the log
+without bound. finding_count and findings_truncated record
+any excess in plaintext. A rejection is signed whatever its
+count; reasons beyond the 50th are not retained. This is the
+installed V1 signer's bound too: it logged at most 50
+findings, each cut to 4000 characters (MAX_FINDINGS,
+MAX_FINDING_CHARS); V2 keeps the same count. A valid answer's
+claims are kept whole (validation allows at most 1000
+characters); an invalid answer's string claims are cut to 1000.
 
-The raw prompt, diff and response envelope are not retained
-in this log. Audit findings remain diagnostic and do not
-authorize a release.
+A finding must name a path diff_paths resolves. A file whose
+name Git had to quote in the diff header (unusual characters)
+resolves to no path, so a finding citing it makes the answer
+invalid: it is not signed, and the gateway records
+REVIEW_UNKNOWN and counts it as a rejection. Its claims are
+sealed into the log like any invalid answer's, unless sealing
+or the write fails, in which case nothing of it is recorded.
+Such a release is never approved by that answer; its plaintext
+location and reason code are not recorded.
+
+The signer uses a certificate only if the founder SSH key
+signed its exact bytes in the namespace
+acthelm-review-audit-recipient-v1, OpenSSL parses it and it
+is valid now. A missing, unsigned, wrongly signed,
+substituted, expired, not-yet-valid or unparseable
+certificate answers 503 before the model is asked. The certificate is checked again
+when the record is written. A failed encryption records and
+signs nothing. Plaintext claims and raw responses are never
+written.
+
+The signer holds no decryption key. The audit private key
+stays with the founder, off the server.
+
+### What encryption does and does not do
+
+Encrypted retention is still retention. Every claim, and
+anything sensitive a claim quotes, is kept for as long as
+the log is, and is readable by whoever holds the audit
+private key, now or later. A lost or compromised key
+exposes the whole history.
+
+Encryption protects the log at rest: on the host, in
+backups and from root without the private key. It does not
+protect plaintext from a compromised signer or reasoner
+runtime: claims exist in memory, in the reasoner's run and
+in the signer process before they are sealed.
+
+Encryption does not stop the reviewer quoting a secret. The
+prompt asks it not to copy values; that is an instruction,
+not a guarantee.
+
+The signer checks the founder signature against the
+founder.pub installed beside the certificate. The cutover
+preflight (scripts/check-signer-cutover.py) anchors it:
+before activation, founder.pub must equal the release
+host's own founder key, and the certificate's signature
+must verify against that key. Root, who installs both,
+remains trusted, as for every other signer key. After the
+image is verified, the preflight also runs the candidate
+signer image, offline and isolated, on the installed files:
+its own audit_recipient must accept the certificate and its
+seal_claims must encrypt to it. A signed certificate that is
+expired, not yet valid, unparseable or unusable for encryption
+stops activation before the working signer is replaced.
+
+CMS gives confidentiality and tamper detection, not origin
+authentication: anyone with the public certificate can make
+a valid envelope. The log's integrity still rests on its
+owner-only permissions. CMS recipient identifiers are not
+covered by the GCM tag; changing them can only prevent
+decryption.
+
+Deleting retained claims is an operational decision: a
+retention period, log rotation or destroying the audit key.
+None is automated here.
+
+### Founder audit key procedure
+
+On a founder-controlled offline machine, never on the
+server:
+
+    openssl genpkey -algorithm EC \
+        -pkeyopt ec_paramgen_curve:P-256 -out audit.key
+    openssl req -new -x509 -key audit.key -days 730 \
+        -subj "/CN=acthelm-review-audit" -out audit-recipient.pem
+    ssh-keygen -Y sign -f FOUNDER_SSH_KEY \
+        -n acthelm-review-audit-recipient-v1 audit-recipient.pem
+
+Install audit-recipient.pem, audit-recipient.pem.sig and the
+founder SSH public key (founder.pub) in /etc/review-signer,
+readable by uid 10002. Never copy audit.key to the server.
+
+To read claims, copy the log off the server and decrypt each
+entry offline:
+
+    openssl cms -decrypt -inform PEM -recip audit-recipient.pem \
+        -inkey audit.key < entry.cms
+
+Before the expiry date, issue a new certificate the same way.
+Records keep the old certificate's digest; keep the old key
+as long as those records are retained.
+
+No production audit key is enrolled by this change.
+
+### Against the three earlier rejections and the 7ea80db finding
+
+- Regex redaction (rejected): nothing depends on recognising
+  secrets; claims are encrypted whole.
+- Blanket withholding (rejected): claims are kept exactly and
+  recoverable by the founder.
+- Broad reason codes (rejected): codes and locations remain,
+  and the exact claim gives the concrete reason.
+- Plaintext provenance filtering (7ea80db, withdrawn): it let
+  values copied from the diff persist in plaintext. No
+  plaintext claim is written now.
 
 Compared with V1, V2 adds the model and effort fields
 to the signed attestation. The verifier requires version 2,
 the exact V2 field set, and the configured model and effort.
 V1 attestations are refused by the V2 verifier.
 
-The reason-code correction does not further change
-the V2 attestation fields or verify_review. The
-reviewer prompt changed, so REVIEW_PROMPT_SHA256 changed:
-an attestation made under the previous prompt is refused as
-"review used other instructions".
-A valid verdict must be recorded before signing.
+The claim correction does not change the V2 attestation
+fields or verify_review. The reviewer prompt changed, so
+REVIEW_PROMPT_SHA256 changed: an attestation made under an
+earlier prompt is refused as "review used other
+instructions". A valid verdict must be recorded before
+signing.
 
 ## Acceptance boundary
 
@@ -230,11 +349,11 @@ Invoke the activation wrapper only after the approved
 release is applied, both bundles are installed and the
 persistent release fence is active:
 
-    /usr/bin/python3 -I -B activate-review-signer.py \\
-        --sha FULL_APPLIED_SHA \\
-        --image IMMUTABLE_IMAGE_ID \\
-        --evidence TRUSTED_EVIDENCE_DIRECTORY \\
-        --statement FOUNDER_SIGNED_STATEMENT \\
+    /usr/bin/python3 -I -B activate-review-signer.py \
+        --sha FULL_APPLIED_SHA \
+        --image IMMUTABLE_IMAGE_ID \
+        --evidence TRUSTED_EVIDENCE_DIRECTORY \
+        --statement FOUNDER_SIGNED_STATEMENT \
         --signature FOUNDER_SIGNATURE
 
 A verification failure forbids signer activation.

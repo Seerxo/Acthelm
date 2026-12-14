@@ -94,7 +94,9 @@ CMD ["python", "-m", "app.reasoner"]
 # --------------------------------------------------------------------------- review signer
 # The only holder of the release reviewer key (docs/security/RELEASE_GATEWAY.md, F1): no model CLI, no npm, its own
 # uid. It asks company-reasoner for the review itself and signs only a strictly valid answer for the gateway.
-FROM python:3.12-slim@sha256:02108f5d322dd89f1c9e552442c25acb0543dfdbc455693a5599624f20d9155d AS review-signer
+# Python 3.12.16 (CVE 2026-12345, tempfile cleanup race, in code the signer runs). Only this stage moved: the
+# reasoner, coder and api keep their base. The apt pins below are the current trixie versions on this base too.
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS review-signer
 RUN apt-get -o APT::Update::Error-Mode=any update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         'apt=3.0.4' \

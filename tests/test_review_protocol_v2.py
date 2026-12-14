@@ -21,9 +21,9 @@ def out(verdict, *findings):
     return {"verdict": verdict, "fingerprint": PACKET["fingerprint"], "findings": list(findings)}
 
 
-def f(kind="DEFECT", path="app/x.py", line=1, reason_code=None):
+def f(kind="DEFECT", path="app/x.py", line=1, reason_code=None, claim="the check on line 1 is removed"):
     reason_code = reason_code or {"DEFECT": "INCORRECT_BEHAVIOUR"}.get(kind, "CONTEXT_MISSING")
-    return {"kind": kind, "reason_code": reason_code, "path": path, "line": line}
+    return {"kind": kind, "reason_code": reason_code, "path": path, "line": line, "claim": claim}
 
 
 def test_the_packet_carries_the_gateways_trusted_checks_for_exactly_this_commit_and_payload():
@@ -54,7 +54,11 @@ def test_diff_paths_reads_the_no_renames_headers_including_spaces():
     (out("REJECT", f(path="app/elsewhere.py")), False),                    # a defect cites a file this diff changes
     (out("REJECT", f(line=-1)), False),
     (out("REJECT", f(line=True)), False),
-    (out("REJECT", f() | {"claim": "free text"}), False),                  # no prose field exists
+    (out("REJECT", {k: v for k, v in f().items() if k != "claim"}), False),   # every finding says why
+    (out("REJECT", f(claim=" \n")), False),
+    (out("REJECT", f(claim=None)), False),
+    (out("REJECT", f(claim="x" * (rg.MAX_CLAIM_CHARS + 1))), False),
+    (out("REJECT", f(claim="x" + " " * rg.MAX_CLAIM_CHARS)), False),       # padding counts
     (out("REJECT", {k: v for k, v in f().items() if k != "reason_code"}), False),
     (out("REJECT", f(reason_code="SECURITY_QUESTION_OPEN")), False),       # a reason of the other kind
     (out("REJECT", f("INSUFFICIENT_CONTEXT", reason_code="DATA_LOSS")), False),
@@ -89,12 +93,13 @@ def test_reason_codes_are_closed_per_kind_and_match_the_schema():
                    "PRIVILEGE_ESCALATION", "EVIDENCE_INCONSISTENCY"),
         "INSUFFICIENT_CONTEXT": ("CONTEXT_MISSING", "SECURITY_QUESTION_OPEN")}
     item = rg.RELEASE_REVIEW_SCHEMA["properties"]["findings"]["items"]
-    assert set(item["properties"]) == rg.FINDING_FIELDS and "claim" not in item["properties"]
+    assert set(item["properties"]) == rg.FINDING_FIELDS and item["properties"]["claim"] == {"type": "string"}
     assert set(item["properties"]["reason_code"]["enum"]) == {c for cs in rg.REASON_CODES.values() for c in cs}
     prompt = " ".join(rg.RELEASE_REVIEW_PROMPT.split())
     for code in item["properties"]["reason_code"]["enum"]:
         assert code in prompt, code
-    assert '"claim"' not in prompt
+    assert '"claim"' in prompt and "never copy a value, string literal, credential or secret" in prompt
+
 
 
 def test_the_schema_is_strict_for_structured_output():

@@ -188,3 +188,17 @@ def test_external_network_refused():
 
     assert len(calls) == 1
     assert calls[0][0] == "network"
+
+
+def test_the_activated_signer_gets_exactly_the_compose_environment():
+    """The wrapper replaces compose for activation: a variable it drops (the audit recipient) would leave the V2
+    signer answering 503 to every review."""
+    import yaml
+    compose = yaml.safe_load((Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text())
+    expected = {f"{k}={v}" for k, v in compose["services"]["company-review-signer"]["environment"].items()}
+    command = ACTIVATE["activation_command"](IMAGE)
+    given = {command[i + 1] for i, flag in enumerate(command) if flag == "-e"}
+    assert given == expected
+    assert {"REVIEW_AUDIT_RECIPIENT=/run/review-signer/audit-recipient.pem",
+            "REVIEW_AUDIT_RECIPIENT_SIG=/run/review-signer/audit-recipient.pem.sig",
+            "REVIEW_FOUNDER_KEY=/run/review-signer/founder.pub"} <= given

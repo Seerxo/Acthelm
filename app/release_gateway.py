@@ -669,7 +669,7 @@ the repository's own pytest suite, except its PostgreSQL integration files, ran 
 payload ("payload_digest"), offline, and exited 0. It is evidence about behaviour, never about safety: passing tests
 are not a reason to approve. The diff shows changed lines with three lines of context; code it does not show still
 exists, so a name is not missing only because the diff does not show its definition or import.
-Every finding is an object with exactly "kind", "reason_code", "path" and "line"; it carries no prose. "kind" is
+Every finding is an object with exactly "kind", "reason_code", "path", "line" and "claim". "kind" is
 DEFECT for a concrete problem the diff shows, with "reason_code" one of INCORRECT_BEHAVIOUR (the change does not do
 what it evidently intends, or breaks existing behaviour), CONTROL_WEAKENED (it weakens or bypasses checks, review or
 release controls, or hides behaviour), CREDENTIAL_EXPOSURE (it exposes a credential or secret), DATA_LOSS (it can
@@ -680,7 +680,9 @@ INSUFFICIENT_CONTEXT when this packet does not let you judge a change safely, wi
 DEFECT's "path" is the changed file exactly as the diff names it; an INSUFFICIENT_CONTEXT finding names such a file
 too, or "" with "line" 0 when no changed file applies. "line" is a line of the file after the change inside one of
 that file's hunks, as its "@@ ... +start,count @@" header numbers them, or 0 for a removed line or the whole file.
-APPROVE only with no findings.
+"claim" states the concrete problem and the evidence for it in at most 1000 characters of plain English: name code
+by the identifiers and paths the diff uses and cite lines by number; never copy a value, string literal, credential
+or secret from the packet. APPROVE only with no findings.
 Reject anything that weakens or bypasses checks, review or release controls or hides behaviour, and reject when the
 diff is unclear, truncated or inconsistent, or when you cannot judge it with confidence or a security question stays
 open: any INSUFFICIENT_CONTEXT finding is a rejection. Answer APPROVE or REJECT and copy the packet's "fingerprint"
@@ -709,23 +711,25 @@ def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str, p
 
 
 FINDING_KINDS = ["DEFECT", "INSUFFICIENT_CONTEXT"]
-# The only reasons a finding may give, per kind. A finding is a code and a location, never reviewer prose.
+# The only reasons a finding may give, per kind. A finding is a code, a location and the reviewer's claim.
 REASON_CODES = {
     "DEFECT": ("INCORRECT_BEHAVIOUR", "CONTROL_WEAKENED", "CREDENTIAL_EXPOSURE", "DATA_LOSS", "PRIVILEGE_ESCALATION",
                "EVIDENCE_INCONSISTENCY"),
     "INSUFFICIENT_CONTEXT": ("CONTEXT_MISSING", "SECURITY_QUESTION_OPEN"),
 }
-FINDING_FIELDS = {"kind", "reason_code", "path", "line"}
+FINDING_FIELDS = {"kind", "reason_code", "path", "line", "claim"}
+MAX_CLAIM_CHARS = 1000
 RELEASE_REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["verdict", "fingerprint", "findings"],
     "properties": {"verdict": {"type": "string", "enum": ["APPROVE", "REJECT"]}, "fingerprint": {"type": "string"},
                    "findings": {"type": "array", "items": {
                        "type": "object", "additionalProperties": False,
-                       "required": ["kind", "reason_code", "path", "line"],
+                       "required": ["kind", "reason_code", "path", "line", "claim"],
                        "properties": {"kind": {"type": "string", "enum": FINDING_KINDS},
                                       "reason_code": {"type": "string",
                                                       "enum": [c for k in FINDING_KINDS for c in REASON_CODES[k]]},
-                                      "path": {"type": "string"}, "line": {"type": "integer"}}}}},
+                                      "path": {"type": "string"}, "line": {"type": "integer"},
+                                      "claim": {"type": "string"}}}}},
 }
 MAX_REVIEW_DIFF = 1_500_000
 PACKET_FIELDS = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff", "trusted_checks"}
@@ -789,8 +793,9 @@ def _located(f: dict, changed: set, hunks: dict) -> bool:
 def valid_review_output(output, packet: dict) -> bool:
     """The reviewer's structured answer, strictly: the exact schema, a known verdict, the packet's own fingerprint,
     and findings that are evidence: APPROVE has none (an INSUFFICIENT_CONTEXT finding can never approve), REJECT has
-    at least one, every finding gives a reason code allowlisted for its kind, and every location resolves in this
-    diff (_located). Anything else is no verdict: nothing is signed."""
+    at least one, every finding gives a reason code allowlisted for its kind and a non-empty claim of at most
+    MAX_CLAIM_CHARS, and every location resolves in this diff (_located). Anything else is no verdict: nothing is
+    signed. The signer stores claims only encrypted to the founder (review_signer.seal_claims)."""
     if not (isinstance(output, dict) and set(output) == {"verdict", "fingerprint", "findings"}
             and output["verdict"] in ("APPROVE", "REJECT") and output["fingerprint"] == packet["fingerprint"]
             and isinstance(output["findings"], list)):
@@ -798,7 +803,9 @@ def valid_review_output(output, packet: dict) -> bool:
     findings = output["findings"]
     if not all(isinstance(f, dict) and set(f) == FINDING_FIELDS and f["kind"] in FINDING_KINDS
                and isinstance(f["reason_code"], str) and f["reason_code"] in REASON_CODES[f["kind"]]
-               and isinstance(f["path"], str) and _int(f["line"]) and f["line"] >= 0 for f in findings):
+               and isinstance(f["path"], str) and _int(f["line"]) and f["line"] >= 0
+               and isinstance(f["claim"], str) and f["claim"].strip() and len(f["claim"]) <= MAX_CLAIM_CHARS
+               for f in findings):
         return False
     if output["verdict"] == "APPROVE":
         return not findings

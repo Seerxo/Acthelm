@@ -17,18 +17,26 @@ The reviewer is fixed in this reviewed code, never chosen on the host (a root-ch
 2026-10-23): the provider asked is REVIEW_PROVIDER and the identity signed is REVIEWER_ID, which must be enrolled in
 the founder-signed policy and differ from every coder identity (release_gateway.verify_review). Each verdict's
 finding kinds, allowlisted reason codes (release_gateway.REASON_CODES), changed-path indices and hunk-validated line
-numbers are appended to the private 0600 log. The reviewer schema has no prose field; raw response envelopes and
-prompts are never persisted.
+numbers are appended to the private 0600 log in plaintext. The reviewer's claims, exactly as given, are appended only
+encrypted (seal_claims: OpenSSL CMS, AES-256-GCM, to the founder's audit recipient certificate, which the founder signs
+with the founder SSH key in NS_AUDIT_RECIPIENT). The signer holds no decryption key. This is encrypted retention, not
+the absence of retention: whoever holds the founder's audit private key can read every claim, and a compromised signer
+runtime sees claims in plaintext before they are sealed. An answer that fails validation is never signed; its string
+claims, if any, are sealed the same way. Plaintext claims, raw response envelopes, prompts and the diff are never
+persisted.
 If a valid verdict cannot be recorded, nothing is signed. Standard library only.
 
 Usage (container): python -m app.review_signer
 """
 import fcntl
+import hashlib
 import json
 import os
 import socketserver
 import stat
+import subprocess
 import sys
+import tempfile
 import threading
 import urllib.request
 from datetime import datetime, timezone
@@ -44,12 +52,69 @@ REVIEWER_ID = "codex"                 # the identity signed into the attestation
 MAX_FINDINGS = 50
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer
 REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
+# The founder authorizes the audit recipient certificate by signing its exact bytes with the founder SSH key in this
+# namespace; the signer encrypts claims to nothing else. The private key never reaches the server.
+NS_AUDIT_RECIPIENT = "acthelm-review-audit-recipient-v1"
+OPENSSL = "/usr/bin/openssl"          # the pinned Debian openssl in the signer image (Dockerfile review-signer)
+OPENSSL_TIMEOUT_S = 30
+
+
+class SealFailed(Exception):
+    """Claims could not be encrypted: nothing is recorded and nothing is signed."""
+
+
+def audit_recipient(cert_path, sig_path, founder_key: str | None) -> tuple[bytes, str] | None:
+    """The founder-authorized recipient certificate and its sha256, or None. Only a certificate whose exact bytes the
+    founder key signed in NS_AUDIT_RECIPIENT, which OpenSSL parses and whose validity period includes now,
+    is used."""
+    if not (cert_path and sig_path and founder_key):
+        return None
+    try:
+        cert, sig = Path(cert_path).read_bytes(), Path(sig_path).read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not rg.verify(cert, sig, founder_key, NS_AUDIT_RECIPIENT):
+        return None
+    try:
+        # -checkend 0 refuses an expired certificate; notBefore is compared here, since -checkend ignores it.
+        r = subprocess.run([OPENSSL, "x509", "-noout", "-startdate", "-dateopt", "iso_8601", "-checkend", "0"],
+                           input=cert, capture_output=True, timeout=OPENSSL_TIMEOUT_S)
+        start = r.stdout.decode("ascii").splitlines()[0]
+        not_before = datetime.strptime(start, "notBefore=%Y-%m-%d %H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, IndexError, ValueError):
+        return None
+    ok = r.returncode == 0 and not_before <= datetime.now(timezone.utc)
+    return (cert, hashlib.sha256(cert).hexdigest()) if ok else None
+
+
+def seal_claims(claims: list[str], cert: bytes) -> str:
+    """The claims as a PEM CMS AuthEnvelopedData (AES-256-GCM) for the recipient certificate only. OpenSSL's CMS,
+    no local cryptography. The certificate goes in through a private temporary file; the plaintext only through the
+    pipe. Any failure raises SealFailed."""
+    plain = json.dumps(claims, ensure_ascii=False).encode()
+    try:
+        fd, path = tempfile.mkstemp(prefix="audit-recipient-")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(cert)
+            r = subprocess.run([OPENSSL, "cms", "-encrypt", "-binary", "-aes-256-gcm", "-outform", "PEM",
+                                "-recip", path], input=plain, capture_output=True, timeout=OPENSSL_TIMEOUT_S)
+        finally:
+            os.unlink(path)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SealFailed(type(error).__name__) from None
+    out = r.stdout.decode("ascii", "replace")
+    if r.returncode != 0 or not out.startswith("-----BEGIN CMS-----") or plain.decode() in out:
+        raise SealFailed("openssl cms -encrypt failed")
+    return out
 
 
 class Signer:
     def __init__(self, key_path: str, requester_key: str | None, ask, clock=None, findings_log: str | None = None,
-                 require_findings_log: bool = False):
+                 require_findings_log: bool = False, audit_cert: str | None = None, audit_sig: str | None = None,
+                 founder_key: str | None = None):
         self.key_path, self.requester_key, self.ask = Path(key_path), requester_key, ask
+        self.audit = (audit_cert, audit_sig, founder_key)
         self.require_findings_log = require_findings_log
         self.provider, self.reviewer_id = REVIEW_PROVIDER, REVIEWER_ID
         self.findings_log = Path(findings_log) if findings_log else None
@@ -75,6 +140,8 @@ class Signer:
             if fd is None:
                 return "the review findings log cannot be written safely (missing directory, owner, mode or link)"
             os.close(fd)
+        if self.findings_log is not None and audit_recipient(*self.audit) is None:
+            return "no founder-signed, currently valid audit recipient certificate: claims could not be sealed"
         return None
 
     def _open_log(self) -> int | None:
@@ -139,7 +206,7 @@ class Signer:
         output = result.get("output") if ok else None
         if not rg.valid_review_output(output, packet):
             self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
-                                 "verdict": "INVALID", "packet_sha256": None}, {}, None)
+                                 "verdict": "INVALID", "packet_sha256": None}, output, None)
             return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"}
         att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())
         if not self.record(packet, att, output, result.get("model")):
@@ -147,18 +214,30 @@ class Signer:
         return 200, {"attestation": att, "signature": rg.sign(rg.canonical(att), self.key_path, rg.NS_REVIEW)}
 
     def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
-        """Persist metadata-only audit findings before signing."""
+        """Persist the audit record before signing: metadata in plaintext, the exact claims only sealed to the
+        founder-authorized recipient (whose sha256 the record names). No recipient, or a failed seal: nothing is
+        recorded and nothing is signed."""
         if self.findings_log is None:
             return True
 
         locations = []
         lines = []
         reasons = []
+        claims = []
         count = 0
+        recipient = audit_recipient(*self.audit)    # read again: the record binds the certificate actually used
+        if recipient is None:
+            return False
 
         if att["verdict"] == "INVALID":
             findings = ["invalid_review_output"]
             model = None
+            # An answer that failed validation (often a line just outside a hunk) can still give the reviewer's
+            # reasons: its string claims are kept, bounded and only sealed, like valid ones. Nothing else of it is
+            # written, and it is never signed.
+            listed = output.get("findings") if isinstance(output, dict) else None
+            claims = [f["claim"][:rg.MAX_CLAIM_CHARS] for f in (listed if isinstance(listed, list) else [])[:MAX_FINDINGS]
+                      if isinstance(f, dict) and isinstance(f.get("claim"), str) and f["claim"].strip()]
         else:
             count = len(output["findings"])
             selected = output["findings"][:MAX_FINDINGS]
@@ -181,6 +260,7 @@ class Signer:
                 locations.append(index)
                 lines.append(f["line"] if index is not None else None)
                 reasons.append(f["reason_code"])
+                claims.append(f["claim"])
 
             model = rg.REVIEW_MODEL
 
@@ -188,6 +268,9 @@ class Signer:
             "finding_locations": locations,
             "finding_lines": lines,
             "finding_reasons": reasons,
+            # Never the plaintext: the exact claims, sealed for the founder; None when there are none.
+            "finding_claims_cms": None,
+            "audit_recipient_sha256": recipient[1],
             "finding_count": count,
             "findings_truncated": count > MAX_FINDINGS,
             "at": att["issued_at"],
@@ -202,6 +285,11 @@ class Signer:
             "model": model,
         }
 
+        if claims:
+            try:
+                entry["finding_claims_cms"] = seal_claims(claims, recipient[0])
+            except SealFailed:
+                return False
         with self.log_lock:
             return self._append(entry)
 
@@ -287,8 +375,12 @@ def serve(socket_path: str, signer: Signer) -> UnixHTTPServer:
 def main() -> int:
     key, requester = os.environ.get("REVIEW_SIGNING_KEY", ""), os.environ.get("REVIEW_REQUESTER_KEY", "")
     requester_key = Path(requester).read_text().strip() if requester and Path(requester).is_file() else None
+    founder = os.environ.get("REVIEW_FOUNDER_KEY", "")
+    founder_key = Path(founder).read_text().strip() if founder and Path(founder).is_file() else None
     signer = Signer(key, requester_key, reasoner_ask(os.environ["REASONER_URL"]),
-                    findings_log=FINDINGS_LOG, require_findings_log=True)
+                    findings_log=FINDINGS_LOG, require_findings_log=True,
+                    audit_cert=os.environ.get("REVIEW_AUDIT_RECIPIENT"),
+                    audit_sig=os.environ.get("REVIEW_AUDIT_RECIPIENT_SIG"), founder_key=founder_key)
     if signer.key_ready():
         print(f"review-signer: {signer.key_ready()}; requests will be refused", file=sys.stderr)
     serve(os.environ["REVIEW_SIGNER_SOCKET"], signer).serve_forever()
