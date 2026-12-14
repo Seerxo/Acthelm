@@ -107,11 +107,35 @@ An incompatible packet or attestation must fail closed.
 Invalid reviewer responses retain fixed diagnostics and
 packet metadata only.
 
-Valid findings retain fixed categories, changed-path
-indices, line numbers and fixed claim placeholders.
-Unknown paths are represented by null indices.
+Reviewer findings carry no prose. RELEASE_REVIEW_SCHEMA
+requires exactly kind, reason_code, path and line, and
+release_gateway.valid_review_output accepts only these
+reason codes:
 
-Free-text reviewer claims are never persisted.
+- DEFECT: INCORRECT_BEHAVIOUR, CONTROL_WEAKENED,
+  CREDENTIAL_EXPOSURE, DATA_LOSS, PRIVILEGE_ESCALATION,
+  EVIDENCE_INCONSISTENCY.
+- INSUFFICIENT_CONTEXT: CONTEXT_MISSING,
+  SECURITY_QUESTION_OPEN.
+
+A location must resolve in the reviewed diff. The path is a
+file the diff changes; only INSUFFICIENT_CONTEXT may give ""
+with line 0. A non-zero line must lie inside one of that
+file's hunks, as its after-change header numbers them.
+
+A response with a prose field, an unknown or mismatched
+reason code, or an unresolved location is invalid. It is
+logged as invalid_review_output and nothing is signed.
+
+Valid findings retain kinds, reason codes, changed-path
+indices and lines. A path index refers to the sorted changed
+paths of the diff from base to sha, so it resolves from the
+logged commits. A finding without a path logs a null index
+and a null line. The signer checks each code against the
+allowlist again before writing; a failed check signs nothing.
+
+The signer contains no claim redaction code. app/redact.py
+remains in the signer image and its provenance inputs.
 Finding counts and truncation indicators remain.
 The audit log remains private and owner-only.
 
@@ -119,7 +143,16 @@ The raw prompt, diff and response envelope are not retained
 in this log. Audit findings remain diagnostic and do not
 authorize a release.
 
-The existing signed attestation contract is unchanged.
+Compared with V1, V2 adds the model and effort fields
+to the signed attestation. The verifier requires version 2,
+the exact V2 field set, and the configured model and effort.
+V1 attestations are refused by the V2 verifier.
+
+The reason-code correction does not further change
+the V2 attestation fields or verify_review. The
+reviewer prompt changed, so REVIEW_PROMPT_SHA256 changed:
+an attestation made under the previous prompt is refused as
+"review used other instructions".
 A valid verdict must be recorded before signing.
 
 ## Acceptance boundary

@@ -19,7 +19,7 @@ from app import release_gateway as rg
 
 
 SENTINEL = "PRIVATE_SOURCE_REHEARSAL_SENTINEL"
-DIFF = "diff --git a/docs/a.md b/docs/a.md\n+x\n"
+DIFF = "diff --git a/docs/a.md b/docs/a.md\n@@ -0,0 +1 @@\n+x\n"
 
 
 class Reasoner(BaseHTTPRequestHandler):
@@ -51,13 +51,26 @@ class Reasoner(BaseHTTPRequestHandler):
             output["verdict"] = "REJECT"
             output["findings"] = [{
                 "kind": "DEFECT",
+                "reason_code": "CONTROL_WEAKENED",
                 "path": "docs/a.md",
                 "line": 1,
-                "claim": "ordinary diagnostic; password=" + SENTINEL,
+            }, {
+                "kind": "INSUFFICIENT_CONTEXT",
+                "reason_code": "SECURITY_QUESTION_OPEN",
+                "path": "",
+                "line": 0,
             }]
 
         if packet["nonce"] == "ef" * 16:
-            output = {"unexpected": SENTINEL}
+            # Prose and an unknown location are no verdict.
+            output["verdict"] = "REJECT"
+            output["findings"] = [{
+                "kind": "DEFECT",
+                "reason_code": "CONTROL_WEAKENED",
+                "path": SENTINEL,
+                "line": 424242,
+                "claim": "ordinary diagnostic; password=" + SENTINEL,
+            }]
 
         data = json.dumps({
             "provider": "codex",
@@ -241,11 +254,20 @@ def main():
                 "APPROVE", "REJECT", "INVALID"
             ]
 
-            assert entries[1]["findings"] == ["DEFECT"]
-            assert entries[1]["finding_locations"] == [0]
-            assert entries[1]["finding_lines"] == [1]
-            assert entries[1]["finding_claims"] == ["[withheld]"]
+            assert entries[1]["findings"] == [
+                "DEFECT", "INSUFFICIENT_CONTEXT"
+            ]
+            assert entries[1]["finding_locations"] == [0, None]
+            assert entries[1]["finding_lines"] == [1, None]
+            assert entries[1]["finding_reasons"] == [
+                "CONTROL_WEAKENED",
+                "SECURITY_QUESTION_OPEN",
+            ]
+            assert entries[2]["findings"] == ["invalid_review_output"]
+            assert entries[2]["finding_reasons"] == []
+            assert "finding_claims" not in entries[1]
             assert "ordinary diagnostic" not in raw
+            assert "424242" not in raw
             assert SENTINEL not in raw
             assert len(Reasoner.calls) == 3
 
