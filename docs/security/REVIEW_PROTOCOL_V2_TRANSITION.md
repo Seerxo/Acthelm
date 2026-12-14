@@ -241,8 +241,19 @@ readable by uid 10002. Never copy audit.key to the server.
 To read claims, copy the log off the server and decrypt each
 entry offline:
 
-    openssl cms -decrypt -inform PEM -recip audit-recipient.pem \
-        -inkey audit.key < entry.cms
+    if claims=$(openssl cms -decrypt -inform PEM \
+        -recip audit-recipient.pem -inkey audit.key < entry.cms); then
+        printf '%s\n' "$claims"
+        unset claims
+    else
+        unset claims
+        echo "CMS authentication failed" >&2
+        exit 1
+    fi
+
+Never consume decrypted bytes before OpenSSL exits successfully.
+Some OpenSSL versions emit unauthenticated plaintext before
+reporting a failed authentication tag.
 
 Before the expiry date, issue a new certificate the same way.
 Records keep the old certificate's digest; keep the old key

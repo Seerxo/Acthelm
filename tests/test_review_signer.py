@@ -76,8 +76,40 @@ def audit_keypair(d: Path, name: str, validity=("-days", "30")) -> tuple[Path, P
     key, cert = d / f"{name}.key", d / f"{name}.pem"
     subprocess.run([OPENSSL, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(key)],
                    check=True, capture_output=True)
-    subprocess.run([OPENSSL, "req", "-new", "-x509", "-key", str(key), "-subj", f"/CN={name}", *validity,
-                    "-out", str(cert)], check=True, capture_output=True)
+    if validity[0] == "-not_before":
+        from datetime import datetime, timezone
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.x509.oid import NameOID
+
+        assert validity[2] == "-not_after"
+        private_key = serialization.load_pem_private_key(
+            key.read_bytes(), password=None
+        )
+        subject = x509.Name([
+            x509.NameAttribute(NameOID.COMMON_NAME, name)
+        ])
+        def utc_date(value):
+            return datetime.strptime(
+                value, "%Y%m%d%H%M%SZ"
+            ).replace(tzinfo=timezone.utc)
+
+        certificate = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(subject)
+            .public_key(private_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(utc_date(validity[1]))
+            .not_valid_after(utc_date(validity[3]))
+            .sign(private_key, hashes.SHA256())
+        )
+        cert.write_bytes(
+            certificate.public_bytes(serialization.Encoding.PEM)
+        )
+    else:
+        subprocess.run([OPENSSL, "req", "-new", "-x509", "-key", str(key), "-subj", f"/CN={name}", *validity,
+                        "-out", str(cert)], check=True, capture_output=True)
     return key, cert
 
 
@@ -466,7 +498,12 @@ def test_claims_are_kept_exactly_but_only_sealed_for_the_founder(k, tmp_path):
         bad[at] ^= 0x01
         pem = "-----BEGIN CMS-----\n" + base64.encodebytes(bytes(bad)).decode() + "-----END CMS-----\n"
         opened = unseal(pem, k["audit"][1], k["audit"][0])
-        assert opened.returncode != 0 and opened.stdout == b"", at
+        # OpenSSL may emit unauthenticated bytes before
+        # reporting a failed GCM verification. Never consume
+        # its output unless the process exits successfully.
+        assert opened.returncode != 0, at
+        with pytest.raises(subprocess.CalledProcessError):
+            opened.check_returncode()
     # another recipient's key opens nothing
     other_key, other_cert = audit_keypair(tmp_path, "other")
     assert unseal(entry["finding_claims_cms"], other_cert, other_key).returncode != 0

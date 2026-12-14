@@ -139,8 +139,40 @@ def _cert(d, name, validity):
     key, cert = d / f"{name}.key", d / f"{name}.pem"
     subprocess.run([OPENSSL, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(key)],
                    check=True, capture_output=True)
-    subprocess.run([OPENSSL, "req", "-new", "-x509", "-key", str(key), "-subj", f"/CN={name}", *validity,
-                    "-out", str(cert)], check=True, capture_output=True)
+    if validity[0] == "-not_before":
+        from datetime import datetime, timezone
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.x509.oid import NameOID
+
+        assert validity[2] == "-not_after"
+        private_key = serialization.load_pem_private_key(
+            key.read_bytes(), password=None
+        )
+        subject = x509.Name([
+            x509.NameAttribute(NameOID.COMMON_NAME, name)
+        ])
+        def utc_date(value):
+            return datetime.strptime(
+                value, "%Y%m%d%H%M%SZ"
+            ).replace(tzinfo=timezone.utc)
+
+        certificate = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(subject)
+            .public_key(private_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(utc_date(validity[1]))
+            .not_valid_after(utc_date(validity[3]))
+            .sign(private_key, hashes.SHA256())
+        )
+        cert.write_bytes(
+            certificate.public_bytes(serialization.Encoding.PEM)
+        )
+    else:
+        subprocess.run([OPENSSL, "req", "-new", "-x509", "-key", str(key), "-subj", f"/CN={name}", *validity,
+                        "-out", str(cert)], check=True, capture_output=True)
     return cert
 
 
