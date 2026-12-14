@@ -68,6 +68,9 @@ independent reviewer enrollment and valid signed attestations.
    below. Unsigned provenance or failed preflight forbids
    activation. Preserve the enrolled keys, private state,
    socket directory, dedicated user and security isolation.
+   Install the founder-signed audit recipient first (see
+   Founder audit key procedure); without it the V2 signer
+   answers 503 and signs nothing.
 9. Verify both bundle inventories, signer image identity,
    socket permissions, network isolation and key enrollment.
 10. Remove the maintenance fence only after all components
@@ -122,53 +125,109 @@ and its evidence, to name code by the diff's own identifiers
 and paths and lines by number, and never to copy a value,
 string literal, credential or secret from the packet.
 
-### What a claim may persist
+### Encrypted claim retention
 
-The signer logs each claim as release_gateway.
-persistable_claim leaves it. The rule is provenance, not
-secret recognition:
+Plaintext in the findings log: verdict, finding kinds,
+reason codes, changed-path indices, lines, counts, base,
+sha, nonce, fingerprint, packet digest and model.
 
-1. Characters outside printable ASCII become "?".
-2. app/redact masks credential shapes (keys, tokens, JWTs,
-   credential assignments), so a secret carried by the diff
-   is not rebuilt from its own surviving words.
-3. Every remaining alphanumeric token survives only if it is
-   a word of CLAIM_VOCABULARY (fixed in
-   release_gateway.py), a number of at most six digits, or
-   a name-shaped token of the reviewed diff: letters only,
-   or at most 8 characters if it holds a digit; at most 40
-   characters and three camelCase humps. Anything else
-   becomes "[?]".
+The reviewer's claims are kept exactly as given, but only
+as finding_claims_cms: an OpenSSL CMS AuthEnvelopedData
+(AES-256-GCM, RFC 5083) encrypted to the founder's audit
+recipient certificate. app/review_signer.seal_claims runs
+the image's pinned /usr/bin/openssl; there is no local
+cryptography. Each entry names audit_recipient_sha256, the
+SHA-256 of the exact certificate used.
 
-Invariant: every persisted word is in reviewed code (the
-vocabulary) or already in the reviewed commits, which the
-entry names by base and sha. The log adds no plaintext that
-the reviewed commits do not already hold.
+The signer uses a certificate only if the founder SSH key
+signed its exact bytes in the namespace
+acthelm-review-audit-recipient-v1, OpenSSL parses it and it
+is currently valid. A missing, unsigned, wrongly signed,
+substituted, expired or unparseable certificate answers 503
+before the model is asked. The certificate is checked again
+when the record is written. A failed encryption records and
+signs nothing. Plaintext claims and raw responses are never
+written.
 
-### Against the three earlier rejections
+The signer holds no decryption key. The audit private key
+stays with the founder, off the server.
 
-- Regex redaction alone (rejected): an unrecognised secret
-  shape is masked by default, because survival requires
-  membership; the redact pass is a second layer only.
-- Blanket withholding (rejected): ordinary reasoning,
-  identifiers, paths and line numbers persist verbatim.
-- Broad reason codes only (rejected): the code and resolved
-  location remain, and the claim gives the concrete why.
+### What encryption does and does not do
 
-### Residual risk
+Encrypted retention is still retention. Every claim, and
+anything sensitive a claim quotes, is kept for as long as
+the log is, and is readable by whoever holds the audit
+private key, now or later. A lost or compromised key
+exposes the whole history.
 
-- An all-letter, name-shaped value that the reviewed diff
-  itself contains can survive (tested). It is already in
-  the reviewed commits.
-- Meaning encoded through word choice is not plaintext and
-  is not prevented.
-- A vocabulary word outside the diff is the only new text;
-  masking can drop a word the reviewer needed.
+Encryption protects the log at rest: on the host, in
+backups and from root without the private key. It does not
+protect plaintext from a compromised signer or reasoner
+runtime: claims exist in memory, in the reasoner's run and
+in the signer process before they are sealed.
 
-The audit log remains private, owner-only (0600) and
-diagnostic. It never authorizes a release. Finding counts
-and truncation indicators remain. The raw prompt, diff and
-response envelope are not retained.
+Encryption does not stop the reviewer quoting a secret. The
+prompt asks it not to copy values; that is an instruction,
+not a guarantee.
+
+The signer checks the founder signature against the
+founder.pub installed beside the certificate. The cutover
+preflight (scripts/check-signer-cutover.py) anchors it:
+before activation, founder.pub must equal the release
+host's own founder key, and the certificate's signature
+must verify against that key. Root, who installs both,
+remains trusted, as for every other signer key.
+
+CMS gives confidentiality and tamper detection, not origin
+authentication: anyone with the public certificate can make
+a valid envelope. The log's integrity still rests on its
+owner-only permissions. CMS recipient identifiers are not
+covered by the GCM tag; changing them can only prevent
+decryption.
+
+Deleting retained claims is an operational decision: a
+retention period, log rotation or destroying the audit key.
+None is automated here.
+
+### Founder audit key procedure
+
+On a founder-controlled offline machine, never on the
+server:
+
+    openssl genpkey -algorithm EC \
+        -pkeyopt ec_paramgen_curve:P-256 -out audit.key
+    openssl req -new -x509 -key audit.key -days 730 \
+        -subj "/CN=acthelm-review-audit" -out audit-recipient.pem
+    ssh-keygen -Y sign -f FOUNDER_SSH_KEY \
+        -n acthelm-review-audit-recipient-v1 audit-recipient.pem
+
+Install audit-recipient.pem, audit-recipient.pem.sig and the
+founder SSH public key (founder.pub) in /etc/review-signer,
+readable by uid 10002. Never copy audit.key to the server.
+
+To read claims, copy the log off the server and decrypt each
+entry offline:
+
+    openssl cms -decrypt -inform PEM -recip audit-recipient.pem \
+        -inkey audit.key < entry.cms
+
+Before the expiry date, issue a new certificate the same way.
+Records keep the old certificate's digest; keep the old key
+as long as those records are retained.
+
+No production audit key is enrolled by this change.
+
+### Against the three earlier rejections and the 7ea80db finding
+
+- Regex redaction (rejected): nothing depends on recognising
+  secrets; claims are encrypted whole.
+- Blanket withholding (rejected): claims are kept exactly and
+  recoverable by the founder.
+- Broad reason codes (rejected): codes and locations remain,
+  and the exact claim gives the concrete reason.
+- Plaintext provenance filtering (7ea80db, withdrawn): it let
+  values copied from the diff persist in plaintext. No
+  plaintext claim is written now.
 
 Compared with V1, V2 adds the model and effort fields
 to the signed attestation. The verifier requires version 2,

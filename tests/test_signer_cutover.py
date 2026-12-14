@@ -1,5 +1,7 @@
 import copy
 import runpy
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -92,3 +94,39 @@ def test_blocking_fence_condition(trigger, negate, expected):
     ]]
 
     assert GATE["has_blocking_condition"](rows) is expected
+
+
+def _key(d, name):
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(d / name)], check=True)
+    return d / name, (d / f"{name}.pub").read_text()
+
+
+def _audit_dir(d, signer_key, founder_pub, namespace=None):
+    audit = d / "review-signer"
+    audit.mkdir()
+    (audit / "audit-recipient.pem").write_text("-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n")
+    subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(signer_key), "-n", namespace or GATE["AUDIT_NAMESPACE"],
+                    str(audit / "audit-recipient.pem")], check=True, capture_output=True)
+    (audit / "founder.pub").write_text(founder_pub)
+    return audit
+
+
+@pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
+@pytest.mark.parametrize("case", ["authorized", "all_swapped", "only_key_swapped", "other_namespace", "other_signer"])
+def test_the_audit_recipient_is_anchored_to_the_host_founder_key(tmp_path, case):
+    from app import review_signer
+    assert GATE["AUDIT_NAMESPACE"] == review_signer.NS_AUDIT_RECIPIENT
+    founder, founder_pub = _key(tmp_path, "founder")
+    other, other_pub = _key(tmp_path, "other")
+    audit = {
+        "authorized": lambda: _audit_dir(tmp_path, founder, founder_pub),
+        "all_swapped": lambda: _audit_dir(tmp_path, other, other_pub),       # key, certificate and signature replaced
+        "only_key_swapped": lambda: _audit_dir(tmp_path, founder, other_pub),
+        "other_namespace": lambda: _audit_dir(tmp_path, founder, founder_pub, "seerxo-review"),
+        "other_signer": lambda: _audit_dir(tmp_path, other, founder_pub),
+    }[case]()
+    if case == "authorized":
+        GATE["check_audit_recipient"](audit, founder_pub)
+    else:
+        with pytest.raises(ValueError):
+            GATE["check_audit_recipient"](audit, founder_pub)

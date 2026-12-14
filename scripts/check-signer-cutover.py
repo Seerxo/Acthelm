@@ -9,10 +9,15 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 CONFIG = Path("/etc/release-host/config.json")
 FENCE = Path("/var/lib/release-host/review-v2-cutover")
+# The signer's founder-only audit recipient (app/review_signer.seal_claims), mounted read-only into the signer.
+AUDIT_DIR = Path("/etc/review-signer")
+AUDIT_FILES = ("audit-recipient.pem", "audit-recipient.pem.sig", "founder.pub")
+AUDIT_NAMESPACE = "acthelm-review-audit-recipient-v1"   # = app/review_signer.NS_AUDIT_RECIPIENT
 
 UNITS = (
     "release-host.service",
@@ -54,6 +59,32 @@ def trusted_file(path):
         and info.st_nlink == 1
         and not info.st_mode & 0o022,
         "untrusted file: " + str(path),
+    )
+
+
+def check_audit_recipient(directory, host_founder_key):
+    """The audit recipient is anchored to the release host's own founder key, not to a key beside it: the signer's
+    founder.pub must be that key, and the certificate's signature must verify against it in AUDIT_NAMESPACE."""
+    host = host_founder_key.split()[:2]
+    beside = (directory / "founder.pub").read_text().split()[:2]
+
+    require(
+        len(host) == 2 and beside == host,
+        "signer founder key differs from the release host founder key",
+    )
+
+    with tempfile.TemporaryDirectory() as d:
+        signers = Path(d) / "allowed_signers"
+        signers.write_text(f'founder namespaces="{AUDIT_NAMESPACE}" {host[0]} {host[1]}\n')
+        result = subprocess.run([
+            "ssh-keygen", "-Y", "verify", "-f", str(signers),
+            "-I", "founder", "-n", AUDIT_NAMESPACE,
+            "-s", str(directory / "audit-recipient.pem.sig"),
+        ], input=(directory / "audit-recipient.pem").read_bytes(), capture_output=True, timeout=30)
+
+    require(
+        result.returncode == 0,
+        "audit recipient certificate is not signed by the release host founder key",
     )
 
 
@@ -278,6 +309,11 @@ def verify(sha, image, evidence, statement, signature):
             git_bytes(clone, sha, "scripts/" + name),
             "cutover script source mismatch: " + name,
         )
+
+    for name in AUDIT_FILES:
+        trusted_file(AUDIT_DIR / name)
+
+    check_audit_recipient(AUDIT_DIR, founder_key.read_text())
 
     trusted_dir(evidence)
     trusted_file(statement)
