@@ -7,7 +7,7 @@ the unauthenticated /run; a read-only sandbox still reads files, so the key coul
   internal network shared only with company-reasoner (the worker is not on it), no route to the internet;
 - the gateway reaches it through a Unix socket in a host directory no agent container mounts;
 - each request must be signed by the gateway key (namespace seerxo-review-request), be fresh, and carry a nonce
-  never seen before; only then does the signer build the review itself (fixed rg.review_prompt(packet) + the
+  never seen before; only then does the signer build the review itself (fixed RELEASE_REVIEW_PROMPT + the
   packet), ask company-reasoner, validate the structured answer strictly, and sign the attestation.
 
 Nothing a caller sends can become the verdict: the request has no verdict field, and the reasoner's answer is
@@ -16,20 +16,28 @@ accepted only if it comes from the reviewer provider, matches the schema and cop
 The reviewer is fixed in this reviewed code, never chosen on the host (a root-chosen reviewer was withdrawn on
 2026-10-23): the provider asked is REVIEW_PROVIDER and the identity signed is REVIEWER_ID, which must be enrolled in
 the founder-signed policy and differ from every coder identity (release_gateway.verify_review). Each verdict's
-findings are appended, credential-redacted, to FINDINGS_LOG (0600, the signer's own volume), never the prompt, diff or any key;
-if that record cannot be written, nothing is signed. Standard library only.
+finding kinds, allowlisted reason codes (release_gateway.REASON_CODES), changed-path indices and hunk-validated line
+numbers are appended to the private 0600 log in plaintext. The reviewer's claims, exactly as given, are appended only
+encrypted (seal_claims: OpenSSL CMS, AES-256-GCM, to the founder's audit recipient certificate, which the founder signs
+with the founder SSH key in NS_AUDIT_RECIPIENT). The signer holds no decryption key. This is encrypted retention, not
+the absence of retention: whoever holds the founder's audit private key can read every claim, and a compromised signer
+runtime sees claims in plaintext before they are sealed. An answer that fails validation is never signed; its string
+claims, if any, are sealed the same way. Plaintext claims, raw response envelopes, prompts and the diff are never
+persisted.
+If a valid verdict cannot be recorded, nothing is signed. Standard library only.
 
 Usage (container): python -m app.review_signer
 """
 import fcntl
+import hashlib
 import json
 import os
-import re
 import socketserver
 import stat
+import subprocess
 import sys
+import tempfile
 import threading
-import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
@@ -37,212 +45,76 @@ from pathlib import Path
 
 from app import release_gateway as rg
 
-# BEGIN recipe-neutral signer redaction transition
-import base64
-import functools
-import json
-import logging
-import re
-
-# Credential shapes: specific enough to refuse a publication on. JWTs are recognised by decoding (_jwts), not by shape.
-# The coder's exact Claude token format (known kind and version, long body) after anything but the tail of a word
-# (`task-`, `desk-`, `risk-` end in two lowercase letters) unless its body is random-looking (6+ uppercase letters,
-# as a real token's base64 body has): `ab<token>`, `xsk-ant-...`, `_sk-ant-...` match, `task-ant-api01-build-...`
-# does not.
-_CREDENTIAL_SHAPES = (r"(?-i:(?:(?<![a-z]{2})|(?=sk-ant-[a-z]{3,5}\d{2}-(?:[a-z0-9_-]{0,40}+[A-Z]){6}))"   # case-sensitive
-                      r"sk-ant-(?:oat|api|ort|sid|admin)\d{2}-[\w-]{40,}+)|"
-                      r"(?<!\w)(?:sk-ant-[\w-]{8,}|github_pat_\w{8,}|gh[pousr]_\w{16,}|sk-[\w-]{16,}|xox[abprs]-[\w-]{8,}"
-                      r"|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
-_CREDENTIAL = re.compile(_CREDENTIAL_SHAPES)
-# A dotted base64url run, matched only at its start and possessively: linear time on any input (an unanchored
-# backtracking pattern rescanned every suffix of a long run, quadratic in its length). `=` admits padded segments.
-_DOTTED = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_-]++=*+(?:\.(?:[A-Za-z0-9_-]++=*+)?+){2,}")
-_MAX_JWT_HEADER = 2048   # a JOSE header is a few hundred bytes; longer segments are never decoded
-# Joining for split-credential detection: line breaks (with their indentation and continuation backslashes) and
-# string-literal boundaries (`"a" "b"`, `'a' + 'b'`) vanish, so a token wrapped over lines or written as adjacent
-# literals reads whole again. Spaces inside a line stay, so words do not glue onto a token and hide it.
-_LINE_JOIN = re.compile(r"(?<![ \t])[ \t]*+\\?[ \t]*+(?:\r\n?|\n)[ \t]*+")
-_LITERAL_JOIN = re.compile(r"[\"'][ \t]*+(?:\+[ \t]*+)?[rubfRUBF]{0,2}[\"']")
-_COMMENTS = re.compile(r"#[^\r\n]*")
-
-
-@functools.lru_cache(maxsize=1024)
-def _json_object_segment(segment: str) -> bool:
-    # JSON permits leading whitespace, so its base64 header need not start with `e`.
-    if len(segment) < 3 or len(segment) > _MAX_JWT_HEADER:
-        return False
-    segment = segment.rstrip("=")
-    try:
-        return isinstance(json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))), dict)
-    except (ValueError, UnicodeDecodeError):
-        return False
-
-
-def _jwts(text: str) -> list[tuple[int, int]]:
-    """Non-overlapping spans of JWT-shaped tokens: a header that base64url-decodes to a JSON object (any formatting,
-    padded or not), a non-empty payload (not parsed: odd claims are still masked) and a signature segment (empty for
-    alg=none). Every part of a dotted run is tried as a header, so a prefix (`x.eyJ...`) cannot hide one."""
-    spans = []
-    for run in _DOTTED.finditer(text):
-        parts, position, i = run.group(0).split("."), run.start(), 0
-        starts = [position]
-        for part in parts[:-1]:
-            starts.append(starts[-1] + len(part) + 1)
-        while i < len(parts) - 2:
-            if parts[i + 1] and _json_object_segment(parts[i]):
-                spans.append((starts[i], starts[i + 2] + len(parts[i + 2])))
-                i += 3
-            else:
-                i += 1
-    return spans
-
-
-def _mask_jwts(text: str) -> str:
-    out, last = [], 0
-    for start, end in _jwts(text):
-        out += [text[last:start], "***"]
-        last = end
-    return "".join(out) + text[last:]
-
-
-def _joined_forms(text: str) -> set[str]:
-    # Keep both forms: a comment can separate literals or contain the credential itself.
-    return {_LITERAL_JOIN.sub("", _LINE_JOIN.sub("", t)) for t in (text, _COMMENTS.sub("", text))}
-
-
-def _has_credential(text: str) -> bool:
-    """A credential shape or a JWT, including split literals, comments and wrapped lines."""
-    return any(_CREDENTIAL.search(t) or _jwts(t) for t in {text, *_joined_forms(text)})
-
-
-
-# Additions to the base scanner above (redaction only; publication keeps the base precision): text holding a JWT
-# header followed by  or a private-key marker is withheld whole, and credential-word assignments are masked.
-_ENV_ASSIGN = (
-    r"\b[A-Za-z0-9_]{0,60}?(?i:secret|password|passwd|private_key|api_key|access_key|token)[A-Za-z0-9_]{0,40}+['\"]?+"
-    r"\s*+[:=]\s*+(?!['\"]?+(?i:fixture|example|dummy|placeholder|changeme|fake|xxx|redacted)\b)"
-    r"(?:\"[^\"\n]{4,}+\"|'[^'\n]{4,}+'|[^\s'\",;]{8,}+)"
-    r"|(?i:\b[a-z][a-z0-9+.-]{0,30}+)://[^@/\s:{}$<>%?#]*+:[^@/\s{}$<>%?#]++@")
-# Multi-line secrets whose marker is one line and whose body is many: masking the marker would keep the body.
-_PRIVATE_KEY = re.compile(r"PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-\d|Private-Lines: \d")
-# A whole base64url segment followed by , up to 16 KiB (x5c headers run to a few KiB). Anchored and possessive.
-_HEADER_CANDIDATE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{8,16384}+=*+(?=\.)")
-_WITHHELD = "[withheld: credential-shaped content]"
-
-
-def _is_jose_header(segment: str) -> bool:
-    # `{` encodes to `e`: characters glued before the header (`log_eyJ...`) are skipped by retrying at each of the
-    # first 8 `e` within 64 characters. Bounded, so a hostile run costs at most 9 decodes.
-    segment = segment.rstrip("=")
-    starts = [0] + [i for i in range(1, min(64, len(segment))) if segment[i] == "e"][:8]
-    return any(_decodes_to_jose(segment[i:]) for i in starts)
-
-
-@functools.lru_cache(maxsize=4096)
-def _decodes_to_jose(segment: str) -> bool:
-    try:
-        raw = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
-    except ValueError:
-        return False
-    if not raw.lstrip(b" \t\r\n").startswith(b"{"):   # not a JSON object: rejected before parsing
-        return False
-    try:
-        header = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
-        return False
-    return isinstance(header, dict) and "alg" in header   # parsed, so an escaped key (\u0061lg) counts too
-
-
-def _has_jose_header(text: str) -> bool:
-    """A JWT/JWS header (RFC 7515: a JSON object with "alg") followed by `.`: enough to withhold text, since a token's
-    payload and signature can sit on the next line or after a split."""
-    return any(_is_jose_header(m.group(0)) for m in _HEADER_CANDIDATE.finditer(text))
-
-
-def _must_withhold(text: str) -> bool:
-    """A secret spread over lines (JWT, PEM/OpenSSH/PGP/PuTTY key): only withholding the whole text keeps it out."""
-    return bool(_PRIVATE_KEY.search(text)) or _has_jose_header(text)
-
-# Masking also takes key=value heuristics; they over-match ordinary code (`token = acquire(...)`), so they mask only.
-# `['"]?` after the key covers JSON ("refresh_token": "...") as well as `token=...`; a bare `rt_...` value is masked
-# too. Not in _CREDENTIAL_SHAPES: publication blocking keeps its precision (`rt_` also starts ordinary identifiers).
-_KV_BASE = (r"|(?:bearer|token|authorization)\s*+(?:[:=]\s*+)?[\w.~+/=-]{12,}"
-            r"|(?:api[_-]?key|secret|password|passwd|token)['\"]?\s*+[:=]\s*+['\"]?[^\s'\"]{6,}"
-            r"|(?<![\w-])(?-i:rt_)[\w.-]{32,}+")   # a bare Codex refresh token (its JSON key gone): masked only
-_SECRETS = re.compile(r"(?i)(?:" + _CREDENTIAL_SHAPES + _KV_BASE + ")")
-# Second pass after the base masking (which keeps its leftmost, whole-value matches): credential-word assignments
-# the base misses, e.g. a quoted value with spaces.
-_ENV = re.compile(_ENV_ASSIGN)
-
-
-def _redact_secrets(text: str) -> str:
-    """URL userinfo and well-known credential shapes, masked. Output that reaches task history or a prompt passes here."""
-    if _must_withhold(text):
-        return _WITHHELD
-    # Check joined fragments before masking can erase their header and leave claims/signatures behind.
-    if any(joined != text and (_CREDENTIAL.search(joined) or _jwts(joined)) for joined in _joined_forms(text)):
-        return _WITHHELD
-    masked = _ENV.sub("***", _SECRETS.sub("***", re.sub(r"://[^@/\s]+@", "://***@", _mask_jwts(text))))
-    return masked
-
-
-def _redact(text: str) -> str:
-    return _redact_secrets(text)[:300]
-
-
-UNAVAILABLE = "[unavailable]"
-TOO_LARGE = "[withheld: too large to scan]"
-PLACEHOLDERS = frozenset((UNAVAILABLE, TOO_LARGE, _WITHHELD, "***"))
-MAX_SCAN_CHARS = 8000
-
-
-def redact(text: str) -> str:
-    """_redact_secrets for text bound for the database, the Desk or a notification, failing closed: a scanner error
-    yields a fixed placeholder, never the raw text."""
-    try:
-        # A cut fragment can hide a URL delimiter or JWT header. Scan whole or withhold whole.
-        if len(text) > MAX_SCAN_CHARS:
-            return TOO_LARGE
-        return _redact_secrets(text)
-    except Exception:  # noqa: BLE001 - any failure, including a non-string, must not let the text through
-        logging.getLogger("company.redact").error("redaction_failed")   # fixed name: no text, no exception detail
-        return UNAVAILABLE
-
-
-def redact_data(value):
-    """Redact every string in JSON-shaped model output and audit snapshots, including object keys."""
-    if isinstance(value, str):
-        return redact(value)
-    if isinstance(value, list):
-        return [redact_data(item) for item in value]
-    if isinstance(value, dict):
-        return {redact(key): redact_data(item) for key, item in value.items()}
-    return value
-# END recipe-neutral signer redaction transition
-
-
 MAX_BODY = 4_000_000
 REVIEW_TIMEOUT_S = 900
-# The reviewer is the one the release policy enrolls: agents/release_policy.json (the template the founder signs)
-# lists "codex" under reviewer_keys and "claude" as the only coder, and the gateway accepts an attestation only from
-# an enrolled reviewer that is not a coder (release_gateway.verify_review). tests/test_review_signer.py pins this
-# constant to that file, so the signer and the policy cannot drift apart unnoticed. A host whose signed policy
-# enrolled another reviewer would refuse these attestations (fail closed) until its policy is re-signed.
 REVIEW_PROVIDER = "codex"             # the model CLI company-reasoner runs for the review
 REVIEWER_ID = "codex"                 # the identity signed into the attestation; never a coder identity
-MAX_FINDINGS, MAX_FINDING_CHARS = 50, 4000
+MAX_FINDINGS = 50
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer
 REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
-# The packet shapes this signer accepts, stated in every 400 it answers: the gateway reads a 400 WITHOUT this field,
-# carrying the older signer's exact refusal, for a packet this module calls well-formed, as "the signer predates the
-# packet" (release_gateway_service.SignerLagging), and any other 400 as a malformed request.
-PACKET_FORMATS = ["release", "release+dependencies"]
+# The founder authorizes the audit recipient certificate by signing its exact bytes with the founder SSH key in this
+# namespace; the signer encrypts claims to nothing else. The private key never reaches the server.
+NS_AUDIT_RECIPIENT = "acthelm-review-audit-recipient-v1"
+OPENSSL = "/usr/bin/openssl"          # the pinned Debian openssl in the signer image (Dockerfile review-signer)
+OPENSSL_TIMEOUT_S = 30
+
+
+class SealFailed(Exception):
+    """Claims could not be encrypted: nothing is recorded and nothing is signed."""
+
+
+def audit_recipient(cert_path, sig_path, founder_key: str | None) -> tuple[bytes, str] | None:
+    """The founder-authorized recipient certificate and its sha256, or None. Only a certificate whose exact bytes the
+    founder key signed in NS_AUDIT_RECIPIENT, which OpenSSL parses and whose validity period includes now,
+    is used."""
+    if not (cert_path and sig_path and founder_key):
+        return None
+    try:
+        cert, sig = Path(cert_path).read_bytes(), Path(sig_path).read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not rg.verify(cert, sig, founder_key, NS_AUDIT_RECIPIENT):
+        return None
+    try:
+        # -checkend 0 refuses an expired certificate; notBefore is compared here, since -checkend ignores it.
+        r = subprocess.run([OPENSSL, "x509", "-noout", "-startdate", "-dateopt", "iso_8601", "-checkend", "0"],
+                           input=cert, capture_output=True, timeout=OPENSSL_TIMEOUT_S)
+        start = r.stdout.decode("ascii").splitlines()[0]
+        not_before = datetime.strptime(start, "notBefore=%Y-%m-%d %H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, IndexError, ValueError):
+        return None
+    ok = r.returncode == 0 and not_before <= datetime.now(timezone.utc)
+    return (cert, hashlib.sha256(cert).hexdigest()) if ok else None
+
+
+def seal_claims(claims: list[str], cert: bytes) -> str:
+    """The claims as a PEM CMS AuthEnvelopedData (AES-256-GCM) for the recipient certificate only. OpenSSL's CMS,
+    no local cryptography. The certificate goes in through a private temporary file; the plaintext only through the
+    pipe. Any failure raises SealFailed."""
+    plain = json.dumps(claims, ensure_ascii=False).encode()
+    try:
+        fd, path = tempfile.mkstemp(prefix="audit-recipient-")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(cert)
+            r = subprocess.run([OPENSSL, "cms", "-encrypt", "-binary", "-aes-256-gcm", "-outform", "PEM",
+                                "-recip", path], input=plain, capture_output=True, timeout=OPENSSL_TIMEOUT_S)
+        finally:
+            os.unlink(path)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SealFailed(type(error).__name__) from None
+    out = r.stdout.decode("ascii", "replace")
+    if r.returncode != 0 or not out.startswith("-----BEGIN CMS-----") or plain.decode() in out:
+        raise SealFailed("openssl cms -encrypt failed")
+    return out
 
 
 class Signer:
     def __init__(self, key_path: str, requester_key: str | None, ask, clock=None, findings_log: str | None = None,
-                 require_findings_log: bool = False):
+                 require_findings_log: bool = False, audit_cert: str | None = None, audit_sig: str | None = None,
+                 founder_key: str | None = None):
         self.key_path, self.requester_key, self.ask = Path(key_path), requester_key, ask
+        self.audit = (audit_cert, audit_sig, founder_key)
         self.require_findings_log = require_findings_log
         self.provider, self.reviewer_id = REVIEW_PROVIDER, REVIEWER_ID
         self.findings_log = Path(findings_log) if findings_log else None
@@ -268,6 +140,8 @@ class Signer:
             if fd is None:
                 return "the review findings log cannot be written safely (missing directory, owner, mode or link)"
             os.close(fd)
+        if self.findings_log is not None and audit_recipient(*self.audit) is None:
+            return "no founder-signed, currently valid audit recipient certificate: claims could not be sealed"
         return None
 
     def _open_log(self) -> int | None:
@@ -300,8 +174,7 @@ class Signer:
         if problem:
             return 503, {"error": problem}
         if not isinstance(body, dict) or set(body) != REQUEST_FIELDS or not rg.valid_packet(body["packet"]):
-            return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed",
-                         "packet_formats": PACKET_FORMATS}
+            return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed"}
         packet, asked_at, now = body["packet"], body["issued_at"], self.clock()
         try:
             age = (now - datetime.fromisoformat(asked_at)).total_seconds()
@@ -319,46 +192,104 @@ class Signer:
                 return 409, {"error": "nonce already used"}
             self.nonces[packet["nonce"]] = stamp
         try:
-            result = self.ask(rg.reasoner_request(packet, self.provider, REVIEW_TIMEOUT_S))
-        except urllib.error.HTTPError as error:
-            if error.code == 413:   # the reasoner refused the body before asking any model: said so, never unknown
-                return 413, {"error": "review request too large for the reasoner", "reason": "packet_too_large"}
-            return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
+            result = self.ask({"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
+                               "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1,
+                               "model": rg.REVIEW_MODEL, "effort": rg.REVIEW_EFFORT})
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
-            # diagnostics only: the exception class and a short message, never the packet or the diff
-            detail = {"exception": type(error).__name__}          # the class only: a message could carry text
-            print(f"review refused: reviewer unreachable {detail}", file=sys.stderr, flush=True)
-            return 502, {"error": f"reviewer unreachable: {type(error).__name__}", "reason": detail}
+            return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
         # derive it exactly as ProviderResult.ok does (app/providers.py, keep in step): AVAILABLE and output present.
         ok = (isinstance(result, dict) and result.get("health") == "AVAILABLE" and result.get("output") is not None
-              and result.get("provider") == self.provider)        # the answer comes from the reviewer's own CLI
+              and result.get("provider") == self.provider         # the answer comes from the reviewer's own CLI
+              # run with the model and effort this file fixes (the reasoner echoes the flags it gave the CLI)
+              and result.get("model") == rg.REVIEW_MODEL and result.get("effort") == rg.REVIEW_EFFORT)
         output = result.get("output") if ok else None
         if not rg.valid_review_output(output, packet):
-            # diagnostics only: which field of the reviewer's answer was not as expected, never its contents
-            health = result.get("health") if isinstance(result, dict) else None
-            detail = {"health": health if isinstance(health, str) and re.fullmatch(r"[A-Z_]{1,32}", health) else "other",
-                      "provider_matches": isinstance(result, dict) and result.get("provider") == self.provider,
-                      "has_output": output is not None, "output_type": type(output).__name__,
-                      "schema_fields_ok": isinstance(output, dict) and set(output) == {"verdict", "fingerprint", "findings"}}
-            print(f"review refused: reviewer gave no valid verdict {detail}", file=sys.stderr, flush=True)
-            return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed", "reason": detail}
+            self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
+                                 "verdict": "INVALID", "packet_sha256": None}, output, None)
+            return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"}
         att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())
         if not self.record(packet, att, output, result.get("model")):
             return 502, {"error": "the review record could not be written; nothing signed"}
         return 200, {"attestation": att, "signature": rg.sign(rg.canonical(att), self.key_path, rg.NS_REVIEW)}
 
     def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
-        """Append why the reviewer decided (verdict, findings size-capped, the model that answered) to the signer's
-        own 0600 log, before any signature: it lists verdicts given, not only attestations signed. The diff, the
-        prompt and keys are never written. No log configured (tests) records nothing."""
+        """Persist the audit record before signing: metadata in plaintext, the exact claims only sealed to the
+        founder-authorized recipient (whose sha256 the record names). No recipient, or a failed seal: nothing is
+        recorded and nothing is signed."""
         if self.findings_log is None:
             return True
-        findings = [redact(str(f))[:MAX_FINDING_CHARS] for f in (output.get("findings") or [])[:MAX_FINDINGS]]
-        entry = {"at": att["issued_at"], "reviewer": att["reviewer"], "verdict": att["verdict"],
-                 "base": packet["base"], "sha": packet["sha"], "nonce": packet["nonce"],
-                 "fingerprint": packet["fingerprint"], "packet_sha256": att["packet_sha256"], "findings": findings,
-                 "model": model if isinstance(model, str) else None}
+
+        locations = []
+        lines = []
+        reasons = []
+        claims = []
+        count = 0
+        recipient = audit_recipient(*self.audit)    # read again: the record binds the certificate actually used
+        if recipient is None:
+            return False
+
+        if att["verdict"] == "INVALID":
+            findings = ["invalid_review_output"]
+            model = None
+            # An answer that failed validation (often a line just outside a hunk) can still give the reviewer's
+            # reasons: its string claims are kept, bounded and only sealed, like valid ones. Nothing else of it is
+            # written, and it is never signed.
+            listed = output.get("findings") if isinstance(output, dict) else None
+            claims = [f["claim"][:rg.MAX_CLAIM_CHARS] for f in (listed if isinstance(listed, list) else [])[:MAX_FINDINGS]
+                      if isinstance(f, dict) and isinstance(f.get("claim"), str) and f["claim"].strip()]
+        else:
+            count = len(output["findings"])
+            selected = output["findings"][:MAX_FINDINGS]
+
+            # Index into the sorted changed paths: resolvable from base and sha, without logging a path string.
+            paths = {
+                path: index
+                for index, path in enumerate(
+                    sorted(rg.diff_paths(packet["diff"]))
+                )
+            }
+
+            findings = [f["kind"] for f in selected]
+            for f in selected:
+                # valid_review_output already resolved every location and reason; checked again, because only an
+                # allowlisted code and a resolved location may reach the log, and unrecorded means unsigned.
+                index = paths.get(f["path"])
+                if f["reason_code"] not in rg.REASON_CODES.get(f["kind"], ()) or (index is None) != (f["path"] == ""):
+                    return False
+                locations.append(index)
+                lines.append(f["line"] if index is not None else None)
+                reasons.append(f["reason_code"])
+                claims.append(f["claim"])
+
+            model = rg.REVIEW_MODEL
+
+        entry = {
+            "finding_locations": locations,
+            "finding_lines": lines,
+            "finding_reasons": reasons,
+            # Never the plaintext: the exact claims, sealed for the founder; None when there are none.
+            "finding_claims_cms": None,
+            "audit_recipient_sha256": recipient[1],
+            "finding_count": count,
+            "findings_truncated": count > MAX_FINDINGS,
+            "at": att["issued_at"],
+            "reviewer": att["reviewer"],
+            "verdict": att["verdict"],
+            "base": packet["base"],
+            "sha": packet["sha"],
+            "nonce": packet["nonce"],
+            "fingerprint": packet["fingerprint"],
+            "packet_sha256": att["packet_sha256"],
+            "findings": findings,
+            "model": model,
+        }
+
+        if claims:
+            try:
+                entry["finding_claims_cms"] = seal_claims(claims, recipient[0])
+            except SealFailed:
+                return False
         with self.log_lock:
             return self._append(entry)
 
@@ -419,7 +350,7 @@ def handler(signer: Signer):
             try:
                 body = json.loads(self.rfile.read(length))
             except (ValueError, UnicodeError):
-                return self._send(400, {"error": "body is not JSON", "packet_formats": PACKET_FORMATS})
+                return self._send(400, {"error": "body is not JSON"})
             self._send(*signer.handle(body))
 
         def log_message(self, fmt, *args):   # never the packet, never a key path
@@ -444,8 +375,12 @@ def serve(socket_path: str, signer: Signer) -> UnixHTTPServer:
 def main() -> int:
     key, requester = os.environ.get("REVIEW_SIGNING_KEY", ""), os.environ.get("REVIEW_REQUESTER_KEY", "")
     requester_key = Path(requester).read_text().strip() if requester and Path(requester).is_file() else None
+    founder = os.environ.get("REVIEW_FOUNDER_KEY", "")
+    founder_key = Path(founder).read_text().strip() if founder and Path(founder).is_file() else None
     signer = Signer(key, requester_key, reasoner_ask(os.environ["REASONER_URL"]),
-                    findings_log=FINDINGS_LOG, require_findings_log=True)
+                    findings_log=FINDINGS_LOG, require_findings_log=True,
+                    audit_cert=os.environ.get("REVIEW_AUDIT_RECIPIENT"),
+                    audit_sig=os.environ.get("REVIEW_AUDIT_RECIPIENT_SIG"), founder_key=founder_key)
     if signer.key_ready():
         print(f"review-signer: {signer.key_ready()}; requests will be refused", file=sys.stderr)
     serve(os.environ["REVIEW_SIGNER_SOCKET"], signer).serve_forever()
