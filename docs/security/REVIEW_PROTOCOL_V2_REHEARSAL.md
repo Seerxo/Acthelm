@@ -149,14 +149,35 @@ Patched alternatives, checked the same day:
 No available alternative reduces the reachable CRITICAL or HIGH
 findings, which are none.
 
-### Founder risk decision: PENDING
+### Founder risk decision: ACCEPTED
 
-Not accepted by any agent. For the image above and this report
-(vulnerability-report.json SHA-256
-aefdb8e1cb65c1a9a63cf45140c77457bcf1a98e9cb916c42c9746ebd07e5612),
-the founder either accepts the residual risk of the 17
-CRITICAL/HIGH CVEs assessed as not reachable, which have no
-Debian fix, or Sequence 16 does not proceed.
+Explicit founder decision recorded at
+2026-12-14T18:21:14.544400+00:00.
+
+Scope: the exact native AMD64 signer image:
+
+    sha256:a32a38406ef736e91830d26012083611fab3d4922ab2428395b49b89af8352a6
+
+Native vulnerability report SHA-256:
+
+    300c474f21df1576363b51a63ca1c3bb1a460cea43fd87e9ba834d76dbd34cd3
+
+Native build, smoke and provenance verification passed.
+The native and rehearsal images have identical CRITICAL/HIGH
+CVE, package, installed-version, severity and fix-version sets.
+
+The native scan reports 240 findings, including 1 CRITICAL
+and 52 HIGH findings covering 17 unique CVEs, with no fixes
+reported by the scanner.
+
+The founder accepts the documented residual risk for this
+specific image. The existing exposure assessment and native
+smoke evidence support this decision but do not establish
+zero risk or exhaustive runtime reachability.
+
+This acceptance does not authorize another image, waive
+mandatory CI or independent production review, replace
+cryptographic provenance authorization, or authorize deployment.
 
 ## Runtime smoke
 
