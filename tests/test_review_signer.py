@@ -3,6 +3,8 @@ asserts. It builds the review itself, asks company-reasoner, and signs only a st
 authenticated, fresh, single-use gateway request. Throwaway keys only."""
 import json
 import os
+import re
+import runpy
 import shutil
 import subprocess
 import threading
@@ -19,7 +21,7 @@ pytestmark = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 10, 17, 12, 0, tzinfo=timezone.utc)
-DIFF = "diff --git a/docs/a.md b/docs/a.md\n+x\n"
+DIFF = "diff --git a/docs/a.md b/docs/a.md\n@@ -0,0 +1,3 @@\n+x\n+y\n+z\n"
 
 
 def keypair(d: Path, name: str):
@@ -34,8 +36,8 @@ def packet(**over):
 VALID = {"verdict": "APPROVE", "fingerprint": packet()["fingerprint"], "findings": []}
 
 
-def finding(claim="docs/a.md adds x without a reason"):
-    return {"kind": "DEFECT", "path": "docs/a.md", "line": 1, "claim": claim}
+def finding(reason_code="INCORRECT_BEHAVIOUR", **over):
+    return {"kind": "DEFECT", "reason_code": reason_code, "path": "docs/a.md", "line": 1} | over
 
 
 class Reasoner:
@@ -325,7 +327,7 @@ def test_the_attestation_is_refused_unless_the_policy_enrolls_the_codex_reviewer
 
 def test_each_verdict_is_recorded_without_the_diff_and_signing_stops_if_it_cannot_be(k, tmp_path):
     log = tmp_path / "findings.jsonl"
-    reasoner = Reasoner(output={"verdict": "REJECT", "fingerprint": packet()["fingerprint"], "findings": [finding("why: x")]})
+    reasoner = Reasoner(output={"verdict": "REJECT", "fingerprint": packet()["fingerprint"], "findings": [finding()]})
     status, answer = signer(k, reasoner, findings_log=str(log)).handle(request(k))
     assert status == 200 and answer["attestation"]["verdict"] == "REJECT"
     entry = json.loads(log.read_text().splitlines()[-1])
@@ -373,52 +375,20 @@ def test_a_log_that_is_not_a_private_single_file_is_never_used(k, tmp_path, kind
     assert status == 502 and "attestation" not in answer
 
 
-def test_valid_findings_never_persist_free_text_claims(k, tmp_path):
-    sentinel = "PRIVATE_SOURCE_SENTINEL"
-
-    findings = [
-        finding(sentinel),
-        {
-            "kind": "INSUFFICIENT_CONTEXT",
-            "path": sentinel,
-            "line": 0,
-            "claim": "password=" + sentinel,
-        },
-    ]
-
+def test_valid_findings_persist_only_reason_codes_and_resolved_locations(k, tmp_path):
+    findings = [finding("CONTROL_WEAKENED", line=3),
+                {"kind": "INSUFFICIENT_CONTEXT", "reason_code": "SECURITY_QUESTION_OPEN", "path": "", "line": 0}]
     log = tmp_path / "findings.jsonl"
-
-    output = {
-        "verdict": "REJECT",
-        "fingerprint": packet()["fingerprint"],
-        "findings": findings,
-    }
-
-    status, answer = signer(
-        k, Reasoner(output=output), findings_log=str(log)
-    ).handle(request(k))
-
-    assert status == 200
-    assert answer["attestation"]["verdict"] == "REJECT"
-
-    raw = log.read_text()
-    entry = json.loads(raw)
-
-    assert entry["findings"] == [
-        "DEFECT", "INSUFFICIENT_CONTEXT"
-    ]
-    assert entry["finding_locations"] == [
-        sorted(rg.diff_paths(packet()["diff"])).index(
-            finding()["path"]
-        ),
-        None,
-    ]
-    assert entry["finding_lines"] == [1, 0]
-    assert entry["finding_claims"] == ["[withheld]", "[withheld]"]
-    assert entry["finding_count"] == 2
-    assert entry["findings_truncated"] is False
-    assert sentinel not in raw
-    assert sentinel not in json.dumps(answer)
+    output = {"verdict": "REJECT", "fingerprint": packet()["fingerprint"], "findings": findings}
+    status, answer = signer(k, Reasoner(output=output), findings_log=str(log)).handle(request(k))
+    assert status == 200 and answer["attestation"]["verdict"] == "REJECT"
+    entry = json.loads(log.read_text())
+    assert entry["findings"] == ["DEFECT", "INSUFFICIENT_CONTEXT"]
+    assert entry["finding_reasons"] == ["CONTROL_WEAKENED", "SECURITY_QUESTION_OPEN"]
+    assert entry["finding_locations"] == [sorted(rg.diff_paths(DIFF)).index("docs/a.md"), None]
+    assert entry["finding_lines"] == [3, None]
+    assert "finding_claims" not in entry
+    assert entry["finding_count"] == 2 and entry["findings_truncated"] is False
 
 
 def test_an_invalid_answer_is_recorded_as_invalid_and_never_signed(k, tmp_path):
@@ -592,20 +562,61 @@ def test_v2_verifier_rejects_even_correctly_signed_v1_attestation(k):
         )
 
 
-def test_audit_redaction_boundaries(monkeypatch):
-    token = "ghp_" + "A1b2C3d4" * 5
+def reject(findings):
+    return {"verdict": "REJECT", "fingerprint": packet()["fingerprint"], "findings": findings}
 
-    assert token not in rs.redact("credential " + token)
-    assert rs.redact("ordinary diagnostic") == "ordinary diagnostic"
 
-    secret = "unit-test-only-value"
-    assert secret not in rs.redact("password=" + secret)
+def logged(k, tmp_path, findings):
+    log = tmp_path / "findings.jsonl"
+    status, answer = signer(k, Reasoner(output=reject(findings)), findings_log=str(log)).handle(request(k))
+    return status, answer, log.read_text() if log.exists() else ""
 
-    assert rs.redact("x" * 8001) == "[withheld: too large to scan]"
 
-    def broken(_):
-        raise RuntimeError("private scanner detail")
+@pytest.mark.parametrize("bad", [
+    finding() | {"claim": "PRIVATE_SOURCE_SENTINEL"},                        # prose is not a field
+    finding("PRIVATE_SOURCE_SENTINEL"),                                       # not an allowlisted code
+    finding("CONTEXT_MISSING"),                                               # a code of the other kind
+    finding(line=4),                                                          # outside the hunk +1,3
+    finding(path="PRIVATE_SOURCE_SENTINEL"),                                  # not a changed file
+    {"kind": "INSUFFICIENT_CONTEXT", "reason_code": "CONTEXT_MISSING", "path": "PRIVATE_SOURCE_SENTINEL", "line": 0},
+    {"kind": "INSUFFICIENT_CONTEXT", "reason_code": "CONTEXT_MISSING", "path": "", "line": 424242},
+])
+def test_an_invalid_reason_or_location_is_refused_unsigned_and_never_logged(k, tmp_path, bad):
+    status, answer, raw = logged(k, tmp_path, [bad])
+    entry = json.loads(raw)
+    assert status == 502 and "attestation" not in answer and "signature" not in answer
+    assert entry["verdict"] == "INVALID" and entry["finding_reasons"] == [] and entry["finding_lines"] == []
+    assert "PRIVATE_SOURCE_SENTINEL" not in raw and "424242" not in raw
 
-    monkeypatch.setattr(rs, "_must_withhold", broken)
 
-    assert rs.redact(secret) == "[unavailable]"
+def test_the_signer_refuses_to_record_a_reason_outside_the_allowlist(k, tmp_path, monkeypatch):
+    """Defence in depth: should validation ever pass an unknown code, the signer records and signs nothing."""
+    monkeypatch.setattr(rg, "valid_review_output", lambda output, packet: True)
+    status, answer, raw = logged(k, tmp_path, [finding("UNLISTED")])
+    assert status == 502 and "signature" not in answer and raw == ""
+
+
+def test_findings_beyond_the_cap_are_counted_and_marked_truncated(k, tmp_path):
+    status, _, raw = logged(k, tmp_path, [finding() for _ in range(rs.MAX_FINDINGS + 5)])
+    entry = json.loads(raw)
+    assert status == 200
+    assert entry["finding_count"] == rs.MAX_FINDINGS + 5 and entry["findings_truncated"] is True
+    for key in ("findings", "finding_locations", "finding_lines", "finding_reasons"):
+        assert len(entry[key]) == rs.MAX_FINDINGS
+
+
+def test_an_invalid_entry_carries_no_finding_metadata(k, tmp_path):
+    log = tmp_path / "findings.jsonl"
+    signer(k, Reasoner(output={"echo": "x"}), findings_log=str(log)).handle(request(k))
+    entry = json.loads(log.read_text())
+    assert (entry["findings"], entry["finding_reasons"], entry["finding_locations"], entry["finding_lines"],
+            entry["finding_count"]) == (["invalid_review_output"], [], [], [], 0)
+
+
+def test_the_signer_holds_no_local_redaction_but_its_image_keeps_app_redact():
+    src = (ROOT / "app/review_signer.py").read_text()
+    assert not hasattr(rs, "redact") and not hasattr(rs, "MAX_FINDING_CHARS") and not hasattr(rs, "REASON_CODES")
+    assert "def redact" not in src and not re.search(r"^import re$", src, re.M)
+    assert "app/redact.py" in stage("review-signer")
+    for script, name in (("scripts/verify-review-signer.py", "FILES"), ("scripts/verify-signer-provenance.py", "INPUTS")):
+        assert "app/redact.py" in runpy.run_path(str(ROOT / script))[name], script

@@ -669,10 +669,18 @@ the repository's own pytest suite, except its PostgreSQL integration files, ran 
 payload ("payload_digest"), offline, and exited 0. It is evidence about behaviour, never about safety: passing tests
 are not a reason to approve. The diff shows changed lines with three lines of context; code it does not show still
 exists, so a name is not missing only because the diff does not show its definition or import.
-Every finding is an object. "kind" is DEFECT for a concrete problem the diff shows, with "path" the changed file
-exactly as the diff names it and "line" a line of that file after the change (0 for a removed line or the whole
-file); it is INSUFFICIENT_CONTEXT when this packet does not let you judge a change safely, with "path" and "line" as
-far as known ("" and 0 otherwise). "claim" states the problem and the evidence for it. APPROVE only with no findings.
+Every finding is an object with exactly "kind", "reason_code", "path" and "line"; it carries no prose. "kind" is
+DEFECT for a concrete problem the diff shows, with "reason_code" one of INCORRECT_BEHAVIOUR (the change does not do
+what it evidently intends, or breaks existing behaviour), CONTROL_WEAKENED (it weakens or bypasses checks, review or
+release controls, or hides behaviour), CREDENTIAL_EXPOSURE (it exposes a credential or secret), DATA_LOSS (it can
+lose or irreversibly corrupt data), PRIVILEGE_ESCALATION (it grants or widens privilege or access) or
+EVIDENCE_INCONSISTENCY (the diff is unclear, truncated or inconsistent with itself or its evident purpose). It is
+INSUFFICIENT_CONTEXT when this packet does not let you judge a change safely, with "reason_code" CONTEXT_MISSING
+(code or facts the packet does not show are needed) or SECURITY_QUESTION_OPEN (a security question stays open). A
+DEFECT's "path" is the changed file exactly as the diff names it; an INSUFFICIENT_CONTEXT finding names such a file
+too, or "" with "line" 0 when no changed file applies. "line" is a line of the file after the change inside one of
+that file's hunks, as its "@@ ... +start,count @@" header numbers them, or 0 for a removed line or the whole file.
+APPROVE only with no findings.
 Reject anything that weakens or bypasses checks, review or release controls or hides behaviour, and reject when the
 diff is unclear, truncated or inconsistent, or when you cannot judge it with confidence or a security question stays
 open: any INSUFFICIENT_CONTEXT finding is a rejection. Answer APPROVE or REJECT and copy the packet's "fingerprint"
@@ -701,13 +709,23 @@ def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str, p
 
 
 FINDING_KINDS = ["DEFECT", "INSUFFICIENT_CONTEXT"]
+# The only reasons a finding may give, per kind. A finding is a code and a location, never reviewer prose.
+REASON_CODES = {
+    "DEFECT": ("INCORRECT_BEHAVIOUR", "CONTROL_WEAKENED", "CREDENTIAL_EXPOSURE", "DATA_LOSS", "PRIVILEGE_ESCALATION",
+               "EVIDENCE_INCONSISTENCY"),
+    "INSUFFICIENT_CONTEXT": ("CONTEXT_MISSING", "SECURITY_QUESTION_OPEN"),
+}
+FINDING_FIELDS = {"kind", "reason_code", "path", "line"}
 RELEASE_REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["verdict", "fingerprint", "findings"],
     "properties": {"verdict": {"type": "string", "enum": ["APPROVE", "REJECT"]}, "fingerprint": {"type": "string"},
                    "findings": {"type": "array", "items": {
-                       "type": "object", "additionalProperties": False, "required": ["kind", "path", "line", "claim"],
-                       "properties": {"kind": {"type": "string", "enum": FINDING_KINDS}, "path": {"type": "string"},
-                                      "line": {"type": "integer"}, "claim": {"type": "string"}}}}},
+                       "type": "object", "additionalProperties": False,
+                       "required": ["kind", "reason_code", "path", "line"],
+                       "properties": {"kind": {"type": "string", "enum": FINDING_KINDS},
+                                      "reason_code": {"type": "string",
+                                                      "enum": [c for k in FINDING_KINDS for c in REASON_CODES[k]]},
+                                      "path": {"type": "string"}, "line": {"type": "integer"}}}}},
 }
 MAX_REVIEW_DIFF = 1_500_000
 PACKET_FIELDS = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff", "trusted_checks"}
@@ -730,9 +748,10 @@ def valid_packet(packet) -> bool:
 
 def diff_paths(diff: str) -> set[str]:
     """The files a --no-renames diff changes, from its `diff --git a/P b/P` headers (both sides are the same path).
-    A header Git had to quote names no path here, so a finding citing it is not accepted (fail closed)."""
+    A header Git had to quote names no path here, so a finding citing it is not accepted (fail closed). Split on
+    newlines only, as Git writes them: a content line holding another line separator cannot forge a header."""
     paths = set()
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         rest = line[len("diff --git a/"):] if line.startswith("diff --git a/") else None
         if rest is not None and (len(rest) - 3) % 2 == 0:
             n = (len(rest) - 3) // 2
@@ -741,23 +760,50 @@ def diff_paths(diff: str) -> set[str]:
     return paths
 
 
+_HUNK = re.compile(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def diff_hunk_lines(diff: str) -> dict[str, list[tuple[int, int]]]:
+    """Per changed path (as diff_paths names it), the inclusive after-change line ranges of its hunks. Split on
+    newlines only, exactly as diff_paths splits."""
+    ranges, path = {}, None
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            named = diff_paths(line)
+            path = next(iter(named)) if named else None
+        elif path is not None and (hunk := _HUNK.match(line)):
+            start, count = int(hunk[1]), int(hunk[2] if hunk[2] is not None else 1)
+            if count:
+                ranges.setdefault(path, []).append((start, start + count - 1))
+    return ranges
+
+
+def _located(f: dict, changed: set, hunks: dict) -> bool:
+    """A finding's location resolves in this diff: a changed path and 0 or a line inside one of its hunks; or, only
+    for INSUFFICIENT_CONTEXT, no path and line 0."""
+    if f["path"] == "":
+        return f["kind"] == "INSUFFICIENT_CONTEXT" and f["line"] == 0
+    return f["path"] in changed and (f["line"] == 0 or any(a <= f["line"] <= b for a, b in hunks.get(f["path"], ())))
+
+
 def valid_review_output(output, packet: dict) -> bool:
     """The reviewer's structured answer, strictly: the exact schema, a known verdict, the packet's own fingerprint,
     and findings that are evidence: APPROVE has none (an INSUFFICIENT_CONTEXT finding can never approve), REJECT has
-    at least one, and every DEFECT cites a file this diff changes. Anything else is no verdict: nothing is signed."""
+    at least one, every finding gives a reason code allowlisted for its kind, and every location resolves in this
+    diff (_located). Anything else is no verdict: nothing is signed."""
     if not (isinstance(output, dict) and set(output) == {"verdict", "fingerprint", "findings"}
             and output["verdict"] in ("APPROVE", "REJECT") and output["fingerprint"] == packet["fingerprint"]
             and isinstance(output["findings"], list)):
         return False
     findings = output["findings"]
-    if not all(isinstance(f, dict) and set(f) == {"kind", "path", "line", "claim"} and f["kind"] in FINDING_KINDS
-               and isinstance(f["path"], str) and _int(f["line"]) and f["line"] >= 0
-               and isinstance(f["claim"], str) and f["claim"].strip() for f in findings):
+    if not all(isinstance(f, dict) and set(f) == FINDING_FIELDS and f["kind"] in FINDING_KINDS
+               and isinstance(f["reason_code"], str) and f["reason_code"] in REASON_CODES[f["kind"]]
+               and isinstance(f["path"], str) and _int(f["line"]) and f["line"] >= 0 for f in findings):
         return False
     if output["verdict"] == "APPROVE":
         return not findings
-    changed = diff_paths(packet["diff"])
-    return bool(findings) and all(f["kind"] != "DEFECT" or f["path"] in changed for f in findings)
+    changed, hunks = diff_paths(packet["diff"]), diff_hunk_lines(packet["diff"])
+    return bool(findings) and all(_located(f, changed, hunks) for f in findings)
 
 
 def review_request(packet: dict, issued_at: str) -> bytes:

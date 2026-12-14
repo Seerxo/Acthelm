@@ -1,5 +1,35 @@
 # Review V2 coordinated cutover rehearsal
 
+## Status of this evidence (2026-12-14)
+
+Every section below rehearsed earlier signer source. None of
+the recorded review_signer.py hashes matches the current one.
+
+The reviewer schema now has no prose field. Each finding
+gives an allowlisted reason code and a location that must
+resolve in the diff, or the response is invalid and nothing
+is signed; see REVIEW_PROTOCOL_V2_TRANSITION.md, Logging.
+The signer-local claim redaction recorded below is removed.
+
+The reviewer prompt and schema changed, so the prompt digest
+changed. The live reasoner compatibility results below used
+the previous schema and do not establish compatibility with
+the current one.
+
+Statements below that claims survive logging, or that
+pattern-based redaction protects them, describe that earlier
+source only. The image built from 3bcd2d25 contains that
+source; it is not evidence for, and must not be activated
+as, the current signer.
+
+A rebuild from the current source, new founder-signed
+provenance, a new rehearsal with
+scripts/rehearse-review-signer.py and a live reasoner
+compatibility test with the current schema are pending. No result
+for the current source is recorded here.
+
+## Historical rehearsals
+
 Historical rehearsal in disposable Colima Linux.
 
 - Completed log mtime: 2026-12-12T22:50:48.859181Z.
@@ -72,7 +102,7 @@ This evidence is not an independent release approval.
 
 ## Updated audit-accountability rehearsal
 
-This supersedes the historical metadata-only signer rehearsal.
+This superseded the first rehearsal; it is itself superseded (see the status above).
 All timestamps below are UTC.
 
     BASE=d8342f76a7b80e8fbebd6999e1b140acfd370d79
