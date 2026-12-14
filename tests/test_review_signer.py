@@ -434,8 +434,14 @@ def sealed_reject(k, tmp_path, claims):
 
 
 def test_claims_are_kept_exactly_but_only_sealed_for_the_founder(k, tmp_path):
+    from urllib.parse import urlunsplit
+    synthetic_uri = urlunsplit((
+        "https",
+        "fixture-user:" + FIXTURE_VALUES[3] + "@example.invalid",
+        "/", "", "",
+    ))
     claims = ["line 3 sets the passphrase orangeTigerLamp and SMTP_PASS=bluewhalecanyon in docs/a.md",
-              "admin_pin 48213, https://deploy:quietRiverStone@host and code k9Lm2Q: is y validated? \u00fc"]
+              f"admin_pin 48213, {synthetic_uri} and code k9Lm2Q: is y validated? \u00fc"]
     status, answer, log = sealed_reject(k, tmp_path, claims)
     assert status == 200 and answer["attestation"]["verdict"] == "REJECT"
     raw = log.read_text()
