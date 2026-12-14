@@ -293,7 +293,9 @@ def main():
             assert entries[2]["findings"] == ["invalid_review_output"]
             assert entries[2]["finding_reasons"] == []
             assert "finding_claims" not in entries[1]
-            assert entries[2]["finding_claims_cms"] is None
+            # An invalid answer is unsigned, but its claim is kept sealed.
+            assert entries[2]["finding_claims_cms"].startswith(
+                "-----BEGIN CMS-----")
             opened = subprocess.run([
                 "openssl", "cms", "-decrypt", "-inform", "PEM",
                 "-recip", str(root / "audit.pem"),
@@ -303,6 +305,15 @@ def main():
             assert json.loads(opened.stdout) == [
                 "line 1 removes the check; token " + SENTINEL,
                 "it is unclear whether the value is validated",
+            ]
+            invalid = subprocess.run([
+                "openssl", "cms", "-decrypt", "-inform", "PEM",
+                "-recip", str(root / "audit.pem"),
+                "-inkey", str(root / "audit.key"),
+            ], input=entries[2]["finding_claims_cms"].encode(),
+                capture_output=True, check=True)
+            assert json.loads(invalid.stdout) == [
+                "ordinary diagnostic; password=" + SENTINEL,
             ]
             print("SEALED CLAIM EXACT RECOVERY: PASS")
 

@@ -107,8 +107,13 @@ An incompatible packet or attestation must fail closed.
 
 ## Logging
 
-Invalid reviewer responses retain fixed diagnostics and
-packet metadata only.
+Invalid reviewer responses are never signed. Their records
+keep fixed diagnostics and packet metadata in plaintext and,
+when the answer still gives string claims, those claims
+sealed as below (at most 50, each cut to 1000 characters).
+In the live test of 2026-12-14 the reviewer sometimes cited
+the line just past a hunk; such an answer is invalid and
+unsigned, and its reasons are kept this way.
 
 Each finding has exactly kind, reason_code, path, line and
 claim (RELEASE_REVIEW_SCHEMA). release_gateway.

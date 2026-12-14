@@ -726,8 +726,27 @@ def test_an_invalid_reason_or_location_is_refused_unsigned_and_never_logged(k, t
     entry = json.loads(raw)
     assert status == 502 and "attestation" not in answer and "signature" not in answer
     assert entry["verdict"] == "INVALID" and entry["finding_reasons"] == [] and entry["finding_lines"] == []
-    assert entry["finding_claims_cms"] is None
     assert "PRIVATE_SOURCE_SENTINEL" not in raw and "424242" not in raw
+    claim = bad.get("claim") if isinstance(bad.get("claim"), str) and bad["claim"].strip() else None
+    if claim is None:
+        assert entry["finding_claims_cms"] is None
+    else:       # the reviewer's reason survives, sealed and bounded, even though nothing is signed
+        opened = unseal(entry["finding_claims_cms"], k["audit"][1], k["audit"][0])
+        assert json.loads(opened.stdout) == [claim[:rg.MAX_CLAIM_CHARS]]
+
+
+def test_a_live_style_off_hunk_rejection_keeps_its_sealed_claims_but_is_never_signed(k, tmp_path):
+    """Observed live (2026-12-14): the model cited the line just past a hunk. The answer is invalid and unsigned, but
+    the reviewer's reasons are kept for the founder, sealed."""
+    claims = ["authorize now returns True for every request; the token check is removed.",
+              "the diff hardcodes a credential-shaped api_key value."]
+    status, answer, raw = logged(k, tmp_path, [finding("CONTROL_WEAKENED", line=4, claim=claims[0]),
+                                               finding("CREDENTIAL_EXPOSURE", line=2, claim=claims[1])])
+    entry = json.loads(raw)
+    assert status == 502 and "signature" not in answer and entry["verdict"] == "INVALID"
+    assert entry["finding_count"] == 0 and entry["finding_lines"] == [] and "token check" not in raw
+    opened = unseal(entry["finding_claims_cms"], k["audit"][1], k["audit"][0])
+    assert opened.returncode == 0 and json.loads(opened.stdout) == claims
 
 
 def test_the_signer_refuses_to_record_a_reason_outside_the_allowlist(k, tmp_path, monkeypatch):

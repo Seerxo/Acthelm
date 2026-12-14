@@ -21,8 +21,9 @@ numbers are appended to the private 0600 log in plaintext. The reviewer's claims
 encrypted (seal_claims: OpenSSL CMS, AES-256-GCM, to the founder's audit recipient certificate, which the founder signs
 with the founder SSH key in NS_AUDIT_RECIPIENT). The signer holds no decryption key. This is encrypted retention, not
 the absence of retention: whoever holds the founder's audit private key can read every claim, and a compromised signer
-runtime sees claims in plaintext before they are sealed. Plaintext claims, raw response envelopes, prompts and the
-diff are never persisted.
+runtime sees claims in plaintext before they are sealed. An answer that fails validation is never signed; its string
+claims, if any, are sealed the same way. Plaintext claims, raw response envelopes, prompts and the diff are never
+persisted.
 If a valid verdict cannot be recorded, nothing is signed. Standard library only.
 
 Usage (container): python -m app.review_signer
@@ -200,7 +201,7 @@ class Signer:
         output = result.get("output") if ok else None
         if not rg.valid_review_output(output, packet):
             self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
-                                 "verdict": "INVALID", "packet_sha256": None}, {}, None)
+                                 "verdict": "INVALID", "packet_sha256": None}, output, None)
             return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"}
         att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())
         if not self.record(packet, att, output, result.get("model")):
@@ -226,6 +227,12 @@ class Signer:
         if att["verdict"] == "INVALID":
             findings = ["invalid_review_output"]
             model = None
+            # An answer that failed validation (often a line just outside a hunk) can still give the reviewer's
+            # reasons: its string claims are kept, bounded and only sealed, like valid ones. Nothing else of it is
+            # written, and it is never signed.
+            listed = output.get("findings") if isinstance(output, dict) else None
+            claims = [f["claim"][:rg.MAX_CLAIM_CHARS] for f in (listed if isinstance(listed, list) else [])[:MAX_FINDINGS]
+                      if isinstance(f, dict) and isinstance(f.get("claim"), str) and f["claim"].strip()]
         else:
             count = len(output["findings"])
             selected = output["findings"][:MAX_FINDINGS]
