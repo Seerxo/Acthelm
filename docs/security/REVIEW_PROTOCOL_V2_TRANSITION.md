@@ -149,7 +149,22 @@ of an answer, valid or not: kinds, locations, reason codes
 and sealed claims alike, so one answer cannot grow the log
 without bound. finding_count and findings_truncated record
 any excess in plaintext. A rejection is signed whatever its
-count; reasons beyond the 50th are not retained.
+count; reasons beyond the 50th are not retained. This is the
+installed V1 signer's bound too: it logged at most 50
+findings, each cut to 4000 characters (MAX_FINDINGS,
+MAX_FINDING_CHARS); V2 keeps the same count. A valid answer's
+claims are kept whole (validation allows at most 1000
+characters); an invalid answer's string claims are cut to 1000.
+
+A finding must name a path diff_paths resolves. A file whose
+name Git had to quote in the diff header (unusual characters)
+resolves to no path, so a finding citing it makes the answer
+invalid: it is not signed, and the gateway records
+REVIEW_UNKNOWN and counts it as a rejection. Its claims are
+sealed into the log like any invalid answer's, unless sealing
+or the write fails, in which case nothing of it is recorded.
+Such a release is never approved by that answer; its plaintext
+location and reason code are not recorded.
 
 The signer uses a certificate only if the founder SSH key
 signed its exact bytes in the namespace
