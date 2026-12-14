@@ -20,8 +20,13 @@ import yaml
 from app import release_gateway as rg, release_gateway_service as svc, review_signer as rs
 
 OPENSSL = shutil.which("openssl")
-pytestmark = pytest.mark.skipif(shutil.which("ssh-keygen") is None or OPENSSL is None,
-                                reason="ssh-keygen or openssl not installed")
+pytestmark = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
+
+
+def needs_openssl():
+    """Only the audit recipient (a findings log, sealing, unsealing) needs openssl; other tests run without it."""
+    if OPENSSL is None:
+        pytest.skip("openssl not installed")
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 10, 17, 12, 0, tzinfo=timezone.utc)
@@ -66,6 +71,7 @@ class Reasoner:
 
 
 def audit_keypair(d: Path, name: str, validity=("-days", "30")) -> tuple[Path, Path]:
+    needs_openssl()
     """A disposable audit key and self-signed recipient certificate (the founder makes the real one offline)."""
     key, cert = d / f"{name}.key", d / f"{name}.pem"
     subprocess.run([OPENSSL, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(key)],
@@ -82,6 +88,7 @@ def founder_sign(cert: Path, founder_private: Path, namespace=rs.NS_AUDIT_RECIPI
 
 
 def unseal(cms: str, cert: Path, key: Path) -> subprocess.CompletedProcess:
+    needs_openssl()
     return subprocess.run([OPENSSL, "cms", "-decrypt", "-inform", "PEM", "-recip", str(cert), "-inkey", str(key)],
                           input=cms.encode(), capture_output=True)
 
@@ -95,13 +102,16 @@ def _openssl(monkeypatch):
 def k(tmp_path):
     keys = {n: keypair(tmp_path, n) for n in ("reviewer", "gateway", "agent", "founder")}
     keys["reviewer"][0].chmod(0o600)
-    keys["audit"] = audit_keypair(tmp_path, "audit")
-    keys["audit_sig"] = founder_sign(keys["audit"][1], keys["founder"][0])
+    keys["audit"] = audit_keypair(tmp_path, "audit") if OPENSSL else None
+    keys["audit_sig"] = founder_sign(keys["audit"][1], keys["founder"][0]) if OPENSSL else None
     return keys
 
 
 def signer(k, reasoner, **kw):
-    audit = {"audit_cert": str(k["audit"][1]), "audit_sig": str(k["audit_sig"]), "founder_key": k["founder"][1]}
+    if kw.get("findings_log") or kw.get("require_findings_log"):
+        needs_openssl()
+    audit = {"audit_cert": str(k["audit"][1]), "audit_sig": str(k["audit_sig"]),
+             "founder_key": k["founder"][1]} if k["audit"] else {}
     return rs.Signer(str(k["reviewer"][0]), k["gateway"][1], reasoner, clock=lambda: NOW, **(audit | kw))
 
 
@@ -459,6 +469,7 @@ def test_claims_are_kept_exactly_but_only_sealed_for_the_founder(k, tmp_path):
 
 def _recipient(k, tmp_path, kind):
     """A recipient set-up the signer must refuse (or None when files are missing)."""
+    needs_openssl()
     if kind == "missing":
         return {"audit_cert": str(tmp_path / "none.pem"), "audit_sig": str(k["audit_sig"])}
     if kind == "unsigned":
@@ -473,6 +484,9 @@ def _recipient(k, tmp_path, kind):
     if kind == "expired":
         _, cert = audit_keypair(tmp_path, "old", ("-not_before", "20200101000000Z", "-not_after", "20200102000000Z"))
         return {"audit_cert": str(cert), "audit_sig": str(founder_sign(cert, k["founder"][0]))}
+    if kind == "not-yet-valid":             # -checkend alone would accept it
+        _, cert = audit_keypair(tmp_path, "early", ("-not_before", "20991201000000Z", "-not_after", "21001201000000Z"))
+        return {"audit_cert": str(cert), "audit_sig": str(founder_sign(cert, k["founder"][0]))}
     if kind == "not-a-certificate":
         junk = tmp_path / "junk.pem"
         junk.write_text("not a certificate\n")
@@ -483,7 +497,7 @@ def _recipient(k, tmp_path, kind):
 
 
 @pytest.mark.parametrize("kind", ["missing", "unsigned", "other-namespace", "not-the-founder", "swapped-certificate",
-                                  "expired", "not-a-certificate", "no-founder-key"])
+                                  "expired", "not-yet-valid", "not-a-certificate", "no-founder-key"])
 def test_an_unauthenticated_recipient_stops_the_signer_before_the_model(k, tmp_path, kind):
     reasoner = Reasoner(verdict="REJECT")
     log = tmp_path / "findings.jsonl"

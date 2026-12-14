@@ -154,9 +154,9 @@ count; reasons beyond the 50th are not retained.
 The signer uses a certificate only if the founder SSH key
 signed its exact bytes in the namespace
 acthelm-review-audit-recipient-v1, OpenSSL parses it and it
-is currently valid. A missing, unsigned, wrongly signed,
-substituted, expired or unparseable certificate answers 503
-before the model is asked. The certificate is checked again
+is valid now. A missing, unsigned, wrongly signed,
+substituted, expired, not-yet-valid or unparseable
+certificate answers 503 before the model is asked. The certificate is checked again
 when the record is written. A failed encryption records and
 signs nothing. Plaintext claims and raw responses are never
 written.

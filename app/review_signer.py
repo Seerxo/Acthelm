@@ -65,7 +65,8 @@ class SealFailed(Exception):
 
 def audit_recipient(cert_path, sig_path, founder_key: str | None) -> tuple[bytes, str] | None:
     """The founder-authorized recipient certificate and its sha256, or None. Only a certificate whose exact bytes the
-    founder key signed in NS_AUDIT_RECIPIENT, which OpenSSL parses and which is valid now, is used."""
+    founder key signed in NS_AUDIT_RECIPIENT, which OpenSSL parses and whose validity period includes now,
+    is used."""
     if not (cert_path and sig_path and founder_key):
         return None
     try:
@@ -75,10 +76,14 @@ def audit_recipient(cert_path, sig_path, founder_key: str | None) -> tuple[bytes
     if not rg.verify(cert, sig, founder_key, NS_AUDIT_RECIPIENT):
         return None
     try:
-        ok = subprocess.run([OPENSSL, "x509", "-noout", "-checkend", "0"], input=cert, capture_output=True,
-                            timeout=OPENSSL_TIMEOUT_S).returncode == 0
-    except (OSError, subprocess.SubprocessError):
+        # -checkend 0 refuses an expired certificate; notBefore is compared here, since -checkend ignores it.
+        r = subprocess.run([OPENSSL, "x509", "-noout", "-startdate", "-dateopt", "iso_8601", "-checkend", "0"],
+                           input=cert, capture_output=True, timeout=OPENSSL_TIMEOUT_S)
+        start = r.stdout.decode("ascii").splitlines()[0]
+        not_before = datetime.strptime(start, "notBefore=%Y-%m-%d %H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, IndexError, ValueError):
         return None
+    ok = r.returncode == 0 and not_before <= datetime.now(timezone.utc)
     return (cert, hashlib.sha256(cert).hexdigest()) if ok else None
 
 
