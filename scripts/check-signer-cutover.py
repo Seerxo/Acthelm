@@ -88,6 +88,34 @@ def check_audit_recipient(directory, host_founder_key):
     )
 
 
+# Run inside the candidate signer image: its own audit_recipient and seal_claims, with its own OpenSSL, on the
+# installed files. A founder-signed certificate that is expired, not yet valid, unparseable or cannot encrypt fails.
+USABLE_PROBE = (
+    "import sys; sys.path.insert(0, '/app'); from app import review_signer as rs; d = sys.argv[1]; "
+    "r = rs.audit_recipient(d + '/audit-recipient.pem', d + '/audit-recipient.pem.sig', "
+    "open(d + '/founder.pub').read().strip()); "
+    "sys.exit(1 if r is None else 0 if rs.seal_claims(['preflight'], r[0]).startswith('-----BEGIN CMS-----') else 1)"
+)
+
+
+def check_audit_recipient_usable(image, directory, run=subprocess.run):
+    """The candidate signer must accept the installed recipient and seal with it before the working signer is
+    replaced; otherwise the replacement would refuse every review."""
+    result = run([
+        "docker", "run", "--rm", "--pull", "never", "--network", "none",
+        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--user", "10002:10002", "--tmpfs", "/tmp:size=16m",
+        "--mount", f"type=bind,src={directory},dst=/run/review-signer,readonly",
+        "--entrypoint", "python", image, "-c", USABLE_PROBE, "/run/review-signer",
+    ], capture_output=True, timeout=120)
+
+    require(
+        result.returncode == 0,
+        "the candidate signer does not accept the audit recipient "
+        "(expired, not yet valid, unparseable or unusable for encryption)",
+    )
+
+
 def git_bytes(clone, sha, name):
     return subprocess.check_output([
         "/usr/bin/git", "--no-replace-objects",
@@ -343,6 +371,9 @@ def verify(sha, image, evidence, statement, signature):
         "--signature", str(signature),
         "--founder-key", str(founder_key),
     ], check=True, timeout=600)
+
+    # Only after the image is verified: the exact candidate signer checks the recipient it will use.
+    check_audit_recipient_usable(image, AUDIT_DIR)
 
     print("SIGNER CUTOVER PREFLIGHT: PASS")
 

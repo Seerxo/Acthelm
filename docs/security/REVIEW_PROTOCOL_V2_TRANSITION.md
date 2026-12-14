@@ -188,7 +188,13 @@ preflight (scripts/check-signer-cutover.py) anchors it:
 before activation, founder.pub must equal the release
 host's own founder key, and the certificate's signature
 must verify against that key. Root, who installs both,
-remains trusted, as for every other signer key.
+remains trusted, as for every other signer key. After the
+image is verified, the preflight also runs the candidate
+signer image, offline and isolated, on the installed files:
+its own audit_recipient must accept the certificate and its
+seal_claims must encrypt to it. A signed certificate that is
+expired, not yet valid, unparseable or unusable for encryption
+stops activation before the working signer is replaced.
 
 CMS gives confidentiality and tamper detection, not origin
 authentication: anyone with the public certificate can make

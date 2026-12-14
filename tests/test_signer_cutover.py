@@ -130,3 +130,61 @@ def test_the_audit_recipient_is_anchored_to_the_host_founder_key(tmp_path, case)
     else:
         with pytest.raises(ValueError):
             GATE["check_audit_recipient"](audit, founder_pub)
+
+
+OPENSSL = shutil.which("openssl")
+
+
+def _cert(d, name, validity):
+    key, cert = d / f"{name}.key", d / f"{name}.pem"
+    subprocess.run([OPENSSL, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(key)],
+                   check=True, capture_output=True)
+    subprocess.run([OPENSSL, "req", "-new", "-x509", "-key", str(key), "-subj", f"/CN={name}", *validity,
+                    "-out", str(cert)], check=True, capture_output=True)
+    return cert
+
+
+@pytest.mark.skipif(shutil.which("ssh-keygen") is None or OPENSSL is None, reason="ssh-keygen or openssl not installed")
+@pytest.mark.parametrize("case", ["usable", "expired", "not_yet_valid", "not_a_certificate"])
+def test_the_preflight_probe_refuses_a_signed_but_unusable_recipient(tmp_path, monkeypatch, case):
+    """USABLE_PROBE is what the candidate image runs: the signer's own audit_recipient and seal_claims."""
+    from app import review_signer
+    monkeypatch.setattr(review_signer, "OPENSSL", OPENSSL)
+    founder, founder_pub = _key(tmp_path, "founder")
+    audit = tmp_path / "review-signer"
+    audit.mkdir()
+    validity = {"usable": ("-days", "30"), "not_a_certificate": ("-days", "30"),
+                "expired": ("-not_before", "20200101000000Z", "-not_after", "20200102000000Z"),
+                "not_yet_valid": ("-not_before", "20991201000000Z", "-not_after", "21001201000000Z")}[case]
+    cert = audit / "audit-recipient.pem"
+    cert.write_bytes(_cert(tmp_path, case, validity).read_bytes())
+    if case == "not_a_certificate":
+        cert.write_text("not a certificate\n")
+    subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(founder), "-n", GATE["AUDIT_NAMESPACE"], str(cert)],
+                   check=True, capture_output=True)
+    (audit / "founder.pub").write_text(founder_pub)
+    GATE["check_audit_recipient"](audit, founder_pub)           # the founder signature alone passes in every case
+    monkeypatch.setattr("sys.argv", ["-c", str(audit)])
+    with pytest.raises(SystemExit) as code:
+        exec(GATE["USABLE_PROBE"], {})
+    assert (code.value.code == 0) is (case == "usable")
+
+
+def test_the_usability_probe_runs_the_exact_image_isolated_and_refuses_on_failure():
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, b"", b"")
+
+    image = "sha256:" + "b" * 64
+    with pytest.raises(ValueError, match="does not accept the audit recipient"):
+        GATE["check_audit_recipient_usable"](image, Path("/etc/review-signer"), run=run)
+    (argv,) = calls
+    assert argv[:3] == ["docker", "run", "--rm"] and image in argv and "--read-only" in argv
+    for flag, value in (("--pull", "never"), ("--network", "none"), ("--cap-drop", "ALL"), ("--user", "10002:10002"),
+                        ("--security-opt", "no-new-privileges")):
+        assert argv[argv.index(flag) + 1] == value
+    assert "type=bind,src=/etc/review-signer,dst=/run/review-signer,readonly" in argv
+    ok = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, b"", b"")
+    GATE["check_audit_recipient_usable"](image, Path("/etc/review-signer"), run=ok)
