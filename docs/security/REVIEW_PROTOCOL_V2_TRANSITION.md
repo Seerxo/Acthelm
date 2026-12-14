@@ -144,6 +144,13 @@ the image's pinned /usr/bin/openssl; there is no local
 cryptography. Each entry names audit_recipient_sha256, the
 SHA-256 of the exact certificate used.
 
+An entry keeps at most the first 50 findings (MAX_FINDINGS)
+of an answer, valid or not: kinds, locations, reason codes
+and sealed claims alike, so one answer cannot grow the log
+without bound. finding_count and findings_truncated record
+any excess in plaintext. A rejection is signed whatever its
+count; reasons beyond the 50th are not retained.
+
 The signer uses a certificate only if the founder SSH key
 signed its exact bytes in the namespace
 acthelm-review-audit-recipient-v1, OpenSSL parses it and it
@@ -321,11 +328,11 @@ Invoke the activation wrapper only after the approved
 release is applied, both bundles are installed and the
 persistent release fence is active:
 
-    /usr/bin/python3 -I -B activate-review-signer.py \\
-        --sha FULL_APPLIED_SHA \\
-        --image IMMUTABLE_IMAGE_ID \\
-        --evidence TRUSTED_EVIDENCE_DIRECTORY \\
-        --statement FOUNDER_SIGNED_STATEMENT \\
+    /usr/bin/python3 -I -B activate-review-signer.py \
+        --sha FULL_APPLIED_SHA \
+        --image IMMUTABLE_IMAGE_ID \
+        --evidence TRUSTED_EVIDENCE_DIRECTORY \
+        --statement FOUNDER_SIGNED_STATEMENT \
         --signature FOUNDER_SIGNATURE
 
 A verification failure forbids signer activation.

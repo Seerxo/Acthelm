@@ -60,6 +60,9 @@ def activation_command(image):
         "-e", "REASONER_URL=http://company-reasoner:8100",
         "-e", "REVIEW_SIGNING_KEY=/run/review-signer/key",
         "-e", "REVIEW_REQUESTER_KEY=/run/review-signer/gateway.pub",
+        "-e", "REVIEW_AUDIT_RECIPIENT=/run/review-signer/audit-recipient.pem",
+        "-e", "REVIEW_AUDIT_RECIPIENT_SIG=/run/review-signer/audit-recipient.pem.sig",
+        "-e", "REVIEW_FOUNDER_KEY=/run/review-signer/founder.pub",
         "-e", "REVIEW_SIGNER_SOCKET=/run/review-signer-socket/signer.sock",
         image,
     ]
