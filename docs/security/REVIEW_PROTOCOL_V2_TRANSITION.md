@@ -107,53 +107,80 @@ An incompatible packet or attestation must fail closed.
 Invalid reviewer responses retain fixed diagnostics and
 packet metadata only.
 
-Reviewer findings carry no prose. RELEASE_REVIEW_SCHEMA
-requires exactly kind, reason_code, path and line, and
-release_gateway.valid_review_output accepts only these
-reason codes:
+Each finding has exactly kind, reason_code, path, line and
+claim (RELEASE_REVIEW_SCHEMA). release_gateway.
+valid_review_output requires a reason code allowlisted for
+the kind, a location that resolves in the reviewed diff
+(a changed path, line 0 or a line inside one of its hunks;
+only INSUFFICIENT_CONTEXT may give "" with line 0) and a
+non-empty claim of at most MAX_CLAIM_CHARS (1000).
+Otherwise the response is invalid, logged as
+invalid_review_output, and nothing is signed.
 
-- DEFECT: INCORRECT_BEHAVIOUR, CONTROL_WEAKENED,
-  CREDENTIAL_EXPOSURE, DATA_LOSS, PRIVILEGE_ESCALATION,
-  EVIDENCE_INCONSISTENCY.
-- INSUFFICIENT_CONTEXT: CONTEXT_MISSING,
-  SECURITY_QUESTION_OPEN.
+The prompt asks the reviewer to state the concrete problem
+and its evidence, to name code by the diff's own identifiers
+and paths and lines by number, and never to copy a value,
+string literal, credential or secret from the packet.
 
-A location must resolve in the reviewed diff. The path is a
-file the diff changes; only INSUFFICIENT_CONTEXT may give ""
-with line 0. A non-zero line must lie inside one of that
-file's hunks, as its after-change header numbers them.
+### What a claim may persist
 
-A response with a prose field, an unknown or mismatched
-reason code, or an unresolved location is invalid. It is
-logged as invalid_review_output and nothing is signed.
+The signer logs each claim as release_gateway.
+persistable_claim leaves it. The rule is provenance, not
+secret recognition:
 
-Valid findings retain kinds, reason codes, changed-path
-indices and lines. A path index refers to the sorted changed
-paths of the diff from base to sha, so it resolves from the
-logged commits. A finding without a path logs a null index
-and a null line. The signer checks each code against the
-allowlist again before writing; a failed check signs nothing.
+1. Characters outside printable ASCII become "?".
+2. app/redact masks credential shapes (keys, tokens, JWTs,
+   credential assignments), so a secret carried by the diff
+   is not rebuilt from its own surviving words.
+3. Every remaining alphanumeric token survives only if it is
+   a word of CLAIM_VOCABULARY (fixed in
+   release_gateway.py), a number of at most six digits, or
+   a name-shaped token of the reviewed diff: letters only,
+   or at most 8 characters if it holds a digit; at most 40
+   characters and three camelCase humps. Anything else
+   becomes "[?]".
 
-The signer contains no claim redaction code. app/redact.py
-remains in the signer image and its provenance inputs.
-Finding counts and truncation indicators remain.
-The audit log remains private and owner-only.
+Invariant: every persisted word is in reviewed code (the
+vocabulary) or already in the reviewed commits, which the
+entry names by base and sha. The log adds no plaintext that
+the reviewed commits do not already hold.
 
-The raw prompt, diff and response envelope are not retained
-in this log. Audit findings remain diagnostic and do not
-authorize a release.
+### Against the three earlier rejections
+
+- Regex redaction alone (rejected): an unrecognised secret
+  shape is masked by default, because survival requires
+  membership; the redact pass is a second layer only.
+- Blanket withholding (rejected): ordinary reasoning,
+  identifiers, paths and line numbers persist verbatim.
+- Broad reason codes only (rejected): the code and resolved
+  location remain, and the claim gives the concrete why.
+
+### Residual risk
+
+- An all-letter, name-shaped value that the reviewed diff
+  itself contains can survive (tested). It is already in
+  the reviewed commits.
+- Meaning encoded through word choice is not plaintext and
+  is not prevented.
+- A vocabulary word outside the diff is the only new text;
+  masking can drop a word the reviewer needed.
+
+The audit log remains private, owner-only (0600) and
+diagnostic. It never authorizes a release. Finding counts
+and truncation indicators remain. The raw prompt, diff and
+response envelope are not retained.
 
 Compared with V1, V2 adds the model and effort fields
 to the signed attestation. The verifier requires version 2,
 the exact V2 field set, and the configured model and effort.
 V1 attestations are refused by the V2 verifier.
 
-The reason-code correction does not further change
-the V2 attestation fields or verify_review. The
-reviewer prompt changed, so REVIEW_PROMPT_SHA256 changed:
-an attestation made under the previous prompt is refused as
-"review used other instructions".
-A valid verdict must be recorded before signing.
+The claim correction does not change the V2 attestation
+fields or verify_review. The reviewer prompt changed, so
+REVIEW_PROMPT_SHA256 changed: an attestation made under an
+earlier prompt is refused as "review used other
+instructions". A valid verdict must be recorded before
+signing.
 
 ## Acceptance boundary
 

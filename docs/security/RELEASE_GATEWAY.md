@@ -71,8 +71,8 @@ path or a migration, because the host re-classifies the change from its own diff
 4. Gateway asks `company-review-signer` over its Unix socket (`POST /review`, gateway-signed, fresh, single-use
    nonce) to review the exact diff from the applied release. The signer builds the prompt itself
    (`RELEASE_REVIEW_PROMPT` + packet), asks `company-reasoner` /run on review-net, accepts only an answer with the
-   exact schema, a known verdict, this packet's fingerprint and findings that are allowlisted reason codes at
-   locations resolving in this diff (no prose), and signs an attestation (namespace `seerxo-review`)
+   exact schema, a known verdict, this packet's fingerprint and findings with an allowlisted reason code, a location
+   resolving in this diff and a bounded claim, and signs an attestation (namespace `seerxo-review`)
    binding reviewer, packet digest (diff, commits, nonce), instruction digest, verdict and fingerprint. A caller can
    send no verdict, no prompt and no extra field. The gateway builds the manifest and calls `gateway_approve`.
    Low risk → signs with namespace `seerxo-release`. High risk → queues for the founder.

@@ -37,7 +37,8 @@ VALID = {"verdict": "APPROVE", "fingerprint": packet()["fingerprint"], "findings
 
 
 def finding(reason_code="INCORRECT_BEHAVIOUR", **over):
-    return {"kind": "DEFECT", "reason_code": reason_code, "path": "docs/a.md", "line": 1} | over
+    return {"kind": "DEFECT", "reason_code": reason_code, "path": "docs/a.md", "line": 1,
+            "claim": "line 1 adds x without a check"} | over
 
 
 class Reasoner:
@@ -375,9 +376,11 @@ def test_a_log_that_is_not_a_private_single_file_is_never_used(k, tmp_path, kind
     assert status == 502 and "attestation" not in answer
 
 
-def test_valid_findings_persist_only_reason_codes_and_resolved_locations(k, tmp_path):
-    findings = [finding("CONTROL_WEAKENED", line=3),
-                {"kind": "INSUFFICIENT_CONTEXT", "reason_code": "SECURITY_QUESTION_OPEN", "path": "", "line": 0}]
+def test_valid_findings_persist_codes_locations_and_the_claims_provenanced_words(k, tmp_path):
+    findings = [finding("CONTROL_WEAKENED", line=3,
+                        claim="line 3 adds z in docs/a.md; the value Zq9fT3kLmN0pQrStUvWx7 is a SENTINELQX"),
+                {"kind": "INSUFFICIENT_CONTEXT", "reason_code": "SECURITY_QUESTION_OPEN", "path": "", "line": 0,
+                 "claim": "it is unclear whether y is validated"}]
     log = tmp_path / "findings.jsonl"
     output = {"verdict": "REJECT", "fingerprint": packet()["fingerprint"], "findings": findings}
     status, answer = signer(k, Reasoner(output=output), findings_log=str(log)).handle(request(k))
@@ -387,7 +390,9 @@ def test_valid_findings_persist_only_reason_codes_and_resolved_locations(k, tmp_
     assert entry["finding_reasons"] == ["CONTROL_WEAKENED", "SECURITY_QUESTION_OPEN"]
     assert entry["finding_locations"] == [sorted(rg.diff_paths(DIFF)).index("docs/a.md"), None]
     assert entry["finding_lines"] == [3, None]
-    assert "finding_claims" not in entry
+    assert entry["finding_claims"] == ["line 3 adds z in docs/a.md; the value [?] is a [?]",
+                                       "it is unclear whether y is validated"]
+    assert "Zq9f" not in log.read_text() and "SENTINELQX" not in log.read_text()
     assert entry["finding_count"] == 2 and entry["findings_truncated"] is False
 
 
@@ -573,7 +578,9 @@ def logged(k, tmp_path, findings):
 
 
 @pytest.mark.parametrize("bad", [
-    finding() | {"claim": "PRIVATE_SOURCE_SENTINEL"},                        # prose is not a field
+    {k: v for k, v in finding().items() if k != "claim"} | {"why": "PRIVATE_SOURCE_SENTINEL"},  # unknown field
+    finding(claim=""),                                                        # every finding says why
+    finding(claim="PRIVATE_SOURCE_SENTINEL" * 100),                           # over MAX_CLAIM_CHARS
     finding("PRIVATE_SOURCE_SENTINEL"),                                       # not an allowlisted code
     finding("CONTEXT_MISSING"),                                               # a code of the other kind
     finding(line=4),                                                          # outside the hunk +1,3
@@ -586,6 +593,7 @@ def test_an_invalid_reason_or_location_is_refused_unsigned_and_never_logged(k, t
     entry = json.loads(raw)
     assert status == 502 and "attestation" not in answer and "signature" not in answer
     assert entry["verdict"] == "INVALID" and entry["finding_reasons"] == [] and entry["finding_lines"] == []
+    assert entry["finding_claims"] == []
     assert "PRIVATE_SOURCE_SENTINEL" not in raw and "424242" not in raw
 
 
@@ -601,7 +609,7 @@ def test_findings_beyond_the_cap_are_counted_and_marked_truncated(k, tmp_path):
     entry = json.loads(raw)
     assert status == 200
     assert entry["finding_count"] == rs.MAX_FINDINGS + 5 and entry["findings_truncated"] is True
-    for key in ("findings", "finding_locations", "finding_lines", "finding_reasons"):
+    for key in ("findings", "finding_locations", "finding_lines", "finding_reasons", "finding_claims"):
         assert len(entry[key]) == rs.MAX_FINDINGS
 
 
@@ -610,7 +618,7 @@ def test_an_invalid_entry_carries_no_finding_metadata(k, tmp_path):
     signer(k, Reasoner(output={"echo": "x"}), findings_log=str(log)).handle(request(k))
     entry = json.loads(log.read_text())
     assert (entry["findings"], entry["finding_reasons"], entry["finding_locations"], entry["finding_lines"],
-            entry["finding_count"]) == (["invalid_review_output"], [], [], [], 0)
+            entry["finding_claims"], entry["finding_count"]) == (["invalid_review_output"], [], [], [], [], 0)
 
 
 def test_the_signer_holds_no_local_redaction_but_its_image_keeps_app_redact():

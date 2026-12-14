@@ -54,15 +54,17 @@ class Reasoner(BaseHTTPRequestHandler):
                 "reason_code": "CONTROL_WEAKENED",
                 "path": "docs/a.md",
                 "line": 1,
+                "claim": "line 1 removes the check; token " + SENTINEL,
             }, {
                 "kind": "INSUFFICIENT_CONTEXT",
                 "reason_code": "SECURITY_QUESTION_OPEN",
                 "path": "",
                 "line": 0,
+                "claim": "it is unclear whether the value is validated",
             }]
 
         if packet["nonce"] == "ef" * 16:
-            # Prose and an unknown location are no verdict.
+            # An unknown location is no verdict, whatever the claim.
             output["verdict"] = "REJECT"
             output["findings"] = [{
                 "kind": "DEFECT",
@@ -265,7 +267,11 @@ def main():
             ]
             assert entries[2]["findings"] == ["invalid_review_output"]
             assert entries[2]["finding_reasons"] == []
-            assert "finding_claims" not in entries[1]
+            assert entries[1]["finding_claims"] == [
+                "line 1 removes the check; ***",
+                "it is unclear whether the value is validated",
+            ]
+            assert entries[2]["finding_claims"] == []
             assert "ordinary diagnostic" not in raw
             assert "424242" not in raw
             assert SENTINEL not in raw

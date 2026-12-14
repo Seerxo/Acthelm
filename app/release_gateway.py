@@ -669,7 +669,7 @@ the repository's own pytest suite, except its PostgreSQL integration files, ran 
 payload ("payload_digest"), offline, and exited 0. It is evidence about behaviour, never about safety: passing tests
 are not a reason to approve. The diff shows changed lines with three lines of context; code it does not show still
 exists, so a name is not missing only because the diff does not show its definition or import.
-Every finding is an object with exactly "kind", "reason_code", "path" and "line"; it carries no prose. "kind" is
+Every finding is an object with exactly "kind", "reason_code", "path", "line" and "claim". "kind" is
 DEFECT for a concrete problem the diff shows, with "reason_code" one of INCORRECT_BEHAVIOUR (the change does not do
 what it evidently intends, or breaks existing behaviour), CONTROL_WEAKENED (it weakens or bypasses checks, review or
 release controls, or hides behaviour), CREDENTIAL_EXPOSURE (it exposes a credential or secret), DATA_LOSS (it can
@@ -680,7 +680,9 @@ INSUFFICIENT_CONTEXT when this packet does not let you judge a change safely, wi
 DEFECT's "path" is the changed file exactly as the diff names it; an INSUFFICIENT_CONTEXT finding names such a file
 too, or "" with "line" 0 when no changed file applies. "line" is a line of the file after the change inside one of
 that file's hunks, as its "@@ ... +start,count @@" header numbers them, or 0 for a removed line or the whole file.
-APPROVE only with no findings.
+"claim" states the concrete problem and the evidence for it in at most 1000 characters of plain English: name code
+by the identifiers and paths the diff uses and cite lines by number; never copy a value, string literal, credential
+or secret from the packet. APPROVE only with no findings.
 Reject anything that weakens or bypasses checks, review or release controls or hides behaviour, and reject when the
 diff is unclear, truncated or inconsistent, or when you cannot judge it with confidence or a security question stays
 open: any INSUFFICIENT_CONTEXT finding is a rejection. Answer APPROVE or REJECT and copy the packet's "fingerprint"
@@ -709,23 +711,25 @@ def review_packet(repository: str, base: str, sha: str, diff: str, nonce: str, p
 
 
 FINDING_KINDS = ["DEFECT", "INSUFFICIENT_CONTEXT"]
-# The only reasons a finding may give, per kind. A finding is a code and a location, never reviewer prose.
+# The only reasons a finding may give, per kind. A finding is a code, a location and the reviewer's claim.
 REASON_CODES = {
     "DEFECT": ("INCORRECT_BEHAVIOUR", "CONTROL_WEAKENED", "CREDENTIAL_EXPOSURE", "DATA_LOSS", "PRIVILEGE_ESCALATION",
                "EVIDENCE_INCONSISTENCY"),
     "INSUFFICIENT_CONTEXT": ("CONTEXT_MISSING", "SECURITY_QUESTION_OPEN"),
 }
-FINDING_FIELDS = {"kind", "reason_code", "path", "line"}
+FINDING_FIELDS = {"kind", "reason_code", "path", "line", "claim"}
+MAX_CLAIM_CHARS = 1000
 RELEASE_REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["verdict", "fingerprint", "findings"],
     "properties": {"verdict": {"type": "string", "enum": ["APPROVE", "REJECT"]}, "fingerprint": {"type": "string"},
                    "findings": {"type": "array", "items": {
                        "type": "object", "additionalProperties": False,
-                       "required": ["kind", "reason_code", "path", "line"],
+                       "required": ["kind", "reason_code", "path", "line", "claim"],
                        "properties": {"kind": {"type": "string", "enum": FINDING_KINDS},
                                       "reason_code": {"type": "string",
                                                       "enum": [c for k in FINDING_KINDS for c in REASON_CODES[k]]},
-                                      "path": {"type": "string"}, "line": {"type": "integer"}}}}},
+                                      "path": {"type": "string"}, "line": {"type": "integer"},
+                                      "claim": {"type": "string"}}}}},
 }
 MAX_REVIEW_DIFF = 1_500_000
 PACKET_FIELDS = {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff", "trusted_checks"}
@@ -789,8 +793,9 @@ def _located(f: dict, changed: set, hunks: dict) -> bool:
 def valid_review_output(output, packet: dict) -> bool:
     """The reviewer's structured answer, strictly: the exact schema, a known verdict, the packet's own fingerprint,
     and findings that are evidence: APPROVE has none (an INSUFFICIENT_CONTEXT finding can never approve), REJECT has
-    at least one, every finding gives a reason code allowlisted for its kind, and every location resolves in this
-    diff (_located). Anything else is no verdict: nothing is signed."""
+    at least one, every finding gives a reason code allowlisted for its kind and a non-empty claim of at most
+    MAX_CLAIM_CHARS, and every location resolves in this diff (_located). Anything else is no verdict: nothing is
+    signed. What of a claim may be persisted is decided separately (persistable_claim)."""
     if not (isinstance(output, dict) and set(output) == {"verdict", "fingerprint", "findings"}
             and output["verdict"] in ("APPROVE", "REJECT") and output["fingerprint"] == packet["fingerprint"]
             and isinstance(output["findings"], list)):
@@ -798,12 +803,83 @@ def valid_review_output(output, packet: dict) -> bool:
     findings = output["findings"]
     if not all(isinstance(f, dict) and set(f) == FINDING_FIELDS and f["kind"] in FINDING_KINDS
                and isinstance(f["reason_code"], str) and f["reason_code"] in REASON_CODES[f["kind"]]
-               and isinstance(f["path"], str) and _int(f["line"]) and f["line"] >= 0 for f in findings):
+               and isinstance(f["path"], str) and _int(f["line"]) and f["line"] >= 0
+               and isinstance(f["claim"], str) and 0 < len(f["claim"].strip()) <= MAX_CLAIM_CHARS for f in findings):
         return False
     if output["verdict"] == "APPROVE":
         return not findings
     changed, hunks = diff_paths(packet["diff"]), diff_hunk_lines(packet["diff"])
     return bool(findings) and all(_located(f, changed, hunks) for f in findings)
+
+
+# Words a persisted claim may use beyond the reviewed diff's own tokens: the reviewer's working English. Fixed in this
+# file, so a change to it is reviewed and in the signer's provenance inputs. Lowercase; matched case-insensitively.
+CLAIM_VOCABULARY = frozenset("""
+a about above absent accept accepted accepts access account across action actual add added adds after again against
+all allow allowed allows already also always an and another any anyone anything api apply applied are argument as
+assume assumes at attacker attestation audit authentication authorization available be because before behaviour
+behavior being between both boundary branch break breaks bug but by call called caller calls can cannot case cause
+change changed changes check checked checks claim clear code command commit condition config configuration consistent
+contain contains content context control controls copy correct could credential credentials data database default
+defined delete deleted describes diff different directory does doesn done duplicate during each else empty enforce
+enforced enough ensure entry error errors even every evidence evident example exception exist exists expected
+explicit exposes exposure fail failed fails failure false field fields file files first fix fixed flag following for
+found from function functions gives given grants hash has have header here hidden hides however if ignored ignores
+in incomplete inconsistent incorrect input inside instead integer into invalid is isn issue it its itself key keys
+known later leak leaks least less like line lines list log logged logs longer loss lost may means might missing mode
+more must name named names need needed never new no none not nothing now null number object of off old on once one
+only open or order other otherwise out output outside over owner packet parameter part pass passed passes path paths
+permission permissions persist persisted possible prevents previous privilege problem prompt provenance prose prove
+proves question raise raised raises read reads reason recorded refers reject rejected rejects release removed removes
+replaced request required requires resolve resolved result return returned returns review reviewer risk root run
+runs safe same schema secret secrets security see sensitive set shown should shows signature signed signer signs
+since so some source stale state statement still string strings such test tested tests text than that the their them
+then there these they this those through time to token tokens true type unchecked under unclear undefined unless
+unsafe until unused up use used user uses using valid validate validated validation value values variable verified
+verify version via was way weaken weakened weakens were what when where whether which while who whole why will with
+within without would write writes written wrong yet
+also allowing always ambiguous assigned assignment attempt attempts authorize authorized bound bounded bypass bypassed
+bypasses bypassing caught collision committed compare compared comparison concurrent concurrently corrupt corrupted
+corrupts crash crashes depends deletes deleting directly disables disabled documented documentation drops escalation
+escape escaped executed executes exfiltrate exfiltration exposed exposing fallback forged forges hardcoded hardcodes
+ignore ignoring immutable implicit injection injected inject instead leaked leaking lock locked locks loop malformed
+match matches mismatch mismatched modified mutable newline nonce overwrite overwrites overwritten parse parsed parses
+pinned plaintext private public race reachable readable regression rejection remains removal replay replayed retry
+retries rollback rotated s sanitized sanitize skip skipped skips spoof spoofed symlink t timeout truncate truncated
+truncates trusted unauthenticated unbounded unescaped unreachable unsigned untrusted unvalidated unverified widens
+withheld world writable
+""".split())
+_CLAIM_TOKEN = re.compile(r"[A-Za-z0-9]+")
+MAX_CLAIM_DIGIT_TOKEN = 8
+CLAIM_MASK = "[?]"
+
+
+def diff_words(diff: str) -> set[str]:
+    """The alphanumeric tokens of a diff, as persistable_claim matches them."""
+    return set(_CLAIM_TOKEN.findall(diff))
+
+
+def persistable_claim(claim: str, diff_tokens: set[str]) -> str:
+    """The part of a reviewer's claim that may be written to the audit log. Membership decides, not secret shapes:
+    the claim is cut to printable ASCII, and every alphanumeric token survives only if it is a CLAIM_VOCABULARY word, a
+    number of at most six digits (a line) or a name-shaped token of the reviewed diff (diff_words, _claim_word); every
+    other token becomes CLAIM_MASK. The persisted text therefore holds no word that is not in this file or already in
+    the reviewed commits. Credential shapes are masked first (app.redact), so a secret the diff itself carries is not
+    rebuilt from its own surviving tokens."""
+    from app import redact   # stdlib-only, in the signer image; only the signer calls this, so the gateway never loads it
+    text = "".join(c if " " <= c <= "~" else "?" for c in claim[:MAX_CLAIM_CHARS])
+    text = redact.redact(text)
+    return _CLAIM_TOKEN.sub(lambda m: m[0] if _claim_word(m[0], diff_tokens) else CLAIM_MASK, text)
+
+
+def _claim_word(t: str, diff_tokens: set[str]) -> bool:
+    if t.lower() in CLAIM_VOCABULARY or (t.isdigit() and len(t) <= 6):
+        return True
+    # A diff token: a name, not a value. Digits only in short tokens; at most 40 characters and three camelCase humps,
+    # so a random mixed-case string copied from the diff does not survive either.
+    humps = sum(a.islower() and b.isupper() for a, b in zip(t, t[1:]))
+    return (t in diff_tokens and len(t) <= 40 and humps <= 3
+            and (t.isalpha() or len(t) <= MAX_CLAIM_DIGIT_TOKEN))
 
 
 def review_request(packet: dict, issued_at: str) -> bytes:

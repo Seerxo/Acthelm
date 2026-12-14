@@ -16,9 +16,10 @@ accepted only if it comes from the reviewer provider, matches the schema and cop
 The reviewer is fixed in this reviewed code, never chosen on the host (a root-chosen reviewer was withdrawn on
 2026-10-23): the provider asked is REVIEW_PROVIDER and the identity signed is REVIEWER_ID, which must be enrolled in
 the founder-signed policy and differ from every coder identity (release_gateway.verify_review). Each verdict's
-finding kinds, allowlisted reason codes (release_gateway.REASON_CODES), changed-path indices and hunk-validated line
-numbers are appended to the private 0600 log. The reviewer schema has no prose field; raw response envelopes and
-prompts are never persisted.
+finding kinds, allowlisted reason codes (release_gateway.REASON_CODES), changed-path indices, hunk-validated line
+numbers and each claim as release_gateway.persistable_claim leaves it (only review-vocabulary words, short numbers and
+name-shaped tokens of the reviewed diff; anything else masked) are appended to the private 0600 log. Raw response
+envelopes, prompts and the diff are never persisted.
 If a valid verdict cannot be recorded, nothing is signed. Standard library only.
 
 Usage (container): python -m app.review_signer
@@ -154,6 +155,7 @@ class Signer:
         locations = []
         lines = []
         reasons = []
+        claims = []
         count = 0
 
         if att["verdict"] == "INVALID":
@@ -172,6 +174,7 @@ class Signer:
             }
 
             findings = [f["kind"] for f in selected]
+            diff_tokens = rg.diff_words(packet["diff"])
             for f in selected:
                 # valid_review_output already resolved every location and reason; checked again, because only an
                 # allowlisted code and a resolved location may reach the log, and unrecorded means unsigned.
@@ -181,6 +184,7 @@ class Signer:
                 locations.append(index)
                 lines.append(f["line"] if index is not None else None)
                 reasons.append(f["reason_code"])
+                claims.append(rg.persistable_claim(f["claim"], diff_tokens))
 
             model = rg.REVIEW_MODEL
 
@@ -188,6 +192,7 @@ class Signer:
             "finding_locations": locations,
             "finding_lines": lines,
             "finding_reasons": reasons,
+            "finding_claims": claims,
             "finding_count": count,
             "findings_truncated": count > MAX_FINDINGS,
             "at": att["issued_at"],

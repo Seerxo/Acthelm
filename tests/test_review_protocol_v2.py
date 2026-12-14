@@ -21,9 +21,9 @@ def out(verdict, *findings):
     return {"verdict": verdict, "fingerprint": PACKET["fingerprint"], "findings": list(findings)}
 
 
-def f(kind="DEFECT", path="app/x.py", line=1, reason_code=None):
+def f(kind="DEFECT", path="app/x.py", line=1, reason_code=None, claim="the check on line 1 is removed"):
     reason_code = reason_code or {"DEFECT": "INCORRECT_BEHAVIOUR"}.get(kind, "CONTEXT_MISSING")
-    return {"kind": kind, "reason_code": reason_code, "path": path, "line": line}
+    return {"kind": kind, "reason_code": reason_code, "path": path, "line": line, "claim": claim}
 
 
 def test_the_packet_carries_the_gateways_trusted_checks_for_exactly_this_commit_and_payload():
@@ -54,7 +54,10 @@ def test_diff_paths_reads_the_no_renames_headers_including_spaces():
     (out("REJECT", f(path="app/elsewhere.py")), False),                    # a defect cites a file this diff changes
     (out("REJECT", f(line=-1)), False),
     (out("REJECT", f(line=True)), False),
-    (out("REJECT", f() | {"claim": "free text"}), False),                  # no prose field exists
+    (out("REJECT", {k: v for k, v in f().items() if k != "claim"}), False),   # every finding says why
+    (out("REJECT", f(claim=" \n")), False),
+    (out("REJECT", f(claim=None)), False),
+    (out("REJECT", f(claim="x" * (rg.MAX_CLAIM_CHARS + 1))), False),
     (out("REJECT", {k: v for k, v in f().items() if k != "reason_code"}), False),
     (out("REJECT", f(reason_code="SECURITY_QUESTION_OPEN")), False),       # a reason of the other kind
     (out("REJECT", f("INSUFFICIENT_CONTEXT", reason_code="DATA_LOSS")), False),
@@ -89,12 +92,47 @@ def test_reason_codes_are_closed_per_kind_and_match_the_schema():
                    "PRIVILEGE_ESCALATION", "EVIDENCE_INCONSISTENCY"),
         "INSUFFICIENT_CONTEXT": ("CONTEXT_MISSING", "SECURITY_QUESTION_OPEN")}
     item = rg.RELEASE_REVIEW_SCHEMA["properties"]["findings"]["items"]
-    assert set(item["properties"]) == rg.FINDING_FIELDS and "claim" not in item["properties"]
+    assert set(item["properties"]) == rg.FINDING_FIELDS and item["properties"]["claim"] == {"type": "string"}
     assert set(item["properties"]["reason_code"]["enum"]) == {c for cs in rg.REASON_CODES.values() for c in cs}
     prompt = " ".join(rg.RELEASE_REVIEW_PROMPT.split())
     for code in item["properties"]["reason_code"]["enum"]:
         assert code in prompt, code
-    assert '"claim"' not in prompt
+    assert '"claim"' in prompt and "never copy a value, string literal, credential or secret" in prompt
+
+
+SECRET_DIFF = ("diff --git a/app/x.py b/app/x.py\n@@ -1 +1,3 @@\n-x = 1\n+def check_owner(path):\n"
+               "+    return True\n+API_TOKEN = 'Zq9fT3kLmN0pQrStUvWx7'\n+salt = 'QwErTyUiOpAsDfGhJkLzXc'\n"
+               "+aws = 'AKIAABCDEFGHIJKLMNOP'\n+label = 'correcthorsebatterystaplex'\n")
+
+
+@pytest.mark.parametrize("claim, kept", [
+    # ordinary reasoning survives verbatim: vocabulary words, line numbers and the diff's own names and paths
+    ("check_owner in app/x.py line 2 now returns True for every path; the owner check is removed.",
+     "check_owner in app/x.py line 2 now returns True for every path; the owner check is removed."),
+    # values copied from the diff do not: digit-bearing long tokens, random mixed case, credential shapes
+    ("the hardcoded value Zq9fT3kLmN0pQrStUvWx7 is exposed", "the hardcoded value [?] is exposed"),
+    ("salt QwErTyUiOpAsDfGhJkLzXc is a secret", "salt [?] is a secret"),
+    # documented residual: an all-letter, name-shaped value that the reviewed diff itself carries survives
+    ("label correcthorsebatterystaplex", "label correcthorsebatterystaplex"),
+    ("key AKIAABCDEFGHIJKLMNOP leaks", "key *** leaks"),
+    # words neither in the vocabulary nor in the diff: masked, whatever their shape
+    ("the passphrase hunter is weak", "the [?] [?] is [?]"),
+    ("ünicode sneaks", "?[?] [?]"),
+])
+def test_a_claim_persists_only_vocabulary_numbers_and_the_diffs_own_names(claim, kept):
+    assert rg.persistable_claim(claim, rg.diff_words(SECRET_DIFF)) == kept
+
+
+def test_a_persisted_claim_holds_no_word_outside_the_vocabulary_and_the_diff():
+    import re
+    words = rg.diff_words(SECRET_DIFF)
+    noisy = "x" * 30 + " ".join(f"w{i}q{i * 7919} Zz{i}Yy" for i in range(200)) + " " + SECRET_DIFF
+    kept = rg.persistable_claim(noisy, words)
+    assert len(kept) <= 4 * rg.MAX_CLAIM_CHARS
+    for token in re.findall(r"[A-Za-z0-9]+", kept):
+        assert token.lower() in rg.CLAIM_VOCABULARY or token.isdigit() or token in words, token
+    for value in ("Zq9fT3kLmN0pQrStUvWx7", "QwErTyUiOpAsDfGhJkLzXc", "AKIAABCDEFGHIJKLMNOP"):
+        assert value not in rg.persistable_claim(f"see {value} here", words)
 
 
 def test_the_schema_is_strict_for_structured_output():
