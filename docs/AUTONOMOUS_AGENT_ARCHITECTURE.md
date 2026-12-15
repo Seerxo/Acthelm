@@ -440,7 +440,8 @@ Stage C's worker closes the import by itself, in a fixed order (`app/stage_c_clo
 
 1. Reconcile first. A run still going, a merge outcome UNKNOWN, a merge GitHub made that was never recorded, or an unknown
    publication means nothing is closed (state `CLOSE_WAITING_RECONCILE` with the reason); the PR is read and recorded
-   (`handoff.close_pr_observed`) where GitHub can say.
+   (`handoff.close_pr_observed`) where GitHub can say. For an unknown merge, "still open" counts only 10 minutes after the
+   attempt (`MERGE_SETTLE`): the timed-out call may still complete. A merge GitHub completes after that is not noticed.
 2. Then close: the import is `CLOSED`; the Stage C task is DONE when its pipeline recorded MERGED, else CANCELLED. The merge facts are stored.
 3. Idempotent and bounded: state is persisted (`handoff-close:<id>`), retried with backoff, `CLOSE_BLOCKED` after 12 attempts
    until the founder calls `POST /tasks/{key}/close-retry`. Production reads Stage C's closed report once more (bounded;

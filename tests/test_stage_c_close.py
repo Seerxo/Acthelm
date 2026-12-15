@@ -148,9 +148,36 @@ def test_the_pr_is_read_and_recorded_before_the_close_and_then_the_merge_is_reco
 def test_an_open_pr_at_close_is_a_resolved_fact_not_a_wait(j, monkeypatch):
     commit, gh = unknown(j, monkeypatch)
     j.close(j.keys[0], "CANCELLED")
-    out = tick(j, gh.facts)                                              # GitHub says: still open, not merged
+    later = datetime.now(timezone.utc) + sc.MERGE_SETTLE
+    out = tick(j, gh.facts, now=later)                                   # GitHub says: still open, not merged, long after
     assert out == [{"task": j.imp.key, "outcome": sc.CLOSED, "status": "CANCELLED"}]
     assert close_row(j)["facts"]["pr_open_at_close"] is True and close_row(j)["facts"]["merged"] is False
+
+
+def test_open_pr_too_soon_waits(j, monkeypatch):
+    commit, gh = unknown(j, monkeypatch)
+    j.close(j.keys[0], "CANCELLED")
+    assert tick(j, gh.facts) == [{"task": j.imp.key, "outcome": sc.WAITING, "reason": "merge_unknown"}]
+    assert close_row(j)["facts"] == {}                                   # nothing is stated as "not merged" while waiting
+    gh.merged = True                                                     # the timed-out call completes after that read
+    out = tick(j, gh.facts, now=datetime.now(timezone.utc) + sc.MERGE_SETTLE)
+    assert out[0]["reason"] == "merge_not_recorded" and _audits(j, "handoff.import_closed") == []
+
+
+def test_closed_unmerged_pr_resolves(j, monkeypatch):
+    commit, gh = unknown(j, monkeypatch)
+    j.close(j.keys[0], "CANCELLED")
+    out = tick(j, lambda number: {**gh.facts(number), "state": "closed"})
+    assert out[0]["outcome"] == sc.CLOSED and close_row(j)["facts"]["pr_open_at_close"] is False
+
+
+def test_open_pr_never_sticks_the_close(j, monkeypatch):
+    commit, gh = unknown(j, monkeypatch)
+    j.close(j.keys[0], "CANCELLED")
+    now, n = datetime.now(timezone.utc), 0
+    while tick(j, gh.facts, now=now)[0]["outcome"] == sc.WAITING:        # every read exactly when it is due
+        now, n = h._utc(close_row(j)["next_check_at"]), n + 1
+    assert close_row(j)["state"] == sc.CLOSED and n < sc.MAX_ATTEMPTS / 2
 
 
 def test_a_run_still_going_blocks_the_close(j):

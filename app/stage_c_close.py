@@ -6,7 +6,8 @@ Stage C (receiver) worker tick, per withdrawn import:
   1. RECONCILE FIRST. Never close over an unresolved external write: a run still going, a merge outcome UNKNOWN (the C6
      executor's call timed out), a merge GitHub made that was never recorded (MERGE_NOT_RECORDED), or a publication whose
      result is unknown (PR_FAILED). Where GitHub can say, the PR is read and the facts are recorded
-     (`handoff.close_pr_observed`); that read is what resolves an unknown. Until resolved the import is
+     (`handoff.close_pr_observed`); that read is what resolves an unknown. "Still open" resolves an unknown merge only
+     MERGE_SETTLE after the attempt: a call that timed out here can still complete on GitHub. Until resolved the import is
      CLOSE_WAITING_RECONCILE with the reason, visible on Stage C's Desk and in the report production reads.
   2. Then close: the import record is CLOSED (it was withdrawn: no grant, no claim, no run), and the Stage C task status
      follows the facts: DONE when its pipeline recorded MERGED, else CANCELLED. The facts (PR, merge commit, the
@@ -33,6 +34,12 @@ KEY_PREFIX = "handoff-close:"
 MAX_ATTEMPTS = 12
 MAX_PER_TICK = 3
 FINAL_FETCH_ATTEMPTS = 20
+# How old a merge attempt must be before "the PR is open" means it did not merge. The executor's own bounds end its merge
+# call within about 4 minutes of the attempt's audit row (reads, token, re-check, then the 37 s call), and its token is
+# revoked right after. The rest is margin for GitHub finishing a request it already accepted. We know no hard bound for
+# that, so this is a residual limit: a merge it completes even later is NOT noticed, and the closed task keeps
+# merged=false with pr_open_at_close=true. The backoff below passes this age by the 6th of MAX_ATTEMPTS.
+MERGE_SETTLE = timedelta(minutes=10)
 ACTOR = "stage-c-close"
 WAITING, BLOCKED, CLOSED = "CLOSE_WAITING_RECONCILE", "CLOSE_BLOCKED", "CLOSED"
 
@@ -81,14 +88,16 @@ def _stage(task: models.Task) -> str | None:
     return ((task.context or {}).get("improvement") or {}).get("stage")
 
 
-def _merge_unresolved(db: Session, task: models.Task) -> bool:
-    """The C6 executor started a merge (or timed out) that no completion followed."""
+def _merge_unresolved(db: Session, task: models.Task) -> datetime | None:
+    """When the C6 executor last started a merge (or timed out) that no completion followed; None when there is none."""
     rows = list(db.scalars(select(models.AuditLog).where(
         models.AuditLog.entity_key == task.key, models.AuditLog.action.in_((
             "improvement.merge_executor.started", "improvement.merge_executor.unknown", "improvement.merge_completed")))
         .order_by(models.AuditLog.id)))
     last = next((r for r in reversed(rows)), None)
-    return last is not None and last.action != "improvement.merge_completed" and _stage(task) != "MERGED"
+    if last is None or last.action == "improvement.merge_completed" or _stage(task) == "MERGED":
+        return None
+    return last.occurred_at if last.occurred_at.tzinfo else last.occurred_at.replace(tzinfo=timezone.utc)
 
 
 def _observe(db: Session, task: models.Task, facts_fn, now: datetime) -> dict | None:
@@ -115,11 +124,14 @@ def unresolved(db: Session, task: models.Task, *, facts_fn=None, lookup_fn=None,
                                                   models.AgentRun.status == enums.AgentRunStatus.STARTED).limit(1)):
         return "run_in_progress", facts
     error = task.error or ""
-    unknown_merge = _merge_unresolved(db, task)
-    if error.startswith(stage_c_ci.MERGE_NOT_RECORDED) or unknown_merge:
+    attempted = _merge_unresolved(db, task)
+    if error.startswith(stage_c_ci.MERGE_NOT_RECORDED) or attempted:
         seen = _observe(db, task, facts_fn, now)
         if seen is None:
             return ("merge_not_recorded" if error.startswith(stage_c_ci.MERGE_NOT_RECORDED) else "merge_unknown"), facts
+        if attempted and not seen["merged"] and seen["state"] != "closed" and (
+                seen["state"] != "open" or now - attempted < MERGE_SETTLE):
+            return "merge_unknown", facts           # open this soon is not an answer (a closed PR can no longer merge)
         facts.update(seen)
         if seen["merged"] and _stage(task) != "MERGED":
             return "merge_not_recorded", facts      # GitHub merged it, the pipeline has not recorded it yet: reconcile first
