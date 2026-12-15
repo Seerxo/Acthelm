@@ -220,7 +220,8 @@ public source → CI runner → artifact → release gateway → production host
       published. Production with the feature off issues none, so a Stage C with it on publishes nothing, not even under
       a founder publication grant: turn it on on both sides, or on neither.
     - Residual: with the feature off on Stage C, a founder-granted publication asks for no permit, so production
-      cannot know of it and applies a close at lease expiry without checking GitHub. That PR cannot merge through Acthelm (merge gate), but it stays open until the founder closes it.
+      cannot know of it and applies a close at lease expiry without checking GitHub. That PR
+      cannot merge through Acthelm (merge gate), but it stays open until the founder closes it.
     - The same per-write timing residual as B1 applies after each permit.
   - *Why it stays:* the permit and the GitHub write cannot be one transaction.
   - *Compensating control:*
@@ -232,6 +233,9 @@ public source → CI runner → artifact → release gateway → production host
     - After a withdrawal, the cleanup also covers the delivery-evidence commits. A push or PR creation that GitHub
       completed after its local timeout, or a founder-granted publication, is found and closed even when no permit
       outcome recorded it. With the feature off, that discovery does not run: it stays the #105 residual.
+    - Every PR creation of an import, automatic or founder-granted, feature on or off, is recorded on Stage C before it
+      starts (`publish_used`), so an empty GitHub answer ends a cleanup only when none was started or the re-check
+      refused it before it was sent.
   - *Detection:* Desk `close_state` CLEANUP_PENDING; `handoff.publish_permit`, `handoff.publish_permit_used`,
     `handoff.cleanup` and `handoff.cleanup_verified` audits.
   - *Evidence:* `tests/test_r4a2b.py`.
@@ -239,7 +243,7 @@ public source → CI runner → artifact → release gateway → production host
   - *Bound:* a state, not a time window. "No PR found", an unreadable answer or elapsed time never resolve it. It is
     resolved only when GitHub lists a PR of that commit, now closed, or by the founder.
   - *Why it stays:* a crashed run cannot prove whether GitHub created the PR.
-  - *Evidence:* `test_cleanup_unresolved`.
+  - *Evidence:* `test_cleanup_unresolved`, `test_founder_pr_unknown`.
 - **B5 handoff: a CI repair of an imported task is not published.**
   - *Bound:* a state, not a time window. The task ends BLOCKED (PR_FAILED, recovery mismatch) or waits in REVIEW, and
     nothing is pushed.

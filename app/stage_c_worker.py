@@ -484,13 +484,15 @@ def execute(db, task, spec, usable):
                             raise PublishedPRRefused(denial)
                         # R4a-2b on: every write of an import, automatic or founder-granted, also needs production's
                         # committed permit for exactly it (it waits without holding locks), so production's close waits
-                        # for its cleanup; the authority is re-checked after the wait.
-                        if kind is not None and stage_c_handoff.auto_publish_enabled():
+                        # for its cleanup; the authority is re-checked after the wait. On or off, the write is recorded
+                        # and committed before it starts.
+                        if kind is not None:
                             if denial := stage_c_handoff.publication_permit(db, task, run.id, publishing, wait, kind):
                                 db.commit()
                                 raise PublishedPRRefused(denial)
                             if not owns() or (denial := stage_c_handoff.publication_denial(db, task, run.id, publishing,
                                                                                          kind)):
+                                stage_c_handoff.publication_not_sent(db, task, run.id)
                                 db.commit()
                                 raise PublishedPRRefused(denial or "task_changed")
                     return stage_c_runner.publish(db, task, job, diff, worktree,

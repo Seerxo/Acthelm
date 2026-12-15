@@ -251,12 +251,13 @@ def test_open_permit_signed(w):
     assert _hv(w, old["id"]).get("open_publish") is None
 
 
-@pytest.mark.parametrize("case", ["auto", "outage", "founder"])
+@pytest.mark.parametrize("case", ["auto", "outage", "founder", "refused"])
 def test_auto_chain(w, tmp_path, case):
     """P1 end to end: a founder-armed coding grant's run records its delivery evidence, then publishes that exact
     commit through publish(), each write (push, PR creation) under its own committed permit, and the PR is recorded for
     cleanup. Production unreachable: no permit, nothing pushed, the evidence stays for a founder publication grant, whose run takes the same
-    permits and leaves the same record (founder)."""
+    permits and leaves the same record (founder). A revocation right after the PR creation's permit: the re-check stops
+    it, and the record says it was never sent (refused)."""
     from app import stage_c_worker
     from tests.test_b5 import _chain_worker, _run
     with Session(w.prod) as s:
@@ -270,6 +271,15 @@ def test_auto_chain(w, tmp_path, case):
     if case == "outage":
         w.mp.setattr(h, "PERMIT_WAIT", timedelta(0))
     w.mp.setattr(stage_c_worker.time, "sleep", lambda s: _poll_now(w) if case != "outage" else None)
+    permit = h.publication_permit
+
+    def revoked_after(db, task, run_id, change, wait, kind="pr"):
+        denial = permit(db, task, run_id, change, wait, kind)
+        if kind == "pr":
+            assert control.revoke_pilot_authorization(db, actor=FID)
+        return denial
+    if case == "refused":
+        w.mp.setattr(h, "publication_permit", revoked_after)
     out = _run(w)
     if case == "founder":   # the unarmed coding run only delivers; the founder's grant then names that commit
         assert out["verdict"] == "DELIVERY_READY" and hooks["opened"] == [], out
@@ -285,6 +295,10 @@ def test_auto_chain(w, tmp_path, case):
     if case == "outage":
         assert out["verdict"] == "PUBLISHED_PR_REFUSED" and ls == [] and hooks["opened"] == [], out
         assert not hv.get("publish_used")
+        return
+    if case == "refused":
+        assert out["verdict"] == "PUBLISHED_PR_REFUSED" and hooks["opened"] == [], out
+        assert [(u["kind"], u["outcome"]) for u in hv["publish_used"]] == [("push", "NONE"), ("pr", "NONE")]
         return
     assert out["verdict"] == "PR_OPEN", out
     commit = ev.after["commit"]
@@ -409,3 +423,33 @@ def test_founder_unpublished_closes(w):
     assert w.prod_task().status == enums.TaskStatus.CANCELLED
     with w.on("sc"), Session(w.sc) as s:
         assert h.cleanup_withdrawn(s, lambda b, c: {})[0]["cleanup"] == "DONE"
+
+
+@pytest.mark.parametrize("flag", ["true", "false"])
+def test_founder_pr_unknown(w, monkeypatch, flag):
+    """C1: a founder-granted PR creation is recorded before it starts, also while the feature is off, so one that
+    completes after its local timeout is never ended by an empty GitHub answer."""
+    old, imp = _founder_run(w)
+    monkeypatch.setenv(h.AUTO_PUBLISH_FLAG, flag)
+    assert _permit(w, imp) is None                        # recorded; then the creation times out locally
+    monkeypatch.setenv(h.AUTO_PUBLISH_FLAG, "true")
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.cleanup_withdrawn(s, lambda b, c: {})[0]["cleanup"] == "PENDING"
+        assert h.cleanup_withdrawn(s, lambda b, c: {12: "closed"})[0]["cleanup"] == "DONE"   # the late PR
+
+
+def test_pr_not_sent(w):
+    """A PR creation the re-check after its permit refused was never sent: it holds no cleanup open; another run's
+    refusal resolves nothing."""
+    old, imp = _founder_run(w)
+    assert _permit(w, imp) is None
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    with w.on("sc"), Session(w.sc) as s:
+        task = s.get(models.Task, imp.id)
+        for run, state in ((_rid(w, imp) + 1, "PENDING"), (_rid(w, imp), "DONE")):
+            h.publication_not_sent(s, task, run)
+            s.commit()
+            assert h.cleanup_withdrawn(s, lambda b, c: {})[0]["cleanup"] == state

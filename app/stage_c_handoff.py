@@ -1987,12 +1987,14 @@ def publication_permit(db: Session, task, run_id: int, change: str, wait: Callab
     closed). The caller re-checks its authority afterwards (its row lock was released while waiting).
     Two grants may ask: an armed coding grant, and the founder's publication grant for exactly `change`. The founder's
     grant authorizes Stage C's write, but production holds the founder's close: only its committed permit
-    (publication_permitted) makes that close wait for the cleanup of what was published (_finalize)."""
+    (publication_permitted) makes that close wait for the cleanup of what was published (_finalize).
+    Every write is recorded (publish_used) and committed before it starts, so a PR creation that completes after its
+    local timeout is never taken for "nothing published" (_cleanup_state). With the feature off, a founder-granted write
+    is only recorded: production issues no permit then."""
     rec = import_record(db, task)
     if rec is None or not rec[0]:
         return "stage_c_handoff_not_imported"
-    if not auto_publish_enabled() or not (
-            auto_publish_armed(db, task, run_id) or publish_grant(db, task, run_id) == change):
+    if not (auto_publish_armed(db, task, run_id) or publish_grant(db, task, run_id) == change):
         return PUBLICATION_OFF
     hid = rec[0]
     if not isinstance(change, str) or not re.fullmatch(_SHA40, change) or kind not in ("push", "pr"):
@@ -2014,14 +2016,17 @@ def publication_permit(db: Session, task, run_id: int, change: str, wait: Callab
         used = [u for u in hv.get("publish_used") or [] if isinstance(u, dict)]
         bound = isinstance(req, dict) and all(req.get(k) == v for k, v in binding.items())
         # Single use: a used request is cleared, so a replayed permit never matches the next request's fresh nonce.
-        if bound and got.get("nonce") == req.get("nonce") and got.get("change") == change:
+        permitted = bound and got.get("nonce") == req.get("nonce") and got.get("change") == change
+        if permitted or not auto_publish_enabled():
             # A push creates no PR (outcome NONE); a PR creation's outcome is UNKNOWN until the run records it
             # (record_publication) or a later cleanup finds the PR.
-            use = {"nonce": req["nonce"], "change": change, "run": run_id, "at": _now(None).isoformat(), "kind": kind,
+            use = {"nonce": req["nonce"] if permitted else None, "change": change, "run": run_id,
+                   "at": _now(None).isoformat(), "kind": kind,
                    "outcome": "NONE" if kind == "push" else "UNKNOWN"}
             row.value = {**hv, "publish_request": None, "publish_used": (used + [use])[-50:]}
-            audit.record(db, actor="company-worker", action="handoff.publish_permit_used", entity_type="task",
-                         entity_key=task.key, task_id=task.id, after={"id": hid, **use, "seq": hv.get("seq")})
+            audit.record(db, actor="company-worker", entity_type="task", entity_key=task.key, task_id=task.id,
+                         action="handoff.publish_permit_used" if permitted else "handoff.publish_attempt",
+                         after={"id": hid, **use, "seq": hv.get("seq")})
             db.commit()
             return None
         if not bound:
@@ -2030,6 +2035,20 @@ def publication_permit(db: Session, task, run_id: int, change: str, wait: Callab
         if time.monotonic() >= deadline:
             return "stage_c_publication_permit_missing"
         wait(PERMIT_STEP_S)
+
+
+def publication_not_sent(db: Session, task, run_id: int) -> None:
+    """Stage C worker: the authority re-check after publication_permit refused the PR creation, so run `run_id` never
+    sent it. Its recorded outcome becomes NONE; left UNKNOWN, it would hold a later cleanup PENDING for a PR that cannot
+    exist. Only that refusal says so, never an error or timeout of the creation itself. Caller commits."""
+    rec = import_record(db, task)
+    row = _row(db, rec[0], lock=True) if rec is not None and rec[0] else None
+    hv = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
+    used = [dict(u) if isinstance(u, dict) else u for u in hv.get("publish_used") or []]
+    last = used[-1] if used and isinstance(used[-1], dict) else {}
+    if last.get("kind") == "pr" and last.get("run") == run_id and last.get("outcome") == "UNKNOWN":
+        last["outcome"] = "NONE"
+        row.value = {**hv, "publish_used": used}
 
 
 def record_publication(db: Session, task, change: str, pr_url: str) -> None:
@@ -2056,14 +2075,18 @@ def _cleanup_state(hv: dict, found: dict[int, str] | None) -> str:
     """DONE only when every permitted PR creation's outcome is explicitly known and its PR is confirmed not open.
     `found`: the PRs of the branch whose head is a commit this service was permitted to publish (number -> state,
     all now closed). A CREATED PR must be listed; an UNKNOWN outcome needs at least one listed PR of its commit. "No PR
-    found" is never proof; a failed or unreadable GitHub answer stays PENDING. Elapsed time never decides it."""
+    found" is never proof; a failed or unreadable GitHub answer stays PENDING. Elapsed time never decides it.
+    An import with a delivery commit but no recorded PR creation never started one, automatic or founder-granted
+    (publication_permit records each before it starts), so an empty answer ends it. NONE: refused before it was sent
+    (publication_not_sent)."""
     if found is None:
         return "PENDING"
     for use in hv.get("publish_used") or []:
         if not isinstance(use, dict) or use.get("kind") not in ("push", "pr"):
             return "PENDING"   # an unreadable permit record: unknown
-        if use["kind"] == "pr" and not ((use.get("outcome") == "CREATED" and use.get("pr") in found)
-                                        or (use.get("outcome") == "UNKNOWN" and found)):
+        if use["kind"] == "pr" and use.get("outcome") != "NONE" and not (
+                (use.get("outcome") == "CREATED" and use.get("pr") in found)
+                or (use.get("outcome") == "UNKNOWN" and found)):
             return "PENDING"
     return "DONE"
 
