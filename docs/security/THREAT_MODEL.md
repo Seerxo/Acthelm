@@ -183,12 +183,18 @@ public source → CI runner → artifact → release gateway → production host
   - *Effect:* `merge_denial`, `run_denial`, `grant_denial` and `publication_denial` refuse that task whenever the
     revocation is newer than its delivery evidence or grant issue. Only a NEW audited issuance or delivery after it
     is unaffected.
+  - *Native tasks* (not imported) are covered at the same points: a claim (a revocation newer than the one-task grant's
+    issue), the steps of a run going at the revocation, and the merge gate (newer than the newest publication). A
+    standing authorization never lets a revoked task run again, however new it is: only a new one-task authorization
+    does. A merge GitHub already made is still recorded.
   - It is keyed by the task, never by the singleton grant row: another task's authorization never clears or shadows
     it, and it survives restarts.
   - *In-flight operations:* a push, PR creation or merge already in flight is never restarted. Its run is recorded
     pending-unknown, and the reconcile reads GitHub for the delivery commit's PRs and records the facts once
     (`investigate_revoked`).
-  - *Evidence:* `tests/test_b5.py::test_task_revocation`, `test_task_revocation_in_flight`.
+  - *Evidence:* `tests/test_b5.py::test_task_revocation`, `test_task_revocation_in_flight`;
+    `tests/test_stage_c_standing.py::test_native_revoked_claim`, `test_native_revoked_run`;
+    `tests/test_stage_c_ci.py::test_native_revoked_merge`.
 - **B5 handoff: a green import PR waits while production's lease is stale or short.**
   - *Bound:* after a renewal outage, until the next successful renewal. Failed renewals back off up to MAX_BACKOFF
     (15 min), so a green PR can wait about that long after the outage ends, plus one reconcile tick. While production

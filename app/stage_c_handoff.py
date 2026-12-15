@@ -1755,13 +1755,18 @@ def merge_denial(db: Session, task, head: str | None = None, margin: timedelta =
     publication grant) or the delivery's grant nonce. A later authorization of
     another task changes none of these. The founder's own merge approval stays required (stage_c_ci,
     merge_authorization): a matching commit alone never authorizes a merge. The lease must also have `margin` left
-    (MERGE_LEASE_MARGIN for a merge; publication_denial passes none). None for a native task.
+    (MERGE_LEASE_MARGIN for a merge; publication_denial passes none). A native task has no handoff: only the founder's
+    per-task revocation after its newest publication (the PR_OPEN audit) refuses it here.
     `recording`: GitHub already merged the PR, so only the immutable binding is checked (the newest delivery evidence
     names this handoff and repository, and its commit is the merged head). Authority (lease, withdrawal, close,
     revocation) is needed to cause a merge, never to record one that happened."""
     rec = import_record(db, task)
     if rec is None:
-        return None
+        opened = next((r.id for r in db.scalars(select(models.AuditLog).where(
+            models.AuditLog.action == "improvement.advance", models.AuditLog.entity_type == "task",
+            models.AuditLog.entity_key == task.key, models.AuditLog.task_id == task.id)
+            .order_by(models.AuditLog.id.desc())) if (r.after or {}).get("stage") == "PR_OPEN"), 0)
+        return TASK_REVOKED if not recording and task_revoked(db, task, opened, head) else None
     hid, hv = rec
     now = _now(None)
     if not recording and (denial := _import_denial(db, task, hv, now)):
@@ -1897,17 +1902,19 @@ def _grant_issue_id(db: Session, gv: dict) -> int:
                         and after.get("issued_at") == gv.get("issued_at")) else 0
 
 
-def task_revoked(db: Session, task, after_id: int, head: str | None = None) -> bool:
+def task_revoked(db: Session, task, after_id: int, head: str | None = None, run_id: int | None = None) -> bool:
     """The founder revoked this task's Stage C authority after audit row `after_id` (the delivery evidence, or the
     grant's issue): a persistent, founder-only, task-scoped record (revoke_task_authority). A head-scoped revocation
     blocks only that delivery head. Another task's authorization never clears or shadows it: it is keyed by this
-    task, never by the singleton grant row. Only a newer issuance or delivery after it is unaffected."""
+    task, never by the singleton grant row. Only a newer issuance or delivery after it is unaffected.
+    `run_id`: only a revocation that found that run still going."""
     for r in db.scalars(select(models.AuditLog).where(
             models.AuditLog.action == TASK_REVOKE, models.AuditLog.entity_type == "task",
             models.AuditLog.entity_key == task.key, models.AuditLog.task_id == task.id,
             models.AuditLog.id > (after_id or 0))):
         scoped = (r.after or {}).get("delivery_head")
-        if approval_identity.is_founder_id(r.actor) and (scoped is None or (head is not None and scoped == head)):
+        if (approval_identity.is_founder_id(r.actor) and (scoped is None or (head is not None and scoped == head))
+                and (run_id is None or run_id in ((r.after or {}).get("pending_unknown_runs") or []))):
             return True
     return False
 
@@ -1915,9 +1922,11 @@ def task_revoked(db: Session, task, after_id: int, head: str | None = None) -> b
 def revoke_task_authority(db: Session, task, *, founder: str, reason: str, delivery_head: str | None = None) -> dict:
     """The founder's per-task revocation (POST /stage-c/tasks/{key}/revoke-authority): an append-only audit row that
     merge_denial, run_denial, grant_denial and publication_denial honour for this task from now on (a NEW audited
-    issuance or delivery after it is unaffected). External operations still in flight (a STARTED run's push, PR
-    creation or merge) are never restarted: they are recorded as pending-unknown, and the reconcile investigates their
-    outcome (investigate_revoked) and records the facts. Caller commits."""
+    issuance or delivery after it is unaffected). A native task too: its claims (control._authorization_denial, and
+    never again by a standing authorization), its run going now (run_denial) and its merge (merge_denial).
+    External operations still in flight (a STARTED run's push, PR creation or merge) are never restarted: they are
+    recorded as pending-unknown, and the reconcile investigates their outcome (investigate_revoked) and records the
+    facts. Caller commits."""
     if not approval_identity.is_founder_id(founder):
         raise PermissionError("only a verified founder identity may revoke a task's Stage C authority")
     if delivery_head is not None and not re.fullmatch(_SHA40, delivery_head):
@@ -2207,10 +2216,11 @@ def run_denial(db: Session, task, run_id: int | None) -> str | None:
     grant and claim checks (_import_denial), plus the grant that run actually consumed: the pilot
     grant was consumed by that run, its claim nonce is the one recorded at that claim (record_consumption), and it is
     still this import's, not revoked, and issued under the lease that is current now. A later-created, unused or
-    other run's grant is refused; a run whose lease lapsed, even briefly, never continues. None for a native task."""
+    other run's grant is refused; a run whose lease lapsed, even briefly, never continues. A native run (one-task or
+    standing grant) is refused only by a per-task revocation that found it going; its claim checked the earlier ones."""
     rec = import_record(db, task)
     if rec is None:
-        return None
+        return TASK_REVOKED if type(run_id) is int and task_revoked(db, task, 0, run_id=run_id) else None
     if denial := _import_denial(db, task, rec[1], _now(None)):
         return denial
     grant = db.get(models.ControlState, control.PILOT_AUTHORIZATION)
@@ -2240,7 +2250,7 @@ def grant_denial(db: Session, task, value: dict, now: datetime | None = None, lo
     """An imported task's pilot grant must be issued for exactly this handoff and digest (and its issue audit must
     say so), and _import_denial must find nothing. There is no standing-grant fallback. A claim passes lock=True: the
     handoff row is then read under its lock (task -> grant -> handoff row), so a concurrent "open" (new lease or
-    nonce) or withdrawal is serialized with the spend."""
+    nonce) or withdrawal is serialized with the spend. None for a native task: control checks its grants."""
     rec = import_record(db, task, lock=lock)
     if rec is None:
         return None

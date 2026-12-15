@@ -158,6 +158,10 @@ def _authorization_denial(db: Session, row, task_key: str, sha: str, now: dateti
         return "stage_c_authorization_consumed"
     if now >= expires:
         return "stage_c_authorization_expired"
+    from app import stage_c_handoff  # late: stage_c_handoff imports this module
+    task = db.scalar(select(models.Task).where(models.Task.key == task_key))
+    if task is not None and stage_c_handoff.task_revoked(db, task, stage_c_handoff._grant_issue_id(db, value)):
+        return stage_c_handoff.TASK_REVOKED   # revoked for this task after this grant's issue, native or imported
     return None
 
 
@@ -328,6 +332,13 @@ def _task_paths(task):
     return scope.get("paths") if isinstance(scope, dict) else None
 
 
+def _standing_task_denial(db: Session, task) -> str | None:
+    """A standing authorization names files, never a task, so it does not give back what the founder revoked for this
+    one task: only a newer one-task authorization does."""
+    from app import stage_c_handoff  # late: stage_c_handoff imports this module
+    return stage_c_handoff.TASK_REVOKED if stage_c_handoff.task_revoked(db, task, 0) else None
+
+
 def _standing_denial(db: Session, row, wanted, sha: str, now: datetime) -> str | None:
     """Deterministic and model-free; anything missing, malformed or out of scope is a denial."""
     if row is None:
@@ -368,7 +379,7 @@ def write_authorization_denial(db: Session, task, sha: str, now: datetime | None
     if pilot is None:
         return None
     row = db.get(models.ControlState, STANDING_AUTHORIZATION)
-    standing = _standing_denial(db, row, _task_paths(task), sha, now)
+    standing = _standing_denial(db, row, _task_paths(task), sha, now) or _standing_task_denial(db, task)
     if standing is None:
         return None
     # Both forms deny; the decision is made above and only the reported reason is chosen here. Report the
@@ -449,7 +460,7 @@ def consume_write_authorization(db: Session, task, sha: str, run_id: int, now: d
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == STANDING_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
     now = after_locks(now)
-    denial = _standing_denial(db, row, _task_paths(task), sha, now)
+    denial = _standing_denial(db, row, _task_paths(task), sha, now) or _standing_task_denial(db, task)
     if denial:
         return write_authorization_denial(db, task, sha, now) or denial
     before = dict(row.value)

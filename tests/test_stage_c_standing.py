@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from app import control, models, stage_c_worker, worker
+from app import control, enums, models, stage_c_handoff, stage_c_worker, worker
 from tests.test_coder_launch import CFG, FakeProcess, L  # noqa: F401 (fixture)
 from tests.test_founder_authorization import (ASSERT, CALLERS, FID, SHA, _c, _founder, env)  # noqa: F401 (fixture)
 from tests.test_stage_c_worker import (_same_repository_publishing, FOUNDER_ID, SHA_A, SHA_B, armed, assert_untouched, authorization, tick)
@@ -400,3 +400,43 @@ def test_denied_authorization_with_capacity_output_never_claims_or_refunds(L, mo
     assert results == [] and refunds == [] and standing(db).value["used"]["count"] == 0
     assert "stage-c.standing.consume" not in audit_actions(db)
     assert "stage-c.standing.refund" not in audit_actions(db)
+
+
+# ------------------------------------------------------------------------------- the founder's per-task revocation
+def _revoke(db, task, **kw):
+    stage_c_handoff.revoke_task_authority(db, task, founder=FOUNDER_ID, reason="x", **kw)
+    db.commit()
+
+
+def test_native_revoked_claim(monkeypatch, tmp_path):
+    """A native task the founder revoked is never claimed again, by its one-task grant or a standing one however new;
+    only a newer one-task authorization lets it run. A revocation of one delivery head stops no claim."""
+    db, task, ps = armed(monkeypatch, tmp_path)
+    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    _revoke(db, task, delivery_head="d" * 40)
+    assert control.write_authorization_denial(db, task, SHA_A) is None
+    _revoke(db, task)
+    for standing_grant in (False, True):
+        if standing_grant:
+            control.issue_standing(db, [PATH], SHA_A, founder=FOUNDER_ID, max_per_day=2)
+        assert control.write_authorization_denial(db, task, SHA_A) == stage_c_handoff.TASK_REVOKED
+        assert control.consume_write_authorization(db, task, SHA_A, 1) == stage_c_handoff.TASK_REVOKED
+    assert authorization(db).value["consumed_at"] is None and standing(db).value["used"]["count"] == 0
+    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    assert control.consume_write_authorization(db, task, SHA_A, 2) is None
+
+
+def test_native_revoked_run(monkeypatch, tmp_path):
+    """A native run going at the revocation stops at its next step, also after a new authorization; a later run does
+    not."""
+    db, task, ps = armed(monkeypatch, tmp_path)
+    runs = [models.AgentRun(task_id=task.id, status=enums.AgentRunStatus.STARTED) for _ in range(2)]
+    db.add(runs[0])
+    db.commit()
+    assert stage_c_handoff.run_denial(db, task, runs[0].id) is None
+    _revoke(db, task)
+    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    db.add(runs[1])
+    db.commit()
+    assert stage_c_handoff.run_denial(db, task, runs[0].id) == stage_c_handoff.TASK_REVOKED
+    assert stage_c_handoff.run_denial(db, task, runs[1].id) is None

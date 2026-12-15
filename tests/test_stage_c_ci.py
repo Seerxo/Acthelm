@@ -976,3 +976,23 @@ def test_ready_rechecks_full_review_binding_while_ci_reruns(changed):
     out = _ingest(db, task, facts(PENDING, complete=False))
     assert out["outcome"] == "BLOCKED" and task.status == enums.TaskStatus.BLOCKED
     assert out["reasons"]
+
+
+@pytest.mark.parametrize("head", [None, SHA, "d" * 40], ids=["task", "head", "other"])
+def test_native_revoked_merge(head):
+    """The founder's per-task revocation refuses a native task's merge (all of it, or that one head), keeps refusing
+    it, and never stops recording a merge GitHub already made; a publication after it is unaffected."""
+    from app import stage_c_handoff
+    db, t = _ready()
+    stage_c_handoff.revoke_task_authority(db, t, founder="founder:access:founder@example.invalid", reason="x",
+                                          delivery_head=head)
+    expected = None if head == "d" * 40 else stage_c_handoff.TASK_REVOKED
+    assert stage_c_handoff.merge_denial(db, t, head=SHA) == expected
+    assert stage_c_handoff.merge_denial(db, t, head=SHA, recording=True) is None
+    out = _ingest(db, t, facts(OK))
+    assert out["outcome"] == ("BLOCKED" if expected else "WAITING"), out
+    assert not expected or out["reasons"] == [expected]
+    audit.record(db, actor="stage-c-runner", action="improvement.advance", entity_type="task", entity_key=t.key,
+                 task_id=t.id, after={"stage": "PR_OPEN"})   # published again under a new grant
+    db.flush()
+    assert stage_c_handoff.merge_denial(db, t, head=SHA) is None

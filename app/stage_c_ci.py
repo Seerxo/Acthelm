@@ -155,7 +155,8 @@ def _eligibility(db: Session, task: models.Task, context: dict, facts: dict,
         # (acknowledged or not: the lease lapses), expired, revoked, receiver off or damaged never passes the merge gate
         # (scripts/merge-pr, stage_c_merge_gate.authorize) or READY_TO_MERGE.
         decision.eligible = False
-        decision.reasons.append(HANDOFF_STANDS + denial)
+        # The founder's per-task revocation also refuses a native task, which has no handoff.
+        decision.reasons.append(denial if denial == stage_c_handoff.TASK_REVOKED else HANDOFF_STANDS + denial)
     return decision
 
 
