@@ -233,8 +233,9 @@ keys still read everything if one is lost. Removing a
 recipient stops future answers only: what was sealed to that
 key stays readable with it.
 
-Encryption protects the log at rest: on the host, in
-backups and from root without the private key. It does not
+Encryption protects sealed answers at rest: on the host, in
+backups and from root without the private key. Root still
+reads the plaintext metadata, so every approval. It does not
 protect plaintext from a compromised signer or reasoner
 runtime: claims exist in memory, in the reasoner's run and
 in the signer process before they are sealed.

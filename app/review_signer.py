@@ -17,13 +17,14 @@ The reviewer is fixed in this reviewed code, never chosen on the host (a root-ch
 2026-10-23): the provider asked is REVIEW_PROVIDER and the identity signed is REVIEWER_ID, which must be enrolled in
 the founder-signed policy and differ from every coder identity (release_gateway.verify_review). Each verdict's
 finding kinds, allowlisted reason codes (release_gateway.REASON_CODES), changed-path indices and hunk-validated line
-numbers are appended to the private 0600 log in plaintext. The reviewer's whole structured answer, exactly as given, is
-appended only encrypted (seal_answer: OpenSSL CMS, AES-256-GCM) to the founder and at least one operator, whose
-certificates the founder signs as one file with the founder SSH key in NS_AUDIT_RECIPIENT. Each of them reads it offline
-with their own key (scripts/read-review-findings.py); root on this host reads only the plaintext metadata. The signer
-holds no decryption key. This is encrypted retention, not the absence of retention: whoever holds one recipient's
-private key can read every answer sealed to it, and a compromised signer runtime sees answers in plaintext before they
-are sealed. An answer that fails validation is never signed; it is sealed the same way. Plaintext claims, the reasoner's
+numbers are appended to the private 0600 log in plaintext. An approval is nothing more: its whole answer is its verdict,
+the fingerprint and no finding. Any other structured answer, exactly as given, is appended only encrypted (seal_answer:
+OpenSSL CMS, AES-256-GCM) to the founder and at least one operator, whose certificates the founder signs as one file
+with the founder SSH key in NS_AUDIT_RECIPIENT. Each of them reads it offline with their own key
+(scripts/read-review-findings.py); root on this host reads only the plaintext metadata, so every approval but no claim.
+The signer holds no decryption key. This is encrypted retention, not the absence of retention: whoever holds one
+recipient's private key can read every answer sealed to it, and a compromised signer runtime sees answers in plaintext
+before they are sealed. An answer that fails validation is never signed; it is sealed the same way. Plaintext claims, the reasoner's
 response envelope, prompts and the diff are never persisted.
 If a valid verdict cannot be recorded, nothing is signed. Standard library only.
 
@@ -245,9 +246,9 @@ class Signer:
         return 200, {"attestation": att, "signature": rg.sign(rg.canonical(att), self.key_path, rg.NS_REVIEW)}
 
     def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
-        """Persist the audit record before signing: metadata in plaintext, the exact answer only sealed to the
-        founder-authorized recipients (the record names their file's sha256). No recipients, or a failed seal: a
-        verdict is not recorded and so not signed; an invalid answer, never signed anyway, keeps its metadata and is
+        """Persist the audit record before signing: metadata in plaintext (for an approval, its whole answer), any
+        other exact answer only sealed to the founder-authorized recipients (the record names their file's sha256). No
+        recipients, or a failed seal: a verdict is not recorded and so not signed; an invalid answer, never signed anyway, keeps its metadata and is
         marked answer_not_sealed."""
         if self.findings_log is None:
             return True
