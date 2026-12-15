@@ -65,7 +65,7 @@ fi
 # and the script disarms (fail closed). Worst case of one run (an ARM tick whose arm and disarm recreates both fail
 # their read-back; tests/test_arm.py recounts every row from this code):
 #   Docker calls, DOCKER_LIMIT 10 s + 5 s kill grace each:
-#     5  worker state (one inspect for ID, running state and image; flag, task, publication and SHA exec'd by that ID)
+#     5  worker state (one inspect for ID, running state and image; flag, task and SHA exec'd by that ID)
 #    12  the decision (API inspect, fence, query), asked four times on ARM (first, before the override, right
 #        before the arming `up`, after it)
 #     3  configuration renders (off and arm for the arm start, off for the disarm start)
@@ -124,7 +124,7 @@ report_left() {
 # trapped (on_interrupt below never runs then), so this is what guarantees that a run interrupted anywhere, also after
 # its arming `up` and before its final check, never leaves an armed worker running. It reads no input file, runs no
 # trust walk and no Compose: the worker counts as off when it reads back as not running, or as running with the write
-# flag and publication both "false" (one container, by its ID). Anything else, unreadable included, is stopped
+# flag "false" (one container, by its ID). Anything else, unreadable included, is stopped
 # (`docker stop -t 5`) and read back; only a worker read back as not running counts (DISARM_STOP), otherwise
 # DISARM_FAILED and exit 1. The override and any rendered configuration the killed run left (it holds secrets) are
 # removed. A stopped worker stays stopped until the operator's --recreate. An override still in place also counts as
@@ -322,8 +322,8 @@ if [ "$DRY" = 1 ]; then  # read-only; exit 1 when the worker may write contrary 
   shown_armed=$ARMED; [[ "$shown_armed" =~ ^(true|false)$ ]] || shown_armed=UNKNOWN
   echo "decision: $DECISION"
   echo "worker:   ENABLE_AUTONOMOUS_CODE_WRITE=$shown_armed STAGE_C_ARMED_TASK=$shown_task running=$RUNNING"
-  # Off means the write flag AND publication off (publication read cleanly); armed means armed for this task with
-  # publication on, on the pinned image and SHA, as the tick's own checks require.
+  # Off means the write flag off, read cleanly; armed means armed for this task, on the pinned image and SHA, as the
+  # tick's own checks require.
   if [ "$RUNNING" = false ] \
      || { [ "$ARMED" = false ] && [ "$RUNNING" = true ] && [ "$READ_FAILED" = 0 ]; } \
      || { [ "$RUNNING" = true ] && [ "$ARMED" = true ] && [ "$ACTION" = ARM ] && [ "$ARMED_TASK" = "$TASK" ] \
@@ -454,8 +454,7 @@ write_override() {
     rm -f -- "$tmp"; exit 1' _ "$OVR_DIR" "$OVERRIDE" 2>/dev/null
 }
 
-# A disarm counts only when verified: the recreated worker runs the pinned worker image and reads back unarmed with
-# publication off (one
+# A disarm counts only when verified: the recreated worker runs the pinned worker image and reads back unarmed (one
 # container, by its ID), or the worker reads back as not running. Anything else is DISARM_FAILED and exit 1.
 disarm() {
   local post id

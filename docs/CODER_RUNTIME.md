@@ -415,13 +415,13 @@ On the Stage C host the flag is no longer left on. It follows the founder's exis
   checks `company-worker` in it. The render without the override must be the `company-worker` of
   `docker-compose.yml`: only the keys that service defines (no `entrypoint`, `command`, `user`, `privileged`,
   `cap_add`, `devices`, `volumes_from`, `network_mode`, ...; the image's own CMD runs), `container_name`
-  `company-worker`, the pinned image, exactly its environment keys with the write flag and publication (`STAGE_C_PUBLISH_ENABLED`) `false`, `WORKER_IMAGE` the
+  `company-worker`, the pinned image, exactly its environment keys with the write flag `false`, `WORKER_IMAGE` the
   pinned image, `COMPANY_OS_GIT_SHA` the source SHA, the fixed `REASONER_URL` and `ENABLE_AUTOMATIC_EXTERNAL_RELEASE`
   `false` (so the Stage C host .env must not enable it), exactly the one jobs bind mount,
   exactly its two networks attached without options (no aliases or fixed addresses), whose top-level definitions in
   both renders are exactly `docker-compose.yml`'s (name, internal; no driver or external), `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, and no `$` other than Compose's `$$`
-  escape. An arm render must equal it except the write flag `true`, `STAGE_C_ARMED_TASK` exactly the armed task and
-  publication `true`.
+  escape. An arm render must equal it except the write flag `true` and `STAGE_C_ARMED_TASK` exactly the armed task.
+  Publication is not armed: it needs the founder's own grant for the delivered commit.
   Not pinned: credentials, `DATABASE_URL`, resource limits, logging, restart and tmpfs, which the trusted
   `docker-compose.yml` and `.env` decide. The checked render is written to a private temp file (mode 600, in the
   override's directory) and `up` reads only that file, so what starts is what was checked; the file is removed after,

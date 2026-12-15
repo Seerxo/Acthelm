@@ -28,7 +28,7 @@ installs it. Shell setup for every step: `R5=<the 40-hex release SHA>`; `ARM=/us
 test -f /etc/acthelm/stage-c-host && ! test -e /var/lib/release-host/ledger/ledger.json && echo stage-c-host
 cat /opt/company-os/.pilot-source-sha                       # the running source; record it as PREV
 systemctl is-enabled stage-c-arm.timer; systemctl is-active stage-c-arm.timer   # record both (may be absent)
-docker exec company-worker sh -c 'printf "%s %s %s\n" "$ENABLE_AUTONOMOUS_CODE_WRITE" "${STAGE_C_ARMED_TASK--}" "${STAGE_C_PUBLISH_ENABLED--}"'
+docker exec company-worker sh -c 'printf "%s %s %s\n" "$ENABLE_AUTONOMOUS_CODE_WRITE" "${STAGE_C_ARMED_TASK--}" "${ENABLE_STAGE_C_AUTO_PUBLISH--}"'
 #   false - false      (or "false - " on a tree before this release)
 test -e /root/stage-c-pilot.compose.yml || test -L /root/stage-c-pilot.compose.yml && echo OVERRIDE-PRESENT || echo no-override
 /opt/company-os/scripts/companyctl stage-c status           # no live pilot authorization, code_write_flag false
@@ -56,16 +56,16 @@ Run the founder's Stage C image update for `$R5`, the same path that wrote the c
 `.pilot-source-sha`. It builds the four images from the public main commit, writes their IDs to `pilot-images.env`
 (each `COMPANY_OS_IMAGE_*=sha256:<64 hex>` exactly once) and `$R5` to `.pilot-source-sha`, swaps `/opt/company-os` to
 the release tree and keeps `.env`, `backups`, `facts`, volumes and the database; it recreates `company-worker` from
-`docker-compose.yml` only (unarmed: this release pins `STAGE_C_PUBLISH_ENABLED: "false"` and the write flag `"false"`)
+`docker-compose.yml` only (unarmed: this release pins the write flag `"false"`; publication needs its own founder grant)
 and `company-api` with `ops/company-coder-pause.compose.yml` (pause fence on). Verify:
 ```bash
 cat /opt/company-os/.pilot-source-sha                                             # $R5
 for c in company-api company-worker company-reasoner; do docker exec $c printenv COMPANY_OS_GIT_SHA; done   # $R5 x3
-docker exec company-worker sh -c 'printf "%s %s %s\n" "$ENABLE_AUTONOMOUS_CODE_WRITE" "${STAGE_C_ARMED_TASK--}" "${STAGE_C_PUBLISH_ENABLED--}"'
+docker exec company-worker sh -c 'printf "%s %s %s\n" "$ENABLE_AUTONOMOUS_CODE_WRITE" "${STAGE_C_ARMED_TASK--}" "${ENABLE_STAGE_C_AUTO_PUBLISH--}"'
 #   false - false
 docker exec company-api printenv CODER_PAUSE_FENCE_ENABLED                         # true
 docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' company-worker   # docker-compose.yml only
-grep -c '^STAGE_C_PUBLISH_ENABLED=' /opt/company-os/.env || true                   # 0: publication is never from .env
+grep -c '^ENABLE_STAGE_C_AUTO_PUBLISH=true' /opt/company-os/.env || true           # 0: automatic publication stays off
 ```
 Rollback: run the same image update back to `$PREV` (the previous tree and `pilot-images.env` are kept by it). If
 step 4 already ran, roll step 4 back first: this script must never run on a tree older than this release.
@@ -93,7 +93,7 @@ systemctl show -p ExecStart -p ExecStopPost --value stage-c-arm.service
 #   flock -n -E 75 /run/stage-c-arm.lock $ARM ; /bin/sh -c '... flock -w 30 /run/stage-c-arm.lock $ARM --stop-post ...'
 $ARM --dry-run; echo "exit=$?"
 #   decision: DISARM <reason> (not_accepted until step 6)
-#   worker:   ENABLE_AUTONOMOUS_CODE_WRITE=false STAGE_C_ARMED_TASK=- STAGE_C_PUBLISH_ENABLED=false running=true
+#   worker:   ENABLE_AUTONOMOUS_CODE_WRITE=false STAGE_C_ARMED_TASK=- running=true
 #   exit=0
 ```
 Rollback: `systemctl stop stage-c-arm.timer`; copy each file in `$B` back to its path with the owner and mode of the
@@ -141,7 +141,7 @@ step followed by recreating `company-api` with the pause fence overlay.
 4. Verify, read-only:
    ```bash
    "$ARM" --dry-run; echo "exit=$?"
-   #   worker:   ENABLE_AUTONOMOUS_CODE_WRITE=false STAGE_C_ARMED_TASK=- STAGE_C_PUBLISH_ENABLED=false running=true
+   #   worker:   ENABLE_AUTONOMOUS_CODE_WRITE=false STAGE_C_ARMED_TASK=- running=true
    #   exit=0
    test -e /root/stage-c-pilot.compose.yml || echo no-override
    systemctl is-enabled stage-c-arm.timer; systemctl is-active stage-c-arm.timer      # disabled / inactive

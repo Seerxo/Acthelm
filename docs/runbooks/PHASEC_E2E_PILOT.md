@@ -40,20 +40,24 @@ Stop if anything is unknown. Do not "fix forward" during the pilot.
 3. **Delivery + activation (prod worker tick, ≤ 2 min).** Evidence: `GET /desk/handoffs` shows `delivery=DELIVERED` and `remote_task_key=S`.
    Prod audit has `handoff.delivery` then `handoff.activation`. Stage C audit has exactly one `handoff.import` and one `handoff.activate` for `handoff:H`.
    Stage C S is BACKLOG with `created_by=service:handoff`. Stop on any `last_error_code` (`HTTP_4xx`, `BAD_MAC`, `RELEASE_*`).
-4. **Publication is part of the arm (no `.env` change).** `docker-compose.yml` pins `STAGE_C_PUBLISH_ENABLED: "false"` on the worker;
-   only the `stage-c-arm` override sets it to `true`, together with `ENABLE_AUTONOMOUS_CODE_WRITE=true` and `STAGE_C_ARMED_TASK=S`,
-   and disarm recreates the worker without it. The worker publishes only when the flag is `true` AND it is armed for exactly this task
-   (`stage_c_runner.publication_enabled`). Evidence: before Start Pilot, `stage-c-arm --dry-run` shows `STAGE_C_PUBLISH_ENABLED=false`.
+4. **Publication is not part of the arm.** The `stage-c-arm` override sets only `ENABLE_AUTONOMOUS_CODE_WRITE=true` and
+   `STAGE_C_ARMED_TASK=S`. The coding run ends at a reviewed local commit (DELIVERY_READY); pushing it and opening the PR needs the
+   founder's separate publication grant for exactly that commit (step 7b). `ENABLE_STAGE_C_AUTO_PUBLISH` stays `false` for this pilot.
+   Evidence: before Start Pilot, `stage-c-arm --dry-run` shows `ENABLE_AUTONOMOUS_CODE_WRITE=false STAGE_C_ARMED_TASK=-`.
 5. **[GO] Start Pilot (Stage C Desk).** The founder authorizes S and names H, D and the shown SHA
    (`POST /stage-c/authorization`, 30 min). Evidence: one `stage-c.authorization.issue` row whose value carries `handoff_id=H` and `payload_sha256=D`.
-   Within 20 s, `journalctl -t stage-c-arm` shows `action=ARM … task=S`. `stage-c-arm --dry-run` shows `STAGE_C_ARMED_TASK=S STAGE_C_PUBLISH_ENABLED=true`.
+   Within 20 s, `journalctl -t stage-c-arm` shows `action=ARM … task=S`. `stage-c-arm --dry-run` shows `ENABLE_AUTONOMOUS_CODE_WRITE=true STAGE_C_ARMED_TASK=S`.
    Steps 5 and 6 must fit inside the grant TTL: READY needs an unexpired grant.
 6. **[GO] Mark READY (Stage C Desk).** `POST /tasks/S/status READY`. A 409 names the failing gate: stop and record it.
-7. **Code → checks → review → PR (worker, ≤ 40 min).** Evidence: run R STARTED → SUCCEEDED with `tool_calls.outcome=PR_OPEN` and `model_calls=2`.
-   The grant has `consumed_by_run_id=R`. History runs DETECTED → … → INDEPENDENT_REVIEW (`checks_passed=true`, coder ≠ reviewer) → PR_OPEN.
-   The PR on `seerxo/acthelm` has head repo `seerxo-agent/acthelm`, branch `task/S`, and a one-file diff (`gh pr view N --json headRepositoryOwner,files`).
-   Afterwards `stage-c-arm` logs `DISARM stage_c_authorization_consumed`, and `--dry-run` shows `STAGE_C_PUBLISH_ENABLED=false` again.
-   Stop on BLOCKED/FAILED (record `task.error` and `run.tool_calls`), a second run, or any file other than `tests/test_metrics.py`.
+7. **Code → checks → review → delivery (worker, ≤ 40 min).** Evidence: run R STARTED → SUCCEEDED with `tool_calls.outcome=DELIVERY_READY`
+   and `model_calls=2`. The grant has `consumed_by_run_id=R`. History runs DETECTED → … → INDEPENDENT_REVIEW (`checks_passed=true`,
+   coder ≠ reviewer). S is in REVIEW and its `artifacts.commit` is the delivery commit C; nothing was pushed.
+   Afterwards `stage-c-arm` logs `DISARM stage_c_authorization_consumed`, and `--dry-run` shows `ENABLE_AUTONOMOUS_CODE_WRITE=false`.
+7b. **[GO] Publish C (Stage C Desk).** The founder reads the diff of C, then issues the publication grant: the same
+   `POST /stage-c/authorization` as step 5 plus `publish_commit=C`. The worker is armed again for S and publishes C without a model call.
+   Evidence: a second `stage-c.authorization.issue` row naming `publish C`, one more run with `tool_calls.outcome=PR_OPEN`. The PR on `seerxo/acthelm` has head repo `seerxo-agent/acthelm`, branch `task/S`, and a one-file diff (`gh pr view N --json headRepositoryOwner,files`).
+   Afterwards `stage-c-arm` logs `DISARM stage_c_authorization_consumed` again.
+   Stop on BLOCKED/FAILED (record `task.error` and `run.tool_calls`), a second coding run, or any file other than `tests/test_metrics.py`.
 8. **CI (GitHub, then worker reconcile).** Evidence: `gh pr checks N`, all required workflows green on the PR head; S stage READY_TO_MERGE.
    On prod, the Desk snapshot shows `ci.state=SUCCESS` and `merge=NOT_OBSERVED`. A DONE attempt on P must return **409**; capture it.
 9. **[GO] Founder merges on GitHub** (the founder's own login, merge into `main`). Evidence: `gh pr view N --json mergedBy,mergeCommit`.
@@ -96,7 +100,7 @@ production `VERIFIED` audit row, and a worker still armed after DONE.
 
 ## 3. Stop conditions (any one: Stop Pilot, then investigate; never retry blindly)
 - An unexpected 4xx/5xx, `BAD_MAC`, `BINDING_MISMATCH`, `STALE` repeating for more than 3 min, or a SHA mismatch between the API and the worker.
-- A second AgentRun, a second import or grant for H, or any claim or run on a task other than S while armed.
+- An AgentRun beyond the coding run and the publication run, a second import, or a grant for H beyond those two, or any claim or run on a task other than S while armed.
 - A push to the upstream repo, a PR head outside the fork, a diff touching anything but the one file, or a red required check.
 - A merge by anyone but the founder (S goes BLOCKED with `MERGE_NOT_RECORDED`, which is correct). The worker stays armed after its run.
 - Production DONE accepted before step 10, or any production task other than P changing.
@@ -105,7 +109,7 @@ Stop Pilot: Stage C Desk → Stop (`POST /stage-c/authorization/revoke`). Within
 Prod cancel, if needed: `POST /tasks/P/status CANCELLED` → `handoff.cancel_acknowledged`.
 
 ## 4. Cleanup (always)
-1. Confirm `stage-c-arm --dry-run` shows `ENABLE_AUTONOMOUS_CODE_WRITE=false STAGE_C_PUBLISH_ENABLED=false` (no `.env` to restore).
+1. Confirm `stage-c-arm --dry-run` shows `ENABLE_AUTONOMOUS_CODE_WRITE=false STAGE_C_ARMED_TASK=-` (no `.env` to restore).
 2. Re-pause production if it was paused before 2b. Confirm `stage-c-arm --dry-run` shows DISARM and that no `stage-c-pilot-authorization` row exists. Revoke it if one does.
 3. **[GO]** Close S on Stage C (`POST /tasks/S/status DONE`, evidence `prod P DONE, M`). Nothing closes it automatically (gap G3).
 4. Remove the `jobs/S` directory only after recording `tool_calls` and history. The remote branch `task/S` on the fork may be deleted after merge.
@@ -117,7 +121,7 @@ Prod cancel, if needed: `POST /tasks/P/status CANCELLED` → `handoff.cancel_ack
 - **G4 (fixed, R5):** verification uses production's own runtime SHAs, never Stage C's. Open decision: production checks equality
   with M (no git history in the container). Deploying a later main on top of M leaves the task NOT_VERIFIED; options are a
   GitHub compare read on production, or a release-ledger field naming the commits a release contains.
-- **G5 (fixed, R5):** publication is armed and disarmed with the code write; no `.env` flag.
+- **G5 (fixed):** publication needs its own founder grant for the exact delivered commit; arming alone never publishes.
 - **G2 (open, `app/control.py` authorize_pilot):** a Start Pilot for a native task replaces a live handoff-bound grant: the
   "another task's grant is still live" guard runs only when the new grant has a handoff binding. Do not Start Pilot any other task
   while S is authorized or running.

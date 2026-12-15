@@ -2,6 +2,7 @@
 not match the recorded evidence. Each test targets one guard in verify_delivery_bundle; removing it fails that test."""
 import subprocess
 import types
+from pathlib import Path
 
 import pytest
 
@@ -93,3 +94,18 @@ def test_commit_restored_from_bundle(mirror, tmp_path):
     sr.ensure_delivery_commit(empty, ev, KEY)
     assert git(empty, "cat-file", "-t", mirror["commit"]) == "commit"
     sr.ensure_delivery_commit(empty, ev, KEY)   # present now: a no-op
+
+
+def test_default_root_is_writable(monkeypatch):
+    """The read-only worker container can write only its jobs mount; discard() removes jobs/<KEY>, not .control."""
+    import yaml
+    from app import stage_c_worker
+    monkeypatch.delenv("STAGE_C_JOBS_ROOT", raising=False)
+    monkeypatch.delenv("STAGE_C_DELIVERY_ROOT", raising=False)
+    compose = Path(__file__).parents[1] / "docker-compose.yml"
+    worker = yaml.safe_load(compose.read_text())["services"]["company-worker"]
+    assert worker["read_only"] is True
+    mounts = [Path(v.split(":")[1]) for v in worker["volumes"]]
+    root = stage_c_worker.delivery_root()
+    assert any(root.is_relative_to(m) for m in mounts)
+    assert root.relative_to(stage_c_worker.jobs_root()).parts[0] == ".control"

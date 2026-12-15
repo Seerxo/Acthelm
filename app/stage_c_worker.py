@@ -70,8 +70,9 @@ def mirror_path():
 
 
 def delivery_root():
-    """Durable delivery bundles: outside the job tree that discard() removes (STAGE_C_DELIVERY_ROOT overrides)."""
-    return Path(os.environ.get("STAGE_C_DELIVERY_ROOT", str(jobs_root().parent / "delivery")))
+    """Durable delivery bundles, beside the mirror: outside the jobs/<KEY> tree that discard() removes, inside the
+    jobs mount, the only host path the read-only worker container can write (docker-compose.yml)."""
+    return Path(os.environ.get("STAGE_C_DELIVERY_ROOT", str(jobs_root() / ".control/delivery")))
 
 
 def admission(db, task, read_only=False):
