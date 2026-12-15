@@ -22,7 +22,9 @@ MERGE_CAPABLE = re.compile(
     r'mergePullRequest|markPullRequestReadyForReview|enablePullRequestAutoMerge|addPullRequestReview|'
     r'--admin\b|--auto\b.*merge|push[^\n]*\b(origin|--force)[^\n]*\bmain\b')
 # The only file that may merge: the founder-run gate. Tests and docs describe forbidden calls.
-ALLOWED = {"scripts/merge-pr"}
+# The founder-run gate, and the C6 merge executor in app/: the worker calls it only with the founder's merge grant and
+# the merge App key mounted for it (docker-compose.yml, stage_c_merge_executor.tick).
+ALLOWED = {"scripts/merge-pr", "app/stage_c_merge_app.py", "app/stage_c_merge_executor.py"}
 
 
 def _tracked(*roots):

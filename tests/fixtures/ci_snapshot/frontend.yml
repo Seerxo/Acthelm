@@ -35,6 +35,11 @@ jobs:
         run: npm ci --prefix desk
       - name: Build Founder Desk
         run: npm run build --prefix desk
+      # No "committed app/static equals this build" step: no image ever contains the committed copy. .dockerignore keeps
+      # it out of the build context and the api image takes app/static only from the Dockerfile `desk` stage (built from
+      # desk/). What replaces the comparison, in tests/test_desk_image_bundle.py (python-tests.yml): the real image is
+      # built with an altered git desk.html and must serve exactly the desk stage's bytes, and the six committed blobs
+      # are pinned, so the old copy cannot change unnoticed. Only an uvicorn run from a bare checkout would serve it.
       - name: Founder Desk unit tests
         run: npm test --prefix desk
       - name: Founder Desk lint
