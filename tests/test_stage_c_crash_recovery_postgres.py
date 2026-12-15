@@ -108,7 +108,9 @@ def _task_state(engine):
 
 
 @pytest.mark.parametrize("point,reviewers_down", [(p, False) for p in POINTS] +
-                         [("before_publish", True), ("during_open_pr", True)])
+                         [("before_publish", True), ("during_open_pr", True)],
+                         ids=["coder-start", "after-start", "coder-run", "pre-publish", "open-pr",
+                              "pre-pub-down", "open-pr-down"])
 def test_kill_at_stage_c_boundary_then_recovery(tmp_path, point, reviewers_down):
     fixture = tmp_path / "fixture"
     fixture.mkdir()

@@ -42,7 +42,7 @@ def transport(monkeypatch, result, candidates):
     subprocess.TimeoutExpired("gh", 60),
     subprocess.CalledProcessError(1, "gh", stderr="private response"),
     "", "unexpected response", "https://github.com/other/repo/pull/101",
-])
+], ids=["timeout", "gh-error", "empty", "unexpected", "other-repo"])
 def test_lost_or_invalid_create_response_recovers_one_exact_open_pr(monkeypatch, result):
     writes, reads = transport(monkeypatch, result, [pull()])
     opener = stage_c_runner.gh_pr_opener("Fixture/Repo", "main")
@@ -92,7 +92,8 @@ def test_missing_ambiguous_or_unavailable_lookup_does_not_authorize_delivery(mon
     assert len(writes) == len(reads) == 1
 
 
-@pytest.mark.parametrize("sha", [None, "", "main", "A" * 40, "a" * 39])
+@pytest.mark.parametrize("sha", [None, "", "main", "A" * 40, "a" * 39],
+                         ids=["none", "empty", "branch", "upper", "short"])
 def test_creation_requires_the_exact_publish_commit(monkeypatch, sha):
     writes, reads = transport(monkeypatch, URL, [])
     with pytest.raises(ValueError):

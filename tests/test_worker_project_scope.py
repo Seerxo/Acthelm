@@ -55,7 +55,8 @@ def test_a_task_cannot_borrow_another_active_units_permission():
 
 
 @pytest.mark.parametrize("field,reason", [("project_id", "project_missing"),
-                                         ("business_unit_id", "business_unit_missing")])
+                                         ("business_unit_id", "business_unit_missing")],
+                         ids=["project", "unit"])
 @pytest.mark.parametrize("scope_id", [0, -1, 999999])
 def test_unknown_scope_id_fails_closed(field, reason, scope_id):
     db = _db()
@@ -69,7 +70,7 @@ def test_unknown_scope_id_fails_closed(field, reason, scope_id):
 @pytest.mark.parametrize("model,field,status,reason", [
     (models.Project, "project_id", enums.ProjectStatus.PAUSED, "project_not_active"),
     (models.BusinessUnit, "business_unit_id", enums.BusinessUnitStatus.PAUSED, "business_unit_not_active"),
-])
+], ids=["project", "unit"])
 def test_zero_id_does_not_hide_a_persisted_inactive_scope(model, field, status, reason):
     db = _db()
     db.add(model(id=0, key="zero", name="Zero", status=status))

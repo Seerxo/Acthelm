@@ -87,7 +87,8 @@ def test_full_lifecycle_computes_an_observed_difference_not_causality():
 
 
 @pytest.mark.parametrize("after,direction,outcome", [(1050, "UP", "NO_MEANINGFUL_CHANGE"), (800, "UP", "WORSENED"),
-                                                     (800, "DOWN", "IMPROVED")])
+                                                     (800, "DOWN", "IMPROVED")],
+                         ids=["flat", "worse", "improved"])
 def test_outcome_rules(after, direction, outcome):
     db = _db()
     _obs(db, 1000, T0 - timedelta(hours=1))

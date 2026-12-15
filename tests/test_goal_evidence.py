@@ -117,7 +117,8 @@ def test_malformed_persisted_selector(selector):
                                                   (None, "20000", "BASELINE_INVALID"),
                                                   ("10000", "top 10", "TARGET_INVALID"),
                                                   ("10000", "Infinity", "TARGET_INVALID"),
-                                                  ("5", "5", "TARGET_EQUALS_BASELINE")])
+                                                  ("5", "5", "TARGET_EQUALS_BASELINE")],
+                         ids=["nan-base", "no-base", "text-target", "inf-target", "equal"])
 def test_invalid_baseline_and_target_keep_the_measurement_but_not_progress(baseline, target, code):
     db = _db()
     g = _goal(db, baseline=baseline, target=target)

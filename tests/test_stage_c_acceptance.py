@@ -70,7 +70,7 @@ def test_only_the_operator_records_a_candidate_and_it_grants_nothing():
 
 
 # ------------------------------------------------------------------------------------------- the route
-@pytest.mark.parametrize("label,headers,host", CALLERS)
+@pytest.mark.parametrize("label,headers,host", CALLERS, ids=["anon", "admin", "desk", "youtube", "local", "host"])
 def test_only_the_verified_founder_can_accept_over_http(env, label, headers, host):   # noqa: F811
     engine, _ = env
     with Session(engine) as s:

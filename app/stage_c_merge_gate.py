@@ -94,7 +94,7 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict) -> dic
                                        head_repository=head_repository(policy))
     if not decision.eligible:
         raise ValueError("merge refused: " + "; ".join(decision.reasons or ["task is not merge eligible"]))
-    if prior is not None:
+    if prior is not None:   # the re-check right before the merge call (scripts/merge-pr): the same receipt
         db.commit()
         return {"authorization_id": prior.id, **after}
 
@@ -105,6 +105,13 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict) -> dic
     receipt = {"authorization_id": event.id, **after}
     db.commit()
     return receipt
+
+
+def _observed(observation: dict | None) -> dict:
+    """An import's receipt facts: standing is True only when the record says exactly True (never inferred)."""
+    if observation is None:
+        return {}
+    return {"handoff": True, "observed_with_authority_standing": observation.get("observed_with_authority_standing") is True}
 
 
 def complete(db, task: models.Task, number: int, head: str, authorization_id: int,
@@ -127,6 +134,27 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
             or facts.get("draft") or not SHA.fullmatch(facts.get("merge_commit") or "")):
         raise ValueError("GitHub does not prove the authorized founder merge")
 
+    after = {"authorization_id": authorization_id, "repository": REPOSITORY,
+             "pr_number": number, "head_sha": head, "merge_commit": facts["merge_commit"],
+             "merged_by": facts["merged_by"], "review_audit_id": evidence["review_audit_id"]}
+    events = list(db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == "improvement.merge_completed",
+        models.AuditLog.entity_key == task.key).with_for_update()))
+    for event in events:   # a retry of this completion only re-confirms it
+        if (event.after or {}).get("authorization_id") == authorization_id:
+            if (event.entity_type != "task" or event.task_id != task.id or event.actor != ACTOR):
+                raise ValueError("completion audit record identity mismatch")
+            if event.after != after:
+                raise ValueError("conflicting completion already recorded for this authorization")
+            from app import stage_c_handoff   # the same observation the first completion made (written once)
+            observation = stage_c_handoff.merge_observation(db, task, head)
+            db.commit()
+            return {"completed": True, "audit_id": event.id, **after, **_observed(observation)}
+
+    # B5: Stage C's observation of this import's merge (the same record the reconcile makes): facts, and whether the
+    # handoff's authority stood when Stage C observed it. A merge observed after it ended is flagged for the founder.
+    from app import stage_c_handoff
+    observation = stage_c_handoff.merge_observation(db, task, head)
     policy = _policy()
     branch = repo_guardian_github.tracked_branch(policy, REPOSITORY)
     _, contexts = repo_guardian_github.merge_statuses(policy)
@@ -134,30 +162,15 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
     context = deepcopy(task.context or {})
     context.setdefault("improvement", {})["stage"] = "READY_TO_MERGE"
     decision = stage_c_ci._eligibility(db, task, context, premerge, REPOSITORY, branch, contexts,
-                                       head_repository=head_repository(policy))
+                                       head_repository=head_repository(policy), recording=True)
     if not decision.eligible:
         raise ValueError("merge no longer matches its authorization: " + "; ".join(decision.reasons))
-
-    after = {"authorization_id": authorization_id, "repository": REPOSITORY,
-             "pr_number": number, "head_sha": head, "merge_commit": facts["merge_commit"],
-             "merged_by": facts["merged_by"], "review_audit_id": evidence["review_audit_id"]}
-    events = list(db.scalars(select(models.AuditLog).where(
-        models.AuditLog.action == "improvement.merge_completed",
-        models.AuditLog.entity_key == task.key).with_for_update()))
-    for event in events:
-        if (event.after or {}).get("authorization_id") == authorization_id:
-            if (event.entity_type != "task" or event.task_id != task.id or event.actor != ACTOR):
-                raise ValueError("completion audit record identity mismatch")
-            if event.after != after:
-                raise ValueError("conflicting completion already recorded for this authorization")
-            db.commit()
-            return {"completed": True, "audit_id": event.id, **after}
 
     event = audit.record(db, actor=ACTOR, action="improvement.merge_completed", entity_type="task",
                          entity_key=task.key, reason="GitHub merge commit and actor verified",
                          before={"authorization_id": authorization_id}, after=after, task_id=task.id)
     db.flush()
-    receipt = {"completed": True, "audit_id": event.id, **after}
+    receipt = {"completed": True, "audit_id": event.id, **after, **_observed(observation)}
     db.commit()
     return receipt
 
@@ -201,5 +214,7 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (RuntimeError, ValueError, KeyError, TypeError):
+    except ValueError as refused:   # the gate's own reason (no evidence or credential text): merge-pr reports it
+        raise SystemExit(f"Stage C merge gate refused: {refused}") from None
+    except (RuntimeError, KeyError, TypeError):
         raise SystemExit("Stage C merge gate refused or evidence unavailable") from None

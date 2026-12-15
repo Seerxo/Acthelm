@@ -187,7 +187,7 @@ def test_eligibility_does_not_mutate_its_inputs():
     ({REQUIRED[0]: "success", REQUIRED[1]: "pending"}, "pending, not success"),
     ({REQUIRED[0]: "success", REQUIRED[1]: "failure"}, "failure, not success"),
     ({REQUIRED[0]: "success", REQUIRED[1]: "error"}, "error, not success"),
-])
+], ids=["missing", "pending", "failure", "error"])
 def test_each_required_circleci_status_must_be_its_latest_success(statuses, reason):
     d = _run(facts=_facts(statuses=statuses))
     assert not d.eligible and any(reason in r for r in d.reasons), d.reasons

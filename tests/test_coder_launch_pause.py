@@ -19,7 +19,8 @@ def fence(mod, tmp_path, monkeypatch):
     return path
 
 
-@pytest.mark.parametrize("reason", ["founder pause is active", "pause authority is unavailable"])
+@pytest.mark.parametrize("reason", ["founder pause is active", "pause authority is unavailable"],
+                         ids=["paused", "unavailable"])
 def test_a_queued_request_never_starts_without_pause_authority(L, monkeypatch, reason):
     job = _job(L)
     calls = []
@@ -47,7 +48,7 @@ def test_the_pause_query_is_valid_python():
     ('raise SystemExit(2)', False),
     ('print("PAUSED", flush=True)', False),
     ('print("READY", flush=True)', False),
-])
+], ids=["allow", "exit-2", "paused", "no-allow"])
 def test_pause_authority_protocol_fails_closed(tmp_path, monkeypatch, script, allowed):
     import subprocess
     import sys

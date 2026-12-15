@@ -88,6 +88,9 @@ acthelm <command>
   stage-c authorize   refused here: root on the host is not the verified founder. The one-task, one-shot,
                       deployed-SHA-bound permission is issued by POST /stage-c/authorization (Cloudflare Access).
   stage-c revoke      remove the authorization (root on the host, recorded as operator:host-root)
+  stage-c revoke-task-authority TASK [--delivery-head SHA]
+                      refused here: a per-task revocation is the verified founder's (root on the host is not), via
+                      POST /stage-c/tasks/TASK/revoke-authority (Cloudflare Access); prints the exact request
   stage-c stop        halt autonomous code writing: pause all agents and revoke the one-task and standing
                       authorizations (root on the host; resuming is the founder's, from the Desk)
 USAGE
@@ -339,6 +342,19 @@ with SessionLocal() as db:
         # founder, so this command no longer issues one: POST /stage-c/authorization behind Cloudflare Access.
         echo "companyctl stage-c authorize: refused. A pilot authorization needs a verified founder identity (Cloudflare Access)." >&2
         echo "Issue it with POST /stage-c/authorization {\"task_key\":\"$2\",\"minutes\":${3:-30}} from the Founder Desk session; see docs/APPROVAL_IDENTITY.md." >&2
+        exit 1 ;;
+      revoke-task-authority)
+        # Founder-only by design: root on the host is an operator, never the founder. This command only names the
+        # founder request; it writes nothing.
+        task=${2:?usage: companyctl stage-c revoke-task-authority TASK [--delivery-head SHA]}
+        [[ "$task" =~ ^[A-Z]+-[0-9]{1,6}$ ]] || { echo "invalid task key" >&2; exit 2; }
+        head=""
+        if [ "${3:-}" = "--delivery-head" ]; then
+          head=${4:?delivery head SHA required}
+          [[ "$head" =~ ^[a-f0-9]{40}$ ]] || { echo "invalid delivery head SHA" >&2; exit 2; }
+        fi
+        echo "companyctl stage-c revoke-task-authority: refused here. A per-task revocation needs the verified founder (Cloudflare Access)." >&2
+        echo "From the Founder Desk session: POST /stage-c/tasks/$task/revoke-authority {\"reason\": \"...\"${head:+, \"delivery_head\": \"$head\"}}" >&2
         exit 1 ;;
       revoke)
         [ "$(id -u)" = 0 ] || { echo "companyctl stage-c $1: revoking needs root on the host (sudo)" >&2; exit 1; }

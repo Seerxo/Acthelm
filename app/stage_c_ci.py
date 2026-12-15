@@ -34,6 +34,12 @@ from app.commit_statuses import (STATUS_FAILED, STATUS_PAGE, STATUS_QUERY, lates
 
 ACTOR = "stage-c-ci"
 MERGE_NOT_RECORDED = "Merge not recorded: "
+# B5: an import merge Stage C first observed while the handoff's authority did not stand
+# (stage_c_handoff.merge_observation): recorded as MERGED and flagged for the founder (Desk failure category
+# MERGE_AFTER_AUTHORITY). A detective flag; the preventive gates are authorize, the re-check and the lease margin.
+MERGE_AFTER_AUTHORITY = "Merge after authority: "
+# The same, before the task was ever READY_TO_MERGE: never recorded (BLOCKED for the founder), and said so.
+LATE_BEFORE_READY = "merged outside the handoff's authority, before READY_TO_MERGE"
 MAX_REPAIRS = 2
 FAILED = {"failure", "timed_out", "startup_failure"}
 # A fork PR's workflow run that waits for the founder's "Approve and run workflows" has not run: it is pending, never a
@@ -132,7 +138,8 @@ def merge_recovery_block(db: Session, task: models.Task):
 
 def _eligibility(db: Session, task: models.Task, context: dict, facts: dict,
                  repository: str | None, tracked_branch: str | None, required_statuses: tuple[str, ...],
-                 *, allow_blocked_recovery: bool = False, head_repository: str | None = None):
+                 *, allow_blocked_recovery: bool = False, head_repository: str | None = None,
+                 recording: bool = False):
     decision = merge_authorization.evaluate(
         context=context, repository=repository or "", task_key=task.key,
         target_branch=tracked_branch or "", facts=facts,
@@ -141,7 +148,28 @@ def _eligibility(db: Session, task: models.Task, context: dict, facts: dict,
     if not _approval_recorded(db, task, context):
         decision.eligible = False
         decision.reasons.append("review approval does not match its task audit record")
+    from app import stage_c_handoff   # late: stage_c_handoff imports modules that import this one
+    if denial := stage_c_handoff.merge_denial(db, task, head=facts.get("head_sha") if isinstance(facts, dict) else None,
+                                              recording=recording):
+        # B5: an import's work merges only while its handoff stands (stage_c_handoff.merge_denial): withdrawn
+        # (acknowledged or not: the lease lapses), expired, revoked, receiver off or damaged never passes the merge gate
+        # (scripts/merge-pr, stage_c_merge_gate.authorize) or READY_TO_MERGE.
+        decision.eligible = False
+        decision.reasons.append(HANDOFF_STANDS + denial)
     return decision
+
+
+# B5: production's signed "open" lease lapsing (a renewal outage), or too close to its end for a merge call, is the one
+# transient handoff refusal. Alone, it
+# waits (no READY_TO_MERGE recorded, no block) and the next reconcile re-evaluates it; the merge gate itself still
+# refuses while it lasts. Every other refusal, or this one with another, blocks as before.
+HANDOFF_STANDS = "the production handoff of this task does not stand: "
+LEASE_WAIT = "production handoff lease not current; re-evaluated once renewed"
+
+
+def _lease_wait(decision) -> bool:
+    return bool(decision.reasons) and all(r in (HANDOFF_STANDS + "stage_c_handoff_open_stale",
+                                                HANDOFF_STANDS + "stage_c_handoff_lease_short") for r in decision.reasons)
 
 
 def _approval_recorded(db: Session, task: models.Task, context: dict) -> bool:
@@ -218,11 +246,20 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
                   recovered_block=None) -> dict:
     login = facts.get("merged_by")
     problems = _merge_problems(stage, facts, base, founder_login, tracked_branch)
+    from app import stage_c_handoff   # late: stage_c_handoff imports modules that import this one
+    # B5: Stage C's observation of an import's merge (merge_observation, shared with merge-pr's merge-complete): facts,
+    # and the detective flag when the handoff's authority did not stand at that observation.
+    observation = stage_c_handoff.merge_observation(db, task, facts.get("head_sha"))
+    late = stage_c_handoff.merge_after_authority(db, task, facts.get("head_sha"))
+    if late and stage != "READY_TO_MERGE":   # say why: observed outside the authority, and never ready to merge
+        problems = [LATE_BEFORE_READY + f" ({late})"] + [p for p in problems if not p.startswith("merged at ")]
     if problems:
         # Never recorded as MERGED: a human decides what this merge was.
         _block(db, task, MERGE_NOT_RECORDED + "; ".join(problems),
                {"merge_problems": problems, "stage": stage, "merged_by": login,
                 "merge_commit": facts.get("merge_commit"), "pr_number": base.get("pr_number")})
+        if late:
+            _late_audit(db, task, base, facts, login, late)
         return {"outcome": "MERGE_UNVERIFIED", "problems": problems}
     approval = ((task.context or {}).get("improvement") or {}).get("approval") or {}
     published_pr = _evidence(task, "PR_OPEN").get("pr", "")
@@ -231,7 +268,7 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
         models.AuditLog.action == "improvement.merge_authorized",
         models.AuditLog.entity_key == task.key,
         models.AuditLog.task_id == task.id).order_by(models.AuditLog.id.desc())))
-    authorization = next((event for event in authorizations if (
+    authorization = None if observation is not None else next((event for event in authorizations if (
         event.actor == "scripts/merge-pr" and event.entity_type == "task"
         and (event.after or {}).get("repository") == repository
         and (event.after or {}).get("pr_number") == base.get("pr_number")
@@ -247,7 +284,12 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
                      "branch": tracked_branch,
                      "review_audit_id": _evidence(task, "READY_TO_MERGE").get("review_audit_id"),
                      "merge_path": merge_path,
-                     "merge_authorization_id": authorization.id if authorization else None})
+                     "merge_authorization_id": authorization.id if authorization else None,
+                     # An import: facts only, never "performed by" an invocation (stage_c_handoff.merge_observation).
+                     **({"authorization_issued": observation["authorization_issued"],
+                         "observed_with_authority_standing": observation["observed_with_authority_standing"]}
+                        if observation is not None else {}),
+                     **({"merge_after_authority": late} if late else {})})
     if recovered_block is not None:
         before = {"status": task.status.value, "error": task.error}
         task.status = enums.TaskStatus.REVIEW
@@ -260,7 +302,34 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
                             "blocked_audit_id": recovered_block.id,
                             "pr_number": base.get("pr_number"), "head_sha": base.get("commit"),
                             "merge_commit": facts["merge_commit"]})
+    if late:   # a detective flag: observed after the authority ended (a founder look clears it)
+        task.error = MERGE_AFTER_AUTHORITY + late
+        _late_audit(db, task, base, facts, login, late)
+        return {"outcome": "MERGED", "merge_after_authority": late}
     return {"outcome": "MERGED"}
+
+
+def late_merge(db: Session, task: models.Task) -> str | None:
+    """The durable late-merge flag of a task, or None: the MERGED evidence's merge_after_authority (written once,
+    with the merge), else the newest improvement.merge_after_authority audit (append-only; a late merge never
+    recorded as MERGED). The Desk derives MERGE_AFTER_AUTHORITY from this, never from task.error, which a later step
+    (e.g. a main-CI failure) may overwrite."""
+    late = _evidence(task, "MERGED").get("merge_after_authority")
+    if isinstance(late, str) and late:
+        return late
+    entry = db.scalars(select(models.AuditLog).where(
+        models.AuditLog.action == "improvement.merge_after_authority", models.AuditLog.entity_type == "task",
+        models.AuditLog.entity_key == task.key, models.AuditLog.task_id == task.id)
+        .order_by(models.AuditLog.id.desc()).limit(1)).first()
+    return entry.reason if entry is not None and isinstance(entry.reason, str) and entry.reason else None
+
+
+def _late_audit(db: Session, task: models.Task, base: dict, facts: dict, login, late: str) -> None:
+    audit.record(db, actor=ACTOR, action="improvement.merge_after_authority", entity_type="task",
+                 entity_key=task.key, task_id=task.id, reason=late,
+                 after={"pr_number": base.get("pr_number"), "head_sha": base.get("commit"),
+                        "merge_commit": facts.get("merge_commit"), "merged_at": facts.get("merged_at"),
+                        "merged_by": login, "reason": late})
 
 
 def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_REPAIRS, *,
@@ -303,13 +372,17 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
         # Polling or an outage may hide the green interval before the founder merges. Reconstruct
         # it only from complete exact-head CI timestamps and the persisted independent review.
         completed, merged_at = _timestamp(facts.get("ci_completed_at")), _timestamp(facts.get("merged_at"))
-        if (stage in ("PR_OPEN", "CI") and completed and merged_at and completed <= merged_at):
+        from app import stage_c_handoff   # late: stage_c_handoff imports modules that import this one
+        # Never a READY_TO_MERGE written after the fact for a merge outside the handoff's authority.
+        if (stage in ("PR_OPEN", "CI") and completed and merged_at and completed <= merged_at
+                and not stage_c_handoff.merge_after_authority(db, task, facts.get("head_sha"))):
             context = {**(task.context or {}), "improvement": {
                 **((task.context or {}).get("improvement") or {}), "stage": "READY_TO_MERGE"}}
             premerge_facts = {**facts, "state": "open", "merged": False}
             decision = _eligibility(db, task, context, premerge_facts, repository, tracked_branch,
                                     required_statuses, allow_blocked_recovery=recovering,
-                                    head_repository=head_repository)
+                                    head_repository=head_repository,
+                                    recording=True)
             approval = context["improvement"].get("approval") or {}
             review = db.get(models.AuditLog, approval["audit_id"]) if decision.eligible else None
             reviewed_at = review.occurred_at if review else None
@@ -339,7 +412,8 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
             premerge_facts = {**facts, "state": "open", "merged": False}
             decision = _eligibility(db, task, task.context or {}, premerge_facts,
                                     repository, tracked_branch, required_statuses,
-                                    allow_blocked_recovery=True, head_repository=head_repository)
+                                    allow_blocked_recovery=True, head_repository=head_repository,
+                                    recording=True)
             if not decision.eligible:
                 return {"outcome": "WAITING", "reason": "pre-merge eligibility is not proven"}
         elif recovering and stage != "READY_TO_MERGE":
@@ -351,7 +425,8 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
             premerge_facts = {**facts, "state": "open", "merged": False}
             decision = _eligibility(db, task, task.context or {}, premerge_facts,
                                     repository, tracked_branch, required_statuses,
-                                    allow_blocked_recovery=recovering, head_repository=head_repository)
+                                    allow_blocked_recovery=recovering, head_repository=head_repository,
+                                    recording=True)
             if not decision.eligible:
                 why = MERGE_NOT_RECORDED + "eligibility was not proven: " + "; ".join(decision.reasons)
                 _block(db, task, why, {"merge_eligibility": "refused", "reasons": decision.reasons,
@@ -437,6 +512,8 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
             # whose tree publish proved is base + the approved diff). Never recorded twice.
             decision = _eligibility(db, task, task.context or {}, facts, repository, tracked_branch,
                                     required_statuses, head_repository=head_repository)
+            if _lease_wait(decision):
+                return {"outcome": "WAITING", "reason": LEASE_WAIT}
             if not decision.eligible:
                 _block(db, task, "Merge eligibility refused: " + "; ".join(decision.reasons),
                        {**base, "merge_eligibility": "refused", "reasons": decision.reasons})
@@ -448,6 +525,8 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
         context["improvement"] = improvement
         decision = _eligibility(db, task, context, facts, repository, tracked_branch, required_statuses,
                                 head_repository=head_repository)
+        if _lease_wait(decision):
+            return {"outcome": "WAITING", "reason": LEASE_WAIT}
         if not decision.eligible:
             _block(db, task, "Merge eligibility refused: " + "; ".join(decision.reasons),
                    {**base, "merge_eligibility": "refused", "reasons": decision.reasons})

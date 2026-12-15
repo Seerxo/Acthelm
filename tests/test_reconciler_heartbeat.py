@@ -173,7 +173,7 @@ def _store_db(value):
     ({"last_attempt_at": "garbage", "outcome": "COMPLETED"}, "not verifiably running"),
     ({"last_attempt_at": NOW_.isoformat(), "last_completed_at": NOW_.isoformat(), "outcome": "COMPLETED"}, None),
     ({"last_attempt_at": NOW_.isoformat(), "outcome": "STARTED"}, None),  # in flight, fresh
-])
+], ids=["none", "stale", "crashed", "raised", "garbage", "fresh", "in-flight"])
 def test_founder_sees_unhealthy_reconciler_execution(value, title, monkeypatch):
     monkeypatch.setattr(hb, "_now", lambda: NOW_)
     db = _db()

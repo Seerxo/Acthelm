@@ -37,7 +37,8 @@ def test_capacity_parity(message):
     ("insufficient_funds", "QUOTA_EXHAUSTED"),
     ("authenticating", "AUTH_REQUIRED"),
     ("HTTP 401.", "AUTH_REQUIRED"),
-], ids=lambda v: None if isinstance(v, (int, bool)) or v in ("CODER_ERROR", "QUOTA_EXHAUSTED", "RATE_LIMITED", "AUTH_REQUIRED", "TIMEOUT", "stdout", "stderr") else "")
+], ids=["insuf-quota", "quota-exc", "rate-err", "overloaded", "auth-err", "auth-failed", "not-authed",
+        "status-429", "http-429", "usage-limit", "session-lim", "insuf-funds", "authing", "http-401"])
 def test_capacity_variants(message, expected):
     assert providers.classify(message).value == expected
     assert _load().capacity_class(message) == expected
@@ -65,7 +66,8 @@ def test_not_capacity(message):
     (b'{"is_error":true,"result":429,"errors":[401,{"path":"quota"}]}', b"", "CODER_ERROR"),
     (b'{"is_error":true,"result":"unexpected failure","duration_ms":429}', b"", "CODER_ERROR"),
     (b'{"is_error":true,"result":"unexpected failure","total_cost_usd":0.401}', b"", "CODER_ERROR"),
-], ids=lambda v: None if isinstance(v, (int, bool)) or v in ("CODER_ERROR", "QUOTA_EXHAUSTED", "RATE_LIMITED", "AUTH_REQUIRED", "TIMEOUT", "stdout", "stderr") else "")
+], ids=["max-turns", "exec-error", "denial-path", "too-many", "denial-fail", "text-mixed", "stderr-login",
+        "deep-json", "bad-utf8", "stderr-429", "stderr-usage", "str-is-error", "int-fields", "duration", "cost"])
 def test_envelope_class(monkeypatch, stdout, stderr, expected):
     import io
     launcher = _load()

@@ -141,7 +141,7 @@ def test_a_matching_secure_release_passes(release):
     ("app/main.py", 0o646, "world-writable"),
     ("app", 0o775, "group-writable"),
     ("scripts/companyctl", 0o644, "mode 644, archive says 755"),     # lost its executable bit
-])
+], ids=["ctl-group", "world-write", "dir-group", "lost-exec"])
 def test_unsafe_or_mismatched_modes_are_reported(release, name, mode, finding):
     (release.root / name).chmod(mode)
     out = release()
@@ -472,7 +472,8 @@ def test_enforcement_is_off_in_source_and_its_abort_restores_files_before_any_sw
     assert "release file permissions differ from the archive" not in REMOTE   # the old one-size-fits-all message
 
 
-@pytest.mark.parametrize("exit_code, output", [(1, "Traceback: interpreter broke"), (0, ""), (0, "OK-ish")])
+@pytest.mark.parametrize("exit_code, output", [(1, "Traceback: interpreter broke"), (0, ""), (0, "OK-ish")],
+                         ids=["crash", "empty", "ok-ish"])
 def test_an_exit_code_without_the_verifiers_own_verdict_is_unverified(release, tmp_path, exit_code, output):
     fake = tmp_path / "fake-python"
     fake.write_text(f"#!/bin/sh\necho '{output}'\nexit {exit_code}\n")

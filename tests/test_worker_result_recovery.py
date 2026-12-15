@@ -165,7 +165,7 @@ def test_changed_task_contract_is_blocked_without_reusing_the_old_answer(saved_r
 
 
 @pytest.mark.parametrize("expire_on_commit", [True, False])
-@pytest.mark.parametrize("change", ["objective", "agent_disabled"])
+@pytest.mark.parametrize("change", ["objective", "agent_disabled"], ids=["objective", "disabled"])
 def test_result_uses_the_original_contract_and_current_permission(tmp_path, expire_on_commit, change):
     engine = create_engine(f"sqlite:///{tmp_path / 'concurrent-change.db'}")
     models.Base.metadata.create_all(engine)

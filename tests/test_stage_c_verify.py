@@ -166,7 +166,7 @@ def test_a_future_reading_cannot_finish_measurement_after_the_window():
     (None, "another-reporter", None, "WAITING"),
     ("youtube-data-api", "another-reporter", None, "IMPROVED"),
     ("youtube-data-api", "youtube-data-api", "percent", "WAITING"),
-])
+], ids=["no-source", "other-src", "wrong-unit"])
 def test_first_reading_selection_preserves_source_and_unit_checks(source, other_source, other_unit, outcome):
     selector = {**SEL, "source": source}
     db, t, unit = _merged({"selector": selector, "direction": "up", "window_hours": 24})
@@ -233,7 +233,7 @@ def test_main_is_green_only_when_actions_and_every_trusted_circleci_status_succe
     ([_status(CONTEXTS[0], "failure", 1), _status(CONTEXTS[0], "success", 2), _status(CONTEXTS[1], "success", 3)], "success"),
     ([_status(CONTEXTS[0], "success", 1), _status(CONTEXTS[1], "success", 2),
       _status(CONTEXTS[1], "failure", 3, creator={"id": 1, "login": "spoof"})], None),  # a spoof means wait
-])
+], ids=["one-missing", "pending", "failure", "error", "latest-ok", "spoof"])
 def test_main_ci_follows_the_latest_trusted_status_per_context(statuses, expected):
     run, _ = _fake(GREEN_ACTIONS, statuses)
     assert _gh(run)["main_ci"] == expected

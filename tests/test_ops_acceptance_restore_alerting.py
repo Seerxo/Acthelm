@@ -42,7 +42,7 @@ def _restore_findings(db: Session) -> list:
     return [f for f in watchdog.check_backups(db) if f.event_type == "RESTORE_VERIFICATION_FAILED"]
 
 
-@pytest.mark.parametrize("history", ["no_restore_ever", "only_local_fallback_restores"])
+@pytest.mark.parametrize("history", ["no_restore_ever", "only_local_fallback_restores"], ids=["never", "local-only"])
 def test_no_verified_off_site_restore_ever_raises_a_high_restore_finding(history):
     now = datetime.now(timezone.utc)
     with _db() as db:

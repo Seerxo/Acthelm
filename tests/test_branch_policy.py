@@ -10,7 +10,8 @@ policy = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(policy)
 
 
-@pytest.mark.parametrize("name", ["feat/add-goal-metric", "fix/deploy-follow-reconnect", "docs/session-continuity", "ci/desk-tests"])
+@pytest.mark.parametrize("name", ["feat/add-goal-metric", "fix/deploy-follow-reconnect", "docs/session-continuity", "ci/desk-tests"],
+                         ids=["feat", "fix", "docs", "ci"])
 def test_task_branches_are_accepted(name):
     assert policy.check_branch(name) == []
 
@@ -21,12 +22,14 @@ def test_protected_names_are_rejected(name):
     assert errors and "protected" in errors[0]
 
 
-@pytest.mark.parametrize("name", ["integration/company-os-readiness", "agent1/release", "Feat/Upper", "fix/", "fix/bad space"])
+@pytest.mark.parametrize("name", ["integration/company-os-readiness", "agent1/release", "Feat/Upper", "fix/", "fix/bad space"],
+                         ids=["bad-type", "agent-type", "upper", "empty", "space"])
 def test_non_conforming_names_are_rejected(name):
     assert policy.check_branch(name)
 
 
-@pytest.mark.parametrize("title", ["fix(worker): recover claim", "feat: add metric", "chore!: drop flag", "docs(git): workflow"])
+@pytest.mark.parametrize("title", ["fix(worker): recover claim", "feat: add metric", "chore!: drop flag", "docs(git): workflow"],
+                         ids=["scoped", "plain", "breaking", "docs-scope"])
 def test_conventional_titles_are_accepted(title):
     assert policy.check_title(title) == []
 

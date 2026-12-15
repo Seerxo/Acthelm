@@ -57,6 +57,8 @@ SCENARIOS = [
 ]
 
 
-@pytest.mark.parametrize("name,over,expected", SCENARIOS, ids=[s[0] for s in SCENARIOS])
+@pytest.mark.parametrize("name,over,expected", SCENARIOS, ids=[
+    "eligible", "not-opted", "opt-in-str", "medium", "high", "critical", "approval",
+    "write-off", "no-objective", "thin-criteria", "no-scope", "agent-off", "backlog-unit", "exhausted"])
 def test_gate(name, over, expected):
     assert _reason(**over) == expected

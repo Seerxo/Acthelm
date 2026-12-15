@@ -90,7 +90,7 @@ def test_green_ci_on_the_published_commit_is_ready_to_merge():
     ("forged_audit_id", REPOSITORY, None),
     ("mismatched_audit_record", REPOSITORY, None),
     ("github_commented_is_not_approval", REPOSITORY, [{"state": "COMMENTED", "login": "chatgpt-codex-connector"}]),
-])
+], ids=["no-approval", "self-review", "stale", "pub-mismatch", "forged-audit", "audit-mismatch", "gh-comment"])
 def test_green_ci_does_not_advance_without_exact_independent_approval(case, repository, external_review):
     db, task = _task()
     improvement = deepcopy(task.context["improvement"])
@@ -196,7 +196,7 @@ def test_a_fork_run_awaiting_workflow_approval_waits_and_is_never_a_repair():
 
 
 @pytest.mark.parametrize("timestamp", ["expired", "missing", "invalid", "future"])
-@pytest.mark.parametrize("conclusion", ["action_required", "cancelled"])
+@pytest.mark.parametrize("conclusion", ["action_required", "cancelled"], ids=["action-req", "cancelled"])
 def test_a_human_dependent_ci_result_needs_an_unexpired_recorded_deadline(timestamp, conclusion):
     db, t = _task()
     check = {"name": "test", "status": "completed", "conclusion": conclusion}
@@ -315,7 +315,7 @@ def test_founder_merge_is_not_recorded_if_review_eligibility_was_tampered_after_
     ("another base branch", {"base_ref": "release"}, FOUNDER),
     ("a different head than published", {"head": OTHER}, FOUNDER),
     ("no merge commit", {"merge_commit": None}, FOUNDER),
-])
+], ids=["other-login", "bot", "no-merged-by", "no-founder", "draft", "other-base", "other-head", "no-merge-sha"])
 def test_a_merge_that_is_not_provably_the_founders_is_never_recorded(name, kw, founder):
     db, t = _ready()
     out = _ingest(db, t, merged(**kw), founder_login=founder, tracked_branch="main")
@@ -459,7 +459,9 @@ def test_ready_to_merge_system_block_recovers_with_timestamped_proof():
 
 @pytest.mark.parametrize("case", ["missing_ci_time", "missing_merge_time", "naive_time", "ci_after_merge",
                                  "pending_ci", "wrong_head", "untrusted_status", "review_after_merge",
-                                 "forged_review", "wrong_actor", "blocked", "repair"])
+                                 "forged_review", "wrong_actor", "blocked", "repair"],
+                         ids=["no-ci-time", "no-merge-time", "naive-time", "ci-late", "pending-ci", "wrong-head",
+                              "untrusted", "review-late", "forged-rev", "wrong-actor", "blocked", "repair"])
 def test_late_observation_never_substitutes_for_premerge_proof(case):
     db, task = _task()
     now = datetime.now(timezone.utc)
