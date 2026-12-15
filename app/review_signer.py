@@ -281,8 +281,9 @@ class Signer:
                     os.fsync(dfd)
                 finally:
                     os.close(dfd)
-            except OSError:
-                pass
+            except OSError:              # the new file might not survive a crash: nothing may be signed on it
+                os.close(fd)
+                return None
         return fd
 
     def handle(self, body) -> tuple[int, dict]:

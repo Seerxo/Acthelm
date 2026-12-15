@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import stat
 import re
 import runpy
 import shutil
@@ -1329,3 +1330,18 @@ def test_nonfinite_nonce_timestamps_are_refused(
     assert durable(k, reasoner, store).handle(request(k))[0] == 503
     assert reasoner.calls == []
     assert store.read_bytes() == before
+
+
+def test_new_log_unsynced_directory_signs_nothing(k, tmp_path, monkeypatch):
+    """A new log whose directory entry cannot be made durable could vanish in a crash: the verdict is not signed."""
+    real = os.fsync
+
+    def fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("directory fsync failed")
+        real(fd)
+    s = signer(k, Reasoner(), findings_log=str(tmp_path / "findings.jsonl"))
+    monkeypatch.setattr(s, "key_ready", lambda: None)
+    monkeypatch.setattr(os, "fsync", fsync)
+    status, answer = s.handle(request(k))
+    assert status == 502 and "signature" not in answer
