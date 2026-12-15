@@ -186,9 +186,11 @@ resolves to no path, so a finding citing it makes the answer
 invalid: it is not signed, and the gateway records
 REVIEW_UNKNOWN and counts it as a rejection. Its claim,
 location and reason code are sealed into the log like any
-invalid answer's, unless sealing or the write fails, in which
-case nothing of it is recorded. Such a release is never
-approved by that answer.
+invalid answer's. If sealing an invalid answer fails, its
+content is lost but its metadata is still recorded, marked
+answer_not_sealed; if the write itself fails, the signer's
+502 answer says so. Such a release is never approved by that
+answer.
 
 The signer uses the recipients file only if the founder SSH
 key signed its exact bytes in the namespace

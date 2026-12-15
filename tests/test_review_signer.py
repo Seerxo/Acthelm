@@ -849,6 +849,34 @@ def test_findings_beyond_the_cap_are_counted_and_marked_truncated(k, tmp_path):
     assert len(recovered(k, entry)["findings"]) == rs.MAX_FINDINGS + 5      # the signed rejection keeps every reason
 
 
+@pytest.mark.parametrize("broken", ["seal", "recipients"])
+def test_unsealable_invalid_still_recorded(k, tmp_path, monkeypatch, broken):
+    """An invalid answer is never signed, so losing its sealed copy must not also lose that it happened."""
+    s = signer(k, Reasoner(output=reject([finding(line=9, claim="PRIVATE_SOURCE_SENTINEL")])),
+               findings_log=str(tmp_path / "findings.jsonl"))
+    if broken == "seal":
+        def fail(*a):
+            raise rs.SealFailed("x")
+        monkeypatch.setattr(rs, "seal_answer", fail)
+    else:
+        monkeypatch.setattr(s, "key_ready", lambda: None)            # valid at the check, gone at record time
+        monkeypatch.setattr(rs, "audit_recipient", lambda *a: None)
+    status, answer = s.handle(request(k))
+    raw = (tmp_path / "findings.jsonl").read_text()
+    entry = json.loads(raw)
+    assert status == 502 and "signature" not in answer and "PRIVATE_SOURCE_SENTINEL" not in raw + json.dumps(answer)
+    assert entry["verdict"] == "INVALID" and entry["finding_claims_cms"] is None
+    assert entry["findings"] == ["invalid_review_output", "answer_not_sealed"]
+    assert (entry["audit_recipient_sha256"] is None) == (broken == "recipients")
+
+
+def test_unrecorded_invalid_is_reported(k, tmp_path, monkeypatch):
+    s = signer(k, Reasoner(output={"echo": "x"}), findings_log=str(tmp_path / "findings.jsonl"))
+    monkeypatch.setattr(s, "_append", lambda entry: False)
+    status, answer = s.handle(request(k))
+    assert status == 502 and "signature" not in answer and "could not be recorded" in answer["error"]
+
+
 def test_quoted_path_rejection_kept_sealed(k, tmp_path):
     """diff_paths names no path Git had to quote, so citing one is invalid and unsigned; nothing of it is lost."""
     cited = finding("DATA_LOSS", path='docs/\u00fc.md', claim="the quoted file drops a table")

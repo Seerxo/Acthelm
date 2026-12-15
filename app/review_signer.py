@@ -228,9 +228,10 @@ class Signer:
               and result.get("model") == rg.REVIEW_MODEL and result.get("effort") == rg.REVIEW_EFFORT)
         output = result.get("output") if ok else None
         if not rg.valid_review_output(output, packet):
-            self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
-                                 "verdict": "INVALID", "packet_sha256": None}, output, None)
-            return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"}
+            kept = self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
+                                        "verdict": "INVALID", "packet_sha256": None}, output, None)
+            return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"
+                                  + ("" if kept else "; the invalid answer could not be recorded")}
         att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())
         if not self.record(packet, att, output, result.get("model")):
             return 502, {"error": "the review record could not be written; nothing signed"}
@@ -238,8 +239,9 @@ class Signer:
 
     def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
         """Persist the audit record before signing: metadata in plaintext, the exact answer only sealed to the
-        founder-authorized recipients (the record names their file's sha256). No recipients, or a failed seal: nothing
-        is recorded and nothing is signed."""
+        founder-authorized recipients (the record names their file's sha256). No recipients, or a failed seal: a
+        verdict is not recorded and so not signed; an invalid answer, never signed anyway, keeps its metadata and is
+        marked answer_not_sealed."""
         if self.findings_log is None:
             return True
 
@@ -248,10 +250,11 @@ class Signer:
         reasons = []
         count = 0
         recipient = audit_recipient(*self.audit)    # read again: the record binds the file actually used
-        if recipient is None:
+        invalid = att["verdict"] == "INVALID"
+        if recipient is None and not invalid:
             return False
 
-        if att["verdict"] == "INVALID":
+        if invalid:
             findings = ["invalid_review_output"]
             model = None
         else:
@@ -286,7 +289,7 @@ class Signer:
             # The exact answer, sealed, never in plaintext; None when the reviewer gave no finding or no answer. Invalid
             # answers too (often a line just outside a hunk): the operator can still read why, but nothing is signed.
             "finding_claims_cms": None,
-            "audit_recipient_sha256": recipient[1],
+            "audit_recipient_sha256": recipient[1] if recipient else None,
             "finding_count": count,
             "findings_truncated": count > MAX_FINDINGS,
             "at": att["issued_at"],
@@ -301,11 +304,15 @@ class Signer:
             "model": model,
         }
 
-        if count or (att["verdict"] == "INVALID" and output is not None):
+        if count or (invalid and output is not None):
             try:
+                if recipient is None:
+                    raise SealFailed("no recipients")
                 entry["finding_claims_cms"] = seal_answer(output, recipient[0])
             except SealFailed:
-                return False
+                if not invalid:
+                    return False
+                findings.append("answer_not_sealed")
         with self.log_lock:
             return self._append(entry)
 
