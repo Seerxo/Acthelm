@@ -1,15 +1,15 @@
 # Review V2 coordinated cutover rehearsal
 
 This file records evidence for one signer source only: build
-commit f749888cc858e14a5e977d169be494c35e6bc09c.
+commit 9e9889a8301a925e4c7bcad23cf7ddbcf26a7920.
 Evidence for earlier signer source was removed; it is not
 evidence for this candidate. All times are UTC, 2026-12-15,
 unless stated.
 
 The build commit is also the code candidate. The release SHA is
 its documentation-only child that adds this text; a commit
-cannot name its own SHA. It changes only this file and one
-passage of REVIEW_PROTOCOL_V2_TRANSITION.md, so its signer and
+cannot name its own SHA. It changes only this file and two
+sentences of REVIEW_PROTOCOL_V2_TRANSITION.md, so its signer and
 reasoner build inputs are identical.
 scripts/verify-signer-provenance.py checks this at activation:
 the build commit must be an ancestor of the release SHA with
@@ -17,11 +17,11 @@ identical build inputs.
 
 ## Build identity
 
-    BUILD_SHA=f749888cc858e14a5e977d169be494c35e6bc09c
-    BUILD_TREE=f15e5bc7d0aa51788aad76dbad386e44602489f6
-    IMAGE=sha256:b5b77dd6bd5c417dfb70a0d3322e7670706c67d6402887050a941d509b5915e7
-    BUILD_STARTED=2026-12-15T14:12:36Z
-    BUILD_FINISHED=2026-12-15T14:12:37Z
+    BUILD_SHA=9e9889a8301a925e4c7bcad23cf7ddbcf26a7920
+    BUILD_TREE=8c4f586159bd310cc537d12be721e7cb90adc54d
+    IMAGE=sha256:ff971efe64b3d0d58b92c21dbcfc91a4a7e5e46432ac6b4c712d507929243656
+    BUILD_STARTED=2026-12-15T15:03:35Z
+    BUILD_FINISHED=2026-12-15T15:03:36Z
 
 Signer build inputs (BUILD_INPUTS.sha256, the
 scripts/verify-signer-provenance.py INPUTS):
@@ -29,8 +29,8 @@ scripts/verify-signer-provenance.py INPUTS):
     1f82b42a3b7856a1f59ebb21d04ced12975e02dba4288d1cf6354719beff1aaa  Dockerfile
     e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  app/__init__.py
     55982df58de65d2d7a203f40b4b6445f55204fb7f160bd1964ac825c63239a53  app/redact.py
-    7ec59f22ad9b458abadb12aed93fc1f5ea0fe8156b57826aa3805faf8ba10b4c  app/release_gateway.py
-    563f9c0d088732eca02e1dff0cf4b7e6b2048fa49e8797a1467b4d43a0774e72  app/review_signer.py
+    6d72766b5024010168addbfcb495934afab5e1fad5bcc6b93d659a6f5e16711c  app/release_gateway.py
+    dc3921804159c2b2465ee87d5c7c040e3486288c549015a884ef4506b817790e  app/review_signer.py
 
 The context was `git archive` of the build commit, with
 directories 0755 and files 0644, built with
@@ -51,21 +51,21 @@ does not describe that image.
 
 ## Artifact hashes
 
-    PROVENANCE_ARTIFACTS.sha256  262cb8841d74989e1bb8903265749235ab6cb28a9e69d8b6abc6bc3d0ee501f5
-    SHA256SUMS                   f5624900958b0d5fdc342610f85ae04e4e7c3306ca07536705e518df450925a9
-    review-signer.tar            7de75cebdf64bea3bfd948d3b5d1aad3670ec2a23569533cd343e38c4f02161d
-    image-inspect.json           4ec4fdcc768cb26b5d75eaf6e655e90081bbbb3c9c4aa2cd503654e7bc37b462
-    build.log                    c0007cfc5eca3d7ea1428cbe4bd90bbd99e021d0450d7b4a577caa5247579766
+    PROVENANCE_ARTIFACTS.sha256  8cd98ca02c6b28c52363a2c8a9c6e232181176819b6577b9ce06a97177a0bca3
+    SHA256SUMS                   8280c22380e0805a26e93191ef4223e506fa2bfd474bf438d8af4fcf2e65ceee
+    review-signer.tar            cac2b8a337664441da782a503529dcf968fefd4b6b4e293670aba44f1eef50e8
+    image-inspect.json           2e18f5a905ff463fedb3e3148113c9cd3c93e3f9b56063d0d432a9238360218e
+    build.log                    129fe6e86967630ee0a3925b3322e1f9eb84ad5b51b61cea852ad18fb7f272cf
     docker-version.txt           75b6ea7daf9f638b31a2c1a44e3ff360774a17641e2eb1e8911629e74fbebc35
-    BUILD_INPUTS.sha256          e092222bb628be592ab2d5a64de9707c87ea1291ec02ba32ac2c0b8de20ca636
-    SOURCE_SHA                   c12fbb3b751d41a4729c027942dc4c214fb28f1d490b83d62aec116a02bda107
-    SOURCE_TREE                  3f993dcc2662eb59f29196e5eede5aebaf68e71b2603e241860502ef8577bb2d
-    IMAGE_ID                     dbf04ec12dc8f74f58a9c24543ae347dee9421f1fe1ee05f6addba8567f19bda
-    BUILD_STARTED_UTC            e0e6b93cfb6211243c43c22821e9a4d4d018596229ecf5f3ffefbd02896b7ab2
-    BUILD_FINISHED_UTC           b79fecf37637265b370d78d94465b55f2178341e614a16f0e03a13ee14f5ccb5
+    BUILD_INPUTS.sha256          e9d40c11c17bf70e69205dbff8f4caf32a58738a4c59b7c16e76c79282af68de
+    SOURCE_SHA                   7d3803631ac1bd12b36639cb0cad49eac5374ad54da234461f6b3802575cd37e
+    SOURCE_TREE                  d15b3832d469fb0021d04e19aeb82cfee435676fd059a7783f14e69c50076749
+    IMAGE_ID                     e3c76fda9ae7af2422b6f60c946937fac5b71963c26f2cd94ca7d6a72208173c
+    BUILD_STARTED_UTC            16d876a7ae5cef4bd8ad18c27ce606a4beb3e8296ba2f13a9249705c8c5ffb2b
+    BUILD_FINISHED_UTC           be771004d58c116d5c45ae28a5bff4da1e374bf973ba0adc6a2c706b995a3846
     scanner-version.txt          94f49f99f7a7f92d00c487e17356fd7869ccf77e537cb45c43b302b2ff8914c7
-    vulnerability-report.json    7ed376b55601bd2eefe7a2308c0a2ccc89960147229d12de8afb3ba6c3bca264
-    native-smoke.log             4e34cba208c232e8d8de5807c6dda51bc7da9595f2d73890c9b640847f9f776a
+    vulnerability-report.json    182a3c176f3e2f889aa35efc3809f252ded9550fbfb19be797d2a37369e9b092
+    native-smoke.log             9152500378461f1e4019fbdeac101cdf6f961d4340fe53941a3e4ffea4d928a2
 
 The activation drill below ran scripts/verify-signer-provenance.py
 `describe` and `verify` on this evidence, with a disposable
@@ -157,7 +157,7 @@ not authorize an image or a deployment.
 
 ## Runtime smoke
 
-Started 2026-12-15T14:12:44Z on this image. With disposable
+Started 2026-12-15T15:03:41Z on this image. With disposable
 keys, no network, read-only root, all capabilities dropped and
 a 256 MiB limit:
 
@@ -167,11 +167,11 @@ a 256 MiB limit:
 
 ## Live reasoner compatibility
 
-    SIGNER_IMAGE=sha256:b5b77dd6bd5c417dfb70a0d3322e7670706c67d6402887050a941d509b5915e7
+    SIGNER_IMAGE=sha256:ff971efe64b3d0d58b92c21dbcfc91a4a7e5e46432ac6b4c712d507929243656
     REASONER_IMAGE=sha256:d789c9bae94c0ea85be75b811ac8bcfa4c41ee57412904332bcec9ad2655faf9
     CODEX_CLI=codex-cli 0.159.2
-    RUN=2026-12-15T14:12:59Z..14:13:32Z
-    TRANSCRIPT_SHA256=9ce499691e0bf6eaa33b1ad077dee05c49ef89422f5a508d301807391d40aa91
+    RUN=2026-12-15T15:04:02Z..15:05:27Z
+    TRANSCRIPT_SHA256=0595d113be88cba481a09a532af2f7b8093aa8b1e773997374c114004352355d
 
 The reasoner image was built from
 7ea80dbba5e64795b1ee5273381ade76d5cba06b. Its build inputs
@@ -208,9 +208,9 @@ readable, sealed.
 ## Coordinated bundle and signer rehearsal
 
     BASE=d8342f76a7b80e8fbebd6999e1b140acfd370d79
-    CANDIDATE=f749888cc858e14a5e977d169be494c35e6bc09c
-    STARTED=2026-12-15T14:12:47Z  COMPLETED=2026-12-15T14:12:58Z
-    TRANSCRIPT_SHA256=c8da231f34059fccaf9d7330ece35ad7bda653b5bdaaf3c554d8ca9aeb97494c
+    CANDIDATE=9e9889a8301a925e4c7bcad23cf7ddbcf26a7920
+    STARTED=2026-12-15T15:03:46Z  COMPLETED=2026-12-15T15:04:00Z
+    TRANSCRIPT_SHA256=d17b588e36f6a8977202b89062602dd6a802da1d917f1212451503b2eaf755ea
 
 scripts/rehearse-review-bundles.py from the candidate, which
 runs scripts/rehearse-review-signer.py in this image, ran as
@@ -240,9 +240,9 @@ Docker:
 
 ## Activation drill
 
-    CANDIDATE=f749888cc858e14a5e977d169be494c35e6bc09c
-    STARTED=2026-12-15T14:15:31Z  COMPLETED=2026-12-15T14:16:20Z
-    TRANSCRIPT_SHA256=6490129d2423b1cc29d3153005aa0e70fd6e55a9629035a63ff5920ff39615f0
+    CANDIDATE=9e9889a8301a925e4c7bcad23cf7ddbcf26a7920
+    STARTED=2026-12-15T15:06:49Z  COMPLETED=2026-12-15T15:07:19Z
+    TRANSCRIPT_SHA256=c6d18a170cd09840a37125c14c0a2251a41b1cc08dcc0803fd1710e4c7292895
 
 In a freshly created Colima VM (Ubuntu, systemd, Docker, classic
 image store), as root, with production paths, a disposable
@@ -277,6 +277,35 @@ candidate's release_gateway_service.default_review and a stub
 reasoner; verify_review accepted the APPROVE and refused the
 REJECT.
 
+## Founder procedure rehearsal and reboot
+
+    CANDIDATE=9e9889a8301a925e4c7bcad23cf7ddbcf26a7920
+    STARTED=2026-12-15T15:08:28Z  COMPLETED=2026-12-15T15:09:13Z
+    TRANSCRIPT_SHA256=eb7fbb063c87dd6ff46f6b093effee3f58df474b4c1f2e313e87d43bfe682b7c
+
+In another freshly created VM, the founder's host script was run
+step by step as the founder will run it: fence, install both
+bundles, install the audit recipients, activate the signer,
+accept it, remove the fence. After acceptance and still fenced,
+the VM was rebooted:
+
+- Refused: activation without the fence, a second fence, a
+  bundle that is not the applied release, activation without
+  audit recipients, a private key among the files to install, a
+  second recipient installation: PASS
+- After the reboot the fence still held and no release unit
+  started: PASS
+- The accepted signer came back by itself on the same image and
+  opened its socket: PASS
+- The previous signer stayed stopped: PASS
+- Removing the fence restored the timers to their recorded
+  state: PASS
+
+Activation starts the signer with no automatic restart. Until
+the founder accepts it, a reboot leaves it stopped: reviews are
+then unavailable, so no release is approved. The release build,
+review and apply steps were not part of this rehearsal.
+
 ## Tests
 
 The python-tests CI job's commands on a real clone of the build
@@ -297,8 +326,11 @@ failures are known gaps in docs/security/THREAT_MODEL.md.
 ## Reviews before submission
 
 Codex (codex-cli 0.175.0, read-only, separate from the author)
-reviewed the diff d8342f76 to f749888 and the tree. Verdict: no
-blocker. It ran no tests and contacted no server.
+reviewed the diff from d8342f76 to f749888, then each change up
+to this build commit. It ran no tests, contacted no server and
+found no code blocker. On this build commit it blocked on
+REVIEW_PROTOCOL_V2_TRANSITION.md still implying that approvals
+are sealed; the release commit corrects it.
 
 - Its blocker on an earlier candidate (1881205: an answer from a
   run the signer does not accept was lost) is fixed.
@@ -307,29 +339,38 @@ blocker. It ran no tests and contacted no server.
   integrity, so the procedure verifies every script against the
   approved commit first. The preflight does not exercise the
   reasoner; the procedure smokes it before activation.
-- Should-fix, not changed: the review prompt says the trusted
-  checks are the repository's pytest suite run offline, and the
-  code does not enforce that. It describes the production host's
-  configured check script, checked earlier, which matches.
-  The prompt is a signer build input.
-- Note, corrected in the release commit:
-  REVIEW_PROTOCOL_V2_TRANSITION.md said a failed encryption
-  records nothing. For an answer that was already invalid, its
-  metadata is recorded. The SealFailed docstring in
-  app/review_signer.py has the same imprecision and is
-  unchanged, because it is a signer build input.
+
+A local run of the installed V1 review, on an earlier release
+commit (ad004c1), answered REJECT with three findings:
+
+- The review prompt said what the trusted checks are meant to
+  be, which no code enforces. Corrected: the clause is gone.
+- An approval has nothing sealed, against the stated exact
+  retention. Nothing was lost, but the text was wrong. Corrected:
+  an approval's whole answer is in the plaintext record, now
+  stated everywhere and tested.
+- Native image, production path and reboot not tested. A reboot
+  of the rehearsal VM is now tested; the rest is listed under
+  Evidence boundaries with the gate that covers it.
 
 ## Evidence boundaries
 
-- The bundle rehearsal's ledger was a post-apply fixture; no
-  release was applied.
-- The bundle rehearsal and the activation drill used a stub
-  reasoner; the live test used the real reasoner with synthetic
-  packets only.
+- The rehearsals' ledger was a post-apply fixture; no release
+  was applied.
+- The bundle, activation and founder-procedure rehearsals used a
+  stub reasoner; the live test used the real reasoner with
+  synthetic packets only.
 - amd64 was emulated; the founder's native build is not tested.
 - Production keys, the production audit certificates, the live
-  production policy, the production review path and reboot
-  recovery were not tested.
+  production policy, the production review path and a reboot of
+  the production host were not tested. They cannot be before this
+  release is approved. Each has a later gate that stops on
+  failure: the founder scans and signs the native image; the
+  activation preflight, under the fence, checks the installed
+  key, policy, recipients and image and leaves the running signer
+  in place if it refuses; the reasoner smoke precedes activation.
+- Until the new signer works no release can be approved. The
+  company's other services do not depend on it.
 - Source parity does not establish dependency security.
 - Encrypted retention keeps claims: see
   REVIEW_PROTOCOL_V2_TRANSITION.md, Logging.

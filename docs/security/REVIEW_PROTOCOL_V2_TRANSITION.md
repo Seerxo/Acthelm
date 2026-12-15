@@ -146,9 +146,10 @@ to read why a release was rejected; and a claim can quote a
 secret in a format no pattern recognizes, so no plaintext
 form of a claim, redacted or not, is safe at rest.
 
-Founder decision, 2026-12-15: the reviewer's answers are
-encrypted to the founder and at least one operator, each with
-a separate key the founder enrolls. This changes V1's access:
+Founder decision, 2026-12-15: the reviewer's answers, except
+an approval, which has no finding, are encrypted to the
+founder and at least one operator, each with a separate key
+the founder enrolls. This changes V1's access:
 
 | Reader | Before (V1) | Now |
 |---|---|---|
@@ -224,10 +225,10 @@ stays with its holder, off the server.
 
 ### What encryption does and does not do
 
-Encrypted retention is still retention. Every answer, and
-anything sensitive it quotes, is kept for as long as the log
-is, and is readable by whoever holds any one recipient's
-private key, now or later. Each enrolled key is one more key
+Encrypted retention is still retention. Every sealed answer
+(any but an approval), and anything sensitive it quotes, is
+kept for as long as the log is, and is readable by whoever
+holds any one recipient's private key, now or later. Each enrolled key is one more key
 whose compromise exposes everything sealed to it; the other
 keys still read everything if one is lost. Removing a
 recipient stops future answers only: what was sealed to that
