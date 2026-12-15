@@ -1323,7 +1323,7 @@ def _cool(db: Session, attempts: list[dict]) -> None:
     cool = _cooldowns(db)
     for a in attempts:
         if a["health"] in (Health.QUOTA_EXHAUSTED.value, Health.RATE_LIMITED.value,
-                           Health.AUTH_REQUIRED.value):
+                           Health.AUTH_REQUIRED.value, Health.BROKEN.value):   # BROKEN spends no retry either
             cool[a["provider"]] = {"until": until, "health": a["health"]}
     _heartbeat(db, cooldown=cool)
 

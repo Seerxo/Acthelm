@@ -251,6 +251,17 @@ def test_session_limit_fallback_preserves_retry_and_cools_claude():
     assert worker._cooldowns(db)["claude"]["health"] == "QUOTA_EXHAUSTED"
 
 
+def test_broken_provider_cools_down():
+    """It passes its health check but every run breaks: no retry is spent, so only the cooldown bounds the calls."""
+    db = _db()
+    task = _task(db)
+    broken = [ProviderResult("codex", Health.BROKEN, error="reasoner: ReadTimeout") for _ in range(5)]
+    runs = [worker.run_once(db, {"codex": FakeProvider("codex", [r])}, SPECS).get("verdict") for r in broken]
+    db.refresh(task)
+    assert runs.count("NO_CAPACITY") == 1 and (task.status, task.retry_count) == (enums.TaskStatus.READY, 0)
+    assert worker._cooldowns(db)["codex"]["health"] == "BROKEN"
+
+
 def test_session_limit_no_capacity_does_not_spend_daily_work_budget():
     db = _db()
     task = _task(db)
