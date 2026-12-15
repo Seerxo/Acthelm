@@ -5,7 +5,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from app import cloudflare_access, enums, main, models
+from app import cloudflare_access, control, enums, main, models
 
 DESK_HOST, FOUNDER = "desk.example.invalid", "founder@example.invalid"
 ADMIN, DESK = "a" * 40, "d" * 40
@@ -60,9 +60,19 @@ def audits(engine, action="task.dispatch"):
 def test_founder_dispatches_eligible_task(engine):
     task(engine)
     r = founder().post("/tasks/TASK-0100/dispatch", headers=H)
-    assert r.status_code == 200 and r.json() == {"task": "TASK-0100", "dispatched": True, "executor": "company-worker",
-                                                  "next_command": None, "runs": "on the worker's next tick"}
+    assert r.status_code == 200 and r.json() == {
+        "task": "TASK-0100", "eligible": True, "started": False, "executor": "company-worker", "next_command": None,
+        "runs": "when the worker picks it: one task per tick in priority order, if it is still eligible then"}
     assert audits(engine) == 1
+
+
+def test_paused_dispatch_refused(engine):
+    task(engine)
+    with Session(engine) as db:
+        db.add(models.ControlState(key=control._PAUSE_KEY, value={"paused": True}, updated_by="t"))
+        db.commit()
+    r = founder().post("/tasks/TASK-0100/dispatch", headers=H)
+    assert r.status_code == 409 and r.json()["detail"] == "agents_paused" and audits(engine) == 0
 
 
 @pytest.mark.parametrize("who", ["admin", "desk", "operator", "anon"])

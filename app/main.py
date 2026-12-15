@@ -1055,12 +1055,16 @@ def close_retry(key: str, request: Request, db: Session = Depends(get_db)) -> di
 
 @app.post("/tasks/{key}/dispatch")
 def dispatch_task(key: str, request: Request, db: Session = Depends(get_db)) -> dict:
-    """C9: the verified founder dispatches ONE task to the server-side worker, with no terminal and no herdr `next_command`.
-    It asks the worker's own execution gate (worker._eligible: READY, opted in to unattended work, LOW risk, no approval gate,
-    dependencies DONE, owner in the registry, write authorization for a code task, daily budget, backoff) and, only if the
-    worker would run it, records the dispatch; the worker's next tick (about a minute) runs it. It never grants autonomy,
-    authorization or READY: a task that is not already eligible is refused with the gate's reason."""
+    """C9: the verified founder confirms ONE task for the server-side worker, with no terminal and no herdr `next_command`.
+    It refuses while agents are paused, then asks the worker's own execution gate (worker._eligible: READY, opted in to
+    unattended work, LOW risk, no approval gate, dependencies DONE, owner in the registry, write authorization for a code
+    task, daily budget, backoff) and, only if that passes now, records the request. It starts, reserves and reorders
+    nothing: the worker picks eligible tasks by itself, at most one per tick in priority order, and re-checks the pause,
+    this gate and provider (for code, Stage C) readiness when it does. It never grants autonomy, authorization or READY: a
+    task that is not already eligible is refused with the gate's reason."""
     who = approval_identity.require_founder(request)
+    if control.paused_or_unreadable(db):   # worker._eligible does not read the pause: run_once stops before it
+        raise HTTPException(409, "agents_paused")
     task = _by_key(db, models.Task, key)
     from app import registry   # late: the registry loads the agent specs from disk
     reason, _spec = worker._eligible(db, task, registry.load())
@@ -1068,10 +1072,10 @@ def dispatch_task(key: str, request: Request, db: Session = Depends(get_db)) -> 
         db.rollback()
         raise HTTPException(409, reason)
     audit.record(db, actor=who.id, action="task.dispatch", entity_type="task", entity_key=task.key, task_id=task.id,
-                 reason="founder dispatched the task to the server-side worker", after={"executor": "company-worker"})
+                 reason="founder requested server-side execution; the task is eligible now", after={"executor": "company-worker"})
     db.commit()
-    return {"task": task.key, "dispatched": True, "executor": "company-worker", "next_command": None,
-            "runs": "on the worker's next tick"}
+    return {"task": task.key, "eligible": True, "started": False, "executor": "company-worker", "next_command": None,
+            "runs": "when the worker picks it: one task per tick in priority order, if it is still eligible then"}
 
 
 @app.post("/dispatch/run")

@@ -426,10 +426,12 @@ Plan paths for C3 subtasks are validated by the same rules at the handoff (`SCOP
 
 ## Server-side dispatch (C9)
 
-`POST /tasks/{key}/dispatch` (verified founder only) asks the worker's own execution gate (`worker._eligible`: READY, opted in to
-unattended work, LOW risk, no approval gate, dependencies DONE, owner in the registry, write authorization for a code task, daily
-budget, backoff). If the worker would run the task it records `task.dispatch` and the worker's next tick runs it; otherwise 409 with
-the gate's reason. It returns no herdr `next_command`, starts no service, and grants no autonomy, authorization or READY.
+`POST /tasks/{key}/dispatch` (verified founder only) refuses with 409 `agents_paused` while agents are paused, then asks the
+worker's own execution gate (`worker._eligible`: READY, opted in to unattended work, LOW risk, no approval gate, dependencies DONE,
+owner in the registry, write authorization for a code task, daily budget, backoff); a miss is 409 with the gate's reason. A pass
+records `task.dispatch` and answers `eligible: true, started: false`: nothing is started, reserved or moved ahead. The worker picks
+eligible tasks by itself, at most one per tick in priority order, and re-checks the pause, the gate and provider readiness then. It
+returns no herdr `next_command`, starts no service, and grants no autonomy, authorization or READY.
 
 ## Auto-close of a delivered import (G3)
 
