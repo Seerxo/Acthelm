@@ -163,6 +163,7 @@ class Provider:
     model: str | None = None
     environ: dict = field(default_factory=lambda: dict(os.environ))
     runner: Runner = subprocess_runner
+    effort: str | None = None      # reasoning effort; only CodexProvider passes it (the release reviewer, protocol v2)
 
     def health_check(self) -> tuple[Health, str | None]:
         found = metered_env(self.environ)
@@ -598,6 +599,8 @@ class CodexProvider(Provider):
                     "--skip-git-repo-check", "--json", *NO_TOOLS, "-C", cwd, "--output-schema", str(schema_path)]
             if self.model:
                 argv += ["-m", self.model]
+            if self.effort:
+                argv += ["-c", f'model_reasoning_effort="{self.effort}"']
             # "-": the prompt is read from stdin. One argv string is capped at 128 KiB on Linux and a release
             # review packet is larger (B-14, 2026-10-23); see ClaudeCodeProvider.
             argv.append("-")

@@ -15,8 +15,10 @@ ponytail: network membership is the caller check; add a shared token if a second
 
 Usage: python -m app.reasoner   (port REASONER_PORT, default 8100)
 """
+import copy
 import json
 import os
+import re
 import tempfile
 import time
 import urllib.request
@@ -28,6 +30,8 @@ from app import liveness, providers
 MAX_BODY = 2_000_000          # the worker's envelope is bounded far below this
 MAX_TIMEOUT_S = 1800
 MAX_TURNS = 20
+MODEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # No served liveness probe for this long: exit so docker restarts the reasoner (app/liveness.py).
 HANG_EXIT_S = float(os.environ.get("REASONER_HANG_EXIT_S", "300"))
 
@@ -43,13 +47,22 @@ def run(local: dict[str, providers.Provider], body: dict) -> tuple[int, dict]:
             and isinstance(timeout_s, int) and 0 < timeout_s <= MAX_TIMEOUT_S
             and isinstance(max_turns, int) and 0 < max_turns <= MAX_TURNS):
         return 400, {"error": "prompt, schema, timeout_s and max_turns are required and bounded"}
+    # Optional (release review protocol v2): an explicit model and reasoning effort for this one run, for the codex
+    # CLI only. Absent, the run is exactly as before. The reply echoes the values the CLI was given.
+    model, effort = body.get("model"), body.get("effort")
+    if model is not None or effort is not None:
+        if not (body.get("provider") == "codex" and isinstance(model, str) and MODEL.fullmatch(model)
+                and effort in EFFORTS):
+            return 400, {"error": "model and effort go together, for codex, from the known values"}
+        prov = copy.copy(prov)
+        prov.model, prov.effort = model, effort
     # Same as the worker did before: an empty scratch directory, nothing to read in it.
     with tempfile.TemporaryDirectory(prefix="reasoner-") as scratch:
         result = prov.run(prompt, schema, cwd=scratch, timeout_s=timeout_s, max_turns=max_turns)
     # Cache-only diagnostic metadata: no CLI probe on the run path.
     # Unknown until populated by an existing version lookup.
     return 200, {**asdict(result), "health": result.health.value,
-                 "cli_version": prov.cached_version()}
+                 "cli_version": prov.cached_version(), "effort": prov.effort}
 
 
 def health(local: dict[str, providers.Provider]) -> dict:

@@ -1,6 +1,7 @@
 """GET /stage-c/state: the Founder Desk's one Stage C read model. Break caught: a non-founder reads it, the frontend
 gets free text (context, errors, findings, emails, tokens), missing evidence reads as success, CI on other bytes
 reads as green, or the lifecycle state is wrong for running / blocked / failed / ready-to-merge / expired / revoked."""
+import itertools
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -86,11 +87,11 @@ def db(env):
 
 
 # ---------------------------------------------------------------------------------------------- authorization
-@pytest.mark.parametrize("mode", ["enforce", "log"])
+@pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
 @pytest.mark.parametrize("label,headers,host,code", [
     ("anonymous", {}, "172.18.0.5", 401), ("youtube", _bearer(YT), "172.18.0.5", 403),
     ("desk token", _bearer(DESK), "172.18.0.5", 403), ("admin", _bearer(ADMIN), "172.18.0.5", 403),
-    ("local", {}, "127.0.0.1", 403), ("host", {}, "10.0.6.1", 403)])
+    ("local", {}, "127.0.0.1", 403), ("host", {}, "10.0.6.1", 403)], ids=itertools.count())
 def test_only_the_verified_founder_reads_the_stage_c_state(env, monkeypatch, mode, label, headers, host, code):
     monkeypatch.setenv("API_AUTH_MODE", mode)
     r = _c(host).get("/stage-c/state", headers=headers)
@@ -233,7 +234,8 @@ def test_a_blocked_task_blocks_with_a_fixed_failure_code(env, monkeypatch):
     assert out["metrics"]["tasks"]["stopped"] == 1
 
 
-@pytest.mark.parametrize("code", ["PRIVACY_GATE_BLOCKED", "PRIVACY_GATE_ERROR", "UNRECOGNIZED_OUTCOME"])
+@pytest.mark.parametrize("code", ["PRIVACY_GATE_BLOCKED", "PRIVACY_GATE_ERROR", "UNRECOGNIZED_OUTCOME"],
+                         ids=["blocked", "error", "unknown"])
 def test_privacy_gate_stops_keep_their_fixed_codes(env, monkeypatch, code):
     heartbeat(monkeypatch)
     with db(env) as s:
@@ -373,7 +375,7 @@ def test_a_standing_grant_without_an_api_sha_stays_invalid(env, monkeypatch):
     ("other sha", {"sha": "e" * 40}, "BLOCKED", "sha_mismatch"),
     ("writes off", {"flag": False, "stage": "B"}, "BLOCKED", "write_disabled"),
     ("worker not ready", {"stage": "B"}, "NOT_VERIFIED", "worker_not_ready"),
-])
+], ids=["no-beat", "stale", "other-sha", "writes-off", "not-ready"])
 def test_runtime_gates(env, monkeypatch, label, kw, state, blocker):
     heartbeat(monkeypatch, **kw)
     with db(env) as s:
@@ -423,7 +425,8 @@ def test_runtime_reader_exceptions_are_unverified(env, monkeypatch, source):
 
 
 @pytest.mark.parametrize("key,expected", [
-    ("A" * 25 + "-123456", "A" * 25 + "-123456"), ("A" * 26 + "-123456", None), ("TASK-１２３", None)])
+    ("A" * 25 + "-123456", "A" * 25 + "-123456"), ("A" * 26 + "-123456", None), ("TASK-１２３", None)],
+    ids=["max-len", "too-long", "non-ascii"])
 def test_task_keys_are_bounded_ascii_identifiers_in_every_view(env, monkeypatch, key, expected):
     heartbeat(monkeypatch)
     with db(env) as s:
@@ -734,7 +737,8 @@ def test_task_counts_do_not_count_attempts_and_unrecorded_model_splits_are_absen
 @pytest.mark.parametrize("blockers,action", [
     ([], "none"), (["sha_mismatch", "no_authorization"], "redeploy_one_sha"),
     (["preflight_stale", "task_needs_founder"], "run_preflight"), (["standing_expired"], "issue_authorization"),
-    (["one_task_consumed", "standing_daily_limit"], "wait_daily_reset")])
+    (["one_task_consumed", "standing_daily_limit"], "wait_daily_reset")],
+    ids=["none", "redeploy", "preflight", "authorize", "wait-reset"])
 def test_next_action_is_a_fixed_code_from_the_blockers(blockers, action):
     from app import stage_c_state
     assert stage_c_state._next_action(blockers) == action

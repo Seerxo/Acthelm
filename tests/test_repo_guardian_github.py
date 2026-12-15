@@ -247,7 +247,7 @@ def test_b5_repository_policy_in_git_publishes_from_the_agent_fork():
 @pytest.mark.parametrize("declaration", [
     "publish_forks:\n  seerxo/acthelm: seerxo-agent/seerxo-os\npublish_forks:\n  seerxo/acthelm: other/os\n",
     "publish_forks:\n  seerxo/acthelm: seerxo-agent/seerxo-os\n  seerxo/acthelm: other/os\n",
-])
+], ids=["duplicate-key", "duplicate-entry"])
 def test_b5_duplicate_fork_policy_is_rejected_instead_of_last_value_winning(tmp_path, declaration):
     from pathlib import Path
     source = Path(github.__file__).resolve().parents[1] / "agents/repository_guardian.yaml"
