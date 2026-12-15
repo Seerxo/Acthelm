@@ -136,8 +136,15 @@ Plaintext in the findings log: verdict, finding kinds,
 reason codes, changed-path indices, lines, counts, base,
 sha, nonce, fingerprint, packet digest and model.
 
-The reviewer's claims are kept exactly as given, but only
-as finding_claims_cms: an OpenSSL CMS AuthEnvelopedData
+Valid verdicts additionally retain best-effort redacted claims in
+finding_claims_redacted for existing authorized log readers.
+Redaction uses app/redact.py and does not guarantee confidentiality.
+Claims are also scanned collectively across finding boundaries.
+A collective scan disagreement or error withholds the operator view.
+Unknown-format secrets may remain in plaintext. Invalid claims
+remain sealed only.
+
+The exact retained claims are also stored as finding_claims_cms: an OpenSSL CMS AuthEnvelopedData
 (AES-256-GCM, RFC 5083) encrypted to the founder's audit
 recipient certificate. app/review_signer.seal_claims runs
 the image's pinned /usr/bin/openssl; there is no local
@@ -173,8 +180,8 @@ is valid now. A missing, unsigned, wrongly signed,
 substituted, expired, not-yet-valid or unparseable
 certificate answers 503 before the model is asked. The certificate is checked again
 when the record is written. A failed encryption records and
-signs nothing. Plaintext claims and raw responses are never
-written.
+signs nothing. Raw responses are not written. Valid claims have
+a bounded, best-effort redacted operator copy.
 
 The signer holds no decryption key. The audit private key
 stays with the founder, off the server.
@@ -187,8 +194,8 @@ the log is, and is readable by whoever holds the audit
 private key, now or later. A lost or compromised key
 exposes the whole history.
 
-Encryption protects the log at rest: on the host, in
-backups and from root without the private key. It does not
+Encryption protects the sealed claim copy at rest, including in
+backups. It does not protect the redacted operator copy. It does not
 protect plaintext from a compromised signer or reasoner
 runtime: claims exist in memory, in the reasoner's run and
 in the signer process before they are sealed.
@@ -270,8 +277,9 @@ No production audit key is enrolled by this change.
 - Broad reason codes (rejected): codes and locations remain,
   and the exact claim gives the concrete reason.
 - Plaintext provenance filtering (7ea80db, withdrawn): it let
-  values copied from the diff persist in plaintext. No
-  plaintext claim is written now.
+  values copied from the diff persist in plaintext. The current
+  redacted operator view restores V1 readability but retains a
+  documented residual disclosure risk.
 
 Compared with V1, V2 adds the model and effort fields
 to the signed attestation. The verifier requires version 2,

@@ -465,7 +465,7 @@ def sealed_reject(k, tmp_path, claims):
     return status, answer, log
 
 
-def test_claims_are_kept_exactly_but_only_sealed_for_the_founder(k, tmp_path):
+def test_redacted_operator_claims_and_exact_sealed_founder_copy(k, tmp_path):
     from urllib.parse import urlunsplit
     synthetic_uri = urlunsplit((
         "https",
@@ -485,8 +485,12 @@ def test_claims_are_kept_exactly_but_only_sealed_for_the_founder(k, tmp_path):
     assert entry["finding_count"] == 2 and entry["findings_truncated"] is False
     assert "finding_claims" not in entry and entry["finding_claims_cms"].startswith("-----BEGIN CMS-----")
     assert entry["audit_recipient_sha256"] == hashlib.sha256(k["audit"][1].read_bytes()).hexdigest()
-    for value in FIXTURE_VALUES + ("passphrase", "validated", "docs/a.md"):     # confidentiality: no claim text at rest
-        assert value not in raw, value
+    from app.redact import redact
+    assert entry["finding_claims_redacted"] == [redact(c) for c in claims]
+    assert FIXTURE_VALUES[3] not in raw
+    assert "validated?" in entry["finding_claims_redacted"][1]
+    # Synthetic unknown-format values demonstrate the residual risk.
+    assert FIXTURE_VALUES[0] in entry["finding_claims_redacted"][0]
     # exact recovery with the founder's key, outside the signer
     opened = unseal(entry["finding_claims_cms"], k["audit"][1], k["audit"][0])
     assert opened.returncode == 0 and json.loads(opened.stdout) == claims
@@ -508,6 +512,48 @@ def test_claims_are_kept_exactly_but_only_sealed_for_the_founder(k, tmp_path):
     other_key, other_cert = audit_keypair(tmp_path, "other")
     assert unseal(entry["finding_claims_cms"], other_cert, other_key).returncode != 0
     assert unseal(entry["finding_claims_cms"], k["audit"][1], other_key).returncode != 0
+
+
+
+def test_collective_claim_scan_withholds_split_credential(k, tmp_path):
+    prefix = "gh" + "p_"
+    body = "SyntheticFixture" * 2
+    claims = [prefix, body]
+
+    status, answer, log = sealed_reject(k, tmp_path, claims)
+
+    assert status == 200
+    assert answer["attestation"]["verdict"] == "REJECT"
+
+    entry = json.loads(log.read_text())
+    assert entry["finding_claims_redacted"] == [
+        "[withheld: collective credential scan]"
+    ] * 2
+
+    assert body not in log.read_text()
+    opened = unseal(
+        entry["finding_claims_cms"],
+        k["audit"][1],
+        k["audit"][0],
+    )
+    assert opened.returncode == 0
+    assert json.loads(opened.stdout) == claims
+
+
+def test_collective_claim_scan_preserves_benign_text():
+    claims = ["Missing validation", "Incorrect return value"]
+    assert rs.operator_claims(claims) == claims
+
+
+def test_collective_claim_scan_fails_closed(monkeypatch):
+    def fail(_):
+        raise RuntimeError("synthetic scanner failure")
+
+    monkeypatch.setattr(rs.redaction, "_redact_secrets", fail)
+
+    assert rs.operator_claims(["synthetic fixture"]) == [
+        "[withheld: collective credential scan]"
+    ]
 
 
 def _recipient(k, tmp_path, kind):
@@ -594,6 +640,7 @@ def test_an_invalid_answer_is_recorded_as_invalid_and_never_signed(k, tmp_path):
     entry = json.loads(log.read_text())
     assert status == 502 and "attestation" not in answer
     assert entry["verdict"] == "INVALID"
+    assert entry["finding_claims_redacted"] == []
     assert entry["packet_sha256"] is None
     assert entry["findings"] == ["invalid_review_output"]
     assert entry["model"] is None
@@ -818,7 +865,7 @@ def test_findings_beyond_the_cap_are_counted_and_marked_truncated(k, tmp_path):
     entry = json.loads(raw)
     assert status == 200
     assert entry["finding_count"] == rs.MAX_FINDINGS + 5 and entry["findings_truncated"] is True
-    for key in ("findings", "finding_locations", "finding_lines", "finding_reasons"):
+    for key in ("findings", "finding_locations", "finding_lines", "finding_reasons", "finding_claims_redacted"):
         assert len(entry[key]) == rs.MAX_FINDINGS
 
 

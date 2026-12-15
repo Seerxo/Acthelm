@@ -17,13 +17,13 @@ The reviewer is fixed in this reviewed code, never chosen on the host (a root-ch
 2026-10-23): the provider asked is REVIEW_PROVIDER and the identity signed is REVIEWER_ID, which must be enrolled in
 the founder-signed policy and differ from every coder identity (release_gateway.verify_review). Each verdict's
 finding kinds, allowlisted reason codes (release_gateway.REASON_CODES), changed-path indices and hunk-validated line
-numbers are appended to the private 0600 log in plaintext. The reviewer's claims, exactly as given, are appended only
-encrypted (seal_claims: OpenSSL CMS, AES-256-GCM, to the founder's audit recipient certificate, which the founder signs
+numbers are appended to the private 0600 log in plaintext. Valid verdicts also retain best-effort redacted claims.
+The exact original claims are retained encrypted (seal_claims: OpenSSL CMS, AES-256-GCM, to the founder's audit recipient certificate, which the founder signs
 with the founder SSH key in NS_AUDIT_RECIPIENT). The signer holds no decryption key. This is encrypted retention, not
 the absence of retention: whoever holds the founder's audit private key can read every claim, and a compromised signer
 runtime sees claims in plaintext before they are sealed. An answer that fails validation is never signed; its string
-claims, if any, are sealed the same way. Plaintext claims, raw response envelopes, prompts and the diff are never
-persisted.
+claims, if any, are sealed only. Redaction is pattern-based and cannot guarantee removal of all secrets.
+Raw response envelopes, prompts and the full diff are not logged.
 If a valid verdict cannot be recorded, nothing is signed. Standard library only.
 
 Usage (container): python -m app.review_signer
@@ -44,6 +44,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from app import release_gateway as rg
+from app import redact as redaction
 
 MAX_BODY = 4_000_000
 REVIEW_TIMEOUT_S = 900
@@ -107,6 +108,34 @@ def seal_claims(claims: list[str], cert: bytes) -> str:
     if r.returncode != 0 or not out.startswith("-----BEGIN CMS-----") or plain.decode() in out:
         raise SealFailed("openssl cms -encrypt failed")
     return out
+
+
+def operator_claims(claims: list[str]) -> list[str]:
+    """Preserve readable claims unless collective scanning disagrees.
+
+    Claim count and length are bounded by the review protocol.
+    Unknown credential formats remain a documented residual risk.
+    """
+    withheld = ["[withheld: collective credential scan]"] * len(claims)
+    if len(claims) > MAX_FINDINGS or any(
+        len(claim) > rg.MAX_CLAIM_CHARS for claim in claims
+    ):
+        return withheld
+
+    try:
+        masked = [redaction.redact(claim) for claim in claims]
+
+        # Check both separated and contiguous claim boundaries.
+        # The complete aggregate is bounded by the protocol above.
+        for separator in ("\n", ""):
+            original = separator.join(claims)
+            expected = separator.join(masked)
+            if redaction._redact_secrets(original) != expected:
+                return withheld
+
+        return [claim[:rg.MAX_CLAIM_CHARS] for claim in masked]
+    except Exception:
+        return withheld
 
 
 class Signer:
@@ -214,7 +243,7 @@ class Signer:
         return 200, {"attestation": att, "signature": rg.sign(rg.canonical(att), self.key_path, rg.NS_REVIEW)}
 
     def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
-        """Persist the audit record before signing: metadata in plaintext, the exact claims only sealed to the
+        """Persist the audit record before signing: metadata and redacted valid claims in plaintext, exact claims sealed to the
         founder-authorized recipient (whose sha256 the record names). No recipient, or a failed seal: nothing is
         recorded and nothing is signed."""
         if self.findings_log is None:
@@ -233,7 +262,7 @@ class Signer:
             findings = ["invalid_review_output"]
             model = None
             # An answer that failed validation (often a line just outside a hunk) can still give the reviewer's
-            # reasons: its string claims are kept, bounded and only sealed, like valid ones. Nothing else of it is
+            # reasons: its string claims are kept, bounded and only sealed. Nothing else of it is
             # written, and it is never signed.
             listed = output.get("findings") if isinstance(output, dict) else None
             claims = [f["claim"][:rg.MAX_CLAIM_CHARS] for f in (listed if isinstance(listed, list) else [])[:MAX_FINDINGS]
@@ -268,7 +297,13 @@ class Signer:
             "finding_locations": locations,
             "finding_lines": lines,
             "finding_reasons": reasons,
-            # Never the plaintext: the exact claims, sealed for the founder; None when there are none.
+            # Valid verdicts retain a best-effort redacted operator view.
+            # Invalid claims remain sealed only.
+            "finding_claims_redacted": (
+                operator_claims(claims)
+                if att["verdict"] != "INVALID" else []
+            ),
+            # Exact claims remain sealed for the founder.
             "finding_claims_cms": None,
             "audit_recipient_sha256": recipient[1],
             "finding_count": count,
