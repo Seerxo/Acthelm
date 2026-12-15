@@ -7,8 +7,9 @@ the unauthenticated /run; a read-only sandbox still reads files, so the key coul
   internal network shared only with company-reasoner (the worker is not on it), no route to the internet;
 - the gateway reaches it through a Unix socket in a host directory no agent container mounts;
 - each request must be signed by the gateway key (namespace seerxo-review-request), be fresh, and carry a nonce
-  never seen before; only then does the signer build the review itself (fixed RELEASE_REVIEW_PROMPT + the
-  packet), ask company-reasoner, validate the structured answer strictly, and sign the attestation.
+  never seen before; only then does the signer build the review itself (rg.reasoner_request: the fixed instructions
+  for the packet's format + the packet), ask company-reasoner, validate the structured answer strictly, and sign the
+  attestation. It accepts the formats in rg.PACKET_FORMATS and says so in every 400.
 
 Nothing a caller sends can become the verdict: the request has no verdict field, and the reasoner's answer is
 accepted only if it comes from the reviewer provider, matches the schema and copies this packet's fingerprint.
@@ -27,6 +28,16 @@ recipient's private key can read every answer sealed to it, and a compromised si
 before they are sealed. An answer that fails validation is never signed; it is sealed the same way. Plaintext claims, the reasoner's
 response envelope, prompts and the diff are never persisted.
 If a valid verdict cannot be recorded, nothing is signed. Standard library only.
+
+Nonces survive restarts: each authenticated nonce is appended and fsynced to NONCE_STORE (0600, the same volume)
+before the reasoner is asked, so a request interrupted by a crash stays used. A store that cannot be read or holds a
+corrupt record refuses every request (503) until an operator repairs it; it is never recreated over. A torn final
+line (a crash mid-append: never fsynced, so its reasoner was never asked) is cut off. Old-to-new transition: an
+in-memory signer's nonces died with it, so a store starts with {"created": <signer clock>} and refuses requests (503,
+retried by the gateway) while now - created <= 2 * CLOCK_SKEW_S, the window the in-memory signer kept a nonce; any
+request it accepted is stale by then. The first deploy, or a wiped volume, pauses reviews for about ten minutes. This
+assumes the old signer stopped before the store was created (compose recreates the container). The index is read
+once at start: the store serves one signer process at a time.
 
 Usage (container): python -m app.review_signer
 """
@@ -48,12 +59,13 @@ from pathlib import Path
 from app import release_gateway as rg
 
 MAX_BODY = 4_000_000
-REVIEW_TIMEOUT_S = 900
-REVIEW_PROVIDER = "codex"             # the model CLI company-reasoner runs for the review
-REVIEWER_ID = "codex"                 # the identity signed into the attestation; never a coder identity
+REVIEW_TIMEOUT_S = rg.REVIEW_TIMEOUT_S     # shared with the gateway's preflight (rg.reasoner_request_fits)
+REVIEW_PROVIDER = rg.REVIEW_PROVIDER       # the model CLI company-reasoner runs for the review
+REVIEWER_ID = "codex"                  # the identity signed into the attestation; never a coder identity
 MAX_FINDINGS = 50                     # plaintext metadata only; the sealed answer keeps every finding
 MAX_ANSWER = 1_000_000                # bytes of the reasoner's response; a larger one is no answer
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer
+NONCE_STORE = "/var/lib/review-signer/nonces.jsonl"      # used nonces, on the same volume
 REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
 # The founder authorizes who can read the answers by signing the exact bytes of one file, the recipients' certificates
 # concatenated, with the founder SSH key in this namespace; the signer encrypts to nothing else. Founder decision of
@@ -136,14 +148,17 @@ def seal_answer(answer, certs: bytes) -> str:
 class Signer:
     def __init__(self, key_path: str, requester_key: str | None, ask, clock=None, findings_log: str | None = None,
                  require_findings_log: bool = False, audit_cert: str | None = None, audit_sig: str | None = None,
-                 founder_key: str | None = None):
+                 founder_key: str | None = None, nonce_store: str | None = None):
         self.key_path, self.requester_key, self.ask = Path(key_path), requester_key, ask
         self.audit = (audit_cert, audit_sig, founder_key)
         self.require_findings_log = require_findings_log
         self.provider, self.reviewer_id = REVIEW_PROVIDER, REVIEWER_ID
         self.findings_log = Path(findings_log) if findings_log else None
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.nonce_store = Path(nonce_store) if nonce_store else None   # None (tests): nonces live in memory only
         self.nonces: dict[str, float] = {}
+        self.nonces_created: float | None = None     # the store's creation stamp: the transition fence
+        self.nonces_loaded = self.nonce_store is None
         self.lock = threading.Lock()
         self.log_lock = threading.Lock()   # one record at a time: a failed write's truncate must not cut another
 
@@ -172,15 +187,86 @@ class Signer:
                 seal_answer(["ready"], recipient[0])
             except SealFailed:
                 return "an audit recipient certificate cannot be used for encryption"
+        with self.lock:                              # never beside a reservation: a late load would drop it
+            if not self.nonces_loaded and not self._load_nonces():
+                return "the nonce store cannot be read safely (missing directory, owner, mode, link or corrupt record)"
         return None
 
-    def _open_log(self) -> int | None:
-        """The log opened for appending, or None. Never follows a link; only a regular file with one name, owned by
-        this uid and private to it, is used. A newly created file's directory entry is made durable."""
+    def _load_nonces(self) -> bool:
+        """Load bounded nonce state, retaining only unexpired records."""
+        fd = self._open_log(self.nonce_store, os.O_RDWR)
+        if fd is None:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if os.fstat(fd).st_size > MAX_NONCE_STORE_BYTES:
+                return False
+
+            now = self.clock().timestamp()
+            created = None
+            nonces = {}
+            complete = 0
+            torn = b""
+
+            with os.fdopen(os.dup(fd), "rb") as stream:
+                while True:
+                    raw = stream.readline(MAX_NONCE_STORE_BYTES + 1)
+                    if not raw:
+                        break
+                    if complete + len(raw) > MAX_NONCE_STORE_BYTES:
+                        return False
+                    if not raw.endswith(b"\n"):
+                        torn = raw
+                        break
+
+                    record = json.loads(raw)
+                    if created is None:
+                        if not (isinstance(record, dict)
+                                and set(record) == {"created"}
+                                and _stamp(record["created"])):
+                            return False
+                        created = record["created"]
+                    else:
+                        if not (isinstance(record, dict)
+                                and set(record) == {"nonce", "at"}
+                                and isinstance(record["nonce"], str)
+                                and _stamp(record["at"])):
+                            return False
+
+                        at = record["at"]
+                        if now - at <= 2 * rg.CLOCK_SKEW_S:
+                            nonce = record["nonce"]
+                            nonces[nonce] = max(at, nonces.get(nonce, at))
+
+                    complete += len(raw)
+
+            prefix = b'{"created": ' if created is None else b'{"at": '
+            if torn[:len(prefix)] != prefix[:len(torn)]:
+                return False
+            if torn:
+                os.ftruncate(fd, complete)
+                os.fsync(fd)
+
+            if created is None:
+                created = now
+                _write_all(fd, (json.dumps({"created": created}) + "\n").encode())
+
+            self.nonces = nonces
+            self.nonces_created = created
+            self.nonces_loaded = True
+            return True
+        except (OSError, ValueError, UnicodeDecodeError, OverflowError):
+            return False
+        finally:
+            os.close(fd)
+
+    def _open_log(self, path: Path | None = None, mode: int = os.O_WRONLY) -> int | None:
+        """The log (or path) opened for appending, or None. Never follows a link; only a regular file with one name,
+        owned by this uid and private to it, is used. A newly created file's directory entry is made durable."""
+        path = path or self.findings_log
         try:
             # O_NONBLOCK: a FIFO planted at the path fails at once (ENXIO) instead of blocking the signer forever.
-            fd = os.open(self.findings_log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                         0o600)
+            fd = os.open(path, mode | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         except OSError:
             return None
         info = os.fstat(fd)
@@ -190,7 +276,7 @@ class Signer:
             return None
         if info.st_size == 0:
             try:
-                dfd = os.open(self.findings_log.parent, os.O_RDONLY)
+                dfd = os.open(path.parent, os.O_RDONLY)
                 try:
                     os.fsync(dfd)
                 finally:
@@ -204,7 +290,13 @@ class Signer:
         if problem:
             return 503, {"error": problem}
         if not isinstance(body, dict) or set(body) != REQUEST_FIELDS or not rg.valid_packet(body["packet"]):
-            return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed"}
+            return 400, {"error": "a review request is exactly {packet, issued_at, request_signature}, well-formed",
+                         "packet_formats": rg.PACKET_FORMATS}
+        size = rg.reasoner_request_size(body["packet"], self.provider, REVIEW_TIMEOUT_S)
+        if size > rg.MAX_REASONER_BODY:        # before the nonce is used and before the reasoner is asked
+            return 400, {"error": "the review request for this packet exceeds the reviewer's request limit",
+                         "reasoner_request_bytes": size, "max_reasoner_request_bytes": rg.MAX_REASONER_BODY,
+                         "packet_formats": rg.PACKET_FORMATS}
         packet, asked_at, now = body["packet"], body["issued_at"], self.clock()
         try:
             age = (now - datetime.fromisoformat(asked_at)).total_seconds()
@@ -216,15 +308,22 @@ class Signer:
             return 403, {"error": "review requests must be signed by the gateway and recent"}
         with self.lock:                                    # check-and-set atomically under ThreadingMixIn
             stamp = now.timestamp()
+            if self.nonces_created is not None and stamp - self.nonces_created <= 2 * rg.CLOCK_SKEW_S:
+                return 503, {"error": "the nonce store is new: requests a previous signer may have accepted are "
+                                      "still fresh; retry later", "retry_after_s": int(
+                                          2 * rg.CLOCK_SKEW_S - (stamp - self.nonces_created)) + 1}
             for old in [n for n, at in self.nonces.items() if stamp - at > 2 * rg.CLOCK_SKEW_S]:
                 del self.nonces[old]
             if packet["nonce"] in self.nonces:
                 return 409, {"error": "nonce already used"}
+            # Durable before the reviewer is asked. ponytail: append-only, expired lines are skipped on load;
+            # compact the store if reviews ever become frequent enough for its size to matter.
+            if self.nonce_store is not None and not self._append({"nonce": packet["nonce"], "at": stamp},
+                                                                 self.nonce_store):
+                return 503, {"error": "the nonce could not be recorded durably; the reviewer was not asked"}
             self.nonces[packet["nonce"]] = stamp
         try:
-            result = self.ask({"provider": self.provider, "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(packet),
-                               "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": REVIEW_TIMEOUT_S, "max_turns": 1,
-                               "model": rg.REVIEW_MODEL, "effort": rg.REVIEW_EFFORT})
+            result = self.ask(rg.reasoner_request(packet, self.provider, REVIEW_TIMEOUT_S))
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
@@ -325,35 +424,105 @@ class Signer:
         with self.log_lock:
             return self._append(entry)
 
-    def _append(self, entry: dict) -> bool:
-        fd = self._open_log()
+    def _append(self, entry: dict, path: Path | None = None) -> bool:
+        fd = self._open_log(path)
         if fd is None:
             return False
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)                    # and across processes sharing the file
+            fcntl.flock(fd, fcntl.LOCK_EX)
             start = os.fstat(fd).st_size
+            data = (json.dumps(entry, sort_keys=True) + "\n").encode()
+
+            if path is not None and path == self.nonce_store:
+                if start == 0:
+                    return False
+                if start + len(data) > MAX_NONCE_STORE_BYTES:
+                    return self._compact_nonces(entry)
+
             try:
-                data = (json.dumps(entry, sort_keys=True) + "\n").encode()
-                while data:                                   # a short write is retried until all of it is written
-                    data = data[os.write(fd, data):]
-                os.fsync(fd)                                  # on disk before anything is signed
+                _write_all(fd, data)
             except OSError:
-                try:                                          # never leave a partial line for the next record
+                try:
                     os.ftruncate(fd, start)
                     os.fsync(fd)
                 except OSError:
                     pass
                 raise
-            finally:
-                os.close(fd)
+            return True
         except OSError:
             return False
-        return True
+        finally:
+            os.close(fd)
+
+    def _compact_nonces(self, entry: dict) -> bool:
+        """Atomically replace nonce state under the signer lock."""
+        import tempfile
+
+        if self.nonces_created is None:
+            return False
+
+        payload = bytearray(
+            (json.dumps({"created": self.nonces_created}) + "\n").encode()
+        )
+
+        for nonce, at in self.nonces.items():
+            payload.extend(
+                (json.dumps({"nonce": nonce, "at": at}, sort_keys=True)
+                 + "\n").encode()
+            )
+            if len(payload) > MAX_NONCE_STORE_BYTES:
+                return False
+
+        payload.extend((json.dumps(entry, sort_keys=True) + "\n").encode())
+        if len(payload) > MAX_NONCE_STORE_BYTES:
+            return False
+
+        parent = self.nonce_store.parent
+        fd, temp = tempfile.mkstemp(prefix=".nonces-", dir=parent)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+                _write_all(fd, bytes(payload))
+            finally:
+                os.close(fd)
+
+            os.replace(temp, self.nonce_store)
+            dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+            return True
+        finally:
+            try:
+                os.unlink(temp)
+            except FileNotFoundError:
+                pass
+
+
+MAX_NONCE_STORE_BYTES = 1 << 20
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    while data:                                               # a short write is retried until all of it is written
+        data = data[os.write(fd, data):]
+    os.fsync(fd)
+
+
+def _stamp(value) -> bool:
+    import math
+
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
 
 
 def reasoner_ask(url: str):
     def ask(body: dict) -> dict:
-        req = urllib.request.Request(url.rstrip("/") + "/run", data=json.dumps(body).encode(), method="POST",
+        req = urllib.request.Request(url.rstrip("/") + "/run", data=rg.encode_reasoner_request(body), method="POST",
                                      headers={"content-type": "application/json"})
         with urllib.request.urlopen(req, timeout=REVIEW_TIMEOUT_S + 60) as resp:
             data = resp.read(MAX_ANSWER + 1)
@@ -385,7 +554,7 @@ def handler(signer: Signer):
             try:
                 body = json.loads(self.rfile.read(length))
             except (ValueError, UnicodeError):
-                return self._send(400, {"error": "body is not JSON"})
+                return self._send(400, {"error": "body is not JSON", "packet_formats": rg.PACKET_FORMATS})
             self._send(*signer.handle(body))
 
         def log_message(self, fmt, *args):   # never the packet, never a key path
@@ -415,7 +584,8 @@ def main() -> int:
     signer = Signer(key, requester_key, reasoner_ask(os.environ["REASONER_URL"]),
                     findings_log=FINDINGS_LOG, require_findings_log=True,
                     audit_cert=os.environ.get("REVIEW_AUDIT_RECIPIENT"),
-                    audit_sig=os.environ.get("REVIEW_AUDIT_RECIPIENT_SIG"), founder_key=founder_key)
+                    audit_sig=os.environ.get("REVIEW_AUDIT_RECIPIENT_SIG"), founder_key=founder_key,
+                    nonce_store=NONCE_STORE)
     if signer.key_ready():
         print(f"review-signer: {signer.key_ready()}; requests will be refused", file=sys.stderr)
     serve(os.environ["REVIEW_SIGNER_SOCKET"], signer).serve_forever()

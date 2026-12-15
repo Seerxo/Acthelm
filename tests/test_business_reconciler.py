@@ -1,4 +1,5 @@
 """Active goals become work by deterministic rules, once per rule, never on every tick."""
+import itertools
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -199,7 +200,7 @@ def test_the_measurement_rule_stays_attended_with_the_switch_on(monkeypatch):
     # Review of #405: the creator must be proven by exactly one task.create row; a second row or none fails closed.
     (True, True, "research", "duplicate-create", enums.TaskStatus.REVIEW),
     (True, True, "research", "no-create-row", enums.TaskStatus.REVIEW),
-])
+], ids=itertools.count())
 def test_goal_gap_closes_only_after_an_owned_read_only_child(monkeypatch, close, auto_ready, kind, creator, expected):
     """The whole loop: verified goal -> CEO plan -> a policy-routed child -> review or done."""
     from app import registry, worker
@@ -379,9 +380,9 @@ def _kinds(db):
                                               ("target", "", "TARGET_INVALID"),
                                               ("target", "top 10", "TARGET_INVALID"),
                                               ("target", "Infinity", "TARGET_INVALID"),
-                                              ("target", "0", "TARGET_EQUALS_BASELINE")])
-@pytest.mark.parametrize("reading", ["verified", "missing", "stale"])
-def test_invalid_goal_configuration_opens_only_a_config_repair_task(field, value, code, reading):
+                                              ("target", "0", "TARGET_EQUALS_BASELINE")], ids=itertools.count())
+@pytest.mark.parametrize("reading", ["verified", "missing", "stale"], ids=itertools.count())
+def test_invalid_goal_config_only_repair_task(field, value, code, reading):
     db = _db()
     g = _goal(db, days_in=50)
     setattr(g, field, value)

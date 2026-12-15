@@ -5,6 +5,7 @@ Incident (2026-10-08): a push to main auto-deployed #168 and ran `alembic upgrad
 b4f8a2d6c1e9` although automatic deploys were meant to refuse schema changes: the workflow set
 COMPANY_OS_AUTOMATIC_DEPLOY=true but the ssh/sudo hop never carried it to the host.
 """
+import itertools
 import importlib.util
 import json
 import os
@@ -135,7 +136,7 @@ def test_the_founder_dispatching_a_main_commit_is_authorized():
     ({"allow_migration_to": "head"}, "12 lowercase hex"),
     ({"allow_migration_to": "b4f8a2d6c1e9 "}, "12 lowercase hex"),
     ({"allow_migration_to": "B4F8A2D6C1E9"}, "12 lowercase hex"),
-])
+], ids=itertools.count())
 def test_anything_else_is_refused_with_a_reason(over, why):
     allowed, reason = ok(**over)
     assert allowed is False and why in reason
@@ -203,7 +204,7 @@ def test_an_attended_deploy_is_explicitly_not_automatic(tmp_path):
     ({"COMPANY_OS_AUTOMATIC_DEPLOY": "true", "ACK_COMPOSE": "abc"}, "contradictory"),
     ({"COMPANY_OS_AUTOMATIC_DEPLOY": "true", "ACK_OVERRIDES": "/x"}, "contradictory"),
     ({"COMPANY_OS_AUTOMATIC_DEPLOY": "true", "COMPANY_OS_DEPLOY_SHA": ""}, "exact commit"),
-])
+], ids=["auto-yes", "auto-TRUE", "mig-head", "mig-inject", "auto+compose", "auto+override", "auto-no-sha"])
 def test_unknown_or_contradictory_modes_stop_before_anything_reaches_the_host(tmp_path, env, why):
     out, sent, _ = run_local(tmp_path, env)
     assert out.returncode != 0 and why in out.stdout + out.stderr
@@ -262,7 +263,7 @@ def remote_function(name):
     ("e7c3a54d21b0\nabc123abc123", None),
     ("e7c3a54d21b0\n", None),
     ("not-a-revision", None),
-])
+], ids=["one-head", "empty", "two-heads", "trailing-nl", "not-rev"])
 def test_deployment_requires_exactly_one_valid_alembic_head(output, expected):
     result = alembic_head_gate(output)
     if expected is None:
@@ -284,7 +285,7 @@ def test_multihead_or_unknown_migration_plan_uses_fail_closed_restore_path():
     (0, 0, "ABORTED_RESTORED"),
     (1, 0, "ROLLBACK_FAILED"),
     (0, 1, "ROLLBACK_FAILED"),
-])
+], ids=["restored", "src-fail", "tag-fail"])
 def test_pre_migration_abort_never_claims_restored_when_restore_fails(tmp_path, source_status, tag_status, expected_phase):
     phases = tmp_path / "phases"
     fn = remote_function("abort_before_migration")
@@ -312,7 +313,7 @@ abort_before_migration "test refusal"
 @pytest.mark.parametrize("phase_failure, expected_attempts, recorded", [
     ("first", ["ABORTED_RESTORED", "ROLLBACK_FAILED"], "ROLLBACK_FAILED"),
     ("all", ["ABORTED_RESTORED", "ROLLBACK_FAILED"], None),
-])
+], ids=["first-fails", "all-fail"])
 def test_pre_migration_abort_reports_journal_write_failure_without_clean_success(
     tmp_path, phase_failure, expected_attempts, recorded
 ):
@@ -456,7 +457,7 @@ restore_tags
 @pytest.mark.parametrize("failed_images", [
     (), ("api",), ("worker",), ("reasoner",), ("egress",),
     ("api", "worker"), ("api", "worker", "reasoner", "egress"),
-])
+], ids=["none", "api", "worker", "reasoner", "egress", "api+worker", "all"])
 def test_release_rollback_requires_every_image_tag_restored_before_a_clean_journal(tmp_path, failed_images):
     backup = tmp_path / "backup"
     backup.mkdir()
@@ -556,7 +557,7 @@ restore_source "$1"
     ("c7d2e8a4f1b3", "b4f8a2d6c1e9", "c7d2e8a4f1b3", False),   # authorization for another revision
     ("c7d2e8a4f1b3", "", "", False),                           # unknown target (alembic failed): refuse
     ("", "b4f8a2d6c1e9", "b4f8a2d6c1e9", False),               # unknown current revision: refuse
-])
+], ids=["no-change", "exact-auth", "no-auth", "other-auth", "no-target", "no-current"])
 def test_a_schema_change_runs_only_with_authorization_for_that_exact_target(rev0, target, allow, authorized):
     assert (migration_gate(rev0, target, allow).returncode == 0) is authorized
 
@@ -808,7 +809,8 @@ def test_a_missing_or_unreadable_manifest_fails_closed_and_changes_nothing(tmp_p
 
 
 @pytest.mark.parametrize("line", ["b" * 64 + "  scripts/company-os.cron.bak", "b" * 64 + "  docs/scripts/company-os.cron",
-                                  "b" * 64 + " scripts/company-os.cron", "short  scripts/company-os.cron"])
+                                  "b" * 64 + " scripts/company-os.cron", "short  scripts/company-os.cron"],
+                         ids=["bak-suffix", "other-dir", "one-space", "short-digest"])
 def test_only_the_exact_manifest_entry_counts_as_the_schedule(tmp_path, line):
     live, release, backup = cron_env(tmp_path)
     (release / "main.sha256").write_text("a" * 64 + "  app/main.py\n" + line + "\n")
@@ -836,7 +838,8 @@ def test_only_the_dispatched_main_tip_can_be_deployed_so_a_payload_is_never_hist
 
 
 @pytest.mark.parametrize("deploy_sha, github_sha, ok_", [("a" * 40, "a" * 40, True), ("a" * 40, "b" * 40, False),
-                                                        ("", "b" * 40, False), ("b" * 39, "b" * 40, False)])
+                                                        ("", "b" * 40, False), ("b" * 39, "b" * 40, False)],
+                         ids=["same", "other", "empty", "short"])
 def test_the_tip_only_check_refuses_anything_but_the_dispatched_commit(deploy_sha, github_sha, ok_):
     line = 'test "$DEPLOY_SHA" = "$GITHUB_SHA"'
     out = subprocess.run(["bash", "-c", "set -euo pipefail\n" + line], env={**os.environ, "DEPLOY_SHA": deploy_sha,
