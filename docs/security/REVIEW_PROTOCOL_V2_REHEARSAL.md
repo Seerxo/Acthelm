@@ -6,11 +6,13 @@ Evidence for earlier signer source was removed; it is not
 evidence for this candidate. All times are UTC, 2026-12-15,
 unless stated.
 
-The build commit is also the code candidate. The release SHA is
-its documentation-only child that adds this text; a commit
-cannot name its own SHA. It changes only this file and two
-sentences of REVIEW_PROTOCOL_V2_TRANSITION.md, so its signer and
-reasoner build inputs are identical.
+The code candidate is 9d92b2d73022bc976d836678afb19f5d86b5c8cc.
+After the build commit it changes only documentation and
+scripts/read-review-findings.py (the offline reader, which no
+image contains) with its test. The release SHA is the code
+candidate's documentation-only child that adds this text; a
+commit cannot name its own SHA. Its signer and reasoner build
+inputs are identical to the build commit's.
 scripts/verify-signer-provenance.py checks this at activation:
 the build commit must be an ancestor of the release SHA with
 identical build inputs.
@@ -69,7 +71,7 @@ does not describe that image.
 
 The activation drill below ran scripts/verify-signer-provenance.py
 `describe` and `verify` on this evidence, with a disposable
-founder signature and the build commit as the release SHA.
+founder signature and the code candidate as the release SHA.
 
 ## Vulnerability scan and exposure
 
@@ -170,7 +172,7 @@ a 256 MiB limit:
     SIGNER_IMAGE=sha256:ff971efe64b3d0d58b92c21dbcfc91a4a7e5e46432ac6b4c712d507929243656
     REASONER_IMAGE=sha256:d789c9bae94c0ea85be75b811ac8bcfa4c41ee57412904332bcec9ad2655faf9
     CODEX_CLI=codex-cli 0.159.2
-    RUN=2026-12-15T15:04:02Z..15:05:27Z
+    STARTED=2026-12-15T15:04:02Z  COMPLETED=2026-12-15T15:05:27Z
     TRANSCRIPT_SHA256=0595d113be88cba481a09a532af2f7b8093aa8b1e773997374c114004352355d
 
 The reasoner image was built from
@@ -208,7 +210,7 @@ readable, sealed.
 ## Coordinated bundle and signer rehearsal
 
     BASE=d8342f76a7b80e8fbebd6999e1b140acfd370d79
-    CANDIDATE=9e9889a8301a925e4c7bcad23cf7ddbcf26a7920
+    BUILD_SHA=9e9889a8301a925e4c7bcad23cf7ddbcf26a7920
     STARTED=2026-12-15T15:03:46Z  COMPLETED=2026-12-15T15:04:00Z
     TRANSCRIPT_SHA256=d17b588e36f6a8977202b89062602dd6a802da1d917f1212451503b2eaf755ea
 
@@ -240,9 +242,9 @@ Docker:
 
 ## Activation drill
 
-    CANDIDATE=9e9889a8301a925e4c7bcad23cf7ddbcf26a7920
-    STARTED=2026-12-15T15:06:49Z  COMPLETED=2026-12-15T15:07:19Z
-    TRANSCRIPT_SHA256=c6d18a170cd09840a37125c14c0a2251a41b1cc08dcc0803fd1710e4c7292895
+    CANDIDATE=9d92b2d73022bc976d836678afb19f5d86b5c8cc
+    STARTED=2026-12-15T17:59:31Z  COMPLETED=2026-12-15T18:00:30Z
+    TRANSCRIPT_SHA256=a7d0d3681beeb88b1e5718e1b3451636a7359e215924ae9a88e46d1b5597de90
 
 In a freshly created Colima VM (Ubuntu, systemd, Docker, classic
 image store), as root, with production paths, a disposable
@@ -279,9 +281,9 @@ REJECT.
 
 ## Founder procedure rehearsal and reboot
 
-    CANDIDATE=9e9889a8301a925e4c7bcad23cf7ddbcf26a7920
-    STARTED=2026-12-15T15:08:28Z  COMPLETED=2026-12-15T15:09:13Z
-    TRANSCRIPT_SHA256=eb7fbb063c87dd6ff46f6b093effee3f58df474b4c1f2e313e87d43bfe682b7c
+    CANDIDATE=9d92b2d73022bc976d836678afb19f5d86b5c8cc
+    STARTED=2026-12-15T18:04:19Z  COMPLETED=2026-12-15T18:05:07Z
+    TRANSCRIPT_SHA256=010a4c5049b8fe7c369fa8b0f805fb1027699f160ed3bed0226ade930774a735
 
 In another freshly created VM, the founder's host script was run
 step by step as the founder will run it: fence, install both
@@ -308,12 +310,12 @@ review and apply steps were not part of this rehearsal.
 
 ## Tests
 
-The python-tests CI job's commands on a real clone of the build
-commit, on macOS arm64 with Python 3.12 and a disposable
+The python-tests CI job's commands on a real clone of the code
+candidate, on macOS arm64 with Python 3.12 and a disposable
 PostgreSQL 17:
 
 - compileall and single Alembic head: PASS
-- Main suite: 4868 passed, 14 skipped, 2 xfailed
+- Main suite: 4869 passed, 14 skipped, 2 xfailed
 - PostgreSQL suites: 30 passed
 - PostgreSQL crash-recovery suites: 23 passed
 
@@ -327,10 +329,8 @@ failures are known gaps in docs/security/THREAT_MODEL.md.
 
 Codex (codex-cli 0.175.0, read-only, separate from the author)
 reviewed the diff from d8342f76 to f749888, then each change up
-to this build commit. It ran no tests, contacted no server and
-found no code blocker. On this build commit it blocked on
-REVIEW_PROTOCOL_V2_TRANSITION.md still implying that approvals
-are sealed; the release commit corrects it.
+to the code candidate, then the whole diff again. It ran no
+tests and contacted no server.
 
 - Its blocker on an earlier candidate (1881205: an answer from a
   run the signer does not accept was lost) is fixed.
@@ -339,19 +339,35 @@ are sealed; the release commit corrects it.
   integrity, so the procedure verifies every script against the
   approved commit first. The preflight does not exercise the
   reasoner; the procedure smokes it before activation.
+- On the build commit it blocked on transition text that still
+  implied approvals are sealed. Corrected.
+- Its last whole-diff pass reported three signer problems that
+  production d8342f76 already has, in lines this release does
+  not change: nonces kept only in memory (replayable after a
+  restart within the freshness window), a request-size limit
+  that a heavily escaped maximum diff exceeds (refused with 413,
+  never approved), and an ignored failure to make a new log's
+  directory entry durable. Sequence 17, which replaces the
+  signer, persists nonces, checks the escaped request size
+  before asking, and refuses such a log. It also noted that the
+  log has no automatic rotation, which the transition document
+  states.
 
-A local run of the installed V1 review, on an earlier release
-commit (ad004c1), answered REJECT with three findings:
+The installed V1 review, run locally, answered REJECT on two
+earlier release commits:
 
-- The review prompt said what the trusted checks are meant to
-  be, which no code enforces. Corrected: the clause is gone.
-- An approval has nothing sealed, against the stated exact
-  retention. Nothing was lost, but the text was wrong. Corrected:
-  an approval's whole answer is in the plaintext record, now
-  stated everywhere and tested.
-- Native image, production path and reboot not tested. A reboot
-  of the rehearsal VM is now tested; the rest is listed under
-  Evidence boundaries with the gate that covers it.
+- ad004c1: the prompt said what the trusted checks are meant to
+  be, which no code enforces (the clause is gone); approvals
+  have nothing sealed (their whole answer is in the plaintext
+  record, now stated everywhere and tested); native image,
+  production path and reboot untested (a VM reboot is now
+  tested; the rest is listed under Evidence boundaries with the
+  gate that covers it).
+- 4d1b948: two recipient certificates with the same issuer and
+  serial number. The offline reader then passed openssl a
+  certificate that picks the wrong entry, and one key holder
+  could not read. It now uses the private key alone; a test
+  seals to two such certificates and both read.
 
 ## Evidence boundaries
 
