@@ -9,6 +9,7 @@ import re
 import runpy
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -388,8 +389,8 @@ def test_it_signs_the_payload_company_reasoner_really_returns(k):
 
 
 def test_the_release_reviewer_is_fixed_in_code_and_nothing_on_the_host_can_switch_it():
-    """2026-10-23: a root-chosen reviewer (#423) was withdrawn. Option A (2026-11-26, pending founder GO): the reviewer
-    stays Codex as installed and enrolled in policy v6, still fixed in this reviewed code: provider and signed
+    """2026-10-23: a root-chosen reviewer (#423) was withdrawn. The reviewer stays Codex as installed and
+    enrolled in policy v6, still fixed in this reviewed code: provider and signed
     identity are constants; no environment or host file picks them, and the identity is not the coder's
     (verify_review refuses a reviewer named like a coder)."""
     import inspect
@@ -580,15 +581,17 @@ def test_bad_recipients_stop_before_the_model(k, tmp_path, kind):
 
 def test_a_failed_seal_records_nothing_and_signs_nothing(k, tmp_path, monkeypatch):
     log = tmp_path / "findings.jsonl"
-    real = rs.subprocess.run
+    real, seals = rs.subprocess.run, []
 
     def broken(argv, *a, **kw):
         if argv[:3] == [OPENSSL, "cms", "-encrypt"]:
-            return subprocess.CompletedProcess(argv, 1, b"", b"")
+            seals.append(1)
+            if len(seals) > 1:                       # the readiness check seals first; the record's own seal fails
+                return subprocess.CompletedProcess(argv, 1, b"", b"")
         return real(argv, *a, **kw)
     monkeypatch.setattr(rs.subprocess, "run", broken)
     status, answer = signer(k, Reasoner(verdict="REJECT"), findings_log=str(log)).handle(request(k))
-    assert status == 502 and "attestation" not in answer and "signature" not in answer
+    assert status == 502 and "attestation" not in answer and "signature" not in answer and len(seals) == 2
     assert not log.exists() or log.read_text() == ""
     for out in (b"", b"line 1 adds x without a check", b'-----BEGIN CMS-----\n["line 1 adds x without a check"]'):
         monkeypatch.setattr(rs.subprocess, "run", lambda argv, *a, o=out, **kw: (
@@ -854,12 +857,12 @@ def test_unsealable_invalid_still_recorded(k, tmp_path, monkeypatch, broken):
     """An invalid answer is never signed, so losing its sealed copy must not also lose that it happened."""
     s = signer(k, Reasoner(output=reject([finding(line=9, claim="PRIVATE_SOURCE_SENTINEL")])),
                findings_log=str(tmp_path / "findings.jsonl"))
+    monkeypatch.setattr(s, "key_ready", lambda: None)                # usable at the check, broken at record time
     if broken == "seal":
         def fail(*a):
             raise rs.SealFailed("x")
         monkeypatch.setattr(rs, "seal_answer", fail)
     else:
-        monkeypatch.setattr(s, "key_ready", lambda: None)            # valid at the check, gone at record time
         monkeypatch.setattr(rs, "audit_recipient", lambda *a: None)
     status, answer = s.handle(request(k))
     raw = (tmp_path / "findings.jsonl").read_text()
@@ -868,6 +871,55 @@ def test_unsealable_invalid_still_recorded(k, tmp_path, monkeypatch, broken):
     assert entry["verdict"] == "INVALID" and entry["finding_claims_cms"] is None
     assert entry["findings"] == ["invalid_review_output", "answer_not_sealed"]
     assert (entry["audit_recipient_sha256"] is None) == (broken == "recipients")
+
+
+def test_stray_text_drops_no_recipient(k):
+    """A third certificate hidden behind a broken marker must refuse the file, not be skipped."""
+    a, b = k["audit"][1].read_bytes(), k["operator"][1].read_bytes()
+    assert len(rs._certificates(a + b)) == 2
+    for bad in (a + b + b.replace(b"-----END CERTIFICATE-----\n", b""), a + b"note\n" + b, a + b + b"note\n",
+                a + b.replace(b"-----END CERTIFICATE-----\n", b"-----END CERTIFICATE----- \n") + b):
+        assert rs._certificates(bad) == []
+
+
+def test_unencryptable_recipient_is_not_ready(k, tmp_path):
+    """A valid, founder-signed Ed25519 certificate cannot receive CMS: refused before the reviewer is asked."""
+    needs_openssl()
+    key, cert = tmp_path / "ed.key", tmp_path / "ed.pem"
+    subprocess.run([OPENSSL, "genpkey", "-algorithm", "ED25519", "-out", str(key)], check=True, capture_output=True)
+    subprocess.run([OPENSSL, "req", "-new", "-x509", "-key", str(key), "-subj", "/CN=ed", "-days", "30", "-out", str(cert)],
+                   check=True, capture_output=True)
+    both = bundle(tmp_path / "ed-bundle.pem", k["audit"][1], cert)
+    s = signer(k, Reasoner(), findings_log=str(tmp_path / "findings.jsonl"))
+    s.audit = (str(both), str(founder_sign(both, k["founder"][0])), s.audit[2])
+    assert rs.audit_recipient(*s.audit) is not None
+    status, answer = s.handle(request(k))
+    assert status == 503 and "encryption" in answer["error"] and not s.ask.calls
+
+
+@pytest.mark.parametrize("fake", ["exit 1", "exit 0"])
+def test_failed_openssl_output_is_never_used(k, tmp_path, monkeypatch, fake):
+    """openssl can print before it fails: the seal and the offline reader both go by its exit status."""
+    tool = tmp_path / "openssl"
+    tool.write_text("#!/bin/sh\n[ \"$1\" = version ] && { echo 'OpenSSL 3.5.0'; exit 0; }\ncat >/dev/null\n"
+                    "case \"$*\" in *-encrypt*) echo '-----BEGIN CMS-----';; *) echo '{\"a\": \"UNAUTHENTICATED\"}';; esac\n"
+                    + fake + "\n")
+    tool.chmod(0o755)
+    monkeypatch.setattr(rs, "OPENSSL", str(tool))
+    certs = k["recipients"].read_bytes()
+    log = tmp_path / "one.jsonl"
+    log.write_text(json.dumps({"finding_claims_cms": "x"}) + "\n\n")
+    r = subprocess.run([sys.executable, str(ROOT / "scripts/read-review-findings.py"), str(log), "c", "k"],
+                       capture_output=True, text=True, env={"PATH": f"{tmp_path}:/usr/bin:/bin"})
+    assert r.returncode == 1 and "record 2: not a JSON record" in r.stderr
+    if fake == "exit 0":
+        assert rs.seal_answer(["x"], certs).startswith("-----BEGIN CMS-----") and "UNAUTHENTICATED" in r.stdout
+        with pytest.raises(rs.SealFailed):
+            rs.seal_answer(["x"], b"")                       # no recipient: never "sealed" to nobody
+    else:
+        assert "UNAUTHENTICATED" not in r.stdout + r.stderr
+        with pytest.raises(rs.SealFailed):
+            rs.seal_answer(["x"], certs)
 
 
 def test_unrecorded_invalid_is_reported(k, tmp_path, monkeypatch):
@@ -899,9 +951,16 @@ def test_unknown_format_secret_never_in_log(k, tmp_path):
 
 def test_oversized_response_is_no_answer(monkeypatch):
     import io
-    monkeypatch.setattr(rs.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(b" " * (rs.MAX_ANSWER + 1)))
+    read = []
+
+    class Response(io.BytesIO):
+        def read(self, n=-1):
+            read.append(super().read(n))
+            return read[-1]
+    monkeypatch.setattr(rs.urllib.request, "urlopen", lambda *a, **kw: Response(b" " * (rs.MAX_ANSWER + 9)))
     with pytest.raises(ValueError, match="too large"):
         rs.reasoner_ask("http://reasoner")({})
+    assert len(read[0]) == rs.MAX_ANSWER + 1                      # never read without a bound
 
 
 def test_an_invalid_entry_carries_no_finding_metadata(k, tmp_path):

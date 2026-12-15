@@ -163,8 +163,14 @@ class Signer:
             if fd is None:
                 return "the review findings log cannot be written safely (missing directory, owner, mode or link)"
             os.close(fd)
-        if self.findings_log is not None and audit_recipient(*self.audit) is None:
-            return "no founder-signed, currently valid audit recipients (founder and operator): answers could not be sealed"
+        if self.findings_log is not None:
+            recipient = audit_recipient(*self.audit)
+            if recipient is None:
+                return "no founder-signed, currently valid audit recipients (founder and operator): answers could not be sealed"
+            try:                                     # a valid certificate may still be unusable (an Ed25519 key)
+                seal_answer(["ready"], recipient[0])
+            except SealFailed:
+                return "an audit recipient certificate cannot be used for encryption"
         return None
 
     def _open_log(self) -> int | None:

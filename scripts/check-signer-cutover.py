@@ -18,6 +18,7 @@ FENCE = Path("/var/lib/release-host/review-v2-cutover")
 # mounted read-only into the signer.
 AUDIT_DIR = Path("/etc/review-signer")
 AUDIT_FILES = ("audit-recipient.pem", "audit-recipient.pem.sig", "founder.pub")
+LOG_DIR = Path("/var/lib/review-signer")                 # = the parent of app/review_signer.FINDINGS_LOG
 AUDIT_NAMESPACE = "acthelm-review-audit-recipient-v1"   # = app/review_signer.NS_AUDIT_RECIPIENT
 
 UNITS = (
@@ -89,32 +90,51 @@ def check_audit_recipient(directory, host_founder_key):
     )
 
 
-# Run inside the candidate signer image: its own audit_recipient and seal_answer, with its own OpenSSL, on the
-# installed files. A founder-signed file with fewer than two keys, or with any certificate that is expired, not yet
-# valid, unparseable or cannot encrypt, fails.
-USABLE_PROBE = (
-    "import sys; sys.path.insert(0, '/app'); from app import review_signer as rs; d = sys.argv[1]; "
-    "r = rs.audit_recipient(d + '/audit-recipient.pem', d + '/audit-recipient.pem.sig', "
-    "open(d + '/founder.pub').read().strip()); "
-    "sys.exit(1 if r is None else 0 if rs.seal_answer(['preflight'], r[0]).startswith('-----BEGIN CMS-----') else 1)"
-)
+# Run inside the candidate signer image, on the installed files: the signer's own readiness check (key, gateway key,
+# log, founder-signed recipients and a sealed test answer), and proof that its key is the one the founder-signed policy
+# enrolls for the identity it signs as. The policy comes on stdin; only fixed reasons are printed, never a key.
+READY_PROBE = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, '/app')
+from app import release_gateway as rg, review_signer as rs
+d, log = Path(sys.argv[1]), sys.argv[2]
+host = json.load(sys.stdin)
+signer = rs.Signer(str(d / 'key'), (d / 'gateway.pub').read_text().strip(), None, findings_log=log,
+                   require_findings_log=True, audit_cert=str(d / 'audit-recipient.pem'),
+                   audit_sig=str(d / 'audit-recipient.pem.sig'), founder_key=(d / 'founder.pub').read_text().strip())
+why = signer.key_ready()
+if why:
+    sys.exit(why)
+policy = rg.load_policy(host['policy'].encode(), host['policy_sig'], host['founder_key'],
+                        min_version=host['min_policy_version'])
+ns = 'acthelm-signer-preflight-v1'
+if not rg.verify(b'preflight', rg.sign(b'preflight', signer.key_path, ns),
+                 policy['reviewer_keys'].get(rs.REVIEWER_ID), ns):
+    sys.exit('the signed policy does not enroll this key as reviewer ' + rs.REVIEWER_ID)
+if signer.requester_key.split()[:2] != policy['gateway_key'].split()[:2]:
+    sys.exit('gateway.pub is not the gateway key of the signed policy')
+"""
 
 
-def check_audit_recipient_usable(image, directory, run=subprocess.run):
-    """The candidate signer must accept the installed recipient and seal with it before the working signer is
-    replaced; otherwise the replacement would refuse every review."""
+def check_signer_ready(image, directory, log_dir, policy, run=subprocess.run):
+    """The candidate signer must be able to review with the installed files, as an enrolled reviewer, before the
+    working signer is replaced; otherwise the replacement would refuse every review or have every verdict refused."""
     result = run([
-        "docker", "run", "--rm", "--pull", "never", "--network", "none",
+        "docker", "run", "--rm", "-i", "--pull", "never", "--network", "none",
         "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--user", "10002:10002", "--tmpfs", "/tmp:size=16m",
         "--mount", f"type=bind,src={directory},dst=/run/review-signer,readonly",
-        "--entrypoint", "python", image, "-c", USABLE_PROBE, "/run/review-signer",
-    ], capture_output=True, timeout=120)
+        "--mount", f"type=bind,src={log_dir},dst=/var/lib/review-signer",
+        "--entrypoint", "python", image, "-c", READY_PROBE, "/run/review-signer",
+        "/var/lib/review-signer/findings.jsonl",
+    ], input=json.dumps(policy).encode(), capture_output=True, timeout=120)
+
+    reason = (result.stderr.decode("utf-8", "replace").strip().splitlines() or ["no reason given"])[-1][:300]
 
     require(
         result.returncode == 0,
-        "the candidate signer does not accept the audit recipient "
-        "(fewer than two keys, or one expired, not yet valid, unparseable or unusable for encryption)",
+        "the candidate signer is not ready: " + reason,
     )
 
 
@@ -274,9 +294,12 @@ def verify(sha, image, evidence, statement, signature):
 
     ledger_path = Path(cfg["ledger"])
     founder_key = Path(cfg["founder_key"])
+    policy, policy_sig = Path(cfg["policy"]), Path(cfg["policy_sig"])
 
     trusted_file(ledger_path)
     trusted_file(founder_key)
+    trusted_file(policy)
+    trusted_file(policy_sig)
     trusted_file(FENCE)
 
     ledger = json.loads(ledger_path.read_text())
@@ -374,8 +397,12 @@ def verify(sha, image, evidence, statement, signature):
         "--founder-key", str(founder_key),
     ], check=True, timeout=600)
 
-    # Only after the image is verified: the exact candidate signer checks the recipient it will use.
-    check_audit_recipient_usable(image, AUDIT_DIR)
+    # Only after the image is verified: the exact candidate signer checks every file it will use.
+    check_signer_ready(image, AUDIT_DIR, LOG_DIR, {
+        "policy": policy.read_text(), "policy_sig": policy_sig.read_text(),
+        "founder_key": founder_key.read_text().strip(),
+        "min_policy_version": ledger.get("min_policy_version", 1),
+    })
 
     print("SIGNER CUTOVER PREFLIGHT: PASS")
 

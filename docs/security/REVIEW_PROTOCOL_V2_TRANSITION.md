@@ -22,7 +22,12 @@ Production observation on 2026-12-12:
 These are observations, not replacement policy evidence.
 The signed live policy remains authoritative.
 
-The reviewer identity is unchanged on this deployment.
+The reviewer identity is unchanged on this deployment: the
+policy enrolls codex. The source at d8342f76 still names
+claude and claude-reviewer; this release makes it match. The
+activation preflight proves, before the old signer is
+stopped, that the new signer's key is the one the signed
+policy enrolls for the identity it signs as.
 Do not rotate or replace its enrolled key merely to upgrade
 the protocol.
 
@@ -153,10 +158,12 @@ a separate key the founder enrolls. This changes V1's access:
 
 An operator still needs a copy of the log, which only root can
 give. The signer refuses to run with fewer than two different
-keys enrolled, so a log that a single key alone opens cannot
-be configured. It checks keys, not people: who holds them is
-the founder's enrollment. Where one person is both, the second key is held separately
-and is also the backup for the first.
+public keys enrolled. It checks keys, not people or roles: a
+list with two operators and no founder key would pass. That
+the founder and an operator each hold one of the keys rests
+on the founder signing the exact list. Where one person is
+both, the second key is held separately and is also the
+backup for the first.
 
 ### Encrypted answer retention
 
@@ -259,37 +266,44 @@ None is automated here.
 ### Founder audit key procedure
 
 The founder and each operator, on their own machine, never on
-the server, make their own key and keep it there:
+the server, make their own key and keep it there. This needs
+OpenSSL 3 or later (check with openssl version; the openssl
+macOS ships is LibreSSL and cannot open the records). NAME is
+the role and date, for example operator-2026-12, and must be
+new each time: openssl overwrites an existing key file.
 
+    umask 077
     openssl genpkey -algorithm EC \
-        -pkeyopt ec_paramgen_curve:P-256 -out audit.key
-    openssl req -new -x509 -key audit.key -days 730 \
-        -subj "/CN=acthelm-review-audit-ROLE" -out ROLE.pem
+        -pkeyopt ec_paramgen_curve:P-256 -out NAME.key
+    openssl req -new -x509 -key NAME.key -days 730 \
+        -subj "/CN=acthelm-review-audit-NAME" -out NAME.pem
 
-Operators give the founder only their ROLE.pem. The founder
+Operators give the founder only their NAME.pem. The founder
 confirms each one's fingerprint with its holder over another
 channel (openssl x509 -noout -fingerprint -sha256 -in
-ROLE.pem), joins the certificates and signs the exact file:
+NAME.pem), joins the certificates and signs the exact file:
 
-    cat founder.pem operator.pem > audit-recipient.pem
+    cat FOUNDER_NAME.pem OPERATOR_NAME.pem \
+        > audit-recipient.pem
     ssh-keygen -Y sign -f FOUNDER_SSH_KEY \
         -n acthelm-review-audit-recipient-v1 audit-recipient.pem
 
 Install audit-recipient.pem, audit-recipient.pem.sig and the
 founder SSH public key (founder.pub) in /etc/review-signer,
-readable by uid 10002. Never copy an audit.key to the server.
+readable by uid 10002. Never copy a NAME.key to the server.
 
 To add or remove a recipient, or before a certificate expires,
-join and sign a new file the same way. Earlier records stay
-sealed to the earlier keys: keep those for as long as the
-records are kept.
+join and sign a new file the same way. Earlier records open
+only with the earlier certificate and its key together: keep
+both files for as long as the records are kept. If a new file
+is unusable the signer answers 503 and reviews nothing.
 
 ### Operator inspection
 
 Copy the log off the server, then on the operator's machine:
 
     python3 scripts/read-review-findings.py \
-        findings.jsonl operator.pem audit.key
+        findings.jsonl NAME.pem NAME.key
 
 It prints each record with the reviewer's exact answer, for
 rejections and invalid answers alike, and exits 1 if a record
@@ -314,7 +328,8 @@ No production audit key is enrolled by this change.
 - Founder-only encryption (b7905ed, rejected): enrolled
   operators read every answer, invalid ones included.
 
-Compared with V1, V2 adds the model and effort fields
+Compared with V1, an APPROVE with findings and a REJECT
+without any are now invalid. V2 adds the model and effort fields
 to the signed attestation. The verifier requires version 2,
 the exact V2 field set, and the configured model and effort.
 V1 attestations are refused by the V2 verifier.
