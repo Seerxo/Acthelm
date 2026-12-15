@@ -701,3 +701,13 @@ def test_a_release_sized_prompt_reaches_codex_on_stdin_not_argv(tmp_path):
     p.health_check = lambda: (Health.AVAILABLE, None)
     p.run(big, {}, cwd="/tmp", timeout_s=5, max_turns=1)
     assert seen["stdin"] == big and seen["argv"][-1] == "-" and sum(map(len, seen["argv"])) < 10_000
+
+
+def test_close_tick_gets_github_reader(monkeypatch):
+    """run_once swallows a close-tick error, so an unimported name here would disable Stage C closing silently."""
+    from app import stage_c_close, stage_c_merge_gate
+    seen = []
+    monkeypatch.setattr(stage_c_close, "final_fetch", lambda db: [])
+    monkeypatch.setattr(stage_c_close, "tick", lambda db, **kw: seen.append(kw["facts_fn"]))
+    worker.run_once(_db(), {}, SPECS)
+    assert seen == [stage_c_merge_gate._github_facts]
