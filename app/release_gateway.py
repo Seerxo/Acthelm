@@ -1442,6 +1442,22 @@ def _dependency_packet(m: dict, host_facts: dict, now: datetime) -> dict:
     return dependencies
 
 
+def _same_release(package: str) -> str:
+    """A `name==version` key under which every spelling of one Python release (1.0 and 1.0.0, 1.0-RC.1 and 1.0rc1) is
+    equal, so an advisory recorded under one spelling blocks all of them. Used only to refuse, never to admit."""
+    name, _, version = package.partition("==")
+    m = re.fullmatch(r"v?(?:0!)?(\d+(?:\.\d+)*)(.*)", version.strip().lower(), re.S)
+    if not m:
+        return f"{pep503(name)}=={version}"
+    release = [str(int(x)) for x in m[1].split(".")]
+    while len(release) > 1 and release[-1] == "0":
+        release.pop()
+    suffix = re.sub(r"[-_.]", "", m[2])
+    for long, short in (("alpha", "a"), ("beta", "b"), ("preview", "rc"), ("pre", "rc")):
+        suffix = suffix.replace(long, short)
+    return f"{pep503(name)}=={'.'.join(release)}{re.sub(r'^c(?=[0-9])', 'rc', suffix)}"
+
+
 def check_known_vulnerabilities(m: dict, host_facts: dict, observations: dict | None) -> None:
     """Never admit a known vulnerable applicable dependency. Known: the host's cumulative, authenticated observation
     record (advisories are never erased; `observations` is its effective state, effective_dependency_observations)
@@ -1459,8 +1475,11 @@ def check_known_vulnerabilities(m: dict, host_facts: dict, observations: dict | 
     installed = record.get("installed") if isinstance(record, dict) else None
     if not installed_ok(installed):
         raise Refused("no measured package inventory for this release's api image")
-    packages = dict(installed["packages"])
-    found = sorted(f"{n}=={v} ({', '.join(known[f'{n}=={v}'])})" for n, v in packages.items() if f"{n}=={v}" in known)
+    advisories: dict = {}
+    for package, ids in known.items():
+        advisories.setdefault(_same_release(package), set()).update(ids)
+    found = sorted(f"{n}=={v} ({', '.join(sorted(advisories[key]))})" for n, v in installed["packages"]
+                   if (key := _same_release(f"{n}=={v}")) in advisories)
     if found:
         raise Refused(f"known vulnerable dependency: {'; '.join(found)}"[:500])
 

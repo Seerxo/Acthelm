@@ -308,8 +308,17 @@ def test_known_vulnerabilities_use_the_measured_inventory_not_changed_from_versi
                        build_record=rec)
     rg.check_known_vulnerabilities(m, host_facts, {"winonly==2.0": ["OSV-w"]})       # neither is installed
     refused(r"demo==1.0 \(OSV-now\)", rg.check_known_vulnerabilities, m, host_facts, {"demo==1.0": ["OSV-now"]})
+    refused(r"demo==1.0 \(OSV-z\)", rg.check_known_vulnerabilities, m, host_facts, {"demo==1.0.0": ["OSV-z"]})
     m["evidence"]["dependency_measurements"]["osv"]["vulnerable"] = {"pip==25.0.1": ["OSV-pip"]}
     refused(r"pip==25.0.1 \(OSV-pip\)", rg.check_known_vulnerabilities, m, host_facts, None)
+
+
+def test_version_spelling_blocked():
+    """An advisory under another spelling of the same release still blocks it; another release does not."""
+    same = rg._same_release
+    assert same("Demo_x==1.0") == same("demo-x==1.0.0") == same("demo.x==v1") and same("a==1.0RC1") == same("a==1-rc.1")
+    assert same("a==1.0c1") == same("a==1rc1") and same("a==1.0") != same("a==1.0.1") and same("a==10") != same("a==1")
+    assert same("a==1.0") != same("a==1.0.post1") and same("a==1.0") != same("b==1.0")
 
 
 @pytest.mark.parametrize(

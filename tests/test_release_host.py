@@ -218,7 +218,8 @@ def test_host_imports_signed_observations_before_manifest_and_ack_authorizes_exa
     sha = hw.commit("docs", **{"docs/HANDOFF.md": "new\n"})
     hw.push()
     waiting = svc.tick(hw.cfg, now=NOW, checks=hw.checks, review=hw.review,
-                       collect_observations=lambda *args: osv_answer({"demo==1": ["GHSA-host"]}))
+                       # 0.9 is not installed, so the advisory is recorded but admissible (demo==1 would be demo==1.0)
+                       collect_observations=lambda *args: osv_answer({"demo==0.9": ["GHSA-host"]}))
     assert waiting["outcome"] == "WAITING"
     envelope_path = hw.cfg.outbox / waiting["observation"]
     assert envelope_path.is_file()

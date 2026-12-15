@@ -12,8 +12,8 @@ from app import release_gateway as rg
 
 BASE, SHA, OTHER, NONCE = "1" * 40, "2" * 40, "3" * 40, "ab" * 16
 DIFF = "diff --git a/requirements.txt b/requirements.txt\n+httpx==0.28.1\n"
-LEGACY_PROMPT_SHA256 = "5fcbf9edcd7a093293119a8d1c6697ed1f3a83e44af08366f9b39f6aad84abf9"   # review protocol v2
-DEPENDENCY_PROMPT_SHA256 = "fec6e7a7c63cf455cf1706b361707b6e9caac895062c3585a720de7ca4fd878f"   # reference contract
+LEGACY_PROMPT_SHA256 = "8d23858a49244f0dbe3ae075f829906552a2dc482a02496f4741708d929bef09"   # review protocol v2
+DEPENDENCY_PROMPT_SHA256 = "38513128c20350d492eff3d5ed1c477eb957093e76f00af55db9c9bd99a197cc"   # reference contract
 
 
 def dependencies(sha=SHA, **over):
