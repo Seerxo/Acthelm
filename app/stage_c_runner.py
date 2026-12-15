@@ -42,7 +42,7 @@ from urllib.parse import quote
 
 from sqlalchemy.orm import Session
 
-from app import (audit, coder_diff, coder_source, merge_authorization, models, providers, repo_guardian,
+from app import (audit, coder_diff, coder_source, control, merge_authorization, models, providers, repo_guardian,
                  repo_guardian_github, stage_c)
 from app.redact import (_CREDENTIAL, _CREDENTIAL_SHAPES, _ENV_ASSIGN, _KV_BASE, _WITHHELD,  # noqa: F401 (re-exported)
                         _has_credential, _has_jose_header, _jwts, _must_withhold, _redact, _redact_secrets)
@@ -156,15 +156,28 @@ class CoderFailed(RuntimeError):
 
 
 def run(db: Session, task: models.Task, job: Job, coder: Coder, checks: Checks, workdir: Path,
-        ttl: timedelta = timedelta(minutes=30), *, before_write: Callable[[], None] | None = None) -> dict:
+        ttl: timedelta = timedelta(minutes=30), *, before_write: Callable[[], None] | None = None,
+        run_id: int | None = None, keep_lease: bool = False, lease_token: int | None = None) -> dict:
     """One attempt. Outcomes: LEASE_BUSY, CODER_FAILED, REJECTED, CHECKS_FAILED, LEASE_LOST,
     READY_FOR_REVIEW. Only READY_FOR_REVIEW leaves the task at INDEPENDENT_REVIEW; failures
-    leave it at IMPLEMENTING for a bounded repair the caller decides on."""
+    leave it at IMPLEMENTING for a bounded repair the caller decides on.
+
+    The lease is released on every outcome, except that with keep_lease a READY_FOR_REVIEW hands it to the caller
+    (out["lease_token"]): the run's review and publication stay under the same lease, and the caller releases it.
+    With lease_token (the caller's own lease, reserved before the attempt) that token is renewed, never rotated or
+    released here: the caller releases it in the run's final commit, whatever the outcome."""
+    kept = lease_token is not None
     root = Path(workdir) / job.task_key
     if root.exists():
         raise FileExistsError(f"{root} exists; clean up the previous attempt first")
-    token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl)
-    db.commit()
+    if lease_token is not None:
+        token = lease_token if stage_c.renew(db, job.repository, lease_token, ttl) else None
+        db.commit()
+        if token is None:
+            return {"outcome": "LEASE_LOST", "detail": f"{job.repository} lease not held by this run"}
+    else:
+        token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl, run_id=run_id)
+        db.commit()
     if token is None:
         return {"outcome": "LEASE_BUSY", "detail": f"{job.repository} is leased by another task"}
     try:
@@ -258,13 +271,15 @@ def run(db: Session, task: models.Task, job: Job, coder: Coder, checks: Checks, 
             stage_c.advance(db, task, "IMPLEMENTING", HOLDER, evidence)
             return _stop(db, "CHECKS_REPEATED" if repeated else "CHECKS_FAILED", summary, fingerprint=fingerprint)
         stage_c.advance(db, task, "INDEPENDENT_REVIEW", HOLDER, evidence)
+        kept = kept or keep_lease
         return _stop(db, "READY_FOR_REVIEW", summary, fingerprint=fingerprint,
-                     diff=change["diff"], worktree=str(worktree))
+                     diff=change["diff"], worktree=str(worktree), **({"lease_token": token} if kept else {}))
     finally:
-        try:
-            stage_c.release(db, job.repository, token)
-        except stage_c.LeaseLost:
-            pass  # someone else holds it now; theirs to release
+        if not kept:
+            try:
+                stage_c.release(db, job.repository, token)
+            except stage_c.LeaseLost:
+                pass  # someone else holds it now; theirs to release
         db.commit()
 
 
@@ -277,6 +292,109 @@ def discard(job: Job, workdir: Path) -> None:
     git = ["git", "-C", str(job.mirror)]
     subprocess.run([*git, "worktree", "prune"], check=True, capture_output=True, timeout=60)
     subprocess.run([*git, "branch", "-D", "-q", f"task/{job.task_key}"], capture_output=True, timeout=60)
+
+
+# --------------------------------------------------------------------------- durable delivery bundle (B5)
+# A delivered commit lives in the job directory and the mirror's task/<KEY> branch until publication, and discard()
+# removes both. The bundle is the durable copy: written at DELIVERY_READY under a root outside the job directory, its
+# sha256, base and commit recorded in the delivery evidence. Publication verifies the bytes against that record.
+
+DELIVERY_REF = "refs/stage-c/delivery/{key}"
+_FULL_SHA = r"^[0-9a-f]{40}$"
+
+
+class DeliveryBundleRefused(Exception):
+    """The durable delivery bundle cannot be trusted for publication. `code` is the named stop state."""
+
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+
+
+def write_delivery_bundle(mirror: Path, base: str, commit: str, root: Path, key: str) -> dict:
+    """Write `base..commit` as a git bundle at `root/<KEY>-<commit>.bundle` and return its evidence. The bundle is
+    created from a temporary named ref (a bare SHA range carries no ref and yields no bundle), which is removed again.
+    An existing bundle for the same commit is kept only if its bytes are identical."""
+    if not stage_c.TASK_KEY.fullmatch(key):
+        raise ValueError(f"invalid task key {key!r}")
+    if not (re.fullmatch(_FULL_SHA, base) and re.fullmatch(_FULL_SHA, commit)):
+        raise ValueError("delivery bundle needs full commit SHAs")
+    ref = DELIVERY_REF.format(key=key)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{key}-{commit}.bundle"
+    tmp = root / f".{key}-{commit}.{os.getpid()}.tmp"
+    _git(mirror, "update-ref", ref, commit)
+    try:
+        _git(mirror, "bundle", "create", str(tmp), ref, f"^{base}")
+    finally:
+        _git(mirror, "update-ref", "-d", ref)
+    try:
+        if _git(mirror, "bundle", "list-heads", str(tmp)).split()[:2] != [commit, ref]:
+            raise DeliveryBundleRefused("bundle_commit_mismatch", "the bundle does not carry exactly the commit")
+        _git(mirror, "bundle", "verify", str(tmp))
+        digest = hashlib.sha256(tmp.read_bytes()).hexdigest()
+        if path.exists():
+            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise DeliveryBundleRefused("bundle_hash_mismatch", "an existing bundle for this commit differs")
+        else:
+            os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"path": str(path), "sha256": digest, "base": base, "commit": commit}
+
+
+def verify_delivery_bundle(mirror: Path, evidence: dict, key: str) -> None:
+    """Publication's check before it uses a durable bundle: the file's bytes match the recorded sha256, it carries
+    exactly the recorded commit under the task's ref, its prerequisite is present, and the commit's parent is the
+    recorded base. Raises DeliveryBundleRefused with a named code; never writes a ref."""
+    b = evidence.get("bundle") if isinstance(evidence, dict) else None
+    if not isinstance(b, dict) or not isinstance(b.get("path"), str) or not isinstance(b.get("sha256"), str):
+        raise DeliveryBundleRefused("bundle_missing", "no bundle in the delivery evidence")
+    commit, base = evidence.get("commit"), evidence.get("base")
+    if b.get("commit") != commit or b.get("base") != base:
+        raise DeliveryBundleRefused("bundle_commit_mismatch", "bundle and evidence name different commits")
+    try:
+        data = Path(b["path"]).read_bytes()
+    except OSError as e:
+        raise DeliveryBundleRefused("bundle_missing", type(e).__name__) from e
+    if hashlib.sha256(data).hexdigest() != b["sha256"]:
+        raise DeliveryBundleRefused("bundle_hash_mismatch", "bundle bytes differ from the recorded sha256")
+    ref = DELIVERY_REF.format(key=key)
+    try:
+        heads = _git(mirror, "bundle", "list-heads", b["path"]).split()[:2]
+        _git(mirror, "bundle", "verify", b["path"])
+        if heads != [commit, ref]:
+            raise DeliveryBundleRefused("bundle_commit_mismatch", "the bundle carries another commit")
+        if not isinstance(commit, str) or not re.fullmatch(_FULL_SHA, commit):
+            raise DeliveryBundleRefused("bundle_commit_mismatch", "recorded commit is not a full SHA")
+        if _present(mirror, commit):   # else ensure_delivery_commit checks the parent once the commit is fetched
+            _check_parent(mirror, commit, base)
+    except subprocess.CalledProcessError as e:
+        raise DeliveryBundleRefused("bundle_invalid", (e.stderr or b"").decode(errors="replace")[:200]) from e
+
+
+def ensure_delivery_commit(mirror: Path, evidence: dict, key: str) -> None:
+    """After verify_delivery_bundle: put the recorded commit back into the mirror when discard() removed it. Its
+    objects come only from the verified bundle file; the caller has already checked the bundle against the evidence."""
+    commit, base = evidence.get("commit"), evidence.get("base")
+    if not _present(mirror, commit):
+        try:
+            _git(mirror, "bundle", "unbundle", evidence["bundle"]["path"])   # imports objects only; writes no ref
+        except subprocess.CalledProcessError as e:
+            raise DeliveryBundleRefused("bundle_invalid", (e.stderr or b"").decode(errors="replace")[:200]) from e
+        if _git(mirror, "cat-file", "-t", commit).strip() != "commit":
+            raise DeliveryBundleRefused("bundle_missing", "the recorded commit is not in the bundle")
+    _check_parent(mirror, commit, base)
+
+
+def _present(mirror: Path, commit: str) -> bool:
+    return subprocess.run(["git", "-C", str(mirror), "cat-file", "-e", f"{commit}^{{commit}}"],
+                          capture_output=True).returncode == 0
+
+
+def _check_parent(mirror: Path, commit: str, base: str) -> None:
+    if _git(mirror, "rev-parse", "--verify", f"{commit}^") != base:
+        raise DeliveryBundleRefused("bundle_base_mismatch", "the commit's parent is not the recorded base")
 
 
 # --------------------------------------------------------------------------- independent review
@@ -927,7 +1045,8 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
             open_pr: PrOpener, ttl: timedelta = timedelta(minutes=10),
             before_publish: Callable[[], None] | None = None,
             find_pr: Callable[[str, str], str] | None = None,
-            pr_absent: Callable[[str], bool] | None = None, existing: str | None = None) -> dict:
+            pr_absent: Callable[[str], bool] | None = None, existing: str | None = None,
+            run_id: int | None = None, lease_token: int | None = None) -> dict:
     """Push task/<KEY> and open its PR. Outcomes: NOT_APPROVED, LEASE_BUSY, DRIFT, LEASE_LOST,
     PUSH_FAILED, PR_FAILED (branch pushed, delivery unverified), PR_OPEN.
 
@@ -939,7 +1058,10 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
     published, so no one else's work, main or any other ref can be written.
     `existing` (B5, an import's founder-authorized publication): the recorded delivery commit, already on task/<KEY>.
     It is published as is, never re-committed (its SHA is what the merge gate binds), through the same privacy scan,
-    lease, push and PR_OPEN record; `before_publish` runs again right before its push."""
+    lease, push and PR_OPEN record; `before_publish` runs again right before its push.
+
+    With lease_token (the caller's lease, kept since run()) publication renews that exact lease instead of taking a
+    new one, LEASE_LOST if it is no longer current, and leaves releasing it to the caller."""
     imp = dict((task.context or {}).get("improvement") or {})
     if imp.get("stage") != "INDEPENDENT_REVIEW" or task.key != job.task_key:
         raise ValueError(f"{task.key}: publish needs INDEPENDENT_REVIEW for its own job")
@@ -950,7 +1072,12 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
     if protocol is None:
         raise ValueError("remote must be an https URL or an absolute local path")
     branch = f"task/{task.key}"
-    token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl)
+    if lease_token is not None:
+        token = lease_token
+        if not stage_c.renew(db, job.repository, token, ttl):
+            return _stop(db, "LEASE_LOST", "lease expired or was taken before publication")
+    else:
+        token = stage_c.acquire(db, job.repository, f"{HOLDER}:{job.task_key}", ttl, run_id=run_id)
     db.commit()
     if token is None:
         return {"outcome": "LEASE_BUSY", "detail": f"{job.repository} is leased by another task"}
@@ -1105,10 +1232,11 @@ def publish(db: Session, task: models.Task, job: Job, diff: bytes, worktree: Pat
                                                       "fingerprint": approved, "pr": url})
         return _stop(db, "PR_OPEN", url, branch=branch, commit=commit, pr=url)
     finally:
-        try:
-            stage_c.release(db, job.repository, token)
-        except stage_c.LeaseLost:
-            pass
+        if lease_token is None:   # a caller's lease is the caller's to release
+            try:
+                stage_c.release(db, job.repository, token)
+            except stage_c.LeaseLost:
+                pass
         db.commit()
 
 

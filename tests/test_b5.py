@@ -40,6 +40,22 @@ SIDES = {
 }
 
 
+def _reply(raw, status=200):
+    """A fake Stage C reply that is MAC-valid for the request it answers: the MAC binds the method, path, status, the
+    request binding (the body and the request nonce the sender sent) and the reply body."""
+    def transport(method, path, body, headers=None):
+        nonce = (headers or {}).get(h.REQUEST_NONCE_HEADER, "")
+        return status, raw, h.mac(method, path, status, h.request_binding(body, nonce), raw)
+    return transport
+
+
+def _set_remote(task, **fields):
+    """Test helper: write fields into the task's stored Stage C record (kept in context, where the handoff reads it)."""
+    context = dict(task.context or {})
+    context["remote_stage_c"] = {**(context.get("remote_stage_c") or {}), **fields}
+    task.context = context
+
+
 def _signed(p, by=FID, audit_id=1, key=KEY):
     """A packet as production's worker sends it: with the founder release evidence its release key signed."""
     rel = {"released_by": by, "audit_id": audit_id}
@@ -255,6 +271,38 @@ def _hv(w, hid, **changes):
         return dict(row.value)
 
 
+def _main_ci(w, key, result):
+    """Stage C's read of main CI on the merge commit (stage_c_worker.reconcile for an imported task at MERGED)."""
+    with Session(w.sc) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == key))
+        h.record_main_ci(task, MERGE, result)
+        s.commit()
+
+
+def _runs(w, engine, sha):
+    """`engine`'s own runtime runs `sha`: its watchdog host report (API + worker) and this process's SHA."""
+    from app import watchdog
+    w.mp.setenv("COMPANY_OS_GIT_SHA", sha)
+    with Session(engine) as s:
+        watchdog.record_host_metrics(s, {"cpu_used_pct": 1, "collected_at": datetime.now(timezone.utc).isoformat(),
+                                         "runtime": {"api_sha": sha, "worker_sha": sha}})
+
+
+def _poll(w):
+    """The next due status poll at the real clock (freshness is judged honestly)."""
+    with Session(w.prod) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        _set_remote(task, next_attempt_at=None)
+        s.commit()
+    return w.sync()["requests"][0]["outcome"]
+
+
+def _done(w):
+    with w.on("prod"):
+        return w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
+            "status": "DONE", "actor": "founder", "evidence": f"merged {MERGE}"})
+
+
 # ------------------------------------------------------------------------------------------------ off by default
 def test_off(w, monkeypatch):
     for k in (h.SENDER_FLAG, h.RECEIVER_FLAG):
@@ -369,8 +417,9 @@ def test_e2e(w):
     snap = row["handoff"]["snapshot"]
     assert row["handoff"]["freshness"] == "FRESH" and detail["snapshot"] == snap
     assert set(snap) == {"version", "id", "payload_sha256", "task_key", "generated_at", "authorization", "task",
-                         "production_open", "claim_nonce", "closure"} and \
+                         "merge", "production_open", "claim_nonce", "closure"} and \
         snap["production_open"] == "CURRENT"
+    assert snap["merge"] == {"state": "MERGED", "commit": MERGE, "at": snap["merge"]["at"], "main_ci": None}
     assert snap["authorization"] == {"status": "CONSUMED", "expires_at": None}   # a status code, no internals
     assert snap["task"]["stage"] == "MERGED" and snap["task"]["pr"] == {"number": 7, "head_sha": HEAD}
     assert snap["task_key"] == imp.key
@@ -379,18 +428,114 @@ def test_e2e(w):
         actions = [a for (a,) in s.execute(select(models.AuditLog.action).order_by(models.AuditLog.id))]
         assert actions[:2] == ["handoff.release", "handoff.delivery"]
         assert set(actions[2:]) == {"handoff.observed", "handoff.claim_permit"}   # the grant's claim, committed
-    with w.on("prod"):   # production never runs it; the founder closes it by hand, with evidence
         assert w.client().post("/tasks/TASK-0001/status", json={"status": "READY", "actor": "x"},
                                headers=ASSERT).status_code == 409
-        r = w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
-            "status": "DONE", "actor": "founder", "evidence": f"merged {MERGE}"})
-        assert r.status_code == 200, r.text
+    assert _done(w).status_code == 409                                     # merged is not verified
+    _main_ci(w, imp.key, "success")
+    _runs(w, w.prod, MERGE)                                                # production itself runs the merge
+    assert _poll(w) == "OBSERVED"
+    r = _done(w)
+    assert r.status_code == 200, r.text
     assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"               # closed: its import is withdrawn (signed)
     before = len(w.calls)
     assert w.sync()["requests"] == [] and len(w.calls) == before            # then nothing more is read or sent
 
 
 # ------------------------------------------------------------------------------------------------ release checks
+def test_done_guard(w):
+    w.release()
+    w.sync()
+    with w.on("prod"):
+        r = w.client().post("/tasks/TASK-0001/status", headers=ASSERT,
+                            json={"status": "DONE", "actor": "founder", "evidence": "trust me"})
+    assert r.status_code == 409 and w.prod_task().status == enums.TaskStatus.WAITING_EXTERNAL
+
+
+def test_verified(w):
+    """G1 + G4: MERGED, VERIFIED and DONE are distinct. Stage C reports the founder's merge and main CI on it, never
+    VERIFIED; production verifies only from its own runtime. Breaks caught: DONE accepted at merge (before main CI),
+    accepted while production does not run the merge commit although Stage C's own host does, a main-CI result
+    bound to another commit, and a Stage C report claiming VERIFIED."""
+    w.release()
+    w.sync()
+    w.sync()
+    [imp] = w.sc_tasks()
+    _pipeline(w, imp.key)
+    assert _poll(w) == "OBSERVED"
+    with w.on("prod"):
+        [row] = w.client().get("/desk/handoffs", headers=ASSERT).json()["handoffs"]
+    view = row["handoff"]
+    assert view["snapshot"]["merge"]["state"] == "MERGED" and view["verification"]["state"] == "NOT_VERIFIED"
+    r = _done(w)
+    assert r.status_code == 409 and "main CI" in r.text, r.text
+    # Main CI red on the merge commit: still not verified (Stage C blocks the task too, stage_c_verify.step).
+    _main_ci(w, imp.key, "failure")
+    assert _poll(w) == "OBSERVED" and _done(w).status_code == 409
+    with Session(w.prod) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+        assert h.desk_view(s, task)["verification"]["reason"].endswith("failing")
+    # Main CI green; Stage C's OWN host runs the merge commit, production does not: still not verified.
+    _main_ci(w, imp.key, "success")
+    _runs(w, w.sc, MERGE)
+    w.mp.setenv("COMPANY_OS_GIT_SHA", SHA)
+    assert _poll(w) == "OBSERVED"
+    r = _done(w)
+    assert r.status_code == 409 and "production" in r.text, r.text
+    assert w.prod_task().artifacts["remote_stage_c"]["production_verified"] is None
+    # Production's watchdog reports M but this API process runs another SHA: not verified either.
+    _runs(w, w.prod, MERGE)
+    assert _poll(w) in ("OBSERVED", "UNCHANGED")
+    proof = w.prod_task().artifacts["remote_stage_c"]["production_verified"]
+    assert proof["commit"] == MERGE and proof["api_sha"] == proof["worker_sha"] == MERGE
+    w.mp.setenv("COMPANY_OS_GIT_SHA", SHA)
+    assert _done(w).status_code == 409
+    w.mp.setenv("COMPANY_OS_GIT_SHA", MERGE)
+    with w.on("prod"):
+        [row] = w.client().get("/desk/handoffs", headers=ASSERT).json()["handoffs"]
+    assert row["handoff"]["verification"]["state"] == "VERIFIED" and row["status"] == "WAITING_EXTERNAL"
+    with Session(w.prod) as s:
+        verifications = [a.after for a in s.scalars(select(models.AuditLog).where(
+            models.AuditLog.action == "handoff.production_verification"))]
+    assert [v["state"] for v in verifications] == ["VERIFIED"] and verifications[0]["commit"] == MERGE
+    assert _done(w).status_code == 200                                     # DONE: the founder, only now
+    _expire(w)   # a handed-off DONE is a close, applied once the lease has expired (finalize_closing)
+    assert w.prod_task().status == enums.TaskStatus.DONE
+
+
+def test_bound(w):
+    """A signed report whose main CI names another commit, that claims VERIFIED, or MERGED without a commit is
+    refused and changes nothing."""
+    hid = w.release().json()["id"]
+    w.sync()
+    w.sync()
+    [imp] = w.sc_tasks()
+    _pipeline(w, imp.key)
+    _main_ci(w, imp.key, "success")
+    assert _poll(w) == "OBSERVED"
+    stored = w.prod_task().artifacts["remote_stage_c"]
+    good = json.loads(w.last[1])
+    for change in ("ci", "claim", "nil"):
+        data = json.loads(json.dumps(good))
+        data["generated_at"] = datetime.now(timezone.utc).isoformat()   # a newer report: the integration orders by time
+        if change == "ci":
+            data["merge"]["main_ci"]["sha"] = "1" * 40
+        elif change == "claim":
+            data["merge"]["state"] = "VERIFIED"
+        else:
+            data["merge"]["commit"] = None
+            data["merge"]["main_ci"] = None
+        raw = h.canonical(data)
+        with Session(w.prod) as s:
+            task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0001"))
+            _set_remote(task, next_attempt_at=None)
+            s.commit()
+        out = w.sync(_reply(raw))["requests"][0]
+        assert out["outcome"] == ("BAD_RESPONSE" if change == "claim" else "BINDING_MISMATCH"), (change, out)
+        after = w.prod_task().artifacts["remote_stage_c"]
+        assert after["snapshot"] == stored["snapshot"] and after["generated_at"] == stored["generated_at"], change
+
+
+# ------------------------------------------------------------------------------------------------ re-verification
 @pytest.mark.parametrize("change", ["edited", "forged", "expired", "retitled_audit"])
 def test_reverify(w, change):
     """The founder's release is re-checked under the task lock before anything is signed or sent."""
@@ -504,6 +649,115 @@ def test_private(w, where):
     r = w.release()
     assert r.status_code == 422 and ("PRIVATE_CONTENT" if where == "objective" else "SCOPE_REFUSED") in r.text
     assert w.calls == [] and "remote_stage_c" not in w.prod_task().context
+
+
+def test_bind(w):
+    """Stage C's own Desk shows an imported task's binding; only the founder may approve, naming it exactly."""
+    hid = w.release().json()["id"]
+    sha = w.prod_task().context["remote_stage_c"]["payload_sha256"]
+    w.sync()
+    [imp] = w.sc_tasks()
+    with w.on("sc"):
+        view = w.client().get(f"/tasks/{imp.key}", headers=ASSERT).json()["stage_c_handoff"]
+        # Exact binding (id, digest, origin); the denial names why the import is not authorizable yet: production has
+        # not renewed its signed "open" (no poll yet). The integration's view has no activation or cancelled fields.
+        assert view == {"id": hid, "payload_sha256": sha, "origin_task_key": "TASK-0001",
+                        "denial": "stage_c_handoff_open_stale"}
+    w.sync()   # activation
+    body = {"task_key": imp.key, "handoff_id": hid, "payload_sha256": sha}
+    with w.on("sc"):
+        for headers, host in (({}, SC_HOST), ({"authorization": f"Bearer {ADMIN}"}, "api.example.invalid"),
+                              ({"authorization": f"Bearer {TOKEN}"}, "api.example.invalid")):
+            assert w.client(host=host).post("/stage-c/authorization", json=body,
+                                            headers=headers).status_code in (401, 403), headers
+        bound = w.client().get(f"/tasks/{imp.key}", headers=ASSERT).json()["stage_c_handoff"]
+        assert bound["id"] == hid and bound["payload_sha256"] == sha and bound["origin_task_key"] == "TASK-0001"
+    assert _authorize(w, imp.key, handoff_id=hid).status_code == 422
+    assert _authorize(w, imp.key, handoff_id=str(uuid.uuid4()), payload_sha256=sha).status_code == 422
+    assert _authorize(w, imp.key, **{k: v for k, v in body.items() if k != "task_key"}).status_code == 201
+
+
+def test_no_standing(w):
+    """An imported task never rides a standing grant, even one that covers its files."""
+    hid = w.release().json()["id"]
+    w.sync()
+    [imp] = w.sc_tasks()
+    with Session(w.sc) as s:
+        control.issue_standing(s, BODY["paths"], SHA, founder=FID)
+        task = s.get(models.Task, imp.id)
+        assert control.write_authorization_denial(s, task, SHA) == "stage_c_authorization_missing"
+    assert _claim(w, imp.key) == "stage_c_authorization_missing"
+    with Session(w.sc) as s:   # a plain (unbound) grant for it does not count either
+        task = s.get(models.Task, imp.id)
+        s.add(models.Task(key="TASK-0099", title="other", success_criteria="s"))
+        s.commit()
+        control.authorize_pilot(s, "TASK-0099", SHA, founder=FID)
+        row = s.get(models.ControlState, control.PILOT_AUTHORIZATION)
+        row.value = {**row.value, "task_key": imp.key}
+        s.commit()
+        assert control.write_authorization_denial(s, task, SHA) == "stage_c_authorization_invalid"
+    assert hid
+
+
+# ------------------------------------------------------------------------------------------------ reports back
+def test_reports_snapshot_fields(w):
+    """Stage C reports are authenticated and monotonic: tampered, unsigned, stale or replayed ones change nothing."""
+    hid = w.release().json()["id"]
+    t0 = datetime.now(timezone.utc)
+    w.sync(now=t0)
+    w.sync(now=t0)
+    [imp] = w.sc_tasks()
+    assert w.sync(now=t0 + h.POLL_EVERY)["requests"][0]["outcome"] == "UNCHANGED"   # the BACKLOG snapshot was observed at import; the same content again is UNCHANGED
+    old = w.last
+    _pipeline(w, imp.key)
+    assert w.sync(now=t0 + 2 * h.POLL_EVERY)["requests"][0]["outcome"] == "OBSERVED"
+    stored = w.prod_task().artifacts["remote_stage_c"]
+    assert stored["snapshot"]["merge"]["state"] == "MERGED"
+
+    def fixed(resp):
+        return lambda method, path, body, headers=None: resp
+    later = t0 + 3 * h.POLL_EVERY   # due: the last poll was at t0 + 2 x POLL_EVERY
+    status, body, sig = w.last
+    tampered = body.replace(b'"MERGED"', b'"NOT_OBSERVED"')
+    # A replayed reply is bound to its old request nonce, so the MAC refuses it before staleness is judged.
+    for resp, code in (((status, tampered, sig), "BAD_MAC"), ((status, body, None), "BAD_MAC"),
+                       ((status, body, h.mac("GET", h.API_PREFIX + "x", status, None, body)), "BAD_MAC"),
+                       (old, "BAD_MAC"), ((500, b"", None), "HTTP_500"), ((0, b"", None), "UNREACHABLE")):
+        with Session(w.prod) as s_:   # each case is a real poll: due now, whatever the previous failure's backoff
+            _set_remote(s_.scalar(select(models.Task).where(models.Task.key == "TASK-0001")), next_attempt_at=None)
+            s_.commit()
+        out = w.sync(fixed(resp), now=later)["requests"][0]
+        later += timedelta(hours=1)
+        assert out["outcome"] == code, (code, out)
+        assert w.prod_task().artifacts["remote_stage_c"] == stored
+    # A correctly signed report that is not about this handoff is refused too.
+    other = json.loads(body)
+    other["payload_sha256"] = "0" * 64
+    raw = h.canonical(other)
+    out = w.sync(_reply(raw), now=later)["requests"][0]
+    assert out["outcome"] == "BINDING_MISMATCH" and w.prod_task().artifacts["remote_stage_c"] == stored
+    # A newer report at the same seq only refreshes freshness (no audit row); an exact replay is stale, so an old
+    # verified-merge report can never renew the freshness that DONE needs.
+    later += timedelta(hours=1)
+    same = {**json.loads(body), "generated_at": later.isoformat()}
+    raw = h.canonical(same)
+    out = w.sync(_reply(raw), now=later)["requests"][0]
+    assert out["outcome"] == "UNCHANGED"
+    assert w.prod_task().artifacts["remote_stage_c"]["generated_at"] == later.isoformat()
+    # One consistent report time: the nested snapshot (what the Desk derives freshness from) moves too.
+    nested = w.prod_task().artifacts["remote_stage_c"]["snapshot"]["generated_at"]
+    assert datetime.fromisoformat(nested.replace("Z", "+00:00")) == later
+    out = w.sync(_reply(raw), now=later + timedelta(hours=1))
+    assert out["requests"][0]["outcome"] == "STALE"
+    # Same seq, different content (a change no audit row labels, e.g. a grant expiring by time): the fresh report
+    # replaces the stored projection instead of being kept as UNCHANGED forever.
+    later += timedelta(hours=2)
+    moved = {**same, "generated_at": later.isoformat(),
+             "authorization": {**same["authorization"], "status": "EXPIRED"}}
+    raw = h.canonical(moved)
+    out = w.sync(_reply(raw), now=later)["requests"][0]
+    assert out["outcome"] == "OBSERVED", out
+    assert w.prod_task().artifacts["remote_stage_c"]["snapshot"]["authorization"]["status"] == "EXPIRED"
 
 
 def test_scope_view():
@@ -879,7 +1133,7 @@ def test_other_grant(w):
     assert _authorize(w, "TASK-0900").status_code == 201
 
 
-def test_no_standing(w):
+def test_no_standing_when_scope_covered(w):
     """An imported task never rides a standing grant, even one that covers its files."""
     old, imp = _live(w)
     with w.on("sc"), Session(w.sc) as s:
@@ -1397,14 +1651,6 @@ def test_expired_unauthorized(w):
     _hv(w, old["id"], expires_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat())
     with w.on("sc"), Session(w.sc) as s:
         assert h.snapshot(s, old["id"])["authorization"] == {"status": "EXPIRED", "expires_at": None}
-
-
-def _wait(cond, limit=10.0):
-    end = datetime.now(timezone.utc) + timedelta(seconds=limit)
-    while not cond() and datetime.now(timezone.utc) < end:
-        import time
-        time.sleep(0.02)
-    return cond()
 
 
 def test_repo(w):
@@ -1971,10 +2217,22 @@ def test_deliver_close_race(w, monkeypatch):
         not in w.calls and w.sc_tasks() == []
 
 
+def _verified(w):
+    """Released, imported, merged by the founder, main CI green on the merge commit, and production running it: the
+    only state in which the founder's DONE is accepted (production VERIFIED)."""
+    _, imp = _live(w)
+    _pipeline(w, imp.key)
+    assert _poll(w) == "OBSERVED"
+    _main_ci(w, imp.key, "success")
+    _runs(w, w.prod, MERGE)
+    assert _poll(w) == "OBSERVED"
+    return imp
+
+
 def test_done_evidence(w):
     """A handed-off task closed DONE keeps the founder's completion evidence: recorded with the close and applied
     with the state change, in the same transition."""
-    _live(w)
+    _verified(w)
     with w.on("prod"):
         r = w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
             "status": "DONE", "actor": "founder", "result": "merged as PR 7", "evidence": "CI green on e" * 1})
@@ -2064,7 +2322,7 @@ def test_close_evidence_redacted(w):
     """The founder's close reason, result and evidence pass the audit redaction before they are stored in the task
     context, the close audit events or the task result: a credential typed into them never persists."""
     secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-    _live(w)
+    _verified(w)
     with w.on("prod"):
         r = w.client().post("/tasks/TASK-0001/status", headers=ASSERT, json={
             "status": "DONE", "actor": "founder", "result": f"done; token {secret}", "evidence": f"log {secret}",

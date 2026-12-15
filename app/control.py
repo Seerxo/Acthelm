@@ -210,6 +210,12 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
                      .execution_options(populate_existing=True))
     if task is None:
         raise ValueError(f"{task_key} does not exist")
+    if publish_commit is not None and task.status == enums.TaskStatus.REVIEW \
+            and (task.artifacts or {}).get("commit") == publish_commit:
+        # Publication dispatch: a reviewed, tested delivery waits in REVIEW. The founder's grant for exactly that commit
+        # makes it READY, so the worker's publication leg picks it up (it verifies the durable bundle before pushing).
+        # Any other grant is still recorded and bound at publish time (publication_denial); it dispatches nothing.
+        task.status = enums.TaskStatus.READY
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
     before = dict(row.value) if row and isinstance(row.value, dict) else None
@@ -248,7 +254,9 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
     else:
         row.value, row.updated_by = value, founder
     audit.record(db, actor=founder, action="stage-c.authorization.issue", entity_type="control_state",
-                 entity_key=PILOT_AUTHORIZATION, reason=f"{task_key} @ {sha[:7]}", before=before, after=value)
+                 entity_key=PILOT_AUTHORIZATION,
+                 reason=f"{task_key} @ {sha[:7]}" + (f" publish {publish_commit[:7]}" if publish_commit else ""),
+                 before=before, after=value)
     db.commit()
     return value
 
@@ -367,17 +375,35 @@ def _standing_denial(db: Session, row, wanted, sha: str, now: datetime) -> str |
     return None
 
 
+# Set on the Stage C worker by the host arming component (scripts/stage-c-arm): the one task that Start Pilot
+# armed it for. While it is set (even empty), this process grants no code write to any other task, by any
+# authorization, and the armed task itself writes only under its own one-task (pilot) grant: no standing fallback, so
+# once that grant is consumed or revoked the task cannot claim another run before the worker is disarmed. Unset (a
+# worker not armed for a task) leaves the authorization checks below as they are; the global
+# ENABLE_AUTONOMOUS_CODE_WRITE gate is unchanged either way.
+ARMED_TASK_ENV = "STAGE_C_ARMED_TASK"
+
+
+def armed_task_denial(task) -> str | None:
+    armed = os.environ.get(ARMED_TASK_ENV)
+    if armed is None:
+        return None
+    return None if _TASK_KEY.match(armed) and armed == getattr(task, "key", None) else "stage_c_armed_for_other_task"
+
+
 def write_authorization_denial(db: Session, task, sha: str, now: datetime | None = None) -> str | None:
     """None when this task may claim a code write: its own one-task authorization, else the standing one."""
     from app import stage_c_handoff  # late: stage_c_handoff imports this module
     now = now or datetime.now(timezone.utc)
+    if (armed := armed_task_denial(task)) is not None:
+        return armed
     pilot = pilot_authorization_denial(db, task.key, sha, now)
     if stage_c_handoff.imported(db, task):
         # A handed-off task: only its own handoff-bound one-task grant, never the standing fallback.
         row = db.get(models.ControlState, PILOT_AUTHORIZATION)
         return pilot or stage_c_handoff.grant_denial(db, task, row.value if row is not None else {}, now)
-    if pilot is None:
-        return None
+    if pilot is None or ARMED_TASK_ENV in os.environ:
+        return pilot                     # armed: the one-task grant only, never the standing fallback
     row = db.get(models.ControlState, STANDING_AUTHORIZATION)
     standing = _standing_denial(db, row, _task_paths(task), sha, now) or _standing_task_denial(db, task)
     if standing is None:
@@ -443,8 +469,11 @@ def revoke_standing(db: Session, *, actor: str, reason: str = "revoked") -> bool
 
 
 def consume_write_authorization(db: Session, task, sha: str, run_id: int, now: datetime | None = None) -> str | None:
-    """Spend the one-task authorization if it is valid, else one run of the standing one. Caller commits."""
+    """Spend the one-task authorization if it is valid, else one run of the standing one. Caller commits. The decision
+    time is read only after the row locks (after_locks), never before a lock wait."""
     from app import stage_c_handoff  # late: stage_c_handoff imports this module
+    if (armed := armed_task_denial(task)) is not None:
+        return armed                     # nothing spent: the armed worker belongs to another task
     if stage_c_handoff.imported(db, task):
         row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
                         .with_for_update().execution_options(populate_existing=True))
@@ -456,8 +485,9 @@ def consume_write_authorization(db: Session, task, sha: str, run_id: int, now: d
         if denial is None:
             stage_c_handoff.record_consumption(db, task, run_id)   # the merge gate's binding (merge_denial)
         return denial
-    if consume_pilot_authorization(db, task.key, sha, run_id, now) is None:
-        return None
+    pilot = consume_pilot_authorization(db, task.key, sha, run_id, now)
+    if pilot is None or ARMED_TASK_ENV in os.environ:
+        return pilot                     # armed: the one-task grant only, never the standing fallback
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == STANDING_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
     now = after_locks(now)
