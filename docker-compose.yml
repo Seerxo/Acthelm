@@ -184,8 +184,8 @@ services:
       # if step 3 has not run yet, and the worker still starts. Step 3 chowns it to 10001.
       # Unused until Stage C is wired; ENABLE_AUTONOMOUS_CODE_WRITE stays false.
       - /srv/company-coder/jobs:/srv/company-coder/jobs
-      # C6 merge App private key: a host file owned by uid 10001 (this service's user), mode 0400, OUTSIDE /srv/company-coder,
-      # mounted read-only into this service only. /dev/null (the default) is refused as "not a private regular file".
+      # C6 merge App private key: a host file root:<STAGE_C_MERGE_APP_KEY_GID> 0440 (one owned by uid 10001 is refused), OUTSIDE
+      # /srv/company-coder, mounted read-only into this service only. /dev/null (the default) is refused as "not a private regular file".
       - ${STAGE_C_MERGE_APP_KEY_HOST:-/dev/null}:/run/secrets/stage-c-merge-app.pem:ro
     # C6 merge App key: read through a DEDICATED host group (root:<gid> 0440), never the worker uid's own group, so processes that
     # only share uid 10001 (the coder container, the launcher's host-side helpers) cannot read it.

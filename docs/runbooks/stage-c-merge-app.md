@@ -21,7 +21,7 @@ Nothing else: no Checks, Statuses, Administration, Workflows, Actions, Secrets, 
 - Contents: write lets the App push to UNPROTECTED branches and tags of Seerxo/Acthelm. The executor only ever calls the merge
   endpoint with `--match-head-commit <the founder-typed head>`, and main is protected.
 - Residual exposure: the App's private key lives on the Stage C host. Anyone who obtains it can mint tokens for that
-  repository with those two permissions (not past main's protection). Mitigations: key mode 0400/0440 on a dedicated group,
+  repository with those two permissions (not past main's protection). Mitigations: key owned by root, mode 0440 on a dedicated group,
   read-only mount into the worker service only, installation limited to Seerxo/Acthelm, tokens live minutes and are revoked at once,
   easy revoke (below).
 
@@ -29,7 +29,7 @@ Nothing else: no Checks, Statuses, Administration, Workflows, Actions, Secrets, 
 
 | Claim | Evidence |
 |---|---|
-| The worker is not root and needs no root to read the key | Dockerfile `worker` stage `USER worker` (uid 10001); compose: `read_only`, `cap_drop: ALL`, `no-new-privileges`. The key is `root:<dedicated gid> 0440` (or owner 10001 `0400`); the worker gets the group via `group_add` |
+| The worker is not root and needs no root to read the key | Dockerfile `worker` stage `USER worker` (uid 10001); compose: `read_only`, `cap_drop: ALL`, `no-new-privileges`. The key is `root:<dedicated gid> 0440`; the executor refuses any other owner, uid 10001 included; the worker gets the group via `group_add` |
 | Only the worker can read it | the key mount (`/run/secrets/stage-c-merge-app.pem:ro`) and `group_add` exist on `company-worker` only; no other service has any `STAGE_C_MERGE_APP_*` setting |
 | The coder cannot read it | the coder is a separate `docker run` container (`scripts/company-coder-launch`): read-only, `cap_drop ALL`, own PID and IPC namespace (`--ipc=private`, no `--pid`), no docker socket, mounts only the job copy and the ack directory, env only HOME/proxy/Claude token. It shares the worker's numeric uid 10001, which is why the key is readable through the dedicated group and not through uid 10001 |
 | Model-driven Stage C reviewers cannot read it | Codex/Claude reviewers run in `company-reasoner` (own container, no key, no mount) |

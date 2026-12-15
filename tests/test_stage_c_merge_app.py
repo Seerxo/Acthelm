@@ -18,11 +18,21 @@ PEM = KEY.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.
 SECRET = "ghs_installation_secret_value"
 
 
+def installed(monkeypatch, path, uid=0):
+    """As the runbook installs the key: root:<dedicated group> 0440 (a test cannot chown, so lstat reports the owner)."""
+    path.chmod(0o440)
+    real, gid = os.lstat, os.lstat(path).st_gid
+    monkeypatch.setattr(os, "lstat", lambda p, **kw: os.stat_result((*(st := real(p, **kw))[:4], uid, *st[5:]))
+                        if str(p) == str(path) else real(p, **kw))
+    monkeypatch.setattr(os, "getegid", lambda: gid + 1)
+    monkeypatch.setattr(os, "getgroups", lambda: [gid])
+
+
 @pytest.fixture
 def key_file(tmp_path, monkeypatch):
     path = tmp_path / "app.pem"
     path.write_text(PEM)
-    path.chmod(0o400)
+    installed(monkeypatch, path)
     for k, v in {app.APP_ID_ENV: "12345", app.INSTALLATION_ENV: "678", app.KEY_FILE_ENV: str(path)}.items():
         monkeypatch.setenv(k, v)
     return path
@@ -98,21 +108,30 @@ def test_group_or_world_key_refused(key_file, mode, monkeypatch):
         mint(Fake())
 
 
-def test_key_file_must_real_pem_file(key_file, tmp_path):
+@pytest.mark.parametrize("mode", [0o400, 0o440])
+def test_key_owned_by_own_uid_refused(key_file, mode, monkeypatch):
+    installed(monkeypatch, key_file, uid=os.geteuid())                 # the coder and host helpers share that uid
+    key_file.chmod(mode)
+    with pytest.raises(app.AppAuthError, match="private regular file"):
+        app.read_key(str(key_file))
+
+
+def test_key_file_must_real_pem_file(key_file, tmp_path, monkeypatch):
     link = tmp_path / "link.pem"
     link.symlink_to(key_file)
     with pytest.raises(app.AppAuthError):
         app.read_key(str(link))                                        # a symlink is refused
     key_file.chmod(0o600)
     key_file.write_text("not a key")
-    with pytest.raises(app.AppAuthError):
+    key_file.chmod(0o440)
+    with pytest.raises(app.AppAuthError, match="not a PEM"):
         app.read_key(str(key_file))
     with pytest.raises(app.AppAuthError):
         app.read_key(str(tmp_path / "missing.pem"))
     big = tmp_path / "big.pem"
     big.write_text("PRIVATE KEY" + "x" * app.MAX_KEY_BYTES)
-    big.chmod(0o400)
-    with pytest.raises(app.AppAuthError):
+    installed(monkeypatch, big)
+    with pytest.raises(app.AppAuthError, match="private regular file"):
         app.read_key(str(big))
 
 

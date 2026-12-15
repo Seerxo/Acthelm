@@ -89,13 +89,14 @@ def test_the_merge_call_gets_only_a_minimal_environment(monkeypatch):
     assert "worker-token" not in repr(seen) and "postgres" not in repr(seen) and KEY_TARGET not in repr(seen)
 
 
-def test_key_bytes_do_not_reach_exceptions_or_logs(tmp_path, caplog):
+def test_key_bytes_do_not_reach_exceptions_or_logs(tmp_path, caplog, monkeypatch):
     from app import stage_c_merge_app as app
+    from tests.test_stage_c_merge_app import installed
     pem = tmp_path / "k.pem"
     pem.write_text("-----BEGIN PRIVATE KEY-----\nTOPSECRETKEYMATERIAL\n-----END PRIVATE KEY-----\n")
-    pem.chmod(0o400)
+    installed(monkeypatch, pem)
     import pytest
-    with pytest.raises(app.AppAuthError) as e:
+    with pytest.raises(app.AppAuthError, match="cannot sign") as e:
         app.app_jwt("1", app.read_key(str(pem)), __import__("datetime").datetime.now(__import__("datetime").timezone.utc))
     assert "TOPSECRETKEYMATERIAL" not in str(e.value) and "TOPSECRETKEYMATERIAL" not in caplog.text
     assert e.value.__cause__ is None                                                         # raised `from None`

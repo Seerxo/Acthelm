@@ -10,7 +10,7 @@ then refuses before spending the founder's grant).
   pull_requests from MERGE_PERMISSIONS (one line): the token request and its response check follow it.
 
 Config (all unset = executor disabled): STAGE_C_MERGE_APP_ID, STAGE_C_MERGE_APP_INSTALLATION_ID, STAGE_C_MERGE_APP_KEY_FILE
-(path of the PEM: a regular file owned by root or the worker user, mode 0400, or 0440 with a DEDICATED group the worker gets through group_add; never world-accessible). The key
+(path of the PEM: a regular file root:<DEDICATED group> 0440; this process reads it only through that group, from group_add). The key
 is read for each token request and never kept, logged, put in .env contents, task context or audit. No new dependency:
 PyJWT[crypto] and httpx are already pinned (requirements.in).
 """
@@ -45,21 +45,19 @@ def configured() -> bool:
 
 
 def _private(st: os.stat_result) -> bool:
-    """Owner-only (0400/0600), or root/owner-owned 0440 whose group is a DEDICATED supplementary group of this process (not its
-    primary group), so processes that merely share the worker's uid (the coder's uid, host helpers) cannot read it."""
-    if (st.st_mode & 0o077) == 0:
-        return True                                           # no group or world access at all
-    dedicated = (st.st_mode & 0o007) == 0 and (st.st_mode & 0o020) == 0 and st.st_gid in os.getgroups() \
-        and st.st_gid != os.getegid()
-    return dedicated
+    """Owned by root, no world access, no group write, and the group is a DEDICATED supplementary group of this process (not
+    its primary group). A key owned by this process's own uid is refused at any mode: every process with that uid (the coder's
+    uid, host helpers) could read it wherever it can reach the file, so only the mounts would protect it."""
+    return (st.st_uid == 0 and (st.st_mode & 0o027) == 0 and st.st_gid in os.getgroups()
+            and st.st_gid != os.getegid())
 
 
 def read_key(path: str) -> str:
     """The PEM, only from a private regular file: refused when world-accessible, group-writable, group-readable by a shared group, a
-    link, owned by someone else, or large."""
+    link, owned by anyone but root (this process's own uid included), or large."""
     try:
         st = os.lstat(path)
-        if (not stat.S_ISREG(st.st_mode) or not _private(st) or st.st_uid not in (0, os.geteuid())
+        if (not stat.S_ISREG(st.st_mode) or not _private(st)
                 or not 0 < st.st_size <= MAX_KEY_BYTES):
             raise AppAuthError("the App key file is not a private regular file")
         with open(path, "r", encoding="ascii") as handle:
