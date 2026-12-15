@@ -100,12 +100,81 @@ sys.path.insert(0, '/app')
 from app import release_gateway as rg, review_signer as rs
 d, log = Path(sys.argv[1]), sys.argv[2]
 host = json.load(sys.stdin)
-signer = rs.Signer(str(d / 'key'), (d / 'gateway.pub').read_text().strip(), None, findings_log=log,
-                   require_findings_log=True, audit_cert=str(d / 'audit-recipient.pem'),
-                   audit_sig=str(d / 'audit-recipient.pem.sig'), founder_key=(d / 'founder.pub').read_text().strip())
-why = signer.key_ready()
-if why:
-    sys.exit(why)
+import os, stat, tempfile
+
+nonce = Path(log).with_name(Path(rs.NONCE_STORE).name)
+
+if not nonce.parent.is_dir():
+    sys.exit('the review findings log directory is missing')
+
+# Validate a disposable copy of persistent nonce state. Never
+# initialize or repair the live store before signer replacement.
+with tempfile.TemporaryDirectory(dir=nonce.parent) as scratch:
+    store = Path(scratch) / nonce.name
+
+    try:
+        fd = os.open(
+            nonce, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        )
+    except FileNotFoundError:
+        pass
+    except OSError:
+        sys.exit('the nonce store is inaccessible')
+    else:
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+
+            if (not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or info.st_nlink != 1
+                    or info.st_mode & 0o077
+                    or not 0 < info.st_size <= rs.MAX_NONCE_STORE_BYTES):
+                sys.exit('the nonce store has invalid metadata or size')
+
+            data = stream.read(rs.MAX_NONCE_STORE_BYTES + 1)
+
+        if (len(data) > rs.MAX_NONCE_STORE_BYTES
+                or bytes((10,)) not in data):
+            sys.exit('the nonce store has invalid content')
+
+        fd = os.open(
+            store, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+        )
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    signer = rs.Signer(
+        str(d / 'key'),
+        (d / 'gateway.pub').read_text().strip(),
+        None,
+        findings_log=log,
+        require_findings_log=True,
+        audit_cert=str(d / 'audit-recipient.pem'),
+        audit_sig=str(d / 'audit-recipient.pem.sig'),
+        founder_key=(d / 'founder.pub').read_text().strip(),
+        nonce_store=str(store),
+    )
+
+    why = signer.key_ready()
+    if why:
+        sys.exit(why)
+
+    used = len(json.dumps({
+        "created": signer.nonces_created
+    }).encode()) + 1
+
+    used += sum(
+        len(json.dumps({
+            "nonce": n, "at": at
+        }, sort_keys=True).encode()) + 1
+        for n, at in signer.nonces.items()
+    )
+
+    if used + 256 > rs.MAX_NONCE_STORE_BYTES:
+        sys.exit('the nonce store has insufficient capacity')
+
 policy = rg.load_policy(host['policy'].encode(), host['policy_sig'], host['founder_key'],
                         min_version=host['min_policy_version'])
 ns = 'acthelm-signer-preflight-v1'

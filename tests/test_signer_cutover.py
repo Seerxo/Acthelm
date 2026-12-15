@@ -183,7 +183,13 @@ READY_REFUSALS = {
     "not_a_certificate": "audit recipients", "unencryptable": "encryption", "no_key": "signing key is not installed", "open_key": "mode 0600",
     "no_gateway": "requester key", "no_log_dir": "findings log", "other_identity": "does not enroll",
     "other_key": "does not enroll", "other_gateway": "gateway key of the signed policy", "unsigned_policy": "not signed",
-    "old_policy": "rollback"}
+    "old_policy": "rollback",
+    "nonce_valid": None,
+    "nonce_corrupt": "nonce store",
+    "nonce_large": "nonce store",
+    "nonce_permissions": "nonce store",
+    "nonce_empty": "nonce store",
+    "nonce_full": "nonce store"}
 
 
 @pytest.mark.skipif(shutil.which("ssh-keygen") is None or OPENSSL is None, reason="ssh-keygen or openssl not installed")
@@ -200,6 +206,42 @@ def test_ready_probe(tmp_path, monkeypatch, case):
     audit.mkdir()
     if case != "no_log_dir":
         log_dir.mkdir()
+    if case.startswith("nonce_"):
+        import time
+
+        nonce = log_dir / "nonces.jsonl"
+        stamp = time.time()
+
+        data = (
+            json.dumps({"created": stamp - 1000}) + "\n"
+        ).encode()
+
+        if case == "nonce_corrupt":
+            data += b"not-json\n"
+        elif case == "nonce_large":
+            data += b"x" * review_signer.MAX_NONCE_STORE_BYTES
+        elif case == "nonce_empty":
+            data = b""
+        elif case == "nonce_full":
+            payload = bytearray(data)
+            for i in range(20000):
+                row = (json.dumps({
+                    "nonce": f"{i:064x}",
+                    "at": stamp
+                }, sort_keys=True) + "\n").encode()
+
+                if len(payload) + len(row) > review_signer.MAX_NONCE_STORE_BYTES:
+                    break
+
+                payload.extend(row)
+
+            data = bytes(payload)
+
+        nonce.write_bytes(data)
+        nonce.chmod(
+            0o644 if case == "nonce_permissions" else 0o600
+        )
+
     validity = {"expired": ("-not_before", "20200101000000Z", "-not_after", "20200102000000Z"),
                 "not_yet_valid": ("-not_before", "20991201000000Z", "-not_after", "21001201000000Z")}.get(
                     case, ("-days", "30"))
@@ -231,8 +273,17 @@ def test_ready_probe(tmp_path, monkeypatch, case):
             "min_policy_version": 7 if case == "old_policy" else 6}
     monkeypatch.setattr("sys.argv", ["-c", str(audit), str(log_dir / "findings.jsonl")])
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(host)))
-    if case == "usable":
-        return exec(GATE["READY_PROBE"], {})
+    if case in ("usable", "nonce_valid"):
+        exec(GATE["READY_PROBE"], {})
+
+        nonce = log_dir / "nonces.jsonl"
+
+        if case == "usable":
+            assert not nonce.exists()
+        else:
+            assert nonce.read_bytes() == data
+
+        return
     with pytest.raises((SystemExit, rg.Refused), match=READY_REFUSALS[case]):
         exec(GATE["READY_PROBE"], {})
 
