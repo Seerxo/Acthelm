@@ -302,20 +302,23 @@ readable by uid 10002. Never copy a NAME.key to the server.
 
 To add or remove a recipient, or before a certificate expires,
 join and sign a new file the same way. Earlier records open
-only with the earlier certificate and its key together: keep
-both files for as long as the records are kept. If a new file
-is unusable the signer answers 503 and reviews nothing.
+only with the earlier key: keep it for as long as the records
+are kept. If a new file is unusable the signer answers 503 and reviews nothing.
 
 ### Operator inspection
 
 Copy the log off the server, then on the operator's machine:
 
     python3 scripts/read-review-findings.py \
-        findings.jsonl NAME.pem NAME.key
+        findings.jsonl NAME.key
 
 It prints each record with the reviewer's exact answer, for
 rejections and invalid answers alike, and exits 1 if a record
 cannot be opened with this key or was altered.
+
+The script passes openssl the key alone. With -recip, openssl
+picks one entry by the certificate's issuer and serial number,
+and reports a failure if two enrolled certificates share both.
 
 If another tool is used, never consume decrypted bytes before
 OpenSSL exits successfully: some versions emit unauthenticated

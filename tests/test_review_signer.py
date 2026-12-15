@@ -913,7 +913,7 @@ def test_failed_openssl_output_is_never_used(k, tmp_path, monkeypatch, fake):
     certs = k["recipients"].read_bytes()
     log = tmp_path / "one.jsonl"
     log.write_text(json.dumps({"finding_claims_cms": "x"}) + "\n\n")
-    r = subprocess.run([sys.executable, str(ROOT / "scripts/read-review-findings.py"), str(log), "c", "k"],
+    r = subprocess.run([sys.executable, str(ROOT / "scripts/read-review-findings.py"), str(log), "k"],
                        capture_output=True, text=True, env={"PATH": f"{tmp_path}:/usr/bin:/bin"})
     assert r.returncode == 1 and "record 2: not a JSON record" in r.stderr
     if fake == "exit 0":
@@ -1006,8 +1006,8 @@ def test_enrolled_readers_only_offline(k, tmp_path):
     assert s.handle(request(k, packet(nonce="cd" * 16)))[0] == 502
     stranger = audit_keypair(tmp_path, "stranger")
 
-    def read(key, cert, log=log):
-        return subprocess.run(["python3", str(ROOT / "scripts/read-review-findings.py"), str(log), str(cert), str(key)],
+    def read(key, _cert=None, log=log):
+        return subprocess.run(["python3", str(ROOT / "scripts/read-review-findings.py"), str(log), str(key)],
                               capture_output=True, text=True)
     for who in ("audit", "operator"):
         r = read(*k[who])
@@ -1024,3 +1024,22 @@ def test_enrolled_readers_only_offline(k, tmp_path):
     altered.write_text(json.dumps(entry) + "\n")
     r = read(*k["operator"], log=altered)
     assert r.returncode == 1 and "drops the check" not in r.stdout + r.stderr
+
+
+def test_same_issuer_and_serial_both_read(tmp_path):
+    """CMS names a recipient by its certificate's issuer and serial number: two keys sharing both must both still read."""
+    needs_openssl()
+    pairs = []
+    for name in ("one", "two"):
+        key, cert = tmp_path / f"{name}.key", tmp_path / f"{name}.pem"
+        subprocess.run([OPENSSL, "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                        "-keyout", str(key), "-subj", "/CN=same", "-set_serial", "7", "-days", "2", "-out", str(cert)],
+                       check=True, capture_output=True)
+        pairs.append((key, cert))
+    log = tmp_path / "findings.jsonl"
+    cms = rs.seal_answer(reject([finding(claim="drops the check")]), b"".join(c.read_bytes() for _, c in pairs))
+    log.write_text(json.dumps({"finding_claims_cms": cms}) + "\n")
+    for key, _ in pairs:
+        r = subprocess.run([sys.executable, str(ROOT / "scripts/read-review-findings.py"), str(log), str(key)],
+                           capture_output=True, text=True)
+        assert r.returncode == 0 and "drops the check" in r.stdout, r.stderr
