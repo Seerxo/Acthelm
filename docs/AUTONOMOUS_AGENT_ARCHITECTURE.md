@@ -313,7 +313,9 @@ deterministic validation decides, and any violation (cycle, forward dependency, 
 secret path, infra path not listed exactly in the scope) refuses the whole plan with a visible reason in
 `context.planning`. A valid plan creates BACKLOG, non-autonomous subtasks (`approval_required` false so the production-to-Stage-C handoff accepts them; the founder's release is the gate) linked through
 `task_dependencies`; planning never starts a run, grants authority, publishes or merges. Failures are counted with
-backoff (15 min, 1 h) and end in FAILED after 3; model calls are capped at 10 per day; the pause fence is honored.
+backoff (15 min, 1 h) and end in FAILED after 3; model calls are capped at 10 per day; the pause fence is honored. The commit
+that counts a call also claims the parent for 10 minutes: a second request meanwhile is `in_progress` without a model call, and a
+planner whose claim was taken over after it expired writes nothing (`superseded`).
 
 ### Surface (`app/planner_api.py`, included from `app/main.py` with one line)
 
@@ -356,7 +358,7 @@ There is no separate release route. In the real two-host topology production nev
 
 ```json
 {"schema": "plan.v1", "task": "TASK-0500",
- "state": "NONE | REQUESTED | RETRY | PLANNED | FAILED", "outcome": "string|null (this call: PLANNED, no_reasoner, paused, backoff, ...)",
+ "state": "NONE | REQUESTED | RETRY | PLANNED | FAILED", "outcome": "string|null (this call: PLANNED, no_reasoner, paused, backoff, in_progress, ...)",
  "scope": ["app/"], "failures": 0, "reason": "string|null", "next_attempt_at": "ISO|null",
  "autonomous_planning": false, "max_subtasks": 8,
  "subtasks": [{"key": "TASK-0501", "ref": "a", "index": 1, "title": "", "objective": "", "success_criteria": "",

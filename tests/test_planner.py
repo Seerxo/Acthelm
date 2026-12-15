@@ -298,10 +298,54 @@ def test_concurrent_planner_dup_writes_nothing(db):
     db.add(models.Task(key="TASK-0999", title="x", success_criteria="x", status=enums.TaskStatus.BACKLOG, dedupe_key=f"plan:{parent.key}:b",
                        priority=enums.Priority.P3, risk_level=enums.RiskLevel.LOW))
     db.commit()
-    out = planner.plan(db, parent, Fake(plan3()))
-    assert out["state"] == "duplicate" and subtasks(db) == []
+    fake = Fake(plan3())
+    out = planner.plan(db, parent, fake)
+    assert out["state"] == "duplicate" and subtasks(db) == [] and fake.calls == 0
     db.refresh(parent)
     assert "planning" not in parent.context
+
+
+# ------------------------------------------------------------------ one planner per parent
+
+def test_second_request_is_in_progress(db):
+    parent, second, inner = founder_task(db), Fake(plan3()), []
+
+    def slow(prompt, schema):                            # a second request arrives while the first model call runs
+        inner.append(planner.plan(db, parent, second)["state"])
+        return plan3()
+    assert planner.plan(db, parent, slow)["state"] == "PLANNED"
+    assert inner == ["in_progress"] and second.calls == 0 and len(subtasks(db)) == 3
+    db.refresh(parent)
+    assert "claim" not in parent.context["planning"]
+
+
+@pytest.mark.parametrize("late", [plan3(), RuntimeError("late")], ids=["plan", "error"])
+def test_expired_claim_writes_nothing(db, late):
+    parent, t0 = founder_task(db), datetime(2026, 12, 3, tzinfo=timezone.utc)
+
+    def overdue(prompt, schema):                         # outlives its claim; another planner takes over and finishes
+        assert planner.plan(db, parent, Fake(plan3()), t0 + planner.CLAIM_TTL)["state"] == "PLANNED"
+        return Fake(late)(prompt, schema)
+    assert planner.plan(db, parent, overdue, t0) == {"state": "superseded", "created": []}
+    db.refresh(parent)
+    assert parent.context["planning"]["state"] == "PLANNED" and len(subtasks(db)) == 3
+
+
+def test_crashed_planner_frees_parent(db):
+    parent, t0 = founder_task(db), datetime(2026, 12, 3, tzinfo=timezone.utc)
+    with pytest.raises(KeyboardInterrupt):
+        planner.plan(db, parent, lambda p, s: (_ for _ in ()).throw(KeyboardInterrupt()), t0)
+    fake = Fake(plan3())
+    assert planner.plan(db, parent, fake, t0 + timedelta(minutes=1))["state"] == "in_progress" and fake.calls == 0
+    assert planner.plan(db, parent, fake, t0 + planner.CLAIM_TTL)["state"] == "PLANNED"
+
+
+def test_claimed_parent_keeps_sweep(db, monkeypatch):
+    monkeypatch.setenv("RECONCILER_AUTONOMOUS_PLANNING", "true")
+    soon = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    founder_task(db, "TASK-0500", planning={"claim": "x", "claim_until": soon})
+    founder_task(db, "TASK-0501")
+    assert [r["state"] for r in planner.run_pending(db, Fake(plan3()))] == ["in_progress", "PLANNED"]
 
 
 def test_no_request_noop(db):

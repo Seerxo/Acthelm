@@ -16,6 +16,9 @@ module decides. Nothing a model returns is trusted:
 - the pause fence stops planning (unreadable = paused); a model/provider error or an invalid plan is a counted,
   backed-off failure that ends in a terminal FAILED state after MAX_FAILURES (the founder decides), never a loop;
 - every model call counts against MAX_CALLS_PER_DAY (audit rows), failed or not;
+- one planner per parent: the commit that counts the call also records a claim (`context.planning.claim`, CLAIM_TTL). A
+  second request meanwhile is `in_progress`, without a model call. Whoever no longer holds the claim when its model
+  answers writes nothing (`superseded`). A crashed planner's claim expires, then the parent can be planned again;
 - `run_pending` (the unattended sweep) also needs RECONCILER_AUTONOMOUS_PLANNING=true; `plan` itself is the
   founder-invoked entry point and honors pause, budget, idempotency and backoff either way.
 """
@@ -24,6 +27,7 @@ import logging
 import re
 import tempfile
 import unicodedata
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
@@ -47,6 +51,8 @@ BACKOFF = (timedelta(minutes=15), timedelta(hours=1))   # after failure 1, 2; th
 MAX_CALLS_PER_DAY = 10
 MAX_PLANS_PER_SWEEP = 1
 CALL_ACTION = "planner.call"
+CLAIM_TTL = timedelta(minutes=10)   # longer than one call: provider_reasoner's 300 s plus 60 s for the remote reasoner's HTTP
+BUDGET_LOCK = 0x706C616E            # pg_advisory_xact_lock key ("plan"): the daily count and the call it allows are one step
 
 Reasoner = Callable[[str, dict], dict]   # (prompt, json schema) -> proposal dict; raises on any provider failure
 
@@ -260,7 +266,20 @@ def _calls_today(db: Session, now: datetime) -> int:
         models.AuditLog.action == CALL_ACTION, models.AuditLog.occurred_at >= day.replace(tzinfo=None))) or 0
 
 
+def _lost_claim(db: Session, parent: models.Task, claim: str | None) -> bool:
+    """Re-read the parent under its row lock (held until the caller commits): is `claim` no longer the recorded one?"""
+    db.refresh(parent, with_for_update=True)
+    return _state(parent).get("claim") != claim
+
+
+def _superseded(db: Session) -> dict:
+    db.rollback()    # another planner took the expired claim over: its outcome stands, this one writes nothing
+    return {"state": "superseded", "created": []}
+
+
 def _fail(db: Session, parent: models.Task, state: dict, kind: str, why: str, now: datetime, final: bool = False) -> dict:
+    if _lost_claim(db, parent, state.get("claim")):
+        return _superseded(db)
     failures = int(state.get("failures", 0)) + 1
     terminal = final or failures >= MAX_FAILURES
     reason = redact(f"{kind}: {why}")[:500]
@@ -289,8 +308,16 @@ def plan(db: Session, parent: models.Task, reasoner: Reasoner, now: datetime | N
         return {"state": "parent_closed", "created": []}
     if state.get("next_attempt_at") and datetime.fromisoformat(state["next_attempt_at"]) > now:
         return {"state": "backoff", "until": state["next_attempt_at"], "created": []}
+    if state.get("claim_until") and datetime.fromisoformat(state["claim_until"]) > now:
+        return {"state": "in_progress", "created": []}
+    # BACKLOG is outside the open-dedupe index (enums.OPEN_TASK_STATES), so check explicitly: a parent that already has
+    # planned subtasks (a reset state) is never planned twice. Only the claim holder creates them, so this cannot race.
+    if db.scalar(select(models.Task.id).where(models.Task.dedupe_key.like(f"plan:{parent.key}:%")).limit(1)):
+        return {"state": "duplicate", "created": []}
     if int(ctx.get("depth") or 0) >= 1:
         return _fail(db, parent, state, "planning_refused", "only a founder task (depth 0) can be planned", now, final=True)
+    if db.get_bind().dialect.name == "postgresql":   # planners of DIFFERENT parents share the budget; released by the commit
+        db.execute(select(func.pg_advisory_xact_lock(BUDGET_LOCK)))
     try:
         scope = parse_scope(request.get("paths"))
     except PlanRefused as exc:
@@ -299,7 +326,9 @@ def plan(db: Session, parent: models.Task, reasoner: Reasoner, now: datetime | N
         return {"state": "daily_budget", "created": []}
     audit.record(db, actor=ACTOR, action=CALL_ACTION, entity_type="task", entity_key=parent.key, task_id=parent.id,
                  reason="planning model call")
-    db.commit()    # the call is counted even if the process dies mid-call
+    state = {**state, "claim": uuid.uuid4().hex, "claim_until": (now + CLAIM_TTL).isoformat()}
+    _set_state(parent, state)
+    db.commit()    # the call is counted even if the process dies mid-call; the claim outlives the row lock this releases
     try:
         raw = reasoner(build_prompt(parent, scope), _schema())
     except Exception as exc:  # noqa: BLE001 - any provider fault is an infrastructure failure, counted and backed off
@@ -308,17 +337,15 @@ def plan(db: Session, parent: models.Task, reasoner: Reasoner, now: datetime | N
         subs = validate_plan(raw, scope)
     except PlanRefused as exc:
         return _fail(db, parent, state, "plan_refused", str(exc), now)
-    return _create(db, parent, subs, scope, now)
+    return _create(db, parent, subs, state["claim"], now)
 
 
-def _create(db: Session, parent: models.Task, subs: list[Subtask], scope: list[str], now: datetime) -> dict:
+def _create(db: Session, parent: models.Task, subs: list[Subtask], claim: str, now: datetime) -> dict:
+    if _lost_claim(db, parent, claim):
+        return _superseded(db)
     developer = db.scalar(select(models.Agent).where(models.Agent.key == "developer"))
     pctx = parent.context if isinstance(parent.context, dict) else {}
     made: dict[str, models.Task] = {}
-    # BACKLOG is outside the open-dedupe index (enums.OPEN_TASK_STATES), so check explicitly: a second plan for the
-    # same parent (a lost race, a reset state) never doubles the subtasks.
-    if db.scalar(select(models.Task.id).where(models.Task.dedupe_key.like(f"plan:{parent.key}:%")).limit(1)):
-        return {"state": "duplicate", "created": []}
     try:
         for i, s in enumerate(subs, 1):
             task = models.Task(
@@ -362,7 +389,7 @@ def run_pending(db: Session, reasoner: Reasoner, now: datetime | None = None) ->
             continue
         result = plan(db, parent, reasoner, now)
         out.append({"task": parent.key, **result})
-        if result["state"] not in ("backoff", "paused", "daily_budget"):
+        if result["state"] not in ("backoff", "in_progress", "duplicate", "paused", "daily_budget"):   # no model call
             attempts += 1
         if attempts >= MAX_PLANS_PER_SWEEP or result["state"] in ("paused", "daily_budget"):
             break
