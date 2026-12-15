@@ -210,8 +210,10 @@ unsigned, wrongly signed, added, substituted, expired,
 not-yet-valid or unparseable answers 503 before the model is
 asked. The file is checked again when the record is written.
 A failed encryption, including one unusable certificate,
-records and signs nothing. Plaintext claims and raw responses
-are never written.
+signs nothing and records no accepted review. An answer that
+was already invalid still leaves its metadata, marked
+answer_not_sealed. Plaintext claims and raw responses are
+never written.
 
 The signer holds no decryption key. Each audit private key
 stays with its holder, off the server.
