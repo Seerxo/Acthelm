@@ -232,10 +232,11 @@ class Signer:
               and result.get("provider") == self.provider         # the answer comes from the reviewer's own CLI
               # run with the model and effort this file fixes (the reasoner echoes the flags it gave the CLI)
               and result.get("model") == rg.REVIEW_MODEL and result.get("effort") == rg.REVIEW_EFFORT)
-        output = result.get("output") if ok else None
+        answer = result.get("output") if isinstance(result, dict) else None   # kept, sealed, even when not accepted
+        output = answer if ok else None
         if not rg.valid_review_output(output, packet):
             kept = self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
-                                        "verdict": "INVALID", "packet_sha256": None}, output, None)
+                                        "verdict": "INVALID", "packet_sha256": None}, answer, None)
             return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"
                                   + ("" if kept else "; the invalid answer could not be recorded")}
         att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())

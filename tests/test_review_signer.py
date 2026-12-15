@@ -922,6 +922,17 @@ def test_failed_openssl_output_is_never_used(k, tmp_path, monkeypatch, fake):
             rs.seal_answer(["x"], certs)
 
 
+@pytest.mark.parametrize("wrong", [{"model": "other"}, {"effort": "low"}, {"provider": "claude"}, {"health": "BROKEN"}])
+def test_answer_of_a_wrong_run_is_kept_sealed(k, tmp_path, wrong):
+    """An answer from another model, effort or provider is never signed, but its reasons are not lost either."""
+    reasoner, log = Reasoner(verdict="REJECT"), tmp_path / "findings.jsonl"
+    s = signer(k, lambda body: reasoner(body) | wrong, findings_log=str(log))
+    status, answer = s.handle(request(k))
+    entry = json.loads(log.read_text())
+    assert status == 502 and "signature" not in answer and entry["verdict"] == "INVALID"
+    assert recovered(k, entry)["findings"] == [finding()]
+
+
 def test_unrecorded_invalid_is_reported(k, tmp_path, monkeypatch):
     s = signer(k, Reasoner(output={"echo": "x"}), findings_log=str(tmp_path / "findings.jsonl"))
     monkeypatch.setattr(s, "_append", lambda entry: False)
