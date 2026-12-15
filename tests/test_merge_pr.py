@@ -499,7 +499,7 @@ def test_company_merge_requires_the_sengi_frontend_run_on_the_exact_head(env):
     (json.dumps({"workflow_runs": "x"}), "malformed"),
 ], ids=["other-sha", "push", "other-wf", "fork", "no-runs", "running", "failure", "cancelled", "rerun-fail",
         "total-150", "total-neg", "total-0", "malformed"])
-def test_merge_refuses_short_of_green_sengi(env, runs, why):
+def test_merge_needs_green_sengi(env, runs, why):
     res = company_merge(env, FAKE_RUNS=runs)
     assert res.returncode != 0
     assert why in res.stderr

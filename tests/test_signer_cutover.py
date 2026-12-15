@@ -115,7 +115,7 @@ def _audit_dir(d, signer_key, founder_pub, namespace=None):
 
 @pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
 @pytest.mark.parametrize("case", ["authorized", "all_swapped", "only_key_swapped", "other_namespace", "other_signer"])
-def test_the_audit_recipient_is_anchored_to_the_host_founder_key(tmp_path, case):
+def test_recipient_anchored_founder(tmp_path, case):
     from app import review_signer
     assert GATE["AUDIT_NAMESPACE"] == review_signer.NS_AUDIT_RECIPIENT
     founder, founder_pub = _key(tmp_path, "founder")

@@ -134,7 +134,7 @@ def test_pagination_reads_every_page():
     [(3, [1, 2, 3])], [(3, [1, 2]), (4, [3, 4])], [(3, [1, 2]), (2, [])],
     [(4, [1, 2]), (4, [3])], [(2, [1, 1])], [(3, [1, 2]), (3, [1])],
 ], ids=itertools.count())
-def test_incomplete_pages_never_prove_usage(monkeypatch, key, pages):
+def test_partial_pages_prove_nothing(monkeypatch, key, pages):
     monkeypatch.setattr(ci_usage, "PAGE", 2)
     def fetch(path, params):
         total, ids = pages[params["page"] - 1]

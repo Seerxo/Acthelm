@@ -76,7 +76,7 @@ def test_diff_paths_reads_the_no_renames_headers_including_spaces():
     (out("REJECT", "free text"), False),                                   # v1 string findings are not evidence
     (out("REJECT", f()) | {"fingerprint": "f" * 64}, False),
 ])
-def test_only_evidence_backed_findings_are_a_verdict(output, ok):
+def test_evidenced_findings_only(output, ok):
     assert rg.valid_review_output(output, PACKET) is ok
 
 
@@ -129,7 +129,7 @@ def test_the_attestation_binds_model_effort_and_prompt_v2():
     ({"model": "gpt-other"}, "another model"), ({"effort": "low"}, "another model"),
     ({"version": 1}, "unknown fields"), ({"model": None}, "another model"),
 ])
-def test_the_verifier_refuses_another_model_effort_or_v1_attestation(tmp_path, over, why):
+def test_verifier_refuses_other_run(tmp_path, over, why):
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(tmp_path / "r")], check=True)
     policy = {"reviewer_keys": {"codex": (tmp_path / "r.pub").read_text().strip()}, "coders": ["claude"]}
     att = rg.attestation("codex", PACKET, out("APPROVE"), NOW.isoformat())
@@ -170,7 +170,7 @@ def test_the_reasoner_runs_the_requested_model_and_effort_once_and_echoes_them()
 
 @pytest.mark.parametrize("over", [{"model": "m"}, {"effort": "high"}, {"model": "M;rm", "effort": "high"},
                                   {"model": "m", "effort": "ultra"}, {"model": "m", "effort": "high", "provider": "claude"}])
-def test_the_reasoner_refuses_a_partial_or_unknown_model_request(over):
+def test_reasoner_refuses_bad_model(over):
     local = {"codex": Codex(), "claude": Codex()}
     assert reasoner.run(local, BODY | over)[0] == 400 and local["codex"].seen == local["claude"].seen == []
 

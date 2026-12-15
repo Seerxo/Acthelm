@@ -47,7 +47,7 @@ def test_acceptance_is_for_one_sha_and_tampering_breaks_it():
 
 
 @pytest.mark.parametrize("label", ["no candidate", "other sha", "a failed check", "stale", "not a founder"])
-def test_the_founder_cannot_accept_a_bad_candidate(label):
+def test_founder_cannot_accept_bad(label):
     db = _db()
     now = datetime.now(timezone.utc)
     if label != "no candidate":

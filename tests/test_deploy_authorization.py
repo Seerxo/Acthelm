@@ -811,7 +811,7 @@ def test_a_missing_or_unreadable_manifest_fails_closed_and_changes_nothing(tmp_p
 @pytest.mark.parametrize("line", ["b" * 64 + "  scripts/company-os.cron.bak", "b" * 64 + "  docs/scripts/company-os.cron",
                                   "b" * 64 + " scripts/company-os.cron", "short  scripts/company-os.cron"],
                          ids=["bak-suffix", "other-dir", "one-space", "short-digest"])
-def test_only_the_exact_manifest_entry_counts_as_the_schedule(tmp_path, line):
+def test_exact_manifest_entry_only(tmp_path, line):
     live, release, backup = cron_env(tmp_path)
     (release / "main.sha256").write_text("a" * 64 + "  app/main.py\n" + line + "\n")
     assert bash(tmp_path, release, live, f'snapshot_cron "{backup}"\ninstall_cron \"$REL/main.sha256\"').returncode == 0

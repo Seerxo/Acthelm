@@ -94,7 +94,7 @@ def test_ambiguous_lookup_no_delivery(monkeypatch, candidates):
 
 @pytest.mark.parametrize("sha", [None, "", "main", "A" * 40, "a" * 39],
                          ids=["none", "empty", "branch", "upper", "short"])
-def test_creation_requires_the_exact_publish_commit(monkeypatch, sha):
+def test_pr_needs_exact_commit(monkeypatch, sha):
     writes, reads = transport(monkeypatch, URL, [])
     with pytest.raises(ValueError):
         stage_c_runner.gh_pr_opener("fixture/repo", "main")("task/TASK-0101", "t", "b", sha)

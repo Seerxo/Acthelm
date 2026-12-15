@@ -117,7 +117,7 @@ def test_an_overlay_that_keeps_the_bound_ids_still_starts(tmp_path):
 
 
 @pytest.mark.parametrize("late", ["-f mutable.yml", "--file mutable.yml", "--file=mutable.yml"])
-def test_a_compose_file_given_after_the_command_is_refused(tmp_path, late):
+def test_late_compose_file_refused(tmp_path, late):
     (tmp_path / "mutable.yml").write_text("services:\n  company-api:\n    image: company-os-api:latest\n")
     out, calls = run(tmp_path, f"run_compose up -d {late} company-api", bound_env())
     assert out.returncode != 0 and calls == [] and "compose files must lead the call" in out.stderr

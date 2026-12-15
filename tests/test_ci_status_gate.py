@@ -125,7 +125,7 @@ def test_python_wf_exact_main(python_run, why):
     ({"workflow_runs": []}, "malformed"),
     ([], "malformed"),
 ], ids=itertools.count())
-def test_short_of_green_main_push_refused(raw, why):
+def test_non_green_main_push_refused(raw, why):
     allowed, reasons = gate.evaluate_runs(raw, ONE, SHA)
     assert not allowed and why in "; ".join(reasons)
 
@@ -193,7 +193,7 @@ def test_actions_only_deploy_ci_step_does_not_fetch_unused_statuses(tmp_path):
     ("{", all_green(), 0),                         # unused status input is not CI evidence
 ], ids=["green", "extra-fail", "no-python", "no-front", "front-fail", "front-cancel", "no-runs", "bad-runs",
         "bad-status"])
-def test_the_cli_exits_nonzero_unless_allowed(tmp_path, statuses, run_evidence, code):
+def test_cli_nonzero_unless_allowed(tmp_path, statuses, run_evidence, code):
     result = cli(tmp_path, statuses, run_evidence)
     assert result.returncode == code, result.stdout + result.stderr
     assert ("DEPLOY ALLOWED" if code == 0 else "DEPLOY REFUSED") in result.stdout

@@ -628,7 +628,7 @@ def _leaks(secret: str) -> dict[str, tuple[str | None, str, str]]:
 
 @pytest.mark.parametrize("where", list(_leaks("x" * 40)), ids=itertools.count())
 @pytest.mark.parametrize("secret", [REFRESH_TOKEN, ACCESS_SIG], ids=itertools.count())
-def test_codex_output_with_login_slice_refused(tmp_path, where, secret):
+def test_codex_login_slice_refused(tmp_path, where, secret):
     from app import providers
     final, events, err = _leaks(secret)[where]
     p, _ = _codex(tmp_path, _answers(final, events, err))
@@ -966,7 +966,7 @@ def test_codex_refuses_when_its_memory_could_be_swapped(tmp_path, monkeypatch):
     ("Filename Type Size Used Priority\n/swap.img file 1 1 -2\n", "0::/\n", "max", False),
     ("Filename Type Size Used Priority\n/swap.img file 1 1 -2\n", "0::/\n", None, False),  # unreadable: refused
 ], ids=["no-swap", "max-0", "max-0-nested", "max-unlimited", "unreadable"])
-def test_swap_off_reads_swaps_and_the_cgroup_swap_limit(tmp_path, swaps, cgroup, swap_max, expected):
+def test_swap_off_reads_cgroup_limit(tmp_path, swaps, cgroup, swap_max, expected):
     from app import providers
     proc, cg = tmp_path / "proc", tmp_path / "cgroup"
     (proc / "self").mkdir(parents=True)

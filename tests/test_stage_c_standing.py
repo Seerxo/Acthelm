@@ -160,7 +160,7 @@ def test_outside_grant_denied(monkeypatch, tmp_path, label):
                                    {"repository": "seerxo/acthelm", "source_sha": SHA_A, "issued_by": "founder",
                                     "action": "stage_c.code_write.standing", "paths": [PATH], "max_per_day": 99,
                                     "issued_at": "yesterday", "expires_at": "tomorrow"}])
-def test_a_malformed_or_hand_written_row_is_denied(monkeypatch, tmp_path, value):
+def test_malformed_row_denied(monkeypatch, tmp_path, value):
     db, task, ps = armed(monkeypatch, tmp_path)
     db.add(models.ControlState(key=STANDING, value=value, updated_by="founder")); db.commit()
     out, skipped = tick(db, ps)

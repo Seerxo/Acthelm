@@ -531,7 +531,7 @@ def _digest(info):
 
 
 @pytest.mark.parametrize("name", sorted(MORE_POWER))
-def test_stronger_container_changes_identity(name):
+def test_stronger_container_new_id(name):
     import copy
     changed = copy.deepcopy(BASE_INFO)
     MORE_POWER[name](changed)
@@ -1364,7 +1364,7 @@ OK_HEAD = 'revision = "aaaaaaaaaaaa"\ndown_revision = None\n'
     'revision += ""\n',                                                 # augmented assignment
 ], ids=["nested", "tuple", "global", "loop", "import", "capture", "starred", "mapping-rest", "except",
        "matchas", "matchas-pattern", "matchstar", "matchmapping-rest", "excepthandler", "walrus", "augassign"])
-def test_second_revision_binding_refuses(tmp_path, extra):
+def test_second_binding_refuses(tmp_path, extra):
     repo, sha = migration_repo(tmp_path, {"a.py": OK_HEAD + extra})
     with pytest.raises(rg.Refused, match="outside its single top-level assignment|exactly once"):
         rg.alembic_heads(repo, sha)

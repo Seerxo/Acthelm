@@ -53,7 +53,7 @@ def test_a_changed_diff_is_not_applied(setup, tmp_path):
 
 @pytest.mark.parametrize("attack", ["symlink", "hardlink", "unscoped_new", "env_file", "git_dir",
                                     "deletion", "binary", "oversize", "fifo", "governance"])
-def test_untrusted_workspace_content_is_rejected(setup, attack):
+def test_untrusted_workspace_refused(setup, attack):
     _, _, manifest, base, work = setup
     (work / "app" / "a.py").write_text("x = 2\n")  # a legitimate change alongside the attack
     allowed = []

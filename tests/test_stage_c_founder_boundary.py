@@ -110,7 +110,7 @@ def test_coder_sandbox_environments_never_inherit_the_github_token():
     "subprocess.run(['gh',\n 'pr',\n 'review', '--approve'])",
 ], ids=itertools.count())
 @pytest.mark.parametrize("rel", ["merge.py", "app/latest.py", "app/docs.py", ".github/workflows/test.yml"], ids=itertools.count())
-def test_merge_inventory_detects_argv_quotes(tmp_path, monkeypatch, command, rel):
+def test_merge_inventory_argv_quotes(tmp_path, monkeypatch, command, rel):
     path = tmp_path / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(command)

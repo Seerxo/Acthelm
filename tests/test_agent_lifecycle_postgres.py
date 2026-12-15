@@ -317,7 +317,7 @@ def test_quota_exhaustion_cools_down_spends_no_retry_and_never_completes(engine)
     (lambda k: _good(k, status="failed", error="boom"), T.READY, 1),      # self-reported failure
     (lambda k: _good(k, status="needs_approval", approval_request="may I deploy?"), T.BLOCKED, 0),  # escalation reaches a human
 ], ids=["no-evidence", "no-token", "other-task", "failed", "escalate"])
-def test_supervisor_rejections_never_reach_review_or_done(engine, output, expected_status, retry):
+def test_rejections_never_reach_done(engine, output, expected_status, retry):
     key = _task(engine)
     _tick(engine, {"claude": FakeProvider("claude", [output(key)])})
     assert _state(engine, key) == (expected_status, retry)

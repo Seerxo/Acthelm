@@ -133,7 +133,7 @@ def _installed(**over):
     ({"installed": _installed(packages=[["pip", "25.0.1"]])}, "missing: demo"),
     ({"installed": _installed(packages=[*PACKAGES, ["winonly", "2.0"]])}, "not in the lock: winonly==2.0"),
 ], ids=itertools.count())
-def test_recipe_change_no_inventory_closed(keys, policy, rec, match):
+def test_recipe_no_inventory_closed(keys, policy, rec, match):
     refused(match, recipe_release, keys, policy, rec=record(**rec) if rec is not None else {"none": True})
 
 

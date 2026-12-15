@@ -224,7 +224,7 @@ def test_legitimate_zeros_are_kept_and_an_undefined_rate_is_not_cross_checked():
                                    "activated_7d", "active_users_7d", "quota_hits_7d", "paid_users", "checkout_started_7d",
                                    "new_signups_generated_7d", "new_signups_failed_only_7d"], ids=itertools.count())
 @pytest.mark.parametrize("bad", [-1, 2.5, float("nan"), float("inf"), "12", True, 10**15, [1], {"n": 1}], ids=itertools.count())
-def test_invalid_count_rejects_snapshot(field, bad):
+def test_bad_count_rejects_snapshot(field, bad):
     db = _db()
     out = _sync(db, {"generated_at": GOOD["generated_at"], field: bad})
     # Break caught: a negative or fractional count becomes a trusted observation.
@@ -251,7 +251,7 @@ def test_integer_valued_floats_and_rate_bounds_are_accepted():
     {"paid_users": 101}, {"active_users_7d": 101},   # more than all users
     {"activation_rate_7d": 0.9},              # disagrees with 4 / 12
 ])
-def test_contradictory_aggregates_publish_nothing(patch):
+def test_contradiction_no_publish(patch):
     db = _db()
     out = _sync(db, {**GOOD, **patch})
     assert out["inserted"] == 0 and out["rejected"] and "inconsistent" in out["rejected"][0] and _rows(db) == []

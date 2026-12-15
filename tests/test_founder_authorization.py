@@ -180,7 +180,7 @@ def _auth_state(engine):
 
 @pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
 @pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
-def test_only_founder_issues_stage_c_authz(env, monkeypatch, mode, label, headers, host):
+def test_only_founder_issues_authz(env, monkeypatch, mode, label, headers, host):
     engine, _ = env
     monkeypatch.setenv("API_AUTH_MODE", mode)
     r = _c(host).post("/stage-c/authorization", json={"task_key": "TASK-0045", "minutes": 30}, headers=headers)

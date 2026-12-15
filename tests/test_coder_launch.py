@@ -634,7 +634,7 @@ def test_off_contract_config_refused(L, tmp_path, monkeypatch, over):
     ("not json", False),
     (None, False),                                                  # docker failed or network missing
 ], ids=["internal", "external", "unknown", "not-json", "none"])
-def test_the_coder_network_must_really_be_internal(L, inspect, ok):
+def test_coder_network_internal(L, inspect, ok):
     def run(cmd, **kw):
         assert cmd[:3] == ["docker", "network", "inspect"] and cmd[-1] == "company-coder-net"
         if inspect is None:
@@ -730,7 +730,7 @@ def test_exactly_the_stdout_bound_is_whole_and_a_public_header_does_not_withhold
 
 @pytest.mark.parametrize("noise", ["{header}.", "checking format -----BEGIN " + "PRIVATE" + " KEY-----"],
                          ids=["jwt-header", "key-marker"])
-def test_a_printed_public_header_or_key_marker_keeps_passing_evidence(L, monkeypatch, noise):
+def test_public_key_marker_passes(L, monkeypatch, noise):
     import base64
     header = base64.urlsafe_b64encode(b'{"alg":"RS256"}').decode().rstrip("=")
     out = (noise.format(header=header) + "\nPASSED tests/test_b.py::test_two\n1 passed in 0.1s\n").encode()

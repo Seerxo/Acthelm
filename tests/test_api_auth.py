@@ -274,7 +274,7 @@ def test_crafted_host_header_no_path_change(monkeypatch, method, path, host, aut
                                   "[::::]", "[desk.example.com]", "", ".desk.example.com"],
                          ids=["userinfo", "path", "space", "two-ports", "big-port", "empty-port",
                               "trail-dots", "bad-ipv6", "bracket-name", "empty", "lead-dot"])
-def test_a_malformed_host_header_is_refused(monkeypatch, host):
+def test_malformed_host_refused(monkeypatch, host):
     # GHSA-jp82-jpqv-5vv3 class: the Desk-host decision must not come from a Host that is not a hostname.
     monkeypatch.setenv("CF_ACCESS_DESK_HOST", "desk.example.com")
     r = _client(monkeypatch, "enforce").get("/", headers={"host": host})

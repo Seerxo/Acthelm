@@ -68,7 +68,7 @@ def test_the_workflow_set_is_known():
 
 
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.stem)
-def test_secrets_are_named_only_where_allowed(path):
+def test_secrets_named_only_allowed(path):
     text, workflow, _ = load(path)
     assert "secrets: inherit" not in text and "toJSON(secrets)" not in text.replace(" ", "")
     assert not re.search(r"""secrets\s*\[\s*[^'"\s]""", text), path.name   # a computed name escapes this table

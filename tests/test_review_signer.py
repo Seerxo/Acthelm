@@ -214,7 +214,7 @@ def test_caller_cannot_supply_verdict(k, extra):
     lambda b: [VALID],
     lambda b: None,
 ])
-def test_invalid_or_missing_answer_never_signed(k, reasoner):
+def test_bad_answer_never_signed(k, reasoner):
     status, body = signer(k, reasoner).handle(request(k))
     assert status == 502 and "signature" not in body
 
@@ -395,7 +395,7 @@ def test_concurrent_requests_with_one_nonce_get_one_durable_review(k, tmp_path):
                                      '{"created": 1}\n{"nonce": 7, "at": 1}\n{"at": 1', '{"created": 1}\n{"nonce": "ab'],
                          ids=["no-at", "bad-line", "no-header", "created-str", "nonce-int", "blank", "surrogate",
                               "garbage", "trunc-after", "trunc-nonce"])
-def test_corrupt_store_refuses_never_rewritten(k, tmp_path, content):
+def test_corrupt_store_kept(k, tmp_path, content):
     store = tmp_path / "nonces.jsonl"
     store.write_bytes(content.encode(errors="surrogateescape"))
     store.chmod(0o600)
@@ -778,7 +778,7 @@ def _recipient(k, tmp_path, kind):
 @pytest.mark.parametrize("kind", ["missing", "unsigned", "other-namespace", "not-the-founder", "swapped-certificate",
                                   "appended-certificate", "expired", "not-yet-valid", "founder-only", "same-key-twice",
                                   "text-between", "not-a-certificate", "no-founder-key"])
-def test_bad_recipients_stop_before_the_model(k, tmp_path, kind):
+def test_bad_recipients_stop_early(k, tmp_path, kind):
     reasoner = Reasoner(verdict="REJECT")
     log = tmp_path / "findings.jsonl"
     status, answer = signer(k, reasoner, findings_log=str(log), **_recipient(k, tmp_path, kind)).handle(request(k))
@@ -851,7 +851,7 @@ def test_an_invalid_answer_is_recorded_as_invalid_and_never_signed(k, tmp_path):
     "PRIVATE_SOURCE_SENTINEL",
     ["PRIVATE_SOURCE_SENTINEL"],
 ])
-def test_invalid_output_never_leaks_raw_content(k, tmp_path, output):
+def test_bad_output_never_leaks(k, tmp_path, output):
     log = tmp_path / "findings.jsonl"
 
     status, answer = signer(
@@ -880,7 +880,7 @@ def test_the_record_names_the_model_that_answered(k, tmp_path):
 
 
 @pytest.mark.parametrize("echo", [{"model": "sonnet"}, {"effort": "low"}, {"model": None}, {"effort": None}])
-def test_an_answer_run_with_another_model_or_effort_is_never_signed(k, tmp_path, echo):
+def test_other_model_never_signed(k, tmp_path, echo):
     """Protocol v2: the signer asks for REVIEW_MODEL and REVIEW_EFFORT and signs only an answer the reasoner says ran
     with exactly them (an old reasoner that ignores the request echoes none: refused, fail closed)."""
     class Other(Reasoner):
@@ -1021,7 +1021,7 @@ def logged(k, tmp_path, findings):
     {"kind": "INSUFFICIENT_CONTEXT", "reason_code": "CONTEXT_MISSING", "path": "PRIVATE_SOURCE_SENTINEL", "line": 0},
     {"kind": "INSUFFICIENT_CONTEXT", "reason_code": "CONTEXT_MISSING", "path": "", "line": 424242},
 ])
-def test_invalid_finding_unsigned_never_logged(k, tmp_path, bad):
+def test_bad_finding_never_logged(k, tmp_path, bad):
     status, answer, raw = logged(k, tmp_path, [bad])
     entry = json.loads(raw)
     assert status == 502 and "attestation" not in answer and "signature" not in answer
@@ -1307,7 +1307,7 @@ def test_nonce_capacity_fails_closed(k, tmp_path, monkeypatch):
     float("inf"), float("-inf"), float("nan")
 ], ids=["posinf", "neginf", "nan"])
 @pytest.mark.parametrize("field", ["created", "at"])
-def test_nonfinite_nonce_timestamps_are_refused(
+def test_nonfinite_nonce_refused(
     k, tmp_path, value, field
 ):
     records = [{"created": (NOW - timedelta(days=1)).timestamp()}]

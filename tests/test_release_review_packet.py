@@ -131,7 +131,7 @@ INVALID = {
 
 
 @pytest.mark.parametrize("name", sorted(INVALID), ids=itertools.count())
-def test_malformed_dep_evidence_not_a_packet(name):
+def test_bad_dep_evidence_no_packet(name):
     assert not rg.valid_dependencies(INVALID[name], SHA)
     assert not rg.valid_packet(packet() | {"dependencies": INVALID[name]})
 
