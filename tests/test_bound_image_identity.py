@@ -88,7 +88,7 @@ def test_a_poisoned_env_file_cannot_override_the_bound_ids(tmp_path):
 
 
 @pytest.mark.parametrize("missing", ["BOUND_API", "BOUND_WORKER", "BOUND_REASONER", "BOUND_EGRESS"])
-def test_a_missing_identity_fails_closed_and_starts_nothing(tmp_path, missing):
+def test_missing_identity_fails_closed(tmp_path, missing):
     out, calls = run(tmp_path, "run_compose up -d --no-deps --no-build --pull never " + " ".join(SERVICES),
                      bound_env(**{missing: ""}))
     assert out.returncode != 0 and calls == []

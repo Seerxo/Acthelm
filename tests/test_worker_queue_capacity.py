@@ -18,7 +18,7 @@ def _queue(db):
     return research, planning, specs
 
 
-def test_an_unavailable_first_provider_does_not_starve_another_agents_ready_task():
+def test_unavailable_provider_no_starve_others():
     db = _db()
     research, planning, specs = _queue(db)
     unavailable = FakeProvider("claude", [], health=Health.QUOTA_EXHAUSTED)
@@ -76,7 +76,7 @@ def test_a_waiting_coder_does_not_hold_read_only_work_or_consume_its_authorizati
     assert db.get(models.ControlState, control.PILOT_AUTHORIZATION).value["consumed_at"] is None
 
 
-def test_many_tasks_share_one_capacity_probe_and_one_agent_alert_per_tick():
+def test_many_tasks_share_probe_and_alert():
     from tests.test_worker import _events
 
     db = _db()

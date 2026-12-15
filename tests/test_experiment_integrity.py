@@ -96,7 +96,7 @@ def test_a_matching_goal_is_linked_and_its_selector_is_snapshotted():
 
 
 @pytest.mark.parametrize("project", ["seerxo-app", None])
-def test_a_goal_from_another_or_unknown_business_unit_is_rejected(project):
+def test_other_or_unknown_unit_goal_rejected(project):
     db = _db()
     g = _goal(db, project=project)
     with pytest.raises(ex.ExperimentError, match="business unit"):
@@ -115,7 +115,7 @@ def test_an_experiment_project_that_contradicts_the_goal_project_is_rejected():
 @pytest.mark.parametrize("field,value", [("subject", "youtube:other"), ("metric", "likes"), ("window", "7d"),
                                          ("source", "youtube-data-api")],
                          ids=["subject", "metric", "window", "source"])
-def test_a_goal_measuring_a_different_series_is_rejected(field, value):
+def test_goal_of_different_series_rejected(field, value):
     db = _db()
     g = _goal(db, GOAL_SEL | {field: value})
     with pytest.raises(ex.ExperimentError, match="goal"):
@@ -130,7 +130,7 @@ def test_a_goal_selector_without_a_window_means_the_default_window():
     assert _propose(db, goal_id=g.id, metric_selector=sel).goal_id == g.id
 
 
-def test_a_source_less_goal_selector_must_resolve_to_this_experiments_source():
+def test_sourceless_goal_must_match_source():
     db = _db()
     sourceless = {k: v for k, v in GOAL_SEL.items() if k != "source"}
     g = _goal(db, sourceless)
@@ -154,7 +154,7 @@ def test_a_source_less_goal_resolving_to_another_source_is_rejected():
 
 
 @pytest.mark.parametrize("selector", [{"subject": "youtube:channel"}, {}, None])
-def test_a_goal_with_an_invalid_selector_cannot_anchor_an_experiment(selector):
+def test_invalid_selector_cannot_anchor(selector):
     db = _db()
     g = _goal(db, selector)
     with pytest.raises(ex.ExperimentError, match="goal"):
@@ -196,7 +196,7 @@ def test_a_changed_goal_selector_blocks_ready_and_start_but_not_cancel():
     assert exp.status == enums.ExperimentStatus.CANCELLED
 
 
-def test_a_changed_goal_selector_blocks_acceptance_but_allows_rejection():
+def test_selector_change_blocks_acceptance():
     db = _db()
     _obs(db, 1000, T0 - timedelta(hours=1))
     g = _goal(db)
@@ -211,7 +211,7 @@ def test_a_changed_goal_selector_blocks_acceptance_but_allows_rejection():
     assert exp.status == enums.ExperimentStatus.REJECTED
 
 
-def test_a_goal_moved_to_another_business_unit_blocks_the_next_transition():
+def test_goal_moved_unit_blocks_transition():
     db = _db()
     _obs(db, 1000, T0 - timedelta(hours=1))
     g = _goal(db)
@@ -307,7 +307,7 @@ def test_founder_is_verified_principal_id(actor, ok):
 
 @pytest.mark.parametrize("actor", ["", " ", " ceo", "ceo ", "a\nb", "x" * 101, None],
                          ids=["empty", "space", "lead-space", "trail-space", "newline", "too-long", "none"])
-def test_actors_must_be_clean_identities_that_fit_the_column(actor):
+def test_actors_must_be_clean_identities(actor):
     db = _db()
     with pytest.raises(ex.ExperimentError, match="actor"):
         _propose(db, actor=actor)
@@ -328,7 +328,7 @@ def test_founder_only_steps_refuse_everyone_else():
 
 
 # --- duplicates, idempotency, failed transactions -------------------------------------------
-def test_a_repeated_proposal_returns_the_open_experiment_without_a_second_row_or_audit():
+def test_repeat_proposal_no_second_row_audit():
     db = _db()
     _obs(db, 1000, T0 - timedelta(hours=1))
     first = _propose(db)
@@ -346,7 +346,7 @@ def test_a_finished_experiment_does_not_block_a_new_proposal():
     assert _propose(db).id != exp.id
 
 
-def test_the_database_itself_refuses_a_second_open_experiment_per_fingerprint():
+def test_db_refuses_second_open_experiment():
     db = _db()
     first = _propose(db)
     clone = models.Experiment(
@@ -416,7 +416,7 @@ def test_a_failed_transition_rolls_back_completely_and_can_be_retried(monkeypatc
     assert exp.status == enums.ExperimentStatus.RUNNING
 
 
-def test_a_vanished_row_is_a_clear_error_not_an_attribute_error():
+def test_vanished_row_is_clear_error():
     db = _db()
     exp = _propose(db)
     ghost = models.Experiment(id=12345)
@@ -427,7 +427,7 @@ def test_a_vanished_row_is_a_clear_error_not_an_attribute_error():
 
 # --- learning pipeline ----------------------------------------------------------------------
 @pytest.mark.parametrize("accept", [True, False])
-def test_a_learning_from_an_experiment_is_only_ever_a_candidate(accept):
+def test_learning_only_ever_a_candidate(accept):
     db = _db()
     exp = _evaluated(db)
     ex.decide(db, exp, accept, FOUNDER, "reviewed", now=T0)

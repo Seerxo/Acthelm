@@ -28,7 +28,7 @@ def _guard(tmp_path, df_out="", df_rc=0):
 
 # --- bounded preflight: the archive size no longer matters ------------------------------
 
-def test_the_2026_10_18_situation_now_fits_13_gib_free_for_a_17_gib_archive(tmp_path):
+def test_oct_18_fits_13_gib_for_17_gib(tmp_path):
     assert _guard(tmp_path, str(13 * GIB)) == (0, "")
 
 
@@ -68,7 +68,7 @@ def test_an_overlong_df_value_refuses(tmp_path):
 
 # --- critical backups keep running ------------------------------------------------------
 
-def test_a_refused_render_does_not_stop_the_critical_backups_that_run_before_it():
+def test_refused_render_keeps_critical():
     source = SCRIPT.read_text()
     main = source[source.index("for t in \"${TARGETS[@]}\"; do"):]
     assert main.index("company-db)") < main.index("renders)")

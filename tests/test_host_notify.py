@@ -57,7 +57,7 @@ def test_host_notifier_rejects_failed_delivery_without_secret_output(tmp_path):
     assert TOKEN not in result.stderr and "111" not in result.stderr
 
 
-def test_host_notifier_rejects_empty_normalized_recipient_list_without_reporting_success(tmp_path):
+def test_notifier_rejects_empty_recipients(tmp_path):
     result = _send(tmp_path, '{"ok": true, "result": {}}', recipients=" , , ")
 
     assert result.returncode == 10

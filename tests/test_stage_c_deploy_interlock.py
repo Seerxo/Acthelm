@@ -9,7 +9,7 @@ COMPANYCTL = Path(__file__).parents[1] / "scripts" / "companyctl"
 SHA = "a" * 40
 
 
-def test_automatic_deploy_refuses_overrides_even_if_acknowledged_and_started_stage_c_runs():
+def test_auto_deploy_refuses_overrides_acked():
     source = DEPLOY.read_text()
     automatic = source.index('automatic deployment refuses compose overrides')
     acknowledgement = source.index('[ "$found" = "$acked" ]')

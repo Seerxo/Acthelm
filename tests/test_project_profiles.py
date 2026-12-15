@@ -46,7 +46,7 @@ def test_registry_keeps_company_writer_and_registers_youtube_read_only():
     lambda raw: raw["projects"]["youtube-auto"]["repositories"][YOUTUBE].update(write_authorized="false"),
     lambda raw: raw["projects"]["youtube-auto"]["repositories"][YOUTUBE].update(target_branch="../main"),
 ])
-def test_unknown_or_unsafe_profile_data_fails_closed(tmp_path, mutation):
+def test_unsafe_profile_data_fails_closed(tmp_path, mutation):
     raw = _raw()
     mutation(raw)
     with pytest.raises((ValueError, TypeError)):

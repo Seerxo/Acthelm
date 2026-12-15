@@ -12,7 +12,7 @@ from tests.test_coder_launch import CFG, L, _job
 
 
 @pytest.mark.parametrize("crash_at", ["grant", "result-publication"])
-def test_granted_execution_cannot_be_reported_as_not_started_after_launcher_death(L, tmp_path, monkeypatch, crash_at):
+def test_granted_not_unstarted_after_death(L, tmp_path, monkeypatch, crash_at):
     job = _job(L)
     executed = tmp_path / "local-command-executed"
     starts, child, wrapper = [], None, None

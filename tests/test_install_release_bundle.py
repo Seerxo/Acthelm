@@ -66,7 +66,7 @@ def controls(calls):
     return run
 
 
-def test_install_switches_complete_bundles_and_preserves_old_flat_files_and_ledger(installation):
+def test_install_switches_bundles_keeps_ledger(installation):
     root, sha = installation
     raw = installer.LEDGER.read_bytes()
     calls = []

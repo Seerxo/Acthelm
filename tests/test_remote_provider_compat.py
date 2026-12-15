@@ -4,7 +4,7 @@ from app import providers
 from app.providers import Health
 
 
-def test_a_worker_reading_a_newer_reasoner_ignores_fields_it_does_not_know():
+def test_worker_ignores_unknown_reasoner_fields():
     class Client:
         def post(self, *a, **kw):
             class R:

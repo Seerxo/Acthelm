@@ -117,7 +117,7 @@ def test_portable_path_collisions_are_rejected_before_writes(repo, tmp_path):
 
 
 @pytest.mark.parametrize('ignore_lazy_fetch_guard', [False, True])
-def test_missing_promisor_blob_fails_without_invoking_remote_helper(repo, tmp_path, monkeypatch,
+def test_missing_promisor_blob_no_remote_helper(repo, tmp_path, monkeypatch,
                                                                   ignore_lazy_fetch_guard):
     root, sha, git = repo
     oid = git('rev-parse', f'{sha}:app/safe.py')

@@ -87,7 +87,7 @@ def test_one_bad_commit_among_good_ones_is_named(db):
     GitHub([sha(2), sha(1)], {}, fail="/commits/"),                 # GitHub error while checking
     GitHub([], {}),                                                 # empty answer
 ])
-def test_an_unrunnable_check_is_degraded_never_a_silent_pass(db, gh):
+def test_unrunnable_check_degraded_not_pass(db, gh):
     main_guard.run(db, GitHub([sha(1)], {}))
     out = main_guard.run(db, gh)
     assert out["status"] == "DEGRADED"

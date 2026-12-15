@@ -71,7 +71,7 @@ DECIDE = {"granted": True, "decided_by": "founder", "notes": "forged"}
     (_bearer(YT), "172.18.0.5", 403),
     (_bearer("wrong"), "172.18.0.5", 401),
 ], ids=["anon", "admin", "desk", "youtube", "bad-token"])
-def test_forged_founder_string_is_refused_and_nothing_changes(env, headers, host, status):
+def test_forged_founder_refused_no_change(env, headers, host, status):
     engine, _ = env
     before = _state(engine)
     for mode in ("enforce", "log"):  # rollout mode must not open the approval route
@@ -158,7 +158,7 @@ def test_legacy_forged_rows_are_not_founder_authority(env):
         assert not ai.verified_founder_decision(s, apr)  # audit row for a different actor
 
 
-def test_sensitive_routes_stay_enforced_in_log_mode_but_others_keep_rollout_behaviour(monkeypatch):
+def test_sensitive_routes_enforced_log_mode(monkeypatch):
     monkeypatch.setenv("API_AUTH_MODE", "log")
     app = FastAPI()
     app.middleware("http")(api_auth.middleware)

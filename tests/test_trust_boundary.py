@@ -85,7 +85,7 @@ def test_the_deploy_workflow_has_no_deploy_job_and_never_runs_the_driver():
 
 
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.stem)
-def test_every_workflow_runs_on_a_github_hosted_runner(path):
+def test_every_workflow_on_github_hosted(path):
     # Public repository: code from a pull request must never run on a persistent runner connected to company
     # infrastructure. Every job uses a fresh GitHub-hosted VM, and no workflow may name a self-hosted label.
     text, workflow, _ = load(path)
@@ -139,7 +139,7 @@ def test_the_deploy_workflow_runs_only_on_a_dispatch():
 
 
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.stem)
-def test_every_action_is_pinned_to_a_full_commit(path):
+def test_every_action_pinned_full_commit(path):
     _, workflow, _ = load(path)
     for name, job in jobs(workflow):
         if "uses" in job:                                         # reusable workflow call
@@ -151,7 +151,7 @@ def test_every_action_is_pinned_to_a_full_commit(path):
 
 
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.stem)
-def test_write_scopes_are_only_the_allowed_ones(path):
+def test_write_scopes_only_allowed_ones(path):
     _, workflow, _ = load(path)
     scopes = [workflow.get("permissions")] + [job.get("permissions") for _, job in jobs(workflow)]
     granted = set()

@@ -54,7 +54,7 @@ def test_owner_change_during_coder_allows_no_later_pipeline_side_effects(monkeyp
     assert later_advances == [], {"out": out, "later_advances": later_advances}
 
 
-def test_cancel_during_independent_review_allows_no_later_review_side_effects(monkeypatch, tmp_path):
+def test_cancel_during_review_no_effects(monkeypatch, tmp_path):
     pipeline(monkeypatch, tmp_path)
     db = _db()
     task = write_task(db)
@@ -82,7 +82,7 @@ def test_cancel_during_independent_review_allows_no_later_review_side_effects(mo
 
 
 @pytest.mark.parametrize("answer", ["good", "error", "capacity"])
-def test_stage_b_real_assignment_change_without_audit_is_still_superseded(tmp_path, answer):
+def test_real_assignment_change_still_superseded(tmp_path, answer):
     engine, task_id, other = _setup(tmp_path)
     def transfer():
         with Session(engine) as db:

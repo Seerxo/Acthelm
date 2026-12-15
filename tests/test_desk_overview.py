@@ -122,7 +122,7 @@ def test_unknown_provenance_is_drift_not_a_match(monkeypatch):
     assert len(rt["drift"]) == 2
 
 
-def test_desk_state_carries_runtime_and_worker_heartbeat_carries_identity():
+def test_state_runtime_heartbeat_identity():
     db = _session()
     _company(db)
     assert "drift" in _state(db)["runtime"]

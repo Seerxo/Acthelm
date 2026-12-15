@@ -105,7 +105,7 @@ def test_profile_and_pins_are_checked_for_the_command_that_is_executed(maintenan
 
 
 @pytest.mark.parametrize("args", [("-f", "other.yml", "up"), ("up", "--build"), ("up", "--pull=always")])
-def test_custom_configuration_rebuild_and_pull_cannot_bypass_the_check(maintenance, args):
+def test_custom_config_cannot_bypass_check(maintenance, args):
     root, env = maintenance
     assert command(env, *args).returncode != 0
     assert not (root / "calls").exists()
@@ -162,7 +162,7 @@ def test_the_pilot_override_arms_code_write_and_changes_nothing_else(maintenance
     {"company-api": {"environment": {"ENABLE_AUTONOMOUS_CODE_WRITE": "true"}}},       # another service
     {"company-worker": {"environment": {"ENABLE_AUTONOMOUS_CODE_WRITE": "false"}}},   # arms nothing
 ])
-def test_an_override_that_changes_anything_else_is_refused_before_compose_runs_it(maintenance, change):
+def test_extra_override_refused_before_compose(maintenance, change):
     root, env = maintenance
     Path(env["COMPANY_OS_STAGE_C_PILOT_OVERRIDE"]).write_text(json.dumps({"services": change}))
     result = command(env, "--stage-c-pilot", "up", "-d", "--no-deps", "company-worker")
@@ -171,7 +171,7 @@ def test_an_override_that_changes_anything_else_is_refused_before_compose_runs_i
 
 
 @pytest.mark.parametrize("mode", [0o664, 0o646])
-def test_a_writable_pilot_override_is_refused_before_any_docker_call(maintenance, mode):
+def test_writable_pilot_override_refused(maintenance, mode):
     root, env = maintenance
     Path(env["COMPANY_OS_STAGE_C_PILOT_OVERRIDE"]).chmod(mode)
     assert command(env, "--stage-c-pilot", "up", "-d", "--no-deps", "company-worker").returncode != 0
@@ -185,7 +185,7 @@ def test_the_pilot_flag_is_refused_for_rm(maintenance):
 
 
 @pytest.mark.parametrize("name", ["COMPOSE_FILE", "COMPOSE_PROFILES", "COMPOSE_ENV_FILES"])
-def test_compose_environment_cannot_smuggle_another_configuration(maintenance, name):
+def test_compose_env_cannot_smuggle_config(maintenance, name):
     """`env COMPOSE_FILE=… compose-bound.sh up` bypassed the "custom config files are refused" rule."""
     root, env = maintenance
     assert command(env | {name: "/tmp/other.yml"}, "up", "company-worker").returncode != 0
@@ -193,7 +193,7 @@ def test_compose_environment_cannot_smuggle_another_configuration(maintenance, n
 
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory", "oversized", "bad_json"])
-def test_untrusted_pilot_file_is_refused_before_any_docker_call(maintenance, kind):
+def test_untrusted_pilot_file_refused(maintenance, kind):
     root, env = maintenance
     override = Path(env["COMPANY_OS_STAGE_C_PILOT_OVERRIDE"])
     if kind in ("symlink", "hardlink"):
@@ -218,14 +218,14 @@ def test_untrusted_pilot_file_is_refused_before_any_docker_call(maintenance, kin
     ("up", "-d", "--no-deps", "company-worker", "company-api"),
     ("--profile", "stage-c", "up", "-d", "--no-deps", "company-worker"),
 ])
-def test_pilot_cannot_start_dependencies_or_other_services(maintenance, args):
+def test_pilot_cannot_start_dependencies(maintenance, args):
     root, env = maintenance
     assert command(env, "--stage-c-pilot", *args).returncode != 0
     assert not (root / "calls").exists()
 
 
 @pytest.mark.parametrize("name", ["docker-compose.yml", ".env"])
-def test_arming_refuses_a_compose_file_or_env_another_user_could_write(maintenance, name):
+def test_arming_refuses_writable_compose_env(maintenance, name):
     """Root arming applies the working copy's Compose file and .env: if another account can write either, arming would
     run a configuration that account chose. Refused before any Docker call (independent review EG-5)."""
     root, env = maintenance
@@ -288,7 +288,7 @@ def test_without_a_live_fence_the_overlay_is_not_added(maintenance):
 
 
 @pytest.mark.parametrize("damage", ["edited", "writable", "missing"])
-def test_a_live_fence_with_an_unverified_overlay_is_refused_before_compose(maintenance, damage):
+def test_fence_unverified_overlay_refused(maintenance, damage):
     root, env = maintenance
     (root / "api-fence").write_text("true")
     overlay = root / "ops/company-coder-pause.compose.yml"

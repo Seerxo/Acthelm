@@ -71,7 +71,7 @@ def test_only_the_verified_founder_can_reopen_a_dead_letter_task(engine):
 
 
 @pytest.mark.parametrize("status", ["CANCELLED", "FAILED"])
-def test_only_the_verified_founder_can_close_an_open_task(status, engine):
+def test_only_founder_closes_open_task(status, engine):
     response = _post("TASK-0003", status)
     assert response.status_code == 403
     assert _status(engine, "TASK-0003") == enums.TaskStatus.IN_PROGRESS

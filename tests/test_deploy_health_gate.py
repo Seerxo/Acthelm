@@ -49,7 +49,7 @@ def test_release_gate_accepts_all_expected_post_switch_facts(tmp_path):
     {"worker_sha": "b" * 40},
     {"denied": "200"},
 ])
-def test_release_gate_refuses_a_bad_post_switch_fact(tmp_path, facts):
+def test_release_gate_refuses_bad_fact(tmp_path, facts):
     result = run_gate(tmp_path, **facts)
     assert result.returncode == 1
     assert "RELEASE HEALTH FAILED:" in result.stderr

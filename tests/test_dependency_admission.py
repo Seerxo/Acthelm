@@ -151,7 +151,7 @@ def test_the_inventory_must_be_bound_to_the_api_image_the_manifest_names(keys, p
     ("demo>=1.0\n", "not an exact == pin"),
     ("\n", "empty"),
 ], ids=["unreadable", "not-pinned", "empty"])
-def test_an_unreadable_or_malformed_lock_fails_closed(keys, policy, lock, match):
+def test_bad_lock_fails_closed(keys, policy, lock, match):
     refused(match, recipe_release, keys, policy, host_over={"lock": lock})
 
 
@@ -276,7 +276,7 @@ def test_a_legacy_review_cannot_stand_in_for_a_recipe_change(keys, policy):
     ({"build_record": record(built_from_sha=PARENT)}, "prepared for another commit"),
     ({"build_record": record(attempt=2)}, "review is about another diff"),           # install copied from the record
 ], ids=["prev-lock", "inputs", "no-hash", "other-sha", "attempt"])
-def test_the_host_rebuilds_every_dependency_fact_itself(keys, policy, host_over, match):
+def test_host_rebuilds_every_dep_fact_itself(keys, policy, host_over, match):
     refused(match, recipe_release, keys, policy, host_over=host_over)
 
 
@@ -294,13 +294,13 @@ def test_missing_previous_lock_fact_refuses():
     (measured(osv_over={"vulnerable": {"evil==1": ["X-1"]}}), "did not query"),
     (measured(osv_over={"source": "elsewhere"}), "another source"),
 ], ids=["empty", "osv-only", "hash-count", "stale", "unqueried", "other-src"])
-def test_the_gateways_measurements_are_checked_against_the_hosts_lock_and_inventory(keys, policy, measurements,
+def test_gateway_checked_against_host_lock(keys, policy, measurements,
                                                                                      match):
     ev = evidence(record()) | {"dependency_measurements": measurements}
     refused(match, recipe_release, keys, policy, evidence=ev)
 
 
-def test_known_vulnerabilities_use_the_measured_inventory_not_changed_from_versions(keys, policy):
+def test_vulns_use_measured_inventory(keys, policy):
     rec = record()
     m = manifest(changed_paths=RECIPE, images=IMAGES,
                  evidence=evidence(rec, measurements=measured(osv_over={"vulnerable": {"demo==0.9": ["OSV-old"]}})))

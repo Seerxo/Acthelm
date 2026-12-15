@@ -172,7 +172,7 @@ def test_approval_racing_a_cancel_never_leaves_a_half_state(engine, slow_check):
             assert exp.baseline_observation_id is not None and exp.approved_by == FOUNDER
 
 
-def test_goal_repointed_before_the_next_transition_blocks_it_under_postgres(engine):
+def test_repointed_goal_blocks_it(engine):
     with Session(engine) as db:
         unit = db.scalar(select(models.BusinessUnit))
         project = models.Project(key="axiomtales", name="A", business_unit_id=unit.id)

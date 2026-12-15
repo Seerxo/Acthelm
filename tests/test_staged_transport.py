@@ -84,7 +84,7 @@ def test_readonly_mode_runs_without_apply_or_detach(host):
 
 
 @pytest.mark.parametrize("victim", ["company-os-deploy.sh", "src.tgz", "main.sha256"])
-def test_a_file_changed_after_hashing_is_refused_before_anything_runs(host, victim):
+def test_file_changed_after_hash_refused(host, victim):
     hashes = [h(host.files["company-os-deploy.sh"]), h(host.files["src.tgz"]), h(host.files["main.sha256"])]
     (host.stage / victim).write_bytes(b"#!/bin/sh\necho pwned\n")         # replaced after the deployer hashed
     refused(host(hashes=hashes), host, f"{victim} does not match its hash")
@@ -98,7 +98,7 @@ def test_an_interrupted_upload_is_refused(host):
     refused(host(), host, "main.sha256 is missing")
 
 
-def test_a_file_swapped_between_the_checks_and_the_copy_is_caught_by_the_hash(host, tmp_path):
+def test_file_swapped_before_copy_caught(host, tmp_path):
     """`cat` is the copy step: a shim replaces the uploaded script's content just before it is read."""
     shim = tmp_path / "shim"
     shim.mkdir()
@@ -128,7 +128,7 @@ def test_a_symlinked_staging_directory_is_refused(host):
 
 
 @pytest.mark.parametrize("mode", [0o755, 0o750, 0o770, 0o777])
-def test_a_staging_directory_others_can_enter_or_change_is_refused(host, mode):
+def test_staging_dir_others_can_change_refused(host, mode):
     host.stage.chmod(mode)
     refused(host(), host, f"has mode {mode:o}, not 700")
 
@@ -140,7 +140,7 @@ def test_a_staging_directory_owned_by_someone_else_is_refused(host):
 @pytest.mark.parametrize("name", ["company-os-deploy.short", "company-os-deploy.Ab3dE5gH9j/..", "other.Ab3dE5gH9j",
                                   "company-os-deploy.Ab3dE5gH9!"],
                          ids=["short", "dotdot", "other-name", "bad-char"])
-def test_a_staging_path_that_is_not_the_expected_name_is_refused(host, name):
+def test_staging_path_wrong_name_refused(host, name):
     refused(host(stage_path=str(host.parent / name)), host, "staging directory")
 
 
@@ -214,7 +214,7 @@ def test_legacy_transport_stays_the_default_and_is_unchanged():
     assert 'bash /tmp/company-os-deploy.sh"' in LOCAL_TAIL[legacy:]               # CI's current path, untouched
 
 
-def test_the_staged_branch_validates_the_staging_dir_hashes_first_and_sends_the_bootstrap_on_stdin():
+def test_staged_branch_validates_hashes_first():
     block = LOCAL_TAIL[LOCAL_TAIL.index("COMPANY_OS_DEPLOY_TRANSPORT"):LOCAL_TAIL.index("\n  exit 0\nfi\n")]
     hashes = block.index("H_SCRIPT=$(sha256")
     stage = block.index("STAGE=$(ssh")
@@ -248,7 +248,7 @@ def rel_block(release_dir):
                                    "/run/company-os-deploy/" + "a" * 40 + ".abc/../x",
                                    "/run/company-os-deploy/" + "A" * 40 + ".abcdefgh"],
                          ids=["outside", "no-suffix", "traversal", "suffix-traversal", "upper-sha"])
-def test_a_release_dir_that_is_not_a_staged_directory_aborts(value):
+def test_release_dir_not_staged_dir_aborts(value):
     out = rel_block(value)
     assert out.returncode != 0 and "ABORT: RELEASE_DIR" in out.stdout
 
@@ -260,7 +260,7 @@ def test_a_well_formed_but_missing_release_dir_aborts_and_unset_means_legacy():
 
 
 @pytest.mark.parametrize("victim", ["company-os-deploy.sh", "src.tgz", "main.sha256"])
-def test_the_hash_is_taken_on_roots_copy_not_on_the_upload(host, tmp_path, victim):
+def test_hash_taken_roots_copy_not_upload(host, tmp_path, victim):
     """The upload stays intact; only what root reads differs (a race during the copy). Hashing the upload
     would pass; hashing root's copy must refuse."""
     shim = tmp_path / "shim"
@@ -273,7 +273,7 @@ def test_the_hash_is_taken_on_roots_copy_not_on_the_upload(host, tmp_path, victi
     assert (host.stage / victim).read_bytes() == before
 
 
-def test_a_staging_directory_owned_by_another_account_is_refused_even_if_its_files_are_not(host, tmp_path):
+def test_other_account_staging_dir_refused(host, tmp_path):
     """Only root can chown, so `stat` reports a foreign owner for the staging directory alone."""
     shim = tmp_path / "shim"
     shim.mkdir()
@@ -301,7 +301,7 @@ def test_the_deploy_mode_reaches_the_root_copy_unchanged(host):
     ({"AUTOMATIC": "true", "ACK_COMPOSE": "0123456789ab"}, "contradictory"),
     ({"AUTOMATIC": "true", "ACK_COMPOSE": "", "ACK_OVERRIDES": "/x"}, "contradictory"),
 ], ids=["auto-empty", "auto-yes", "mig-head", "mig-inject", "ack-compose", "ack-override"])
-def test_an_unknown_mode_is_refused_before_the_upload_is_even_looked_at(host, env, why):
+def test_unknown_mode_refused_before_upload(host, env, why):
     refused(host(env=env), host, why)
 
 

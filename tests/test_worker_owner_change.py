@@ -63,7 +63,7 @@ def _events(db, task_id):
 
 
 @pytest.mark.parametrize("answer", sorted(ANSWERS))
-def test_a_genuine_reassignment_mid_run_blocks_the_task_with_an_event(tmp_path, monkeypatch, answer):
+def test_reassignment_mid_run_blocks_task(tmp_path, monkeypatch, answer):
     clock = [worker._now()]
     monkeypatch.setattr(worker, "_now", lambda: clock[0])
     engine, task_id, other = _setup(tmp_path)
@@ -85,7 +85,7 @@ def test_a_genuine_reassignment_mid_run_blocks_the_task_with_an_event(tmp_path, 
 
 
 @pytest.mark.parametrize("status", [T.IN_PROGRESS, T.CANCELLED, T.DONE])
-def test_a_founder_status_decision_with_the_reassignment_is_never_overwritten(tmp_path, status):
+def test_founder_status_decision_not_overwritten(tmp_path, status):
     # Reassigned AND a founder status decision (manual IN_PROGRESS, cancel, close): the founder's state stands.
     engine, task_id, other = _setup(tmp_path)
     provider = During([_good("TASK-0100")], lambda: _in_own_session(engine, task_id, agent=other, status=status))

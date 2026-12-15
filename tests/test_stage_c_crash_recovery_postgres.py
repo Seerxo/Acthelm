@@ -166,7 +166,7 @@ def test_ambiguous_pr_publication_stays_blocked_even_if_the_remote_branch_disapp
 
 
 @pytest.mark.parametrize("missing_remote", [False, True])
-def test_terminal_publication_failure_is_observed_after_a_read_only_restart(tmp_path, missing_remote):
+def test_terminal_publication_failure_seen(tmp_path, missing_remote):
     fixture = tmp_path / "fixture"
     fixture.mkdir()
     schema = _new_schema(fixture)

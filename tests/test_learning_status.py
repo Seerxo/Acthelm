@@ -67,7 +67,7 @@ def test_founder_approval_promotes_a_candidate_once_and_is_audited():
     assert e.value.status_code == 409
 
 
-def test_a_learning_anyone_records_is_a_candidate_until_the_verified_founder_approves_it():
+def test_learning_candidate_until_approved():
     db, task, unit = _db()
     created = main.create_learning(schemas.LearningCreate(title="t", lesson="check DNS first",
                                                           business_unit="seerxo"), db)

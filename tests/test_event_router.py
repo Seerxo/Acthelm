@@ -126,7 +126,7 @@ def test_routed_alert_and_original_event_share_one_notification(monkeypatch):
     assert rows[-1].notify_reason == "active incident already notified"
 
 
-def test_repaired_watchdog_route_keeps_event_append_only_and_suppresses_duplicate_alert(monkeypatch):
+def test_repaired_route_append_only_no_dup_alert(monkeypatch):
     class Adapter:
         configured = True
 

@@ -48,7 +48,7 @@ def test_the_legacy_packet_and_its_instructions_are_unchanged():
     assert att["prompt_sha256"] == LEGACY_PROMPT_SHA256
 
 
-def test_the_legacy_reasoner_request_is_byte_identical_to_the_baseline_signers():
+def test_legacy_request_byte_identical():
     p = packet()
     baseline = {"provider": "codex", "prompt": rg.RELEASE_REVIEW_PROMPT + json.dumps(p),
                 "schema": rg.RELEASE_REVIEW_SCHEMA, "timeout_s": 900, "max_turns": 1,

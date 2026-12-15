@@ -129,7 +129,7 @@ def test_a_repeated_tick_after_the_work_is_done_changes_nothing(engine):
     assert all(_status(engine, k) == enums.ExperimentStatus.EVALUATED for k in keys)
 
 
-def test_a_database_error_in_one_experiment_rolls_back_only_that_savepoint(engine, monkeypatch):
+def test_db_error_rolls_back_savepoint(engine, monkeypatch):
     keys = _running(engine, 3)
     real = ex.close_window
 
@@ -188,7 +188,7 @@ class Crash(BaseException):
     pass
 
 
-def test_a_crash_midway_keeps_finished_work_and_the_restart_completes_the_rest(engine, monkeypatch):
+def test_crash_keeps_work_restart_finishes(engine, monkeypatch):
     keys = _running(engine, 3)
     real = ex.close_window
 
@@ -211,7 +211,7 @@ def test_a_crash_midway_keeps_finished_work_and_the_restart_completes_the_rest(e
     assert _audits(engine, "experiment.evaluated") == 3 and _audits(engine, "experiment.awaiting_measurement") == 3
 
 
-def test_a_cancel_racing_the_scheduler_leaves_one_consistent_state(engine, monkeypatch):
+def test_cancel_race_one_state(engine, monkeypatch):
     [key] = _running(engine, 1)
     claimed = Event()
     release = Event()
@@ -428,7 +428,7 @@ def test_the_first_cursor_insert_never_waits_on_another_sessions_open_transactio
     assert [_status(engine, k) for k in keys] == [enums.ExperimentStatus.RUNNING] * 2 + [enums.ExperimentStatus.EVALUATED]
 
 
-def test_a_commit_false_tick_moves_an_existing_cursor_only_inside_the_callers_transaction(engine):
+def test_no_commit_moves_cursor_in_txn(engine):
     keys = _running(engine, 3)
     ids = _ids(engine, keys)
     with Session(engine) as db:
@@ -446,7 +446,7 @@ def test_a_commit_false_tick_moves_an_existing_cursor_only_inside_the_callers_tr
     assert _cursor_value(engine) == {"after_id": ids[1]}
 
 
-def test_a_crash_before_the_cursor_is_saved_keeps_the_work_and_only_repeats_idempotent_reads(engine, monkeypatch):
+def test_crash_before_cursor_keeps_work(engine, monkeypatch):
     keys = _running(engine, 3)
     ids = _ids(engine, keys)
     with Session(engine) as db:
@@ -470,7 +470,7 @@ def test_a_crash_before_the_cursor_is_saved_keeps_the_work_and_only_repeats_idem
     assert _cursor_value(engine) == {"after_id": ids[2]}
 
 
-def test_three_schedulers_with_the_cap_and_the_limit_close_each_window_once_and_reach_every_candidate(engine,
+def test_three_schedulers_close_once(engine,
                                                                                                     monkeypatch):
     """No tick bound is claimed under concurrency (the last cursor save wins, so it can move back); only exactly-once
     transitions and eventual progress."""

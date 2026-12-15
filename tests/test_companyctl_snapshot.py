@@ -10,7 +10,7 @@ SCRIPTS = Path(__file__).parents[1] / "scripts"
 
 
 @pytest.mark.parametrize("command", ["companyctl", "acthelm"])
-def test_snapshot_marks_its_freshness_deadline_and_runtime_provenance(tmp_path, command):
+def test_snapshot_marks_deadline_and_provenance(tmp_path, command):
     fake = tmp_path / "docker"
     fake.write_text(r'''#!/usr/bin/env bash
 set -eu

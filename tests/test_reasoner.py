@@ -34,7 +34,7 @@ def _serve(local):
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
-def test_a_remote_run_returns_the_same_result_the_local_cli_would():
+def test_remote_run_same_as_local_cli():
     fake = Fake()
     srv, url = _serve({"claude": fake})
     try:
@@ -106,7 +106,7 @@ def test_compose_reasoner_egress_is_the_allowlist_proxy_only():
     assert allow == [r"^api\.anthropic\.com$", r"^chatgpt\.com$", r"^auth\.openai\.com$"]
 
 
-def test_the_reasoner_image_carries_only_stdlib_modules_it_copies():
+def test_image_only_copied_stdlib():
     import subprocess
     import sys
     root = Path(__file__).resolve().parent.parent
@@ -129,7 +129,7 @@ def test_the_reasoner_image_carries_only_stdlib_modules_it_copies():
     assert rsn["image"] == "${COMPANY_OS_IMAGE_REASONER:?bound image ID required}"
 
 
-def test_release_components_require_bound_ids_and_auxiliary_images_keep_the_release_tag():
+def test_release_components_bound_ids():
     services = yaml.safe_load((Path(__file__).resolve().parent.parent / "docker-compose.yml")
                               .read_text())["services"]
     bound = {"company-api": "API", "company-worker": "WORKER", "company-reasoner": "REASONER",

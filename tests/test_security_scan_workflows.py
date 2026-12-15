@@ -22,7 +22,7 @@ def load(name):
 
 
 @pytest.mark.parametrize("name", SCANNERS)
-def test_scanner_is_pinned_read_only_secret_free_and_only_secret_scan_is_required(name):
+def test_scanner_pinned_read_only_secret_free(name):
     text, workflow, _ = load(name)
     assert workflow["permissions"] == {"contents": "read"}
     assert "secrets." not in text and "sez-deploy" not in text

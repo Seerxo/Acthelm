@@ -107,7 +107,7 @@ def test_a_pg_dump_header_without_pg_restore_is_not_accepted_as_a_restore_check(
     assert "OK   coolify-db" not in out.stdout
 
 
-def test_a_truncated_dump_with_a_readable_header_and_table_list_fails_full_read(tmp_path):
+def test_truncated_dump_fails_full_read(tmp_path):
     out = _setup(tmp_path, dump=b"PGDMP-truncated", restore_rc=1)
     assert out.returncode == 1
     assert "pg_restore --list shows no table data" not in out.stdout
@@ -119,7 +119,7 @@ def test_a_truncated_dump_with_a_readable_header_and_table_list_fails_full_read(
     {"db_rc": 1}, {"db_rc": 124}, {"with_docker": False}, {"docker_host": "tcp://remote-daemon:2375"},
     {"db_counts": "not restored"},
 ])
-def test_archive_integrity_alone_cannot_pass_the_database_restore(tmp_path, kwargs):
+def test_archive_integrity_alone_cannot_pass(tmp_path, kwargs):
     out = _setup(tmp_path, **kwargs)
     assert out.returncode == 1, out.stdout + out.stderr
     assert "FAIL coolify-db" in out.stdout and "OK   coolify-db" not in out.stdout

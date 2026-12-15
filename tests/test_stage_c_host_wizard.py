@@ -41,7 +41,7 @@ def test_the_wizard_never_asks_for_danger_full_access_or_a_looser_container():
         assert loosened not in SCRIPT
 
 
-def test_worker_token_setup_includes_the_permission_needed_for_circleci_results():
+def test_worker_token_has_circleci_perm():
     stage = PREP.split('stage "Scoped GitHub token', 1)[1].split("\nstage ", 1)[0]
     assert "Commit statuses READ" in stage
 

@@ -192,7 +192,7 @@ TAMPERS = {
 
 
 @pytest.mark.parametrize("field", sorted(TAMPERS))
-def test_corrupt_saved_result_blocks_instead_of_finalizing(tmp_path, field):
+def test_corrupt_result_blocks_no_finalize(tmp_path, field):
     engine = create_engine(URL, future=True)
     _reset_and_seed(engine)
     run_dir = tmp_path / "corrupt"
