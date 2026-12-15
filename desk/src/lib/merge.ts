@@ -1,0 +1,34 @@
+// C6 Desk merge authority (POST /tasks/{key}/merge, app/stage_c_merge_executor.py). The founder types the exact head
+// again (scripts/merge-pr's prompt); the API checks it against the head the task is READY_TO_MERGE for, issues a
+// short-lived grant for that head only, and the Stage C worker's executor merges through the existing merge gate.
+// This file only reads the recorded head and decides what the page may offer; every rule is the API's.
+
+const SHA = /^[0-9a-f]{40}$/
+
+/** The head a task is READY_TO_MERGE for, from its recorded improvement history; null in any other state. */
+export function readyHead(context: unknown): string | null {
+  const imp = ((context && typeof context === "object" ? context : {}) as Record<string, unknown>).improvement as
+    { stage?: unknown; history?: unknown } | undefined
+  if (!imp || imp.stage !== "READY_TO_MERGE" || !Array.isArray(imp.history)) return null
+  for (let i = imp.history.length - 1; i >= 0; i--) {
+    const row = imp.history[i] as { stage?: unknown; evidence?: { commit?: unknown } } | null
+    if (row && row.stage === "READY_TO_MERGE") {
+      const c = row.evidence?.commit
+      return typeof c === "string" && SHA.test(c) ? c : null
+    }
+  }
+  return null
+}
+
+/** Authorize is offered only when the typed text is exactly the head shown. */
+export const canAuthorize = (head: string | null, typed: string): boolean => head !== null && typed.trim() === head
+
+export const mergeBody = (head: string, typed: string, minutes = 15) => ({ head_sha: head, typed_head: typed.trim(), minutes })
+
+export interface MergeGrant { task: string; state: string; head_sha: string; expires_at: string; executor: "enabled" | "disabled" }
+
+/** What happens next, said after the grant: the executor only runs where a merge credential is configured. */
+export const nextStep = (g: Pick<MergeGrant, "executor" | "expires_at">): string =>
+  g.executor === "enabled"
+    ? `Merge authorized until ${g.expires_at}. The Stage C worker merges it on its next tick and records it.`
+    : `Merge authorized until ${g.expires_at}, but this host has no merge executor: merge the PR yourself (scripts/merge-pr).`

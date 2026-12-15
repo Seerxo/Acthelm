@@ -27,8 +27,8 @@ from sqlalchemy import func, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, registry, stage_c,
-                 stage_c_ci, stage_c_handoff, stage_c_runner, stage_c_worker, task_materializer)
+from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, planner, registry, stage_c,
+                 stage_c_ci, stage_c_close, stage_c_handoff, stage_c_merge_executor, stage_c_runner, stage_c_worker, task_materializer)
 from app.notify import fingerprint, notifier
 from app.providers import (FALLBACK_HEALTH, RUNNABLE_HEALTH, Health, Provider,
                           ProviderResult, default_providers)
@@ -41,6 +41,11 @@ RUN_TIMEOUT_S = int(os.environ.get("WORKER_RUN_TIMEOUT_S", "600"))
 MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "6"))
 # §37: never retry immediately. Index = attempts already made.
 BACKOFF = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=30))
+# A run with no work result (provider capacity, no independent reviewer, publication or lease wait) spends neither a
+# retry nor the daily budget, so it gets its own backoff and bound. Both are derived from the task's AgentRun rows,
+# so they survive restarts; a run marked `stalled` (the one that blocked the task) resets the count.
+NO_PROGRESS_BACKOFF = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=15), timedelta(minutes=30))
+MAX_NO_PROGRESS_RUNS = 6
 # A run still STARTED this long after it should have been killed belongs to a dead
 # worker (container restart, OOM). Saved results resume finalization; otherwise the task is requeued.
 STALE_AFTER = timedelta(seconds=RUN_TIMEOUT_S + 300)
@@ -218,6 +223,19 @@ def _zero_cost_incident(db: Session, provider: str, why: str) -> None:
 
 # --------------------------------------------------------------------------- work-check
 
+def _trailing_no_progress(db: Session, task_id: int, exclude: int | None = None) -> int:
+    """Consecutive most recent capacity-only runs of a task, up to MAX_NO_PROGRESS_RUNS, stopping at a `stalled` one."""
+    query = select(models.AgentRun).where(models.AgentRun.task_id == task_id)
+    if exclude is not None:
+        query = query.where(models.AgentRun.id != exclude)
+    count = 0
+    for run in db.scalars(query.order_by(models.AgentRun.id.desc()).limit(MAX_NO_PROGRESS_RUNS)).all():
+        if (run.tool_calls or {}).get("stalled") or not _capacity_only(run):
+            break
+        count += 1
+    return count
+
+
 def _capacity_only(run: models.AgentRun) -> bool:
     """No work result: exclude capacity probes, including pre-marker history.
 
@@ -323,6 +341,12 @@ def _eligible(db: Session, task: models.Task, specs: dict) -> tuple[str | None, 
     wait = BACKOFF[min(task.retry_count, len(BACKOFF) - 1)]
     if task.retry_count and last and _aware(last) + wait > _now():
         return "backoff", None
+    idle = _trailing_no_progress(db, task.id) if (task.context or {}).get("write") else 0   # Stage C (E5) only
+    # `idle` counts the trailing no-progress runs from 1, so run 1 waits NO_PROGRESS_BACKOFF[0] (1 minute), run 2
+    # [1] (5 minutes), run 3 [2] (15 minutes), and every later one the last entry (tests: test_e5_backoff).
+    step = min(idle, len(NO_PROGRESS_BACKOFF)) - 1
+    if idle and last and _aware(last) + NO_PROGRESS_BACKOFF[step] > _now():
+        return "no_progress_backoff", None
     return None, spec
 
 
@@ -446,8 +470,8 @@ def release_dependency_waits(db: Session) -> list[str]:
             .execution_options(populate_existing=True)).all()
         for task in parked:
             ctx = task.context if isinstance(task.context, dict) else {}
-            if ctx.get("release_on_dependencies") is not True or stage_c_handoff.released(db, task):
-                continue
+            if ctx.get("release_on_dependencies") is not True or stage_c_handoff.released(db, task) or isinstance(ctx.get("planner"), dict):
+                continue   # a planned subtask is released by the founder only (app/planner.py)
             project = db.get(models.Project, task.project_id) if task.project_id else None
             if project and project.status != enums.ProjectStatus.ACTIVE:
                 continue
@@ -565,6 +589,12 @@ def ready_refusal(db: Session, task: models.Task) -> str | None:
                                                   models.AgentRun.status == enums.AgentRunStatus.STARTED).limit(1)):
         return "an agent run for it is still open; making it READY would start a second run"
     ctx = task.context if isinstance(task.context, dict) else {}
+    # A planner subtask (app/planner.py) is ordered: releasing it before its predecessors are DONE is refused.
+    if isinstance(ctx.get("planner"), dict) and (open_deps := db.scalars(
+            select(models.Task.key).join(models.TaskDependency, models.Task.id == models.TaskDependency.depends_on_id)
+            .where(models.TaskDependency.task_id == task.id, models.Task.status != enums.TaskStatus.DONE)
+            .order_by(models.Task.key)).all()):
+        return f"earlier planned subtasks are not DONE: {', '.join(open_deps)}"
     if ctx.get("write") is True:
         if control.agents_paused(db):
             return "agents are paused"
@@ -1286,11 +1316,21 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
         except Exception:  # noqa: BLE001 - recorded as PENDING per import; never fails the tick
             db.rollback()
             log.exception("stage c handoff cleanup failed")
+    try:   # G3 (app/stage_c_close.py): production reads Stage C's report once more after a close; Stage C closes withdrawn imports
+        stage_c_close.final_fetch(db)
+        stage_c_close.tick(db, facts_fn=stage_c_merge_gate._github_facts)
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        log.exception("stage c close tick failed")
     if paused or control.agents_paused(db):   # re-read: a pause committed during the handoff's network work counts
         _heartbeat(db, last="paused")
         return {"paused": True, "model_calls": 0}
     release_external_waits(db, specs)
     release_dependency_waits(db)
+    if (planned := planner.tick(db, providers)) is not None:   # RECONCILER_AUTONOMOUS_PLANNING only; BACKLOG output
+        _heartbeat(db, planner=planned)
+    if (merged := stage_c_merge_executor.tick(db)):   # C6: only with a founder merge grant and a merge credential
+        _heartbeat(db, merge_executor=merged)
     tracked = stage_c_worker.reconcile(db)
     if stage_c_handoff.receiver_enabled():   # B5: the outcome of external operations a per-task revocation left unknown
         try:

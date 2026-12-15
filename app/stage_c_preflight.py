@@ -19,11 +19,12 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from sqlalchemy import select
 
-from app import control, enums, models, project_profiles, providers, repo_guardian_github, stage_c_credential_boundary, stage_c_worker
+from app import control, enums, models, project_profiles, providers, repo_guardian_github, stage_c_credential_boundary, stage_c_scope, stage_c_worker
 
 ACCEPTANCE_CHECKS = stage_c_worker.ACCEPTANCE_CHECKS
 WORKER_UID = 10001  # scripts/company-coder-launch: the only uid that owns the jobs tree
@@ -52,30 +53,40 @@ def _owned(path: Path, uid: int) -> tuple[str, str]:
     return "PASS", f"owned by uid {uid}, mode {stat.S_IMODE(st.st_mode):o}"
 
 
-def _github_read(path: str, *, actions: bool, env: dict, run) -> tuple[str, str]:
+def _github_read(path: str, *, actions: bool, env: dict, run, sleep=time.sleep) -> tuple[str, str]:
     """Probe the worker's actual read access; never surface GitHub bodies or credentials."""
-    try:
-        result = run(["gh", "api", "--method", "GET", path], env=env,
-                     capture_output=True, text=True, timeout=10)
-        if result.returncode:
-            code = re.search(r"\bHTTP (401|403|404)\b", result.stderr or "")
-            return ("FAIL", f"GitHub refused this read (HTTP {code[1]})") if code else (
-                "UNKNOWN", "GitHub read unavailable; check connectivity and rate limits")
-        data = json.loads(result.stdout)
-        if actions:
-            rows = data.get("workflow_runs") if isinstance(data, dict) else None
-            valid = isinstance(rows, list) and all(
-                isinstance(row, dict) and type(row.get("id")) is int
-                and isinstance(row.get("path"), str) and isinstance(row.get("status"), str) for row in rows)
-        else:
-            valid = isinstance(data, list) and all(
-                isinstance(row, dict) and type(row.get("id")) is int and isinstance(row.get("context"), str)
-                and isinstance(row.get("state"), str) and row["state"] in {"pending", "success", "failure", "error"}
-                and isinstance(row.get("creator"), dict) for row in data)
-        return ("PASS", "read access verified; this does not assert CI passed") if valid else (
-            "UNKNOWN", "GitHub returned an unexpected response")
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return "UNKNOWN", "GitHub read unavailable; no CI access proof"
+    for attempt in range(2):
+        try:
+            result = run(["gh", "api", "--method", "GET", path], env=env,
+                         capture_output=True, text=True, timeout=10)
+            if result.returncode:
+                code = re.search(r"\bHTTP (401|403|404)\b", result.stderr or "")
+                if code:
+                    return "FAIL", f"GitHub refused this read (HTTP {code[1]})"
+                outcome = ("UNKNOWN", "GitHub read unavailable; check connectivity and rate limits")
+                code = re.search(r"\bHTTP (\d{3})\b", result.stderr or "")
+                if code and not 500 <= int(code[1]) < 600:
+                    return outcome
+            else:
+                data = json.loads(result.stdout)
+                if actions:
+                    rows = data.get("workflow_runs") if isinstance(data, dict) else None
+                    valid = isinstance(rows, list) and all(
+                        isinstance(row, dict) and type(row.get("id")) is int
+                        and isinstance(row.get("path"), str) and isinstance(row.get("status"), str) for row in rows)
+                else:
+                    valid = isinstance(data, list) and all(
+                        isinstance(row, dict) and type(row.get("id")) is int and isinstance(row.get("context"), str)
+                        and isinstance(row.get("state"), str) and row["state"] in {"pending", "success", "failure", "error"}
+                        and isinstance(row.get("creator"), dict) for row in data)
+                if valid:
+                    return "PASS", "read access verified; this does not assert CI passed"
+                outcome = ("UNKNOWN", "GitHub returned an unexpected response")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            outcome = ("UNKNOWN", "GitHub read unavailable; no CI access proof")
+        if attempt == 0:
+            sleep(2)
+    return outcome
 
 
 def evaluate(db, *, host: dict | None, health: dict | None, jobs: Path, flag: bool,
@@ -165,7 +176,7 @@ def evaluate(db, *, host: dict | None, health: dict | None, jobs: Path, flag: bo
         profile_policy = project_profiles.load(profiles)
         executor = project_profiles.current_executor(profile_policy, stage_c_worker.REPOSITORY, "sez-company")
         supported = (executor is not None
-                     and set(executor["allowed_paths"]) <= stage_c_worker.SAFE_FILES
+                     and not stage_c_scope.profile_refused(executor["allowed_paths"])
                      and loaded is not None
                      and loaded["branches"].get(stage_c_worker.REPOSITORY) == executor["target_branch"])
         add("project_profiles", "PASS" if supported else "FAIL",

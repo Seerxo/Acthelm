@@ -36,6 +36,8 @@ import { FinancePage } from "@/pages/finance"
 import { GrowthPage } from "@/pages/growth"
 import { AutomationPage } from "@/pages/automation"
 import { StageCPage } from "@/pages/stage-c"
+import { HandoffPage } from "@/pages/handoff"
+import { HandoffsPage } from "@/pages/handoffs"
 import { AgentsPage } from "@/pages/agents"
 import { IncidentsPage } from "@/pages/control"
 import { ActivityPage, HealthPage } from "@/pages/system"
@@ -44,7 +46,7 @@ import { MemoryPage } from "@/pages/memory"
 const SECTION_ICON: Record<SectionKey, typeof Gauge> = { home: House, work: Layers, system: Gauge }
 const PAGE_ICON: Record<Page, typeof Gauge> = {
   overview: House, approvals: CheckSquare, projects: Briefcase, project: Briefcase, growth: TrendingUp, finance: Wallet,
-  tasks: KanbanSquare, agents: Bot, automation: Repeat, "stage-c": GitPullRequest, incidents: AlertOctagon, activity: Activity, health: HeartPulse, memory: Brain,
+  tasks: KanbanSquare, agents: Bot, automation: Repeat, "stage-c": GitPullRequest, handoff: Send, handoffs: Send, incidents: AlertOctagon, activity: Activity, health: HeartPulse, memory: Brain,
 }
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
 const MOD = isMac ? "⌘" : "Ctrl"
@@ -426,6 +428,8 @@ function Main() {
     case "tasks": return <TasksPage />
     case "automation": return <AutomationPage />
     case "stage-c": return <StageCPage />
+    case "handoff": return <HandoffPage />
+    case "handoffs": return <HandoffsPage taskKey={route.key} />
     case "agents": return <AgentsPage />
     case "incidents": return <IncidentsPage />
     case "activity": return <ActivityPage />

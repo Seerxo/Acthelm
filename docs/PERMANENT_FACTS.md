@@ -33,10 +33,12 @@ production claims here.
 
 ## FACT-03 · Desk build
 
-- **Fact:** `app/static/desk.html` is the build output of `desk/` (outside the deployed paths). CI rebuilds it
-  and fails on any byte difference (`frontend.yml`; a copy is in `tests/fixtures/ci_snapshot/`). Its
-  `desk-build` meta tag is a 12-hex sha256 of `desk/src` and `desk/index.html`, so every source change also
-  changes that tag. (`desk/vite.config.ts`.)
+- **Fact:** `app/static/desk.html` is generated from `desk/`.
+  Production images build Desk from the reviewed source and locked dependencies.
+  Frontend CI requires build, tests and lint; the mandatory real Docker image
+  test verifies the served artifact against the Desk build stage.
+  Regenerated assets need not be committed. Committed asset changes remain
+  subject to independent review and release integrity checks.
 
 ## FACT-04 · Host names and host-installed controls
 

@@ -39,15 +39,17 @@ def _slug(title: str) -> str:
 
 def _handoff_paths(title: str, reason: str) -> list[str]:
     """Allow-listed files a code_change proposal literally names. The model proposes, this list decides:
-    a file outside SAFE_FILES (protected code, config, workflows, anything unknown) is never scoped."""
+    a file outside the repository profile or hard-denied (protected code, config, workflows, anything unknown) is never scoped."""
     from app import stage_c_worker  # late: stage_c_worker imports the worker, which imports this module
     text = f"{title} {reason}"
     # Any other file-looking name (protected code, config, workflows, unknown paths) means the intent is wider than
     # the allow-list, so nothing is scoped: the proposal waits for a person instead of being silently narrowed.
     named = set(FILE_LIKE.findall(text))
-    if named - stage_c_worker.SAFE_FILES:
+    from app import stage_c_scope
+    allow = stage_c_scope.allow_patterns()
+    if any(not stage_c_scope.path_allowed(p, allow) for p in named):
         return []
-    return sorted(named & stage_c_worker.SAFE_FILES)
+    return sorted(named)
 
 
 def _admissible(db: Session, parent: models.Task, paths: list[str]) -> bool:

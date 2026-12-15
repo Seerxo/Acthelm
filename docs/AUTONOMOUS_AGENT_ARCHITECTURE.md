@@ -304,3 +304,145 @@ repository for the control plane only, golden tasks, then wiring into the worker
   recovered once → backoff respected → single successful re-run.
 - **Image:** builds on `<production-host>`, runs as non-root, CLIs at pinned versions;
   `ANTHROPIC_API_KEY` in the environment makes every provider `METERED_BLOCKED`.
+
+## Objective planner (C3)
+
+`app/planner.py` splits one founder objective for a code change into at most 8 ordered Stage C subtasks. The founder
+task carries `context.plan_request = {"paths": [...]}` (exact files, or directories ending in `/`). A reasoner proposes;
+deterministic validation decides, and any violation (cycle, forward dependency, duplicate, oversize, path escape,
+secret path, infra path not listed exactly in the scope) refuses the whole plan with a visible reason in
+`context.planning`. A valid plan creates BACKLOG, non-autonomous subtasks (`approval_required` false so the production-to-Stage-C handoff accepts them; the founder's release is the gate) linked through
+`task_dependencies`; planning never starts a run, grants authority, publishes or merges. Failures are counted with
+backoff (15 min, 1 h) and end in FAILED after 3; model calls are capped at 10 per day; the pause fence is honored.
+
+### Surface (`app/planner_api.py`, included from `app/main.py` with one line)
+
+| Route | Who | Effect |
+| --- | --- | --- |
+| `POST /tasks/{key}/plan` `{"paths": [...]}` | verified founder | Validates the scope (422 on a bad one), records `plan_request`, runs `planner.plan` once when a reasoner is reachable from the API (`REASONER_URL`), otherwise leaves it REQUESTED for the worker tick. Re-posting the same scope never calls the model again; a different scope is 409. |
+| `GET /tasks/{key}/plan` | any authenticated caller (Desk scope) | The plan view below. Read-only. |
+
+The Desk token may read the plan (`api_auth.DESK`); both POSTs are founder-scope and `ENFORCE_ALWAYS`, and the handlers
+re-check the verified founder principal, so `API_AUTH_MODE=log` cannot widen them.
+
+### Worker tick
+
+`worker.run_once` calls `planner.tick` after the dependency-wait release. It does nothing (no provider health probe, no
+model call, no heartbeat key) unless `RECONCILER_AUTONOMOUS_PLANNING=true`; it needs the `claude` provider runnable;
+`planner.run_pending` plans at most 1 parent per tick and skips PLANNED/FAILED ones. A paused worker returns before the
+tick. The result is recorded in the worker heartbeat as `planner: {"ran": bool, "plans": [{"task", "state"}], "why"?}`.
+The tick lives in the worker because only the worker holds providers (the API reaches a model only via `REASONER_URL`).
+
+### Subtask release = the production handoff (FOUNDER POLICY, approved 2026-12-03)
+
+Founder approval (2026-12-03, relayed by the coordinator from the founder's written message; the verbatim text is in
+that message, not reproduced here): planned subtasks are released by the founder only, through the Desk; release needs a
+per-task Stage C grant, all dependencies DONE, and repo/task-scoped write paths; the operator and the admin credential
+are refused. API-side planning (`REASONER_URL` on the API process) stays OFF by default and is a deployment choice.
+
+There is no separate release route. In the real two-host topology production never writes code
+(`ENABLE_AUTONOMOUS_CODE_WRITE=false`), so a planned subtask is released with the existing founder-only
+`POST /tasks/{key}/handoff` (the Desk's Release button on the plan panel calls it with the digest of the task as shown):
+- it refuses `DEPENDENCIES_OPEN` while an earlier subtask is not DONE (DONE is the founder's close after the merge);
+- the subtask's `context.stage_c.paths` become the packet's write paths; production refuses `SCOPE_REFUSED` outside the
+  Stage C allow-list (`stage_c_worker.SAFE_FILES`, to become the repo/task-scoped scope) and Stage C's import validates
+  them again (scope, project profile);
+- `approval_required` is false on planned subtasks because the handoff refuses approval-gated tasks; the gates are the
+  founder-only handoff and then the Stage C per-task founder grant (nothing runs without it);
+- a host operator or the admin credential gets 403 on the handoff, and 403 on the status route (`READY`), where the
+  founder-only refusal for planned subtasks and the ordering gate (`worker.ready_refusal`) still apply.
+
+### Plan view, schema `plan.v1` (stable)
+
+```json
+{"schema": "plan.v1", "task": "TASK-0500",
+ "state": "NONE | REQUESTED | RETRY | PLANNED | FAILED", "outcome": "string|null (this call: PLANNED, no_reasoner, paused, backoff, ...)",
+ "scope": ["app/"], "failures": 0, "reason": "string|null", "next_attempt_at": "ISO|null",
+ "autonomous_planning": false, "max_subtasks": 8,
+ "subtasks": [{"key": "TASK-0501", "ref": "a", "index": 1, "title": "", "objective": "", "success_criteria": "",
+               "status": "BACKLOG", "paths": ["app/a.py"], "depends_on": [], "blocked_by": [],
+               "releasable": true, "released": false}]}
+```
+
+New fields may be added; existing ones keep their meaning. `releasable` = BACKLOG and `blocked_by` empty. Desk code:
+`desk/src/lib/plan.ts` (parser, offers), `desk/src/pages/plan.tsx` (`<PlanPanel taskKey=... />`).
+
+
+## Merge executor (C6)
+
+`app/stage_c_merge_executor.py` merges a READY_TO_MERGE Stage C PR only under a per-task **founder merge grant**:
+`POST /tasks/{key}/merge {head_sha, typed_head}` (verified founder; the head typed twice, equal to the head the task is
+READY_TO_MERGE for; at most 30 minutes; audited; spent once; revocable with `POST /tasks/{key}/merge/revoke`). The grant
+is its own row (`stage-c-merge-grant:<task>`), never the coding/publication grant, so it can never start a coder. The default
+stays the founder's own merge (`scripts/merge-pr`); nothing changes the founder approval policy.
+
+The Stage C worker tick (`worker.run_once`) then runs the executor: it re-reads GitHub, calls the existing gate
+(`stage_c_merge_gate.authorize`: independent reviewer APPROVE for the exact head, reviewer is not the coder, exact-head CI,
+delivery evidence commit == PR head, handoff not withdrawn/revoked, lease margin) BEFORE spending the grant, authorizes again
+right before the call, runs `timeout -k 2 30 gh pr merge --merge --match-head-commit <head>`, re-reads the PR (a timeout is
+never "not merged"; unresolved = UNKNOWN, nothing recorded), then records through `stage_c_merge_gate.complete` (merger = the
+executor's own login) and the task's MERGED stage. A merge GitHub completed after an UNKNOWN is verified and recorded
+without a live grant, never merged twice.
+
+**Credential (founder GO 2026-12-03): a dedicated GitHub App**, `acthelm-stagec-merge`, installed on Seerxo/Acthelm only
+(`app/stage_c_merge_app.py`, runbook `docs/runbooks/stage-c-merge-app.md`). Per merge the executor signs a JWT (PyJWT RS256,
+already pinned: no new dependency), asks GitHub for an installation token limited to `["Acthelm"]` and to Contents: write +
+Pull requests: write, uses it only for the bounded `gh pr merge`, and revokes it (`DELETE /installation/token`) in a `finally`,
+retried 3 times; a failed revocation is recorded as `token_revoke_failed` and shown on the Desk until the token expires.
+Nothing is cached across ticks, and any App-auth error means no merge (never a fallback to another token). Config, all
+default off: `ENABLE_STAGE_C_MERGE_EXECUTOR`, `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
+`STAGE_C_MERGE_APP_KEY_FILE`.
+
+**Founder decision required before it can run:** today's Stage C tokens are upstream read-only (`GH_TOKEN` pushes to the
+fork, `GH_PR_TOKEN` opens PRs; `seerxo-agent` is `pull` on Seerxo/Acthelm, so no existing token can merge). The executor
+reads `STAGE_C_MERGE_GH_TOKEN` (Pull requests: write plus the Write role on Seerxo/Acthelm, subject to main's protection)
+and `STAGE_C_MERGE_GH_LOGIN` (that credential's GitHub login, accepted as merger), only for the merge call, and runs only
+with `ENABLE_STAGE_C_MERGE_EXECUTOR=true`. All three default off (docker-compose.yml); unset = disabled.
+
+
+## Stage C write scope: repository and task scoped (REQUIRES FOUNDER POLICY APPROVAL BEFORE SHIPPING)
+
+This moves an authority boundary. `app/stage_c_scope.py` replaces the fixed six-file list (`stage_c_worker.SAFE_FILES`) as the
+gate. The default profile (`agents/stage_c_profiles.yaml`) still lists exactly those six files, so shipping this code changes
+nothing until the profile is edited in a signed release.
+
+| Layer | Rule |
+|---|---|
+| Repository | the project profile's `allowed_paths` for that repository: exact files or directory prefixes ending in `/`; at most 20 entries in the profile file; a profile that names a hard-denied file grants nothing |
+| Task | `context.stage_c.paths`, carried in the founder-released packet (digest-bound by the Stage C grant): 1 to 20 distinct exact files, each covered by the profile and none hard-denied; plain identifier paths only (`app/` or `tests/`, lowercase words, `.py`, unchanged by the secret scanner): no absolute, parent, glob, backslash, dot-segment, space or non-ASCII form |
+| Enforcement | the coder sandbox is handed exactly the task's files (`coder_source.export_source`); the imported diff must touch only those files (`stage_c_scope.outside`, also in the runner); the delivery commit tree may differ from the base only in them (`delivery_commit`); admission, the handoff release, the receiver, the Desk view, standing authorizations and the materializer all use the same functions |
+| Never | unlimited filesystem access: there is no directory-wide write for the coder; a directory prefix only widens what a task may NAME, each name is still checked |
+
+**Hard-deny set (for the founder's review; no profile entry, task or grant can include these):**
+`.github/*`, `scripts/*`, `ops/*`, `agents/*`, `migrations/*`, `desk/*`, `docs/*`, `docker-compose*`, `Dockerfile*`,
+`requirements*`, `alembic.ini`, `conftest.py` (any), `app/release_*`, `app/review_signer.py`, `app/api_auth.py`,
+`app/approval_identity.py`, `app/cloudflare_access.py`, `app/merge_authorization.py`, `app/control.py`, `app/stage_c.py`,
+`app/stage_c_*`, `app/repo_guardian*`, `app/providers.py`, `app/reasoner.py`, `app/redact.py`, `app/coder_*`,
+`app/project_profiles.py`, `app/main.py`, `app/worker.py`, `app/audit.py`, `app/db.py`, `app/models.py`, `app/config.py`,
+`app/planner*`, `app/watchdog.py`, `app/notify.py`, `app/task_policy.py`, `app/dispatch.py`, `app/registry.py`, and the tests that
+guard authority: `tests/test_stage_c*`, `tests/test_release*`, `tests/test_api_auth.py`, `tests/test_trust_boundary.py`,
+`tests/test_founder*`, `tests/test_b5*`, `tests/test_acceptance*`, `tests/test_merge*`, `tests/test_review_signer.py`.
+Plan paths for C3 subtasks are validated by the same rules at the handoff (`SCOPE_REFUSED`) and again at the Stage C import.
+
+## Server-side dispatch (C9)
+
+`POST /tasks/{key}/dispatch` (verified founder only) asks the worker's own execution gate (`worker._eligible`: READY, opted in to
+unattended work, LOW risk, no approval gate, dependencies DONE, owner in the registry, write authorization for a code task, daily
+budget, backoff). If the worker would run the task it records `task.dispatch` and the worker's next tick runs it; otherwise 409 with
+the gate's reason. It returns no herdr `next_command`, starts no service, and grants no autonomy, authorization or READY.
+
+## Auto-close of a delivered import (G3)
+
+No new authority: production's founder still sets DONE or CANCELLED; the signed withdrawal is what ends the import. After it,
+Stage C's worker closes the import by itself, in a fixed order (`app/stage_c_close.py`):
+
+1. Reconcile first. A run still going, a merge outcome UNKNOWN, a merge GitHub made that was never recorded, or an unknown
+   publication means nothing is closed (state `CLOSE_WAITING_RECONCILE` with the reason); the PR is read and recorded
+   (`handoff.close_pr_observed`) where GitHub can say.
+2. Then close: the import is `CLOSED`; the Stage C task is DONE when its pipeline recorded MERGED, else CANCELLED. The merge facts are stored.
+3. Idempotent and bounded: state is persisted (`handoff-close:<id>`), retried with backoff, `CLOSE_BLOCKED` after 12 attempts
+   until the founder calls `POST /tasks/{key}/close-retry`. Production reads Stage C's closed report once more (bounded;
+   `STAGE_C_CLOSE_PENDING` if it never says CLOSED), so the Desk shows the closed delivery with the merge facts.
+
+Runbook: `/stage-c/state` lists `closures` that are waiting or blocked; a blocked one is resolved at the source (GitHub PR state
+or the unknown merge), then founder `close-retry`.

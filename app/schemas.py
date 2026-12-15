@@ -324,6 +324,13 @@ class HandoffRelease(BaseModel):
 
 
 
+class StageCRefreshReconcile(BaseModel):
+    task_key: str = Field(pattern=r"^[A-Z]+-\d{1,6}$")
+    pr_number: int = Field(gt=0, le=9999999999)
+    final_head: str = Field(pattern=r"^[0-9a-f]{40}$")
+    merge_commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
 class StageCStanding(BaseModel):
     """Files and limits only: the SHA is the deployed source, never client-supplied."""
     paths: list[str] = Field(min_length=1, max_length=20)
@@ -331,5 +338,21 @@ class StageCStanding(BaseModel):
     max_per_day: int = Field(default=1, ge=1, le=3)
 
 
+class StageCTask(BaseModel):
+    """A Stage C code task's text and scope. Write paths are re-checked against the allowed Stage C files."""
+    title: str = Field(min_length=3, max_length=200)
+    objective: str = Field(min_length=3, max_length=2000)
+    success_criteria: str = Field(min_length=3, max_length=2000)
+    paths: list[str] = Field(min_length=1, max_length=20)
+    context: list[str] = Field(default_factory=list, max_length=10)
+
+
 class StageCRevoke(BaseModel):
     reason: str = Field(default="revoked", max_length=300)
+
+
+class MergeRequest(BaseModel):
+    """The founder's merge authority for exactly one head: the head, and the same head typed again (merge-pr's prompt)."""
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    typed_head: str = Field(pattern=r"^[0-9a-f]{40}$")
+    minutes: int = Field(default=15, ge=1, le=30)

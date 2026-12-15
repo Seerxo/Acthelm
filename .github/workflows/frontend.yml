@@ -35,10 +35,6 @@ jobs:
         run: npm ci --prefix desk
       - name: Build Founder Desk
         run: npm run build --prefix desk
-      - name: Verify committed production assets
-        run: |
-          git diff --exit-code -- app/static
-          test -z "$(git ls-files --others --exclude-standard -- app/static)"
       - name: Founder Desk unit tests
         run: npm test --prefix desk
       - name: Founder Desk lint

@@ -276,7 +276,7 @@ def test_session_limit_no_capacity_does_not_spend_daily_work_budget():
 
 
 @pytest.mark.parametrize("health", [Health.QUOTA_EXHAUSTED, Health.AUTH_REQUIRED, Health.RATE_LIMITED])
-def test_legacy_capacity_only_runs_do_not_spend_daily_work_budget(health):
+def test_legacy_capacity_runs_spend_no_budget(health):
     db = _db()
     task = _task(db)
     db.add(models.AgentRun(agent_id=task.assigned_agent_id, task_id=task.id,
@@ -362,7 +362,7 @@ def test_codex_chatgpt_auth_file_is_configuration_not_live_model_proof(tmp_path)
     assert result.ok and result.health == Health.AVAILABLE
 
 
-def test_worker_attempts_a_configured_provider_but_only_a_real_result_is_success():
+def test_provider_attempt_needs_real_result():
     db = _db()
     task = _task(db)
     claude = FakeProvider("claude", [_good(task.key)], health=Health.CREDENTIALS_CONFIGURED)
@@ -513,7 +513,7 @@ def test_cost_policy_keeps_seerxo_credit_out_of_agent_hands():
     assert "OPENAI_API_KEY" in providers.METERED_ENV
 
 
-def test_desk_reports_new_autonomous_spend_separately_from_approved_costs():
+def test_desk_reports_new_spend_separately():
     from app import desk
     db = _db()
     view = desk.cost_view(db)
@@ -600,7 +600,7 @@ def test_a_task_without_the_requirement_is_unchanged_and_stores_an_empty_list():
 
 
 @pytest.mark.parametrize("bad", [True, 0, -1, "1", None, 1.5])
-def test_a_malformed_min_actions_requirement_is_ignored_not_trusted(bad):
+def test_malformed_min_actions_ignored(bad):
     db = _db()
     task = _task(db)
     task.context = {**task.context, "verify": {"must_contain": ["selftest-x", task.key], "min_actions": bad}}
@@ -663,7 +663,7 @@ def test_the_second_account_answers_only_when_the_first_could_not():
 @pytest.mark.parametrize("first", [
     (0, json.dumps({"type": "result", "is_error": False, "structured_output": {"verdict": "REJECT"}})),
     (1, json.dumps({"type": "result", "is_error": True, "result": "tool error: something broke"}))])
-def test_an_account_that_answered_or_failed_on_the_work_is_never_reasked(first):
+def test_answered_account_never_reasked(first):
     """No verdict shopping: a REJECT, or an ordinary failure, is the result; only login/quota/rate limit fall over."""
     calls = []
     p = providers.ClaudeCodeProvider(
