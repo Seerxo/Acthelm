@@ -1,5 +1,11 @@
 # Review V2 coordinated cutover rehearsal
 
+> Historical evidence for the earlier Seq16 candidate only.
+> This does not certify the combined release containing durable
+> nonce storage. That release requires its own integration,
+> activation, provenance and cutover evidence.
+
+
 This file records evidence for one signer source only: build
 commit 9e9889a8301a925e4c7bcad23cf7ddbcf26a7920.
 Evidence for earlier signer source was removed; it is not

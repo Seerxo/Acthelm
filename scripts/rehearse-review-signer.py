@@ -235,8 +235,24 @@ def main():
             print("LEGACY PACKET REFUSAL: PASS")
 
             status, answer = request(p)
+            assert status == 503
+            assert Reasoner.calls == []
+            assert "signature" not in answer
 
+            retry = answer["retry_after_s"]
+            assert isinstance(retry, int)
+            assert 1 <= retry <= 2 * rg.CLOCK_SKEW_S + 1
+
+            print("NONCE TRANSITION REFUSAL: PASS", flush=True)
+            print(f"Waiting through nonce fence: {retry}s", flush=True)
+
+            time.sleep(retry + 1)
+
+            # request() creates a fresh timestamp and signature.
+            status, answer = request(p)
             assert status == 200
+
+            print("NONCE TRANSITION RECOVERY: PASS", flush=True)
 
             policy = {
                 "reviewer_keys": {"codex": reviewer},
