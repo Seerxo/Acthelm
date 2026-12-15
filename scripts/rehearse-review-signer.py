@@ -21,6 +21,8 @@ from app import review_signer as rs
 
 
 SENTINEL = "PRIVATE_SOURCE_REHEARSAL_SENTINEL"
+# A synthetic secret in no format a pattern could recognize.
+UNKNOWN_SECRET = "velvet-otter-marmalade-seventeen"
 DIFF = "diff --git a/docs/a.md b/docs/a.md\n@@ -0,0 +1 @@\n+x\n"
 
 
@@ -56,7 +58,8 @@ class Reasoner(BaseHTTPRequestHandler):
                 "reason_code": "CONTROL_WEAKENED",
                 "path": "docs/a.md",
                 "line": 1,
-                "claim": "line 1 removes the check; token " + SENTINEL,
+                "claim": "line 1 removes the check; token " + SENTINEL
+                         + " vault phrase " + UNKNOWN_SECRET,
             }, {
                 "kind": "INSUFFICIENT_CONTEXT",
                 "reason_code": "SECURITY_QUESTION_OPEN",
@@ -73,7 +76,8 @@ class Reasoner(BaseHTTPRequestHandler):
                 "reason_code": "CONTROL_WEAKENED",
                 "path": SENTINEL,
                 "line": 424242,
-                "claim": "ordinary diagnostic; password=" + SENTINEL,
+                "claim": "ordinary diagnostic; password=" + SENTINEL
+                         + " vault phrase " + UNKNOWN_SECRET,
             }]
 
         data = json.dumps({
@@ -124,24 +128,37 @@ def main():
         gateway = keypair(root / "gateway")
         founder = keypair(root / "founder")
 
-        # Disposable audit recipient, authorized by the disposable founder key.
-        # Only this rehearsal holds the audit private key; the signer gets
-        # the certificate, the founder signature and the founder public key.
-        subprocess.run([
-            "openssl", "genpkey", "-algorithm", "EC",
-            "-pkeyopt", "ec_paramgen_curve:P-256",
-            "-out", str(root / "audit.key"),
-        ], check=True, capture_output=True)
-        subprocess.run([
-            "openssl", "req", "-new", "-x509",
-            "-key", str(root / "audit.key"),
-            "-subj", "/CN=rehearsal-audit", "-days", "1",
-            "-out", str(root / "audit.pem"),
-        ], check=True, capture_output=True)
-        (root / "audit.pem.sig").write_text(rg.sign(
-            (root / "audit.pem").read_bytes(),
+        # Disposable audit recipients, the founder and an operator, authorized
+        # together by the disposable founder key. Only this rehearsal holds
+        # their private keys; the signer gets the certificates, the founder
+        # signature and the founder public key. The stranger is not enrolled.
+        for who in ("audit", "operator", "stranger"):
+            subprocess.run([
+                "openssl", "genpkey", "-algorithm", "EC",
+                "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-out", str(root / (who + ".key")),
+            ], check=True, capture_output=True)
+            subprocess.run([
+                "openssl", "req", "-new", "-x509",
+                "-key", str(root / (who + ".key")),
+                "-subj", "/CN=rehearsal-" + who, "-days", "1",
+                "-out", str(root / (who + ".pem")),
+            ], check=True, capture_output=True)
+        (root / "recipients.pem").write_bytes(
+            (root / "audit.pem").read_bytes()
+            + (root / "operator.pem").read_bytes()
+        )
+        (root / "recipients.pem.sig").write_text(rg.sign(
+            (root / "recipients.pem").read_bytes(),
             root / "founder", rs.NS_AUDIT_RECIPIENT,
         ))
+
+        def unseal(who, cms, form="PEM"):
+            return subprocess.run([
+                "openssl", "cms", "-decrypt", "-inform", form,
+                "-recip", str(root / (who + ".pem")),
+                "-inkey", str(root / (who + ".key")),
+            ], input=cms, capture_output=True)
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Reasoner)
 
@@ -155,8 +172,8 @@ def main():
         env = os.environ | {
             "REVIEW_SIGNING_KEY": str(root / "reviewer"),
             "REVIEW_REQUESTER_KEY": str(root / "gateway.pub"),
-            "REVIEW_AUDIT_RECIPIENT": str(root / "audit.pem"),
-            "REVIEW_AUDIT_RECIPIENT_SIG": str(root / "audit.pem.sig"),
+            "REVIEW_AUDIT_RECIPIENT": str(root / "recipients.pem"),
+            "REVIEW_AUDIT_RECIPIENT_SIG": str(root / "recipients.pem.sig"),
             "REVIEW_FOUNDER_KEY": str(root / "founder.pub"),
             "REVIEW_SIGNER_SOCKET": str(sock),
             "REASONER_URL":
@@ -293,55 +310,49 @@ def main():
             assert entries[2]["findings"] == ["invalid_review_output"]
             assert entries[2]["finding_reasons"] == []
             assert "finding_claims" not in entries[1]
-            # An invalid answer is unsigned, but its claim is kept sealed.
-            assert entries[2]["finding_claims_cms"].startswith(
-                "-----BEGIN CMS-----")
-            opened = subprocess.run([
-                "openssl", "cms", "-decrypt", "-inform", "PEM",
-                "-recip", str(root / "audit.pem"),
-                "-inkey", str(root / "audit.key"),
-            ], input=entries[1]["finding_claims_cms"].encode(),
-                capture_output=True, check=True)
-            assert json.loads(opened.stdout) == [
-                "line 1 removes the check; token " + SENTINEL,
-                "it is unclear whether the value is validated",
-            ]
-            invalid = subprocess.run([
-                "openssl", "cms", "-decrypt", "-inform", "PEM",
-                "-recip", str(root / "audit.pem"),
-                "-inkey", str(root / "audit.key"),
-            ], input=entries[2]["finding_claims_cms"].encode(),
-                capture_output=True, check=True)
-            assert json.loads(invalid.stdout) == [
-                "ordinary diagnostic; password=" + SENTINEL,
-            ]
-            print("SEALED CLAIM EXACT RECOVERY: PASS")
+            assert "finding_claims_redacted" not in entries[1]
+
+            # The founder and the operator each recover the exact answer,
+            # signed or invalid, with only their own key.
+            expected = {
+                1: ["line 1 removes the check; token " + SENTINEL
+                    + " vault phrase " + UNKNOWN_SECRET,
+                    "it is unclear whether the value is validated"],
+                2: ["ordinary diagnostic; password=" + SENTINEL
+                    + " vault phrase " + UNKNOWN_SECRET],
+            }
+            for at, claims in expected.items():
+                cms = entries[at]["finding_claims_cms"].encode()
+                assert cms.startswith(b"-----BEGIN CMS-----")
+                for who in ("audit", "operator"):
+                    opened = unseal(who, cms)
+                    assert opened.returncode == 0
+                    found = json.loads(opened.stdout)["findings"]
+                    assert [f["claim"] for f in found] == claims
+            # The invalid answer's location is kept too, only sealed.
+            assert (found[0]["path"], found[0]["line"]) == (
+                SENTINEL, 424242)
+            print("FOUNDER AND OPERATOR EXACT RECOVERY: PASS")
 
             # With this image's OpenSSL: a changed GCM tag or ciphertext
-            # byte is refused, and another recipient's key opens nothing.
+            # byte is refused, and a key that is not enrolled opens nothing.
             pem = entries[1]["finding_claims_cms"].splitlines()
             der = base64.b64decode("".join(pem[1:-1]))
             for at in (len(der) - 1, len(der) - 30):
                 bad = bytearray(der)
                 bad[at] ^= 1
-                tampered = subprocess.run([
-                    "openssl", "cms", "-decrypt", "-inform", "DER",
-                    "-recip", str(root / "audit.pem"),
-                    "-inkey", str(root / "audit.key"),
-                ], input=bytes(bad), capture_output=True)
+                tampered = unseal("operator", bytes(bad), "DER")
                 assert tampered.returncode != 0 and not tampered.stdout
-            subprocess.run([
-                "openssl", "genpkey", "-algorithm", "EC",
-                "-pkeyopt", "ec_paramgen_curve:P-256",
-                "-out", str(root / "other.key"),
-            ], check=True, capture_output=True)
-            stranger = subprocess.run([
-                "openssl", "cms", "-decrypt", "-inform", "PEM",
-                "-inkey", str(root / "other.key"),
-            ], input=entries[1]["finding_claims_cms"].encode(),
-                capture_output=True)
-            assert stranger.returncode != 0 and not stranger.stdout
-            print("SEALED CLAIM TAMPER AND RECIPIENT REFUSAL: PASS")
+            for at in expected:
+                stranger = unseal(
+                    "stranger", entries[at]["finding_claims_cms"].encode())
+                assert stranger.returncode != 0 and not stranger.stdout
+            print("TAMPER AND UNAUTHORIZED RECIPIENT REFUSAL: PASS")
+
+            # No pattern is relied on: the whole answer is sealed.
+            assert UNKNOWN_SECRET not in raw
+            assert "vault phrase" not in raw
+            print("UNKNOWN-FORMAT SECRET ABSENT FROM LOG: PASS")
             assert "ordinary diagnostic" not in raw
             assert "removes the check" not in raw
             assert "424242" not in raw

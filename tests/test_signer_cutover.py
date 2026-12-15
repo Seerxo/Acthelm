@@ -1,4 +1,6 @@
 import copy
+import io
+import json
 import runpy
 import shutil
 import subprocess
@@ -176,47 +178,82 @@ def _cert(d, name, validity):
     return cert
 
 
+READY_REFUSALS = {
+    "usable": None, "founder_only": "audit recipients", "expired": "audit recipients", "not_yet_valid": "audit recipients",
+    "not_a_certificate": "audit recipients", "unencryptable": "encryption", "no_key": "signing key is not installed", "open_key": "mode 0600",
+    "no_gateway": "requester key", "no_log_dir": "findings log", "other_identity": "does not enroll",
+    "other_key": "does not enroll", "other_gateway": "gateway key of the signed policy", "unsigned_policy": "not signed",
+    "old_policy": "rollback"}
+
+
 @pytest.mark.skipif(shutil.which("ssh-keygen") is None or OPENSSL is None, reason="ssh-keygen or openssl not installed")
-@pytest.mark.parametrize("case", ["usable", "expired", "not_yet_valid", "not_a_certificate"])
-def test_the_preflight_probe_refuses_a_signed_but_unusable_recipient(tmp_path, monkeypatch, case):
-    """USABLE_PROBE is what the candidate image runs: the signer's own audit_recipient and seal_claims."""
-    from app import review_signer
+@pytest.mark.parametrize("case", READY_REFUSALS)
+def test_ready_probe(tmp_path, monkeypatch, case):
+    """READY_PROBE is what the candidate image runs, with the signer's own code, before the old signer is stopped. A bad
+    certificate is always the second, which openssl alone would not read."""
+    from app import release_gateway as rg, review_signer
     monkeypatch.setattr(review_signer, "OPENSSL", OPENSSL)
     founder, founder_pub = _key(tmp_path, "founder")
-    audit = tmp_path / "review-signer"
+    (reviewer, reviewer_pub), (_, gateway_pub), (_, other_pub) = (
+        _key(tmp_path, n) for n in ("reviewer", "gateway", "other"))
+    audit, log_dir = tmp_path / "review-signer", tmp_path / "log"
     audit.mkdir()
-    validity = {"usable": ("-days", "30"), "not_a_certificate": ("-days", "30"),
-                "expired": ("-not_before", "20200101000000Z", "-not_after", "20200102000000Z"),
-                "not_yet_valid": ("-not_before", "20991201000000Z", "-not_after", "21001201000000Z")}[case]
+    if case != "no_log_dir":
+        log_dir.mkdir()
+    validity = {"expired": ("-not_before", "20200101000000Z", "-not_after", "20200102000000Z"),
+                "not_yet_valid": ("-not_before", "20991201000000Z", "-not_after", "21001201000000Z")}.get(
+                    case, ("-days", "30"))
     cert = audit / "audit-recipient.pem"
-    cert.write_bytes(_cert(tmp_path, case, validity).read_bytes())
-    if case == "not_a_certificate":
-        cert.write_text("not a certificate\n")
+    second = {"not_a_certificate": b"not a certificate\n", "founder_only": b""}.get(
+        case, _cert(tmp_path, case, validity).read_bytes())
+    if case == "unencryptable":
+        subprocess.run([OPENSSL, "req", "-new", "-x509", "-newkey", "ed25519", "-noenc", "-keyout", str(tmp_path / "ed.key"),
+                        "-subj", "/CN=ed", "-days", "30", "-out", str(tmp_path / "ed.pem")], check=True, capture_output=True)
+        second = (tmp_path / "ed.pem").read_bytes()
+    cert.write_bytes(_cert(tmp_path, "founder-audit", ("-days", "30")).read_bytes() + second)
     subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(founder), "-n", GATE["AUDIT_NAMESPACE"], str(cert)],
                    check=True, capture_output=True)
     (audit / "founder.pub").write_text(founder_pub)
+    (audit / "gateway.pub").write_text("" if case == "no_gateway" else gateway_pub)
+    if case != "no_key":
+        shutil.copy(reviewer, audit / "key")
+        (audit / "key").chmod(0o644 if case == "open_key" else 0o600)
     GATE["check_audit_recipient"](audit, founder_pub)           # the founder signature alone passes in every case
-    monkeypatch.setattr("sys.argv", ["-c", str(audit)])
-    with pytest.raises(SystemExit) as code:
-        exec(GATE["USABLE_PROBE"], {})
-    assert (code.value.code == 0) is (case == "usable")
+    policy = json.dumps({
+        "version": 6, "repository": "o/r", "branch": "main", "coders": ["claude"], "low_risk_paths": [],
+        "high_risk_paths": ["*"], "max_changed_paths": 9, "require_trusted_checks": True,
+        "require_independent_review": True, "auto_release": False,
+        "gateway_key": other_pub if case == "other_gateway" else gateway_pub,
+        "reviewer_keys": {"claude-reviewer" if case == "other_identity" else "codex":
+                          other_pub if case == "other_key" else reviewer_pub}})
+    host = {"policy": policy + (" " if case == "unsigned_policy" else ""), "founder_key": founder_pub.strip(),
+            "policy_sig": rg.sign(policy.encode(), founder, rg.NS_POLICY),
+            "min_policy_version": 7 if case == "old_policy" else 6}
+    monkeypatch.setattr("sys.argv", ["-c", str(audit), str(log_dir / "findings.jsonl")])
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(host)))
+    if case == "usable":
+        return exec(GATE["READY_PROBE"], {})
+    with pytest.raises((SystemExit, rg.Refused), match=READY_REFUSALS[case]):
+        exec(GATE["READY_PROBE"], {})
 
 
-def test_the_usability_probe_runs_the_exact_image_isolated_and_refuses_on_failure():
+def test_the_ready_probe_runs_the_exact_image_isolated_and_refuses_on_failure():
     calls = []
 
     def run(argv, **kw):
-        calls.append(argv)
-        return subprocess.CompletedProcess(argv, 1, b"", b"")
+        calls.append((argv, kw))
+        return subprocess.CompletedProcess(argv, 1, b"", b"trace\nreview signing key is not installed\n")
 
-    image = "sha256:" + "b" * 64
-    with pytest.raises(ValueError, match="does not accept the audit recipient"):
-        GATE["check_audit_recipient_usable"](image, Path("/etc/review-signer"), run=run)
-    (argv,) = calls
-    assert argv[:3] == ["docker", "run", "--rm"] and image in argv and "--read-only" in argv
+    image, args = "sha256:" + "b" * 64, (Path("/etc/review-signer"), Path("/var/lib/review-signer"), {"policy": "p"})
+    with pytest.raises(ValueError, match="not ready: review signing key is not installed"):
+        GATE["check_signer_ready"](image, *args, run=run)
+    ((argv, kw),) = calls
+    assert argv[:3] == ["docker", "run", "--rm"] and image in argv and "--read-only" in argv and "-i" in argv
+    assert json.loads(kw["input"]) == {"policy": "p"}
     for flag, value in (("--pull", "never"), ("--network", "none"), ("--cap-drop", "ALL"), ("--user", "10002:10002"),
                         ("--security-opt", "no-new-privileges")):
         assert argv[argv.index(flag) + 1] == value
     assert "type=bind,src=/etc/review-signer,dst=/run/review-signer,readonly" in argv
+    assert "type=bind,src=/var/lib/review-signer,dst=/var/lib/review-signer" in argv
     ok = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, b"", b"")
-    GATE["check_audit_recipient_usable"](image, Path("/etc/review-signer"), run=ok)
+    GATE["check_signer_ready"](image, *args, run=ok)
