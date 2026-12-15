@@ -178,7 +178,7 @@ def _cert(d, name, validity):
 
 @pytest.mark.skipif(shutil.which("ssh-keygen") is None or OPENSSL is None, reason="ssh-keygen or openssl not installed")
 @pytest.mark.parametrize("case", ["usable", "founder_only", "expired", "not_yet_valid", "not_a_certificate"])
-def test_the_preflight_probe_refuses_a_signed_but_unusable_recipient(tmp_path, monkeypatch, case):
+def test_probe_refuses_unusable_recipients(tmp_path, monkeypatch, case):
     """USABLE_PROBE is what the candidate image runs: the signer's own audit_recipient and seal_answer. A founder-only
     file is refused too; the bad certificate is always the second, which openssl alone would not read."""
     from app import review_signer

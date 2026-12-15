@@ -480,7 +480,7 @@ def sealed_reject(k, tmp_path, claims):
     return status, answer, log
 
 
-def test_answers_are_kept_exactly_but_only_sealed_for_the_enrolled_recipients(k, tmp_path):
+def test_answers_kept_exactly_only_sealed(k, tmp_path):
     from urllib.parse import urlunsplit
     synthetic_uri = urlunsplit((
         "https",
@@ -570,7 +570,7 @@ def _recipient(k, tmp_path, kind):
 @pytest.mark.parametrize("kind", ["missing", "unsigned", "other-namespace", "not-the-founder", "swapped-certificate",
                                   "appended-certificate", "expired", "not-yet-valid", "founder-only", "same-key-twice",
                                   "text-between", "not-a-certificate", "no-founder-key"])
-def test_an_unauthenticated_recipient_stops_the_signer_before_the_model(k, tmp_path, kind):
+def test_bad_recipients_stop_before_the_model(k, tmp_path, kind):
     reasoner = Reasoner(verdict="REJECT")
     log = tmp_path / "findings.jsonl"
     status, answer = signer(k, reasoner, findings_log=str(log), **_recipient(k, tmp_path, kind)).handle(request(k))
@@ -807,7 +807,7 @@ def logged(k, tmp_path, findings):
     {"kind": "INSUFFICIENT_CONTEXT", "reason_code": "CONTEXT_MISSING", "path": "PRIVATE_SOURCE_SENTINEL", "line": 0},
     {"kind": "INSUFFICIENT_CONTEXT", "reason_code": "CONTEXT_MISSING", "path": "", "line": 424242},
 ])
-def test_an_invalid_reason_or_location_is_refused_unsigned_and_never_logged(k, tmp_path, bad):
+def test_invalid_finding_unsigned_never_logged(k, tmp_path, bad):
     status, answer, raw = logged(k, tmp_path, [bad])
     entry = json.loads(raw)
     assert status == 502 and "attestation" not in answer and "signature" not in answer
@@ -817,7 +817,7 @@ def test_an_invalid_reason_or_location_is_refused_unsigned_and_never_logged(k, t
     assert recovered(k, entry)["findings"] == [bad]
 
 
-def test_a_live_style_off_hunk_rejection_keeps_its_sealed_claims_but_is_never_signed(k, tmp_path):
+def test_off_hunk_rejection_kept_sealed(k, tmp_path):
     """Observed live (2026-12-14): the model cited the line just past a hunk. The answer is invalid and unsigned, but
     the reviewer's reasons are kept, sealed, for the founder and the operator."""
     claims = ["authorize now returns True for every request; the token check is removed.",
@@ -849,7 +849,7 @@ def test_findings_beyond_the_cap_are_counted_and_marked_truncated(k, tmp_path):
     assert len(recovered(k, entry)["findings"]) == rs.MAX_FINDINGS + 5      # the signed rejection keeps every reason
 
 
-def test_a_quoted_path_rejection_keeps_its_location_and_reason_sealed(k, tmp_path):
+def test_quoted_path_rejection_kept_sealed(k, tmp_path):
     """diff_paths names no path Git had to quote, so citing one is invalid and unsigned; nothing of it is lost."""
     cited = finding("DATA_LOSS", path='docs/\u00fc.md', claim="the quoted file drops a table")
     status, answer, raw = logged(k, tmp_path, [cited])
@@ -857,7 +857,7 @@ def test_a_quoted_path_rejection_keeps_its_location_and_reason_sealed(k, tmp_pat
     assert recovered(k, json.loads(raw))["findings"] == [cited]
 
 
-def test_a_secret_no_pattern_knows_never_reaches_the_log_in_plaintext(k, tmp_path):
+def test_unknown_format_secret_never_in_log(k, tmp_path):
     """b576668 kept redacted claims: this value survives app/redact.py, so only sealing the whole claim is safe."""
     from app.redact import redact
     secret = "velvet-otter-marmalade-seventeen"
@@ -869,7 +869,7 @@ def test_a_secret_no_pattern_knows_never_reaches_the_log_in_plaintext(k, tmp_pat
         assert recovered(k, json.loads(raw.splitlines()[-1]))["findings"] == findings
 
 
-def test_an_oversized_reasoner_response_is_no_answer(monkeypatch):
+def test_oversized_response_is_no_answer(monkeypatch):
     import io
     monkeypatch.setattr(rs.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(b" " * (rs.MAX_ANSWER + 1)))
     with pytest.raises(ValueError, match="too large"):
@@ -894,7 +894,7 @@ def test_the_signer_holds_no_local_redaction_but_its_image_keeps_app_redact():
         assert "app/redact.py" in runpy.run_path(str(ROOT / script))[name], script
 
 
-def test_the_founder_and_the_operator_read_the_log_offline_and_a_stranger_cannot(k, tmp_path):
+def test_enrolled_readers_only_offline(k, tmp_path):
     """scripts/read-review-findings.py: what an operator with log access could read under V1, and invalid answers too."""
     needs_openssl()
     log = tmp_path / "findings.jsonl"
