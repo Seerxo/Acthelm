@@ -171,14 +171,18 @@ Plaintext in the findings log: verdict, finding kinds,
 reason codes, changed-path indices, lines, counts, base,
 sha, nonce, fingerprint, packet digest and model.
 
-The reviewer's whole structured answer is kept exactly as
-given, but only as finding_claims_cms: one OpenSSL CMS
+An approval's whole answer is its verdict, the fingerprint
+and an empty findings list (release_gateway.valid_review_output
+accepts nothing else), so the plaintext metadata already holds
+all of it and nothing is sealed.
+
+Any other structured answer is kept exactly as given, but
+only as finding_claims_cms: one OpenSSL CMS
 AuthEnvelopedData (AES-256-GCM, RFC 5083) that each enrolled
 key opens alone. app/review_signer.seal_answer runs the
 image's pinned /usr/bin/openssl; there is no local
 cryptography. Each entry names audit_recipient_sha256, the
-SHA-256 of the exact recipients file used. An approval has no
-findings and nothing sealed.
+SHA-256 of the exact recipients file used.
 
 Plaintext metadata lists at most the first 50 findings
 (MAX_FINDINGS); finding_count and findings_truncated record

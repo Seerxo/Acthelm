@@ -64,7 +64,7 @@ MIN_RECIPIENTS = 2
 
 
 class SealFailed(Exception):
-    """The answer could not be encrypted: nothing is recorded and nothing is signed."""
+    """The answer could not be encrypted: nothing is signed. Only an already invalid answer leaves its metadata."""
 
 
 def _certificates(recipients: bytes) -> list[bytes]:
@@ -293,8 +293,9 @@ class Signer:
             "finding_locations": locations,
             "finding_lines": lines,
             "finding_reasons": reasons,
-            # The exact answer, sealed, never in plaintext; None when the reviewer gave no finding or no answer. Invalid
-            # answers too (often a line just outside a hunk): the operator can still read why, but nothing is signed.
+            # The exact answer, sealed, never in plaintext; None for no answer, or for an approval, whose
+            # whole answer (verdict, fingerprint, no finding) is already in this entry. Invalid answers too (often a
+            # line just outside a hunk): the operator can still read why, but nothing is signed.
             "finding_claims_cms": None,
             "audit_recipient_sha256": recipient[1] if recipient else None,
             "finding_count": count,

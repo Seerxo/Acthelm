@@ -613,9 +613,13 @@ def test_a_recipient_replaced_after_startup_is_refused_at_record_time(k, tmp_pat
 
 def test_an_approval_has_no_sealed_claims_but_names_its_recipient(k, tmp_path):
     log = tmp_path / "findings.jsonl"
-    assert signer(k, Reasoner(), findings_log=str(log)).handle(request(k))[0] == 200
+    status, answer = signer(k, Reasoner(), findings_log=str(log)).handle(request(k))
+    assert status == 200
     entry = json.loads(log.read_text())
     assert entry["finding_claims_cms"] is None and len(entry["audit_recipient_sha256"]) == 64
+    # nothing is lost: the plaintext entry holds the approval's whole answer
+    assert {key: entry[key] for key in ("verdict", "fingerprint", "findings")} == {
+        "verdict": "APPROVE", "fingerprint": answer["attestation"]["fingerprint"], "findings": []}
 
 
 def test_an_invalid_answer_is_recorded_as_invalid_and_never_signed(k, tmp_path):
