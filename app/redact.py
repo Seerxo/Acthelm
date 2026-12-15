@@ -47,14 +47,19 @@ def _jwts(text: str) -> list[tuple[int, int]]:
     spans = []
     for run in _DOTTED.finditer(text):
         parts, position, i = run.group(0).split("."), run.start(), 0
-        starts = [position]
-        for part in parts[:-1]:
-            starts.append(starts[-1] + len(part) + 1)
         while i < len(parts) - 2:
-            if parts[i + 1] and _json_object_segment(parts[i]):
-                spans.append((starts[i], starts[i + 2] + len(parts[i + 2])))
+            size = len(parts[i])
+            if (
+                3 <= size <= _MAX_JWT_HEADER
+                and parts[i + 1]
+                and _json_object_segment(parts[i])
+            ):
+                end = position + size + len(parts[i + 1]) + len(parts[i + 2]) + 2
+                spans.append((position, end))
+                position = end + 1
                 i += 3
             else:
+                position += size + 1
                 i += 1
     return spans
 

@@ -357,7 +357,7 @@ def test_company_merge_strict_path_applies_to_github_casing(env):
     ("Seerxo/seerxo-os", "R_squatter", "not the company repository"),        # a new repository under the old name
     ("seerxo/os", "R_archived", "not the company repository"),
     ("Seerxo/Acthelm", "R_other", "not the company repository"),             # the name without the id
-])
+], ids=["renamed", "squatter", "archived", "name-without-id"])
 def test_company_merge_refuses_an_old_unknown_or_mismatched_identity(env, owner_repo, repo_id, message):
     """The Stage C gates are never skipped because the name GitHub reports changed: every mismatch refuses."""
     res = run(env, {"FAKE_OWNER_REPO": owner_repo, "FAKE_REPO_ID": repo_id, "MERGE_PR_DELETE_BRANCH": "0"})
@@ -429,8 +429,9 @@ def test_company_merge_requires_the_sengi_frontend_run_on_the_exact_head(env):
     (company_runs(company_run(), total=-1), "incomplete"),
     (company_runs(company_run(), total=0), "incomplete"),
     (json.dumps({"workflow_runs": "x"}), "malformed"),
-], ids=lambda v: v.replace(" ", "-") if v in ("missing required workflow run", "not green", "incomplete", "malformed") else "")
-def test_company_merge_refuses_anything_short_of_a_green_sengi_run_on_the_head(env, runs, why):
+], ids=["other-sha", "push", "other-wf", "fork", "no-runs", "running", "failure", "cancelled", "rerun-fail",
+        "total-150", "total-neg", "total-0", "malformed"])
+def test_merge_refuses_short_of_green_sengi(env, runs, why):
     res = company_merge(env, FAKE_RUNS=runs)
     assert res.returncode != 0
     assert why in res.stderr
@@ -465,7 +466,7 @@ def test_circleci_only_base_policy_needs_no_workflow_run(env):
     COMPANY_POLICY.replace('".github/workflows/frontend.yml"', '"../evil.yml"'),
     COMPANY_POLICY.replace('  - ".github/workflows/frontend.yml"\n',
                            '  - ".github/workflows/frontend.yml"\n  - ".github/workflows/frontend.yml"\n'),
-])
+], ids=["absent", "traversal", "duplicate"])
 def test_company_merge_refuses_a_malformed_workflow_policy(env, policy):
     res = company_merge(env, FAKE_POLICY=policy)
     assert res.returncode != 0
@@ -633,7 +634,7 @@ def test_actions_policy_merges_when_frontend_and_python_are_green_on_the_head(en
     ({"head_sha": "b" * 40}, "missing required workflow run"),
     ({"event": "push"}, "missing required workflow run"),
     ({"head_repo": "attacker/fork"}, "missing required workflow run"),
-])
+], ids=["no-run", "failure", "cancelled", "skipped", "running", "other-sha", "push", "fork"])
 def test_actions_policy_refuses_without_a_green_python_run_on_the_head(env, python_run, why):
     rows = [company_run()]
     if python_run is not None:
@@ -704,7 +705,7 @@ def test_b5_fork_pr_without_a_stage_c_publication_never_takes_the_generic_path(e
 @pytest.mark.parametrize("policy, head_repo", [
     (FORK_POLICY, "attacker/os"),                 # any other fork
     (ACTIONS_POLICY, FORK),                       # no fork declared in the trusted base policy
-])
+], ids=["other-fork", "no-fork-declared"])
 def test_b5_pr_from_an_untrusted_head_repository_is_refused_before_ci_is_judged(env, policy, head_repo):
     res = actions_merge(env, *fork_runs(head_repo), policy=policy, FAKE_HEAD_REPO=head_repo)
     assert res.returncode != 0 and "is not trusted" in res.stderr
@@ -756,7 +757,7 @@ def test_b5_a_second_or_self_publish_fork_makes_the_policy_untrusted(env):
     "publish_forks:\n  seerxo/acthelm: seerxo-agent/seerxo-os\npublish_forks:\n  seerxo/acthelm: other/os\n",
     "publish_forks:\n  seerxo/acthelm: seerxo-agent/seerxo-os\n  seerxo/acthelm: Other/os\n",
     "\"publish_forks\":\n  seerxo/acthelm: seerxo-agent/seerxo-os\n",
-])
+], ids=["fork-case", "other-upstream", "flow-map", "false", "duplicate-key", "duplicate-entry", "quoted-key"])
 def test_b5_present_malformed_fork_policy_never_falls_back_to_upstream(env, declaration):
     result = actions_merge(env, policy=ACTIONS_POLICY + declaration)
     assert result.returncode != 0 and "policy" in result.stderr

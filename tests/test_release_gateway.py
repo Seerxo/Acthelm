@@ -1,11 +1,10 @@
 """Independent release gateway: every attack in docs/security/RELEASE_GATEWAY.md is refused, with real ssh-keygen
 signatures from throwaway keys (no real credential is used or needed)."""
-import hashlib
+import itertools
 import json
 import os
 import shutil
 import subprocess
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -46,9 +45,9 @@ def _keys(keys):
 
 
 def signed_review(*, reviewer="codex", key="reviewer", diff=DIFF, nonce=NONCE, sha=SHA, base=PARENT,
-                  output=None, issued=NOW, att_over=None, deps=None):
+                  output=None, issued=NOW, att_over=None, dependencies=None):
     """What company-reasoner returns for one release review: an attestation signed with its reviewer key."""
-    packet = rg.review_packet("seerxo/os", base, sha, diff, nonce, deps)
+    packet = rg.review_packet("seerxo/os", base, sha, diff, nonce, dependencies, payload_digest=DIGEST)
     out = output or {"verdict": "APPROVE", "fingerprint": packet["fingerprint"], "findings": []}
     att = rg.attestation(reviewer, packet, out, issued.isoformat()) | (att_over or {})
     return {"nonce": nonce, "attestation": att, "signature": rg.sign(rg.canonical(att), KEYS[key][0], rg.NS_REVIEW)}
@@ -84,7 +83,21 @@ def facts(**over):
     return {"repository": "seerxo/os", "branch": "main", "sha": SHA, "payload_digest": DIGEST, "changed_paths": LOW,
             "ancestor_of_parent": True, "diff": DIFF, "inputs_digest": INPUTS, "driver_bound": True,
             "driver_sha256": DRIVER, "images_present": True, "anchored_images": True,
+            "lock": "fixture-dependency==1.0\n", "build_record": RUNNING_RECORD,
             "migration_heads": {"abc123def456"}, "parent_migration_heads": {"abc123def456"}} | over
+
+
+def locked(lock: str) -> dict:
+    """Host facts for a release reusing the running images, whose founder record measured exactly what `lock` installs."""
+    packages = sorted([n, v] for n, v in rg.applicable_packages(rg.parse_pins(lock)).items())
+    return facts(lock=lock, build_record=RUNNING_RECORD | {"installed": {"image": bound(PARENT)["api"],
+                                                                         "packages": packages}})
+
+
+def scope_of(host: dict) -> dict:
+    """What an observation must cover for these host facts (rg.observation_scope), as the host rebuilds it."""
+    return rg.observation_scope(host["build_record"]["installed"], host["inputs_digest"], host.get("lock"),
+                                host.get("previous_lock"))
 
 
 def image(component: str, sha: str) -> str:
@@ -139,6 +152,12 @@ class Production:
 
 STATE = {"last_sequence": 6, "last_sha": PARENT, "seen": [], "images": images(PARENT), "configs": configs(),
          "bound_images": bound(PARENT), "bound_inputs": INPUTS, "bound_driver_sha256": DRIVER}
+# The founder's build record for the running images: prepared (and measured) for the running release, PARENT; a
+# release that reuses them keeps this record as it is.
+RUNNING_RECORD = {"status": "ready", "inputs_digest": INPUTS, "images": bound(PARENT), "recipe": "founder",
+                  "attempt": 1, "built_at": NOW.isoformat(), "built_from_sha": PARENT,
+                  "installed": {"image": bound(PARENT)["api"],
+                                "packages": [["fixture-dependency", "1.0"], ["pip", "25.0.1"]]}}
 
 
 def seed(ledger: Path, state: dict) -> None:
@@ -151,8 +170,31 @@ def seed(ledger: Path, state: dict) -> None:
         "configs": state.get("configs"), "at": NOW.isoformat()}) + b"\n")
 
 
+def moves(ledger) -> list[str]:
+    """The release moves in the history; observation imports (the host's, before any transaction) interleave them."""
+    return [e["event"] for e in rg.read_history(ledger) if e["event"] in rg.MOVES]
+
+
+def observed(keys, ledger, sha, vulnerable=None, *, at=NOW, scope=None) -> dict:
+    """The gateway's signed observation for `sha` (its OSV query made `at`, over `scope`: by default what facts()
+    needs), imported by the host, as a manifest's evidence["dependencies"]."""
+    statement = rg.observation_envelope(vulnerable or {}, host_id="host-1", repository="seerxo/os", branch="main",
+                                        candidate_sha=sha, sequence=len(rg.observation_imports(ledger)) + 1,
+                                        issued_at=at, queried_at=at.isoformat(), response_sha256="d" * 64,
+                                        scope=scope or scope_of(facts()))
+    raw = rg.observation_envelope_file(statement, rg.sign(statement, keys["gateway"][0], rg.NS_OBSERVATION))
+    ack = rg.import_dependency_observation_envelope(ledger, raw, gateway_key=keys["gateway"][1], host_id="host-1",
+                                                    repository="seerxo/os", branch="main", now=at)
+    return {k: ack[k] for k in ("envelope_sha256", "record_sha256", "observations_sha256", "queried_at",
+                                "response_sha256")} | {
+        "sequence": ack["observation_sequence"], "vulnerable": rg.merge_vulnerability_observations(vulnerable or {})}
+
+
 def transact(keys, ledger, m, signer="gateway", *, policy_over=None, min_version=None, apply=lambda m: None,
-             host=None, prod=None):
+             host=None, prod=None, now=NOW):
+    if "dependencies" not in m["evidence"] and ledger.exists() and rg.history_path(ledger).exists():
+        # In place, as the gateway attaches it before signing: callers hash `m` themselves (pending, seen, replay).
+        m["evidence"]["dependencies"] = observed(keys, ledger, m["sha"], scope=scope_of(host or facts()))
     raw = rg.canonical(m)
     praw, psig = signed_policy(keys, **(policy_over or {}))
     prod = prod or Production.from_state(
@@ -163,7 +205,7 @@ def transact(keys, ledger, m, signer="gateway", *, policy_over=None, min_version
         prod.deploy(manifest["sha"], manifest["images"])
     return rg.release_transaction(ledger, raw, rg.sign(raw, keys[signer][0], rg.NS_RELEASE), policy_bytes=praw,
                                   policy_sig=psig, founder_key=keys["founder"][1], host_facts=host or facts(),
-                                  now=NOW, apply=deploy, observe=prod.observe)
+                                  now=now, apply=deploy, observe=prod.observe)
 
 
 def release(keys, policy, m, signer="gateway", *, host=None, state=None, namespace=rg.NS_RELEASE, raw=None):
@@ -255,7 +297,7 @@ def test_understating_the_changed_paths_cannot_hide_a_high_risk_change(keys, pol
                                   "docs/../scripts/x.sh", "./docs/x.md", "docs/\u00e9.md", '"docs/x.md"', "docs//x.md",
                                   ".github/workflows/ci.yml", "agents/release_policy.json", "scripts/deploy-company-os.sh",
                                   "app/release_gateway.py", "app/stage_c_worker.py", "migrations/versions/x.py",
-                                  "docker-compose.yml", "requirements.txt", "CLAUDE.md", "app/api_auth.py"], ids=['auth-package', 'app-init', 'models', 'native-auth', 'skill', 'test-config', 'desk-src', 'desk-static', 'gateway-doc', 'parent-path', 'dot-path', 'unicode', 'quoted', 'empty-part', 'ci', 'policy', 'deploy', 'gateway-code', 'stagec-worker', 'migration', 'compose', 'requirements', 'claude', 'flat-auth'])
+                                  "docker-compose.yml", "requirements.txt", "CLAUDE.md", "app/api_auth.py"], ids=itertools.count())
 def test_the_gateway_cannot_release_a_high_risk_path(keys, policy, path):
     paths = [*LOW, path]
     m = manifest(changed_paths=paths)
@@ -316,14 +358,14 @@ def test_without_passing_trusted_checks_for_this_exact_payload_nothing_ships(key
     (lambda: signed_review(sha=OTHER), "another diff"),
     (lambda: signed_review(base=OTHER), "another diff"),
     (lambda: signed_review(output={"verdict": "REJECT", "fingerprint": rg.review_packet(
-        "seerxo/os", PARENT, SHA, DIFF, NONCE)["fingerprint"], "findings": ["no"]}), "does not approve"),
+        "seerxo/os", PARENT, SHA, DIFF, NONCE, payload_digest=DIGEST)["fingerprint"], "findings": ["no"]}), "does not approve"),
     (lambda: signed_review(output={"verdict": "APPROVE", "fingerprint": "f" * 64, "findings": []}), "does not approve"),
     (lambda: signed_review(att_over={"prompt_sha256": "0" * 64}), "other instructions"),
     (lambda: signed_review(issued=NOW - timedelta(days=2)), "stale"),
     (lambda: signed_review(issued=NOW + timedelta(hours=1)), "future"),
     (lambda: signed_review(att_over={"extra": 1}), "fields"),
-], ids=['missing', 'list', 'nonce-shape', 'agent-key', 'founder-key', 'reviewer', 'reviewer-case', 'nonce', 'diff', 'sha', 'base', 'reject', 'fingerprint', 'prompt', 'stale', 'future', 'extra'])
-def test_a_signed_independent_review_of_this_exact_diff_is_required(keys, policy, review, why):
+], ids=itertools.count())
+def test_signed_indep_review_required(keys, policy, review, why):
     m = manifest()
     m["evidence"] = m["evidence"] | {"review": review()}
     refused(why, rg.gateway_approve, m, policy, now=NOW, diff=DIFF)
@@ -387,7 +429,8 @@ def test_only_a_founder_signed_policy_counts(keys):
     ({"coders": ["codex"]}, "disjoint"),
     ({"reviewer_keys": {"founder": "ssh-ed25519 AAAA"}}, "disjoint"),
     ({"reviewer_keys": {"codex": ""}}, "disjoint"),
-])
+], ids=["checks-off", "review-off", "extra-field", "auto-str", "no-hi-risk", "checks-str", "max-str",
+        "max-zero", "no-gw-key", "no-reviewer", "coder-codex", "rev-founder", "rev-empty"])
 def test_even_a_founder_signed_policy_cannot_remove_the_floor(keys, over, why):
     raw, sig = signed_policy(keys, **over)
     refused(why, rg.load_policy, raw, sig, keys["founder"][1])
@@ -403,7 +446,8 @@ def test_the_gateway_key_cannot_be_the_founder_key(keys):
     ({"approver": "agent"}, "approver"), ({"version": 3}, "version"), ({"payload_digest": "x"}, "sha256"),
     ({"sequence": True}, "positive"), ({"policy_version": True}, "integer"), ({"repository": ["seerxo/os"]}, "strings"),
     ({"issued_at": 5}, "ISO-8601"), ({"issued_at": "yesterday"}, "ISO-8601"), ({"evidence": ["x"]}, "object"),
-])
+], ids=["sha-upper", "mig-bad", "seq-zero", "approver", "version", "digest", "seq-bool", "polver-bool",
+        "repo-list", "issued-int", "issued-str", "evid-list"])
 def test_malformed_manifests_are_refused_before_any_signature_work(keys, policy, over, why):
     refused(why, release, keys, policy, manifest(**over))
 
@@ -538,7 +582,7 @@ def test_production_that_is_not_exactly_the_recorded_release_blocks_everything(k
     before = ledger.read_text()
     refused("BLOCKED", transact, keys, ledger, manifest(), prod=prod)
     refused("BLOCKED", transact, keys, ledger, manifest(approver="founder"), "founder", prod=prod)
-    assert ledger.read_text() == before and [e["event"] for e in rg.read_history(ledger)] == ["bootstrap"]   # nothing written
+    assert ledger.read_text() == before and moves(ledger) == ["bootstrap"]   # nothing written
 
 
 def test_a_ledger_without_recorded_image_identity_blocks(keys, tmp_path):
@@ -553,12 +597,14 @@ def test_production_must_run_exactly_the_release_after_apply_or_the_ledger_stays
     def half_deployed(m):
         prod.deploy(m["sha"])
         prod.running["reasoner"] = {"image": image("reasoner", PARENT), "git_sha": PARENT}   # one did not switch
+    m = manifest()
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA)
     with pytest.raises(RuntimeError, match="does not run the release after apply"):
-        rg.release_transaction(ledger, rg.canonical(manifest()), rg.sign(rg.canonical(manifest()),
+        rg.release_transaction(ledger, rg.canonical(m), rg.sign(rg.canonical(m),
                                keys["gateway"][0], rg.NS_RELEASE), policy_bytes=signed_policy(keys)[0],
                                policy_sig=signed_policy(keys)[1], founder_key=keys["founder"][1],
                                host_facts=facts(), now=NOW, apply=half_deployed, observe=prod.observe)
-    assert json.loads(ledger.read_text())["pending"] and [e["event"] for e in rg.read_history(ledger)] == ["bootstrap"]
+    assert json.loads(ledger.read_text())["pending"] and moves(ledger) == ["bootstrap"]
 
 
 def test_an_applied_release_records_the_new_image_identity(keys, tmp_path):
@@ -567,7 +613,7 @@ def test_an_applied_release_records_the_new_image_identity(keys, tmp_path):
     state = json.loads(ledger.read_text())
     assert state["last_sha"] == SHA and state["images"] == images(PARENT)      # no image input changed
     assert state["bound_images"] == bound(PARENT) and state["bound_inputs"] == INPUTS
-    assert [e["event"] for e in rg.read_history(ledger)] == ["bootstrap", "applied"]
+    assert moves(ledger) == ["bootstrap", "applied"]
 
 
 # --------------------------------------------------------------------------- founder bootstrap
@@ -598,9 +644,9 @@ def test_a_founder_signed_bootstrap_matching_production_establishes_the_baseline
     state = do_bootstrap(keys, ledger, statement(keys))
     assert state["last_sha"] == PARENT and state["images"] == images(PARENT) and state["last_sequence"] == 0
     assert "bound_images" not in state                                   # the old verifier never bound an image
-    assert [e["event"] for e in rg.read_history(ledger)] == ["bootstrap"]
+    assert moves(ledger) == ["bootstrap"]
     refused("no bound release runs on this host", transact, keys, ledger, manifest(sequence=1))
-    record = {"status": "ready", "inputs_digest": INPUTS, "images": bound(PARENT)}
+    record = RUNNING_RECORD | {"built_from_sha": SHA}      # new images: prepared and measured for this commit
     assert transact(keys, ledger, manifest(sequence=1, approver="founder"), "founder",
                     host=facts(build_record=record))["sha"] == SHA      # the first release binds the images
     after = manifest(sequence=2, parent_sha=SHA,
@@ -624,7 +670,7 @@ def test_a_founder_signed_bootstrap_matching_production_establishes_the_baseline
     (lambda k: statement(k, images={"api": image("api", PARENT)}), "image ID"),
     (lambda k: statement(k, nonce="1"), "nonce"),
     (lambda k: statement(k, extra=1), "shape"),
-], ids=['gateway-key', 'policy-ns', 'recovery-ns', 'host', 'repo', 'policy', 'expired', 'future', 'sha', 'images', 'image-shape', 'nonce', 'extra'])
+], ids=itertools.count())
 def test_an_invalid_bootstrap_is_refused_and_writes_nothing(keys, tmp_path, make, why):
     ledger = tmp_path / "ledger.json"
     refused(why, do_bootstrap, keys, ledger, make(keys))
@@ -652,7 +698,7 @@ def lose_ledger_after_one_release(keys, tmp_path):
     do_bootstrap(keys, ledger, statement(keys))
     m = manifest(sequence=1, approver="founder")
     prod = Production(PARENT)
-    record = {"status": "ready", "inputs_digest": INPUTS, "images": bound(PARENT)}
+    record = RUNNING_RECORD | {"built_from_sha": SHA}      # new images: prepared and measured for this commit
     transact(keys, ledger, m, "founder", host=facts(build_record=record), prod=prod)
     ledger.unlink()
     return ledger, m, prod
@@ -676,7 +722,7 @@ def test_recovery_rebuilds_seen_and_the_sequence_floor_so_nothing_replays(keys, 
     assert state["last_sha"] == SHA and state["last_sequence"] == 1 and state["images"] == images(PARENT)
     assert state["bound_images"] == bound(PARENT) and state["bound_inputs"] == INPUTS
     refused("replay", transact, keys, ledger, m, "founder", prod=prod)                # the applied manifest stays used
-    assert [e["event"] for e in rg.read_history(ledger)] == ["bootstrap", "applied", "recovery"]
+    assert moves(ledger) == ["bootstrap", "applied", "recovery"]
 
 
 @pytest.mark.parametrize("over, why", [
@@ -684,7 +730,7 @@ def test_recovery_rebuilds_seen_and_the_sequence_floor_so_nothing_replays(keys, 
     ({"last_sequence": 0}, "lower the release sequence"),
     ({"last_sha": PARENT}, "does not match the recovery"),   # production runs SHA
     ({"host_id": "ffff" * 8}, "another host"),
-])
+], ids=["history", "seq-lower", "sha-parent", "other-host"])
 def test_an_invalid_recovery_is_refused(keys, tmp_path, over, why):
     ledger, _, prod = lose_ledger_after_one_release(keys, tmp_path)
     _, run = recovery(keys, ledger, prod, **over)
@@ -823,7 +869,7 @@ def test_nothing_the_release_ships_is_low_risk_under_the_proposed_policy():
 # --------------------------------------------------------------------------- P1-3: the reviewer judges, policy classifies
 
 HIGH = ["migrations/versions/x.py", "app/api_auth.py", "scripts/deploy-company-os.sh"]
-REJECTED = {"verdict": "REJECT", "fingerprint": rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)["fingerprint"],
+REJECTED = {"verdict": "REJECT", "fingerprint": rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, payload_digest=DIGEST)["fingerprint"],
             "findings": ["drops a column without a backup"]}
 
 
@@ -833,10 +879,8 @@ def test_the_reviewer_is_told_to_judge_the_diff_not_its_category_or_its_approval
     assert "migration" in prompt and "rollback" in prompt               # ...but named for extra care
     assert "signature" in prompt and "never a reason to approve" in prompt
     assert rg.REVIEW_PROMPT_SHA256 == __import__("hashlib").sha256(rg.RELEASE_REVIEW_PROMPT.encode()).hexdigest()
-    # The packet carries no approval or risk state the reviewer could lean on.
-    assert rg.PACKET_FIELDS == {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff", "dependencies"}
-    # Additive: the dependency evidence is named as gateway/host-produced; the diff's own text stays a claim.
-    assert '"dependencies" field' in rg.RELEASE_REVIEW_PROMPT and "remain claims" in rg.RELEASE_REVIEW_PROMPT
+    # The packet carries no approval or risk state the reviewer could lean on; trusted_checks is test evidence only.
+    assert rg.PACKET_FIELDS == {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff", "trusted_checks"}
 
 
 def test_high_risk_with_founder_signature_and_reviewer_approve_is_accepted(keys, policy):
@@ -859,7 +903,7 @@ def test_high_risk_without_the_founder_signature_is_refused(keys, policy):
     (lambda: signed_review(diff=DIFF + "+more\n"), "another diff"),
     (lambda: signed_review(att_over={"prompt_sha256": "0" * 64}), "other instructions"),
     (lambda: None, "independent review missing"),
-])
+], ids=["rejected", "agent-key", "founder-key", "other-diff", "other-prompt", "no-review"])
 def test_high_risk_founder_signed_but_without_a_valid_approving_review_is_refused(keys, policy, review, why):
     m = manifest(changed_paths=HIGH, migration_to="abcdef012345", approver="founder")
     m["evidence"] = m["evidence"] | {"review": review()}
@@ -911,7 +955,7 @@ def test_bootstrap_records_the_observed_configuration(keys, tmp_path):
     ({"api": "0" * 64}, "configuration digest"),                               # the statement itself is checked
     ({c: "not-hex" for c in rg.COMPONENTS}, "configuration digest"),
     ({**configs(), "worker": "f" * 64}, "does not match the bootstrap"),       # production runs another config
-])
+], ids=["api-only", "not-hex", "worker-diff"])
 def test_the_bootstrap_statement_must_name_the_running_configuration(keys, tmp_path, bad, why):
     ledger = tmp_path / "ledger.json"
     refused(why, do_bootstrap, keys, ledger, statement(keys, configs=bad))
@@ -1011,7 +1055,8 @@ def test_reconcile_an_applied_release_records_what_runs(keys, tmp_path):
     (lambda k, d: reconcile_statement(k, d, configs={**configs(), "api": "e" * 64}), "does not match"),
     (lambda k, d: reconcile_statement(k, d, host_id="ffff" * 8), "another host"),
     (lambda k, d: reconcile_statement(k, d, expires_at=(NOW - timedelta(seconds=1)).isoformat()), "expired"),
-])
+], ids=["ns-recovery", "ns-bootstrap", "other-digest", "bad-outcome", "applied-parent", "applied-sha",
+        "sha-unrecorded", "config-diff", "other-host", "expired"])
 def test_an_invalid_reconcile_is_refused_and_changes_nothing(keys, tmp_path, make, why):
     ledger, _, digest, prod = pending_after_failed_apply(keys, tmp_path)
     before = ledger.read_text()
@@ -1132,7 +1177,7 @@ def test_a_held_lock_is_a_bounded_clean_refusal_with_nothing_written(keys, tmp_p
     finally:
         os.close(holder)
     assert time.monotonic() - started < 5 and applied == [] and ledger.read_text() == before
-    assert [e["event"] for e in rg.read_history(ledger)] == ["bootstrap"]          # nothing appended
+    assert moves(ledger) == ["bootstrap"]          # nothing appended
     assert rg.LOCK_TIMEOUT_S > 0                                        # production value is finite as well
 
 
@@ -1174,7 +1219,7 @@ def test_a_rollback_needs_the_founder_and_the_reviewer(keys, policy):
     refused("rollback needs the founder", rg.gateway_approve, manifest(rollback_to=OTHER), policy, now=NOW,
             diff=DIFF)
     evidence = manifest()["evidence"] | {"review": signed_review(output={"verdict": "REJECT", "fingerprint": rg.review_packet(
-        "seerxo/os", PARENT, SHA, DIFF, NONCE)["fingerprint"], "findings": ["no"]})}
+        "seerxo/os", PARENT, SHA, DIFF, NONCE, payload_digest=DIGEST)["fingerprint"], "findings": ["no"]})}
     refused("does not approve", rollback, keys, policy, lambda: [applied_event()], evidence=evidence)
 
 
@@ -1186,7 +1231,7 @@ def test_an_applied_release_records_its_bound_images_for_later_rollbacks(keys, t
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
     transact(keys, ledger, manifest())
-    _, event = rg.read_history(ledger)
+    event, = [e for e in rg.read_history(ledger) if e["event"] in rg.MOVES][1:]
     assert event["event"] == "applied" and event["sha"] == SHA and event["payload_digest"] == DIGEST
     assert event["bound_images"] == bound(PARENT) and event["inputs_digest"] == INPUTS
     assert event["driver_sha256"] == DRIVER
@@ -1205,7 +1250,7 @@ def applied_once(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     do_bootstrap(keys, ledger, statement(keys))
     prod = Production(PARENT)
-    record = {"status": "ready", "inputs_digest": INPUTS, "images": bound(PARENT)}
+    record = RUNNING_RECORD | {"built_from_sha": SHA}      # new images: prepared and measured for this commit
     transact(keys, ledger, manifest(sequence=1, approver="founder"), "founder", host=facts(build_record=record),
              prod=prod)                                          # production runs SHA (payload DIGEST), sequence 1
     return ledger, prod
@@ -1238,7 +1283,7 @@ def do_rebase(keys, ledger, prod, raw_sig, *, policy=None, facts_over=None):
 
 def new_chain_manifest(keys, sha=OTHER, approver="founder"):
     """A release from the new repository: its parent is the rebase base, its review covers the host's diff."""
-    packet = rg.review_packet(NEW_REPO, SHA, sha, DIFF, NONCE)            # the diff starts from what runs (SHA)
+    packet = rg.review_packet(NEW_REPO, SHA, sha, DIFF, NONCE, payload_digest=DIGEST)            # the diff starts from what runs (SHA)
     att = rg.attestation("codex", packet, {"verdict": "APPROVE", "fingerprint": packet["fingerprint"],
                                            "findings": []}, NOW.isoformat())
     m = manifest(repository=NEW_REPO, parent_sha=BASE, sha=sha, sequence=2, policy_version=2, approver=approver)
@@ -1294,7 +1339,7 @@ def test_a_rebase_moves_the_chain_without_deploying_and_only_the_founder_continu
     (lambda k, l: rebase_statement(k, l, base_sha="main"), "40-hex"),
     (lambda k, l: rebase_statement(k, l, expires_at=(NOW - timedelta(seconds=1)).isoformat()), "expired"),
     (lambda k, l: rebase_statement(k, l, host_id="ffff" * 8), "another host"),
-], ids=['recovery-ns', 'release-ns', 'bootstrap-ns', 'gateway-key', 'kind', 'extra', 'repo', 'policy', 'old-sha', 'sequence', 'bool-sequence', 'history', 'images', 'payload', 'old-repo', 'base-sha', 'expired', 'host'])
+], ids=itertools.count())
 def test_an_invalid_rebase_is_refused_and_writes_nothing(keys, tmp_path, make, why):
     ledger, prod = applied_once(keys, tmp_path)
     before, history = ledger.read_text(), rg.history_path(ledger).read_text()
@@ -1309,7 +1354,7 @@ def test_an_invalid_rebase_is_refused_and_writes_nothing(keys, tmp_path, make, w
     ({"old_payload_digest": "0" * 64}, "old clone's payload"),           # old clone drifted from what was recorded
     ({"old_payload_digest": None}, "old clone's payload"),
     ({"old_repository": "evil/os"}, "another old repository"),
-])
+], ids=["off-main", "old-missing", "payload-diff", "payload-none", "old-repo"])
 def test_the_host_git_evidence_must_bind_the_running_release_and_the_new_chain(keys, tmp_path, facts_over, why):
     ledger, prod = applied_once(keys, tmp_path)
     refused(why, do_rebase, keys, ledger, prod, rebase_statement(keys, ledger), facts_over=facts_over)
@@ -1370,7 +1415,7 @@ def test_a_rebase_statement_is_single_use_and_a_rebase_back_needs_a_still_newer_
                             old_repository=NEW_REPO)
     state = do_rebase(keys, ledger, prod, back, policy=v3, facts_over={"old_repository": NEW_REPO})
     assert state["chain_base"] == SHA and state["min_policy_version"] == 3
-    assert [e["event"] for e in rg.read_history(ledger)][-2:] == ["rebase", "rebase"]
+    assert moves(ledger)[-2:] == ["rebase", "rebase"]
     assert len(list(ledger.parent.glob("ledger.json.pre-rebase-1-*"))) == 2              # one copy per rebase
 
 
@@ -1409,9 +1454,12 @@ def test_recovery_after_a_release_on_the_new_chain_has_no_chain_base(keys, tmp_p
     assert "chain_base" not in run()
 
 
-def test_the_diff_scope_is_the_payload_only_across_histories():
+def test_the_diff_scope_includes_payload_and_recipe_across_histories():
     assert rg.diff_scope({"last_sha": SHA}) == ()
-    assert rg.diff_scope({"last_sha": SHA, "chain_base": BASE}) == ("--", *rg.DEPLOY_PATHS)
+    scope = rg.diff_scope({"last_sha": SHA, "chain_base": BASE})
+    assert scope == ("--", *rg.DEPLOY_PATHS, "requirements.in")
+    assert set(rg.RECIPE_PATHS) <= set(scope)
+    assert "requirements.in" not in rg.DEPLOY_PATHS
 
 
 def test_a_ledger_behind_its_own_history_cannot_be_rebased(keys, tmp_path):
@@ -1419,7 +1467,8 @@ def test_a_ledger_behind_its_own_history_cannot_be_rebased(keys, tmp_path):
     state = json.loads(ledger.read_text())
     history = rg.history_path(ledger)
     events = rg.read_history(ledger)
-    history.write_bytes(b"".join(rg.canonical(e | {"policy_version": 5}) + b"\n" for e in events))   # e.g. an old copy
+    history.write_bytes(b"".join(rg.canonical(e | {"policy_version": 5} if e["event"] in rg.MOVES else e) + b"\n"
+                                 for e in events))                                                  # e.g. an old copy
     ledger.write_text(json.dumps(state))                                                            # restored over it
     refused("behind its own history", do_rebase, keys, ledger, prod, rebase_statement(keys, ledger))
 
@@ -1430,7 +1479,7 @@ def test_a_release_recorded_by_an_applied_reconcile_can_still_be_rebased(keys, t
     ledger, prod = applied_once(keys, tmp_path)
     m = manifest(sequence=2, parent_sha=SHA, sha=OTHER, approver="founder")
     m["evidence"]["trusted_checks"]["sha"] = OTHER
-    packet = rg.review_packet("seerxo/os", SHA, OTHER, DIFF, NONCE)
+    packet = rg.review_packet("seerxo/os", SHA, OTHER, DIFF, NONCE, payload_digest=DIGEST)
     att = rg.attestation("codex", packet, {"verdict": "APPROVE", "fingerprint": packet["fingerprint"],
                                            "findings": []}, NOW.isoformat())
     m["evidence"]["review"] = {"nonce": NONCE, "attestation": att,
@@ -1460,13 +1509,14 @@ def test_a_release_recorded_by_an_applied_reconcile_can_still_be_rebased(keys, t
 @pytest.mark.parametrize("tamper, why", [
     (lambda events: events[:-1], "differs from its history"),                       # history restored one step back
     (lambda events: [], "history is missing"),                                      # history lost, ledger intact
-])
+], ids=["one-behind", "lost"])
 def test_a_history_behind_its_ledger_blocks_every_release(keys, tmp_path, tamper, why):
     ledger, prod = applied_once(keys, tmp_path)
     events = rg.read_history(ledger)
     rg.history_path(ledger).write_bytes(b"".join(rg.canonical(e) + b"\n" for e in tamper(events)))
-    refused(why, transact, keys, ledger, manifest(sequence=2, parent_sha=SHA, sha=OTHER), prod=prod,
-            host=facts(sha=OTHER))
+    m = manifest(sequence=2, parent_sha=SHA, sha=OTHER)
+    m["evidence"]["dependencies"] = {}              # the history check refuses before any receipt is read
+    refused(why, transact, keys, ledger, m, prod=prod, host=facts(sha=OTHER))
     refused(why, do_rebase, keys, ledger, prod, rebase_statement(keys, ledger))
 
 
@@ -1500,1023 +1550,542 @@ def test_a_reconcile_statement_already_in_history_is_refused_even_if_the_ledger_
     refused("already in the release history", rg.reconcile, ledger, raw, sig, **args)
 
 
-# --------------------------------------------------------------------------- dependency evidence (R-ev)
+# --------------------------------------------------------------------------- E06: dependency observation persistence
 
-H = "--hash=sha256:" + "ab" * 32
-LOCK = (f"# lock\na==1.0 \\\n    {H} \\\n    {H.replace('ab', 'cd')}\n"          # uv's hashed format
-        f"b_x==2.0 ; sys_platform == 'win32' {H}\nc==3 ; python_version < '3.14' \\\n    {H}\n")
-RUNNING_LOCK = "a==0.9\nb_x==2.0 ; sys_platform == 'win32'\nc==3 ; python_version < '3.14'\n"
-GOOD = [["a", "1.0"], ["c", "3"], ["pip", "25.0.1"]]
-PINS = rg.parse_pins(LOCK)
-RECIPE = ["requirements.txt"]
-
-
-def deps(**over):
-    return {"sha": SHA, "inputs_digest": INPUTS,
-            "install": {"status": "ready", "recipe": "founder", "attempt": 1, "built_at": NOW.isoformat(),
-                        "built_from_sha": SHA},
-            "installed": {"image": bound(PARENT)["api"], "packages": GOOD},
-            "pins": PINS, "pins_changed": [["a", "0.9", "1.0"]],
-            "osv": {"source": "api.osv.dev", "queried_at": NOW.isoformat(), "response_sha256": "ab" * 32,
-                    "vulnerable": {"a==0.9": ["GHSA-x"]}},
-            "provenance": {"source": "pypi.org", "queried_at": NOW.isoformat(), "response_sha256": "cd" * 32,
-                           "pins": 3, "hashes": 4}} | over
-
-
-def dep_release(keys, policy, d, *, reviewed="same", paths=RECIPE, record=None, **host):
-    """A founder-signed release whose review saw `reviewed` (default: `d`) and whose manifest carries `d`."""
-    seen = d if reviewed == "same" else reviewed
-    m = manifest(changed_paths=paths, approver="founder")
-    m["evidence"] |= {"review": signed_review(deps=seen), "dependencies": d}
-    installed = (d or deps())["installed"]
-    rec = {"inputs_digest": INPUTS, **deps()["install"],
-           "installed": installed} if record is None else record
-    lock = {"running": RUNNING_LOCK, "release": LOCK}
-    return release(keys, policy, m, "founder",
-                   host=facts(changed_paths=paths, build_record=rec, requirements=lock) | host)
-
-
-def test_deps_pins():
-    assert PINS[:2] == [["a", "1.0", ""], ["b-x", "2.0", "sys_platform == 'win32'"]]
-    assert rg.pins_changed(PINS, rg.parse_pins("a==1.0\nc==3\n")) == [         # a marker-only edit is a change
-        ["b-x", "2.0 ; sys_platform == 'win32'", None], ["c", "3 ; python_version < '3.14'", "3"]]
-    for text in ("a>=1\n", "a==1\n-r x.txt\n", "-e .\n", "a[x]==1\n", "a==1\nA==2\n", "# c\n", "a==1 junk\n",
-                 "a==1 \\\n"):
-        refused("not an exact == pin|pins a name twice|ends inside", rg.parse_pins, text)
-
-
-def test_parse_pins_reads_the_hashed_lock_and_nothing_else():
-    """Option C: the lock is uv's hash-pinned format (continuation lines of --hash=sha256 options, markers). The
-    gateway and host read it as the same [name, version, marker] rows; every other option, a malformed hash, a
-    comment or blank line inside a continuation, or a dangling continuation is refused; a release lock must carry a
-    hash on every pin (hashed=True)."""
-    assert rg.parse_pins(LOCK, hashed=True) == PINS == rg.parse_pins(LOCK.replace(" \\\n    ", " "))
-    assert PINS[0] == ["a", "1.0", ""] and PINS[2] == ["c", "3", "python_version < '3.14'"]
-    assert [len(h) for _, h in rg.parse_lock(LOCK)] == [2, 1, 1]
-    assert len(rg.parse_pins((ROOT / "requirements.txt").read_text())) == 51     # the running format still reads
-    for text in (f"a==1 \\\n    --hash=md5:{'ab' * 16}\n", f"a==1 \\\n    --hash=sha256:{'ab' * 31}\n",
-                 f"a==1 {H} --index-url https://x\n", f"a==1 ; python_version >= '3' --index-url x {H}\n",
-                 f"a==1 \\\n    # c\n    {H}\n", f"a==1 \\\n\n    {H}\n", f"a==1 # c \\\n    {H}\n",
-                 f"a==1 \\\n    {H} \\\n", f"{H}\n", f"a==1 {H}\nA==2 {H}\n",
-                 f"a==1 {H}\nb==2 \\\n",                                           # a dangling last pin
-                 f"a==1 \\\n    ; python_version >= '3' # c\n"):                      # a comment in a continuation
-        refused("not an exact == pin|pins a name twice|continu", rg.parse_pins, text)
-    refused("without --hash", rg.parse_pins, f"a==1 {H}\nb==2\n", hashed=True)
-    assert rg.parse_pins(f"a==1 {H}\nb==2\n") == [["a", "1", ""], ["b", "2", ""]]     # the running lock may predate
-
-
-def _wheel(directory, name, version, requires=()):
-    """A minimal valid wheel built offline; returns its path and sha256."""
-    import base64
+def _observation_recovery(keys, ledger, observations, *, digest=None, **over):
     import hashlib
-    import zipfile
-    meta = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
-    meta += "".join(f"Requires-Dist: {r}\n" for r in requires)
-    files = {f"{name}/__init__.py": b"", f"{name}-{version}.dist-info/METADATA": meta.encode(),
-             f"{name}-{version}.dist-info/WHEEL": b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\n"
-                                                    b"Tag: py3-none-any\n"}
-    def digest(d):
-        return base64.urlsafe_b64encode(hashlib.sha256(d).digest()).rstrip(b"=").decode()
-    record = "".join(f"{n},sha256={digest(d)},{len(d)}\n" for n, d in files.items())
-    record += f"{name}-{version}.dist-info/RECORD,,\n"
-    path = directory / f"{name}-{version}-py3-none-any.whl"
-    with zipfile.ZipFile(path, "w") as z:
-        for n, d in files.items():
-            z.writestr(n, d)
-        z.writestr(f"{name}-{version}.dist-info/RECORD", record)
-    return path, hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def test_pip_hash_checking_refuses_a_changed_artifact_and_an_unlocked_dependency(tmp_path):
-    """Option C, what pip itself enforces with the install line's options (offline, local wheels): the locked
-    artifact installs; one whose bytes differ from the locked hash is refused; a dependency the lock does not pin
-    (with a hash) is refused instead of being resolved."""
-    wheels = tmp_path / "wheels"
-    wheels.mkdir()
-    _, good = _wheel(wheels, "alpha", "1.0")
-    _, beta = _wheel(wheels, "beta", "1.0", requires=["gamma==1.0"])
-    _wheel(wheels, "gamma", "1.0")
-
-    def install(lock):
-        (tmp_path / "req.txt").write_text(lock)
-        return subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--find-links", str(wheels),
-                               "--disable-pip-version-check", "--no-cache-dir", "--no-compile", "--require-hashes",
-                               "--only-binary=:all:", "--target", str(tmp_path / f"t{len(lock)}"), "-r",
-                               str(tmp_path / "req.txt")], capture_output=True, text=True, timeout=120)
-    assert install(f"alpha==1.0 \\\n    --hash=sha256:{good}\n").returncode == 0
-    bad = install(f"alpha==1.0 \\\n    --hash=sha256:{'0' * 64}\n")
-    assert bad.returncode != 0 and "DO NOT MATCH THE HASHES" in bad.stderr.upper()
-    unlocked = install(f"beta==1.0 \\\n    --hash=sha256:{beta}\n")
-    assert unlocked.returncode != 0 and "gamma" in unlocked.stderr.lower()
-    assert rg.parse_pins(f"alpha==1.0 --hash=sha256:{good}\n", hashed=True) == [["alpha", "1.0", ""]]
-
-
-def test_deps_inventory():
-    """Exactly the pins whose markers hold on the target plus the base image's own packages, nothing else."""
-    for packages, ok in [(GOOD, True),
-                         (GOOD + [["b-x", "2.0"]], False),                   # its marker is false: not installed
-                         ([["a", "1.0"], ["pip", "25.0.1"]], False),          # its marker is true: must be there
-                         (GOOD + [["evil", "1"]], False), ([["a", "1.1"], ["c", "3"], ["pip", "25.0.1"]], False),
-                         ([["a", "1.0"], ["c", "3"]], False), ([["a", "1.0"], ["c", "3"], ["pip", "24.0"]], False)]:
-        assert (rg.inventory_problem(packages, PINS) is None) is ok, packages
-    for marker in ("python_version in '3.12'", "extra == 'x'", "platform_machine == 'x86_64'", "os_name == 'posix' and",
-                   "(os_name == 'posix'", "sys_platform < 'linux'", "python_version < '3.x'", "'linux' == sys_platform"):
-        refused("environment marker", rg.inventory_problem, GOOD, rg.parse_pins(f"a==1.0 ; {marker}\n"))
-    assert rg.marker_holds("(python_full_version < '3.14' and platform_machine == 'AMD64') or (python_full_version "
-                           "< '3.14' and platform_machine == 'x86_64') or (python_full_version < '3.14' and "
-                           "platform_machine == 'aarch64')")
-    assert not rg.marker_holds("platform_python_implementation != 'PyPy' and sys_platform == 'cygwin'")
-
-
-def _big():
-    return deps(osv=deps()["osv"] | {"vulnerable": {"x": ["y" * (rg.MAX_DEPENDENCIES + 1)]}})
-
-
-def test_a_false_marker_never_drops_a_base_package():
-    """rev11 finding 1: a lock pin of a base package (pip) with a marker false on the target used to remove the base's
-    pip from the expected set, so an image without pip passed. The base packages are always expected."""
-    pins = [["a", "1.0", ""], ["pip", "99", "sys_platform == 'win32'"]]
-    assert rg.inventory_problem([["a", "1.0"]], pins) is not None                          # no pip: refused
-    assert rg.inventory_problem([["a", "1.0"], ["pip", "99"]], pins) is not None           # the false pin: refused
-    assert rg.inventory_problem([["a", "1.0"], ["pip", "25.0.1"]], pins) is None
-    assert rg.inventory_problem([["a", "1.0"], ["pip", "26.0"]], [["a", "1.0", ""], ["pip", "26.0", ""]]) is not None
-
-
-def test_an_applicable_pin_cannot_override_a_base_package():
-    """47fcb6f REJECT (signer findings log): an applicable pip pin overrode BASE_PACKAGES, so an image with pip 26.0
-    passed while the reviewer was told pip is 25.0.1. The base version is fixed for any applicable pin."""
-    pins = [["a", "1.0", ""], ["pip", "26.0", ""]]
-    assert "base package" in rg.inventory_problem([["a", "1.0"], ["pip", "26.0"]], pins)
-    assert rg.inventory_problem([["a", "1.0"], ["pip", "25.0.1"]], [["a", "1.0", ""], ["pip", "25.0.1", ""]]) is None
-
-
-def test_pathological_lock_line():
-    """r112fix4 rehearsal: a malformed line with a long whitespace run made the hash-splitting regex backtrack
-    quadratically while the gateway holds its tick lock. Lines are capped (MAX_LOCK_LINE) and split by a linear token
-    scan: a 60 KiB whitespace line is refused in milliseconds, a longer one before any parsing."""
-    import time
-    started = time.monotonic()
-    for line in ("a==1" + " " * 60_000 + "x", "a==1 ;" + " " * 60_000 + "x --y",
-                 " " * 60_000 + "--hash=sha256:" + "ab" * 32, "a==1" + " \t" * 30_000 + "--hash=sha256:zz"):
-        with pytest.raises(rg.Refused):
-            rg.parse_pins(line + "\n")
-    assert time.monotonic() - started < 0.5
-    refused("longer than", rg.parse_pins, "a==1" + " " * (rg.MAX_LOCK_LINE + 1) + "\n")
-
-
-def test_lock_larger_cap_read():
-    """Sibling sweep: requirements.txt is read whole from git; one larger than MAX_LOCK_BYTES is refused."""
-    refused("larger than", rg.parse_pins, "a==1\n" + "#" * rg.MAX_LOCK_BYTES)
-
-
-def test_marker_nested_too_deep():
-    """r112fix rehearsal: a deeply nested marker raised RecursionError out of dependency_facts (no decision, no
-    attempt recorded). It is refused like any marker the parser does not support."""
-    refused("unsupported environment marker", rg.marker_holds, "(" * 5000 + "os_name == 'posix'" + ")" * 5000)
-
-
-def test_deps_packet():
-    for d in [deps(sha=OTHER), deps() | {"extra": 1}, {k: v for k, v in deps().items() if k != "osv"},
-              deps(pins="a==1"), deps(pins=[]), deps(pins_changed=[["a", 1, "2"]]),
-              deps(install=deps()["install"] | {"command": "RUN pip install -r requirements.txt"}),   # unknown field
-              deps(install=deps()["install"] | {"status": "building"}),
-              deps(installed={"image": "latest", "packages": []}), deps(inputs_digest="x"),
-              deps(osv=deps()["osv"] | {"source": "elsewhere"}), deps(osv={}), _big(),
-              deps(osv=deps()["osv"] | {"fixed": {"GHSA-x": {"a": ["1.0"]}}}),             # advisory-detail hints are gone
-              deps(provenance={}), deps(provenance=deps()["provenance"] | {"source": "elsewhere"}),
-              deps(provenance=deps()["provenance"] | {"hashes": 0}),
-              deps(provenance=deps()["provenance"] | {"pins": True}),
-              {k: v for k, v in deps().items() if k != "provenance"}]:
-        assert not rg.valid_packet(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, d)), d
-    assert rg.valid_packet(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, deps()))
-    old = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)
-    # Evidence-free: the running (pre-dependency) shape stays valid; an explicit null is neither format.
-    assert rg.valid_packet(old) and set(old) == rg.PACKET_FIELDS_V1 and not rg.valid_packet(old | {"dependencies": None})
-
-
-def test_deps_signer_takes_the_running_gateways_request(keys, tmp_path):
-    """Transition: the NEW signer answers the RUNNING gateway's old-format request with the running instructions, so
-    its attestation carries the running prompt digest an old host verifier expects (cutover note)."""
-    from app import review_signer
-    key = tmp_path / "key"
-    key.write_bytes(keys["reviewer"][0].read_bytes())
-    key.chmod(0o600)
-    asked = []
-
-    def ask(body):
-        asked.append(body)
-        return {"provider": review_signer.REVIEW_PROVIDER, "health": "AVAILABLE", "output": {
-            "verdict": "APPROVE", "fingerprint": old["fingerprint"], "findings": []}}
-    signer = review_signer.Signer(str(key), keys["gateway"][1], ask=ask, clock=lambda: NOW)
-    old = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)
-    sig = rg.sign(rg.review_request(old, NOW.isoformat()), keys["gateway"][0], rg.NS_REVIEW_REQUEST)
-    status, answer = signer.handle({"packet": old, "issued_at": NOW.isoformat(), "request_signature": sig})
-    assert status == 200 and asked[0]["prompt"] == rg.review_model_prompt(old)
-    assert asked[0]["prompt"].startswith(rg.RELEASE_REVIEW_PROMPT_V1 + '{"kind"')
-    assert answer["attestation"]["prompt_sha256"] == PROD_PROMPT_SHA256
-
-
-def test_deps_host_ok(keys, policy):
-    assert dep_release(keys, policy, deps())["sha"] == SHA
-
-
-def test_deps_host_refusals(keys, policy):
-    for kw, why in [
-        ({"d": None}, "no dependency evidence"),
-        ({"d": deps(), "paths": HIGH}, "does not change the image recipe"),
-        ({"d": deps(sha=OTHER)}, "malformed or about another commit"),
-        ({"d": deps(inputs_digest="ee" * 32), "record": {"inputs_digest": "ee" * 32, "installed": deps()["installed"]}},
-         "other image inputs"),
-        ({"d": deps(), "record": {"inputs_digest": INPUTS, "installed": None}}, "build record inventory"),
-        ({"d": deps(), "build_record": None}, "build record inventory"),
-        # prepare's own record for exactly this commit and inputs, ready and measured, or nothing proceeds
-        *[({"d": deps(), "record": {"inputs_digest": INPUTS, "status": "ready", "installed": deps()["installed"]}
-            | over}, "build record inventory") for over in ({}, {"built_from_sha": OTHER},
-                                                              {"built_from_sha": SHA, "status": "failed"},
-                                                              {"built_from_sha": SHA, "status": "building"},
-                                                              {"built_from_sha": SHA, "installed": None})],
-        ({"d": deps(installed={"image": bound(SHA)["api"], "packages": GOOD})},
-         "another api image"),
-        ({"d": deps(installed=deps()["installed"] | {"packages": GOOD + [["evil", "1"]]})}, "not exactly the lock"),
-        ({"d": deps(), "requirements": {"running": RUNNING_LOCK, "release": f"a==1.1 {H}\n"}}, "host's own clone"),
-        ({"d": deps(), "requirements": {"running": "a==0.8\n", "release": LOCK}}, "host's own clone"),
-        ({"d": deps(), "requirements": None}, "cannot read the lock"),
-        ({"d": deps(provenance=deps()["provenance"] | {"hashes": 3})}, "provenance check counted other"),
-        ({"d": deps(provenance=deps()["provenance"] | {"pins": 2})}, "provenance check counted other"),
-        ({"d": deps(), "requirements": {"running": RUNNING_LOCK, "release": RUNNING_LOCK.replace("0.9", "1.0")}},
-         "without --hash"),                                                       # option C: release lock unhashed
-        ({"d": deps(pins_changed=[]), "reviewed": deps()}, "another diff, commit or nonce"),   # changed after review
-        ({"d": None, "reviewed": deps()}, "another diff, commit or nonce"),                    # stripped after review
-    ]:
-        refused(why, dep_release, keys, policy, **kw)
-
-
-PROD_PROMPT_SHA256 = "ce99da189a9dcf20331a3d1fb068e65366441cf22a8d9881fd9aad8d4732598d"   # running signer/verifier
-
-
-def _signed(packet, prompt_sha256, keys, reviewer="codex"):
-    """An APPROVE attestation as a signer built it, with the given prompt digest (old signer: PROD_PROMPT_SHA256) and
-    identity: the new signer signs `codex`; the pre-change signer in main (6f6bd9a) signed `claude-reviewer`."""
-    att = {"version": 1, "reviewer": reviewer, "packet_sha256": __import__("hashlib").sha256(
-        rg.canonical(packet)).hexdigest(), "prompt_sha256": prompt_sha256, "verdict": "APPROVE",
-        "fingerprint": packet["fingerprint"], "issued_at": NOW.isoformat()}
-    return {"nonce": packet["nonce"], "attestation": att,
-            "signature": rg.sign(rg.canonical(att), keys["reviewer"][0], rg.NS_REVIEW)}
-
-
-def test_deps_cutover_old_to_new_transition(keys, policy):
-    """r-ev finding: the packet/prompt switch must not deadlock. An evidence-free packet keeps the running format
-    byte for byte (old fields, old instructions ce99da18…), so (1) this transition release, reviewed by the running
-    gateway and signer, passes the NEW verifier, and (2) the NEW signer's attestation is exactly what the OLD
-    verifier recomputes (old-shape packet hash, old prompt digest)."""
-    assert __import__("hashlib").sha256(rg.RELEASE_REVIEW_PROMPT_V1.encode()).hexdigest() == PROD_PROMPT_SHA256
-    old_packet = {"kind": "release", "repository": "seerxo/os", "base": PARENT, "sha": SHA, "nonce": NONCE,
-                  "fingerprint": __import__("hashlib").sha256(DIFF.encode()).hexdigest(), "diff": DIFF}
-    assert rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE) == old_packet and rg.valid_packet(old_packet)
-    m = manifest()
-    old_policy = rg.load_policy(*signed_policy(keys, reviewer_keys={"claude-reviewer": keys["reviewer"][1]}),
-                                keys["founder"][1])                              # a policy enrolling the old identity
-    m["evidence"]["review"] = _signed(old_packet, PROD_PROMPT_SHA256, keys, "claude-reviewer")   # old gateway + signer
-    release(keys, old_policy, m)                                                   # new host verifier: accepted
-    refused("enrolled", release, keys, policy, m)                                  # ... but not under a codex-only one
-    att = rg.attestation("codex", old_packet, {"verdict": "APPROVE", "fingerprint": old_packet["fingerprint"]},
-                         NOW.isoformat())                                          # new signer, old-format request
-    assert att == _signed(old_packet, PROD_PROMPT_SHA256, keys)["attestation"]     # what an old verifier expects
-    assert att == {**_signed(old_packet, PROD_PROMPT_SHA256, keys, "claude-reviewer")["attestation"],
-                   "reviewer": "codex"}                                            # the identity is the only difference
-
-
-def test_signer_identity(keys):
-    """r112p7 finding: the identity switch claude-reviewer -> codex was only documented. Same key, two identities:
-    a policy enrolling only `codex` accepts the new signer's attestation and refuses `claude-reviewer`; a policy
-    enrolling only `claude-reviewer` refuses the new signer's. A host must be re-signed to the new identity first."""
-    from app import review_signer
-    packet = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE)
-    codex_only = rg.load_policy(*signed_policy(keys), keys["founder"][1])
-    claude_only = rg.load_policy(*signed_policy(keys, reviewer_keys={"claude-reviewer": keys["reviewer"][1]}),
-                                 keys["founder"][1])
-    assert review_signer.REVIEWER_ID == "codex" and list(codex_only["reviewer_keys"]) == ["codex"]
-    new_signer, old_signer = (_signed(packet, PROD_PROMPT_SHA256, keys, who) for who in ("codex", "claude-reviewer"))
-    assert rg.verify_review(new_signer, packet, codex_only, NOW)["reviewer"] == "codex"
-    refused("enrolled", rg.verify_review, old_signer, packet, codex_only, NOW)
-    assert rg.verify_review(old_signer, packet, claude_only, NOW)["reviewer"] == "claude-reviewer"
-    refused("enrolled", rg.verify_review, new_signer, packet, claude_only, NOW)
-
-
-def test_deps_cutover_partial_switch_fails_closed_and_recovers(keys, policy):
-    """A packet WITH dependency evidence is the new format: an old signer refuses it (its field set), a forged
-    downgrade to the old instructions is refused by the verifier, and once the signer is new the same packet is
-    reviewed with the full prompt and verifies. Nothing passes silently; switching the lagging part recovers."""
-    new_packet = rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE, deps())
-    assert rg.valid_packet(new_packet) and set(new_packet) != rg.PACKET_FIELDS_V1   # old signer: HTTP 400, retried
-    downgraded = {"nonce": NONCE, **{k: v for k, v in _signed(new_packet, PROD_PROMPT_SHA256, keys).items()
-                                      if k != "nonce"}}
-    refused("review used other instructions", rg.verify_review, downgraded, new_packet, policy, NOW)
-    assert rg.review_prompt(new_packet) == rg.RELEASE_REVIEW_PROMPT                 # new signer: full prompt
-    rg.verify_review(_signed(new_packet, rg.REVIEW_PROMPT_SHA256, keys), new_packet, policy, NOW)
-    stripped = dict(new_packet, dependencies=None)                                   # null is not the old shape
-    assert not rg.valid_packet(stripped)
-
-
-def test_python_version_markers_normalize_trailing_zeros():
-    """r-ev finding: '3.12' and '3.12.0' are the same version (PEP 440 zero padding)."""
-    env = rg.MARKER_TARGETS[0]
-    assert rg._marker("python_version == '3.12.0'", env) and rg._marker("python_version == '3.12'", env)
-    assert not rg._marker("python_version != '3.12.0'", env)
-    assert rg._marker("python_full_version == '3.12.15.0'", env) and rg._marker("python_version < '3.12.1'", env)
-    assert rg._marker("python_version >= '3.12.0'", env) and not rg._marker("python_version > '3.12.0'", env)
-
-
-# The verifier production runs (6f6bd9a:app/release_gateway.py), vendored byte for byte so the cutover tests run
-# wherever the tree does: CI (shallow clone) and the gateway's checks container (git archive, no .git). It lives
-# outside DEPLOY_PATHS (never shipped, never imported by the runtime) and is pinned to its git blob id, computed
-# here without git: a changed byte fails these tests, it never skips them.
-RUNNING_VERIFIER = ROOT / "testdata" / "running_release_gateway_6f6bd9a.py.txt"
-RUNNING_VERIFIER_BLOB = "07ce7995ac670fe295573f6dc6cd02155873c368"
-# 6f6bd9a's recipe files (git blob ids): whether the release under review changes one decides which verifier rule
-# test_the_evidence_release_passes_the_new_verifier_too checks.
-RUNNING_RECIPE_BLOBS = {".dockerignore": "a342206af37d2866a7b2bb6b98a537e856bcae8a",
-                        "Dockerfile": "d660413166dd5bd7b43570b359971dbbfacc1dd1",
-                        "requirements.in": "be3f91c1ddf056e2947089ccacdbd73ef00bee53",
-                        "requirements.txt": "df4768e8a1d66cf659ba8d468684f1819925684b"}
-
-
-def _git_blob_id(data: bytes) -> str:
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
-
-
-def _load_running_verifier(path=RUNNING_VERIFIER, blob=RUNNING_VERIFIER_BLOB):
-    import types
-    data = path.read_bytes()                     # absent: FileNotFoundError, a failure, never a skip
-    if _git_blob_id(data) != blob:
-        raise AssertionError(f"{path.name} is not 6f6bd9a:app/release_gateway.py (blob {blob})")
-    mod = types.ModuleType("running_release_gateway")
-    exec(compile(data, "running_release_gateway.py", "exec"), mod.__dict__)
-    return mod
-
-
-def _running_verifier():
-    return _load_running_verifier()
-
-
-def test_running_verifier_fixture_integrity_fails_closed(tmp_path):
-    """The pin is checked: one changed byte, or a missing file, fails the cutover tests instead of skipping them."""
-    assert _git_blob_id(b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"      # git's empty blob
-    assert RUNNING_VERIFIER.resolve().parent.name == "testdata"
-    assert not set(RUNNING_VERIFIER.relative_to(ROOT).parts[:1]) & set(rg.DEPLOY_PATHS)   # never shipped
-    tampered = tmp_path / "v.py.txt"
-    tampered.write_bytes(RUNNING_VERIFIER.read_bytes().replace(b"Refused", b"Refusex", 1))
-    with pytest.raises(AssertionError, match="is not 6f6bd9a"):
-        _load_running_verifier(tampered)
-    with pytest.raises(FileNotFoundError):
-        _load_running_verifier(tmp_path / "absent")
-    assert _running_verifier().verify_release
-
-
-def test_transition_recipe_release_reviewed_by_the_running_gateway(keys, policy):
-    """r-ev finding: the release that introduces dependency evidence is reviewed by the RUNNING gateway, so its
-    review has none. It changes no recipe file (test_the_evidence_release_passes_the_new_verifier_too); this test
-    covers the fail-closed case of an evidence-free release that does change one. Install order (existing installers
-    only):
-      1. the running host verifier applies it: it checks the old-format review and has no dependency check;
-      2. scripts/install-release-bundle.py then installs the new host and gateway bundles, and it refuses any SHA
-         that is not already applied (tests/test_install_release_bundle.py::test_pending_or_wrong_sha...), so the
-         new verifier can never be in place before this release is applied;
-      3. the signer is rebuilt by the founder at any time: it accepts both formats (test_deps_signer_takes_...).
-    The NEW verifier never accepts a recipe change without evidence, including this manifest."""
-    old_review = signed_review(diff=DIFF)                      # evidence-free: the running gateway's packet
-    assert old_review["attestation"]["prompt_sha256"] == PROD_PROMPT_SHA256
-    m = manifest(changed_paths=["Dockerfile"], approver="founder")
-    m["evidence"]["review"] = old_review
-    host = facts(changed_paths=["Dockerfile"])
-    refused("no dependency evidence", release, keys, policy, m, "founder", host=host)   # new verifier: never
-    old = _running_verifier()
-    raw = old.canonical(m)
-    out = old.verify_release(raw, old.sign(raw, keys["founder"][0], old.NS_RELEASE), policy=policy,
-                             founder_key=keys["founder"][1], host_facts=host, state=STATE, now=NOW)
-    assert out["sha"] == SHA                                   # step 1: the running verifier applies it
-
-
-def test_the_evidence_release_passes_the_new_verifier_too(keys, policy):
-    """rev17/rev18 and r112fix2 findings: the release that introduces dependency evidence must be applied by the
-    running verifier AND pass the new one on re-verification. Whether this tree changes a recipe file is read from
-    the files themselves against 6f6bd9a's pinned blob ids (no git history needed). Unchanged: its evidence-free,
-    running-format review passes the old and the new verifier. Changed: the new verifier refuses it (no evidence).
-    Either way a manifest that names a recipe path without evidence is refused by the new verifier."""
-    changed = {path for path, blob in RUNNING_RECIPE_BLOBS.items()
-               if not (ROOT / path).is_file() or _git_blob_id((ROOT / path).read_bytes()) != blob}
-    assert set(RUNNING_RECIPE_BLOBS) == {*rg.RECIPE_PATHS}
-    if changed:                                          # a recipe change: never without dependency evidence
-        m = manifest(changed_paths=sorted(changed), approver="founder")
-        m["evidence"]["review"] = signed_review(diff=DIFF)
-        refused("no dependency evidence", release, keys, policy, m, "founder", host=facts(changed_paths=sorted(changed)))
-        return
-    paths = ["app/release_gateway.py", "app/release_host.py", "tests/test_release_gateway.py"]
-    old_review = signed_review(diff=DIFF)
-    m = manifest(changed_paths=paths, approver="founder")
-    m["evidence"]["review"] = old_review
-    host = facts(changed_paths=paths)
-    assert release(keys, policy, m, "founder", host=host)["sha"] == SHA                         # new verifier
-    old = _running_verifier()
-    raw = old.canonical(m)
-    assert old.verify_release(raw, old.sign(raw, keys["founder"][0], old.NS_RELEASE), policy=policy,
-                              founder_key=keys["founder"][1], host_facts=host, state=STATE, now=NOW)["sha"] == SHA
-    for recipe in rg.RECIPE_PATHS:                       # had it changed a recipe file, the new verifier would refuse
-        m2 = manifest(changed_paths=paths + [recipe], approver="founder")
-        m2["evidence"]["review"] = old_review
-        refused("no dependency evidence", release, keys, policy, m2, "founder",
-                host=facts(changed_paths=paths + [recipe]))
-
-
-def test_the_dependency_facts_are_the_pinned_targets():
-    """The installed set is judged for CPython 3.12.15 Linux plus the base image's pip 25.0.1 (the interpreter itself
-    is not measured; the prompt says so)."""
-    assert rg.MARKER_TARGETS[0]["python_full_version"] == "3.12.15" and rg.BASE_PACKAGES == {"pip": "25.0.1"}
-
-
-def _old_verifier():
-    """The verifier running on the host today (6f6bd9a's release_gateway), from the pinned fixture."""
-    return _load_running_verifier()
-
-
-@pytest.mark.parametrize("shape", ["key_null", "key_absent"])
-def test_evidence_free_manifest(keys, policy, shape):
-    """Mixed versions: the new gateway writes `dependencies: null` for a release without recipe change, a running
-    gateway writes no such key. Both shapes, signed as is, are accepted by the new verifier and by 6f6bd9a's, and the
-    packet the review was bound to is byte-identical (no dependency evidence: the pre-dependency packet)."""
-    old = _old_verifier()
-    claude_policy = rg.load_policy(*signed_policy(keys, reviewer_keys={"claude-reviewer": keys["reviewer"][1]}),
-                                   keys["founder"][1])
-    m = manifest()
-    m["evidence"]["review"] = _signed(rg.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE), PROD_PROMPT_SHA256,
-                                      keys, "claude-reviewer")
-    if shape == "key_null":
-        m["evidence"]["dependencies"] = None
-    raw = rg.canonical(m)
-    sig = rg.sign(raw, keys["gateway"][0], rg.NS_RELEASE)
-    for module, pol in ((rg, claude_policy), (old, old.load_policy(*signed_policy(
-            keys, reviewer_keys={"claude-reviewer": keys["reviewer"][1]}), keys["founder"][1]))):
-        m_ = module.verify_release(raw, sig, policy=pol, founder_key=keys["founder"][1],
-                                   host_facts=facts() | {"changed_paths": LOW}, state=STATE, now=NOW)
-        assert m_["sha"] == SHA
-    assert old.review_packet("seerxo/os", PARENT, SHA, DIFF, NONCE) == rg.review_packet(
-        "seerxo/os", PARENT, SHA, DIFF, NONCE, m["evidence"].get("dependencies"))
-
-
-def test_manifest_dependency(keys, policy):
-    """The other direction stays closed: evidence changes the packet, so the running verifier cannot be fooled into
-    accepting a recipe-changing release (it recomputes the old packet and the attestation no longer matches)."""
-    old = _old_verifier()
-    d = deps()
-    m = manifest(changed_paths=RECIPE, approver="founder")
-    m["evidence"] |= {"review": signed_review(deps=d), "dependencies": d}
-    raw = rg.canonical(m)
-    sig = rg.sign(raw, keys["founder"][0], rg.NS_RELEASE)
-    old_policy = old.load_policy(*signed_policy(keys), keys["founder"][1])
-    with pytest.raises(old.Refused):
-        old.verify_release(raw, sig, policy=old_policy, founder_key=keys["founder"][1],
-                           host_facts=facts(changed_paths=RECIPE), state=STATE, now=NOW)
-
-
-def test_applied_dependency_archive(keys, policy):
-    import hashlib
-    m = dep_release(keys, policy, deps())
-    raw = rg.canonical(m)
-    event = {
-        "event": "applied",
-        "digest": hashlib.sha256(raw).hexdigest(),
-        "sha": m["sha"],
-        "policy_version": m["policy_version"],
-        "sequence": m["sequence"],
-        "payload_digest": m["payload_digest"],
-        "bound_images": m["images"],
-        "inputs_digest": deps()["inputs_digest"],
-    }
-
-    signature = rg.sign(raw, keys["founder"][0], rg.NS_RELEASE)
-
-    def read(data, record, sig=signature, pol=policy):
-        return rg.applied_dependency_evidence(
-            data, record, signature=sig,
-            policy=pol, founder_key=keys["founder"][1],
-        )
-
-    assert read(raw, event) == deps()
-
-    for key in ("gateway", "agent"):
-        wrong = rg.sign(raw, keys[key][0], rg.NS_RELEASE)
-        with pytest.raises(rg.Refused, match="signature mismatch"):
-            read(raw, event, sig=wrong)
-
-    with pytest.raises(rg.Refused, match="signature mismatch"):
-        read(raw, event, sig="invalid")
-
-    with pytest.raises(rg.Refused, match="policy mismatch"):
-        read(raw, event, pol=policy | {"repository": "other/repo"})
-
-
-    for changed in (
-        {"event": "failed"},
-        {"digest": "0" * 64},
-        {"sha": OTHER},
-        {"sequence": -1},
-        {"inputs_digest": "0" * 64},
-        {"bound_images": {}},
-    ):
-        with pytest.raises(rg.Refused):
-            read(raw, event | changed)
-
-    with pytest.raises(rg.Refused):
-        read(raw + b" ", event)
-
-    # Legacy releases without dependency evidence remain refused.
-    m["evidence"].pop("dependencies")
-    legacy = rg.canonical(m)
-    with pytest.raises(rg.Refused):
-        read(
-            legacy,
-            event | {"digest": hashlib.sha256(legacy).hexdigest()},
-            sig=rg.sign(legacy, keys["founder"][0], rg.NS_RELEASE),
-        )
-
-
-def test_dependency_archive_written_after_apply(keys, policy, tmp_path):
+    history = rg.history_path(ledger).read_bytes()
+    body = {"kind": "recover", "host_id": "host-1", "repository": "seerxo/os", "branch": "main",
+            "nonce": "aa" * 16, "issued_at": NOW.isoformat(), "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "history_sha256": hashlib.sha256(history).hexdigest(),
+            "observations_sha256": digest or rg.observation_digest(observations), "observations": observations} | over
+    raw = rg.canonical(body)
+    return raw, rg.sign(raw, keys["founder"][0], rg.NS_OBSERVATION_RECOVERY)
+
+
+def test_dependency_observations_initialize_and_only_grow(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
-    seed(ledger, STATE)
-
-    d = deps()
-    m = dep_release(keys, policy, d)
-
-    host = facts(
-        changed_paths=RECIPE,
-        build_record={
-            "inputs_digest": INPUTS,
-            **d["install"],
-            "installed": d["installed"],
-        },
-        requirements={"running": RUNNING_LOCK, "release": LOCK},
-    )
-
-    transact(keys, ledger, m, "founder", host=host)
-    event = rg.read_history(ledger)[-1]
-
-    def read():
-        return rg.read_applied_dependency_evidence(
-            ledger, event,
-            policy=policy, founder_key=keys["founder"][1],
-        )
-
-    assert read() == d
-
-    path = rg.dependency_archive_path(ledger, event["digest"])
-    assert path.is_file()
-    assert not path.stat().st_mode & 0o022
-
-    original = path.read_bytes()
-    path.write_bytes(b"{}")
-
-    with pytest.raises(rg.Refused):
-        read()
-
-    path.write_bytes(original)
-    path.chmod(0o666)
-
-    with pytest.raises(rg.Refused, match="untrusted"):
-        read()
-
-    path.chmod(0o640)
-    assert read() == d
-
-    path.unlink()
-    with pytest.raises(rg.Refused):
-        read()
+    assert rg.read_dependency_observations(ledger) is None
+    assert rg.write_dependency_observations(ledger, {"demo==1": ["GHSA-b", "GHSA-a"]}) == {
+        "demo==1": ["GHSA-a", "GHSA-b"]}
+    assert rg.write_dependency_observations(ledger, {"demo==1": ["GHSA-b"], "other==2": ["GHSA-c"]}) == {
+        "demo==1": ["GHSA-a", "GHSA-b"], "other==2": ["GHSA-c"]}
+    assert rg.read_dependency_observations(ledger) == rg._read_observation_record(
+        ledger, rg.dependency_observation_path(ledger))
+    assert rg._observation_history_state(ledger) == (rg.observation_digest(
+        {"demo==1": ["GHSA-a", "GHSA-b"], "other==2": ["GHSA-c"]}), None)
 
 
-def test_rollback_archive_selection(keys, policy, tmp_path):
+@pytest.mark.parametrize("crash_after", ["stage", "prepare", "record", "commit"])
+def test_dependency_observation_restart_recovers_only_the_exact_prepared_payload(keys, tmp_path, monkeypatch,
+                                                                                 crash_after):
     ledger = tmp_path / "ledger.json"
-    seed(ledger, STATE)
-    d = deps()
-    m = dep_release(keys, policy, d)
-
-    host = facts(
-        changed_paths=RECIPE,
-        build_record={
-            "inputs_digest": INPUTS,
-            **d["install"],
-            "installed": d["installed"],
-        },
-        requirements={"running": RUNNING_LOCK, "release": LOCK},
-    )
-
-    transact(keys, ledger, m, "founder", host=host)
-
-    state = rg.read_ledger(ledger)
-    event = rg.read_history(ledger)[-1]
-
-    def select(**over):
-        args = {
-            "inputs": INPUTS,
-            "images": m["images"],
-            "policy": policy,
-            "founder_key": keys["founder"][1],
-        }
-        return rg.find_applied_dependency_evidence(
-            ledger, state, **(args | over)
-        )
-
-    assert select() == (event, d)
-
-    # A different image or different build inputs cannot reuse evidence.
-    assert select(inputs="ab" * 32) is None
-    assert select(images=bound(OTHER)) is None
-
-    # A policy change requires new evidence.
-    assert select(policy=policy | {"version": 2}) is None
-
-    # Corrupted archives must never be treated as valid evidence.
-    path = rg.dependency_archive_path(ledger, event["digest"])
-    original = path.read_bytes()
-    path.write_bytes(b"{}")
-
-    with pytest.raises(rg.Refused):
-        select()
-
-    path.write_bytes(original)
-    assert select() == (event, d)
-
-    # An inconsistent ledger must fail closed.
-    state["last_sequence"] += 1
-    with pytest.raises(rg.Refused, match="BLOCKED"):
-        select()
-
-    state["last_sequence"] -= 1
-    path.unlink()
-
-    # Missing expected evidence blocks rollback.
-    assert event["dependency_archive_expected"] is True
-    with pytest.raises(rg.Refused, match="BLOCKED: dependency archive unavailable"):
-        select()
-
-
-def test_rebind_historical_dependency_evidence():
-    source = deps()
-    event = {"sha": SHA, "digest": "ab" * 32}
-
-    args = {
-        "sha": OTHER,
-        "lock_text": LOCK,
-        "running_lock": RUNNING_LOCK,
-    }
-
-    with pytest.raises(rg.Refused, match="fresh OSV"):
-        rg.rebind_applied_dependencies(event, source, **args)
-
-    live = source["osv"] | {
-        "queried_at": (NOW + timedelta(hours=1)).isoformat(),
-        "response_sha256": "ef" * 32,
-    }
-
-    with pytest.raises(rg.Refused, match="fresh PyPI"):
-        rg.rebind_applied_dependencies(
-            event, source, **args, osv=live
-        )
-
-    fresh_provenance = source["provenance"] | {
-        "queried_at": live["queried_at"],
-        "response_sha256": "12" * 32,
-    }
-
-    d = rg.rebind_applied_dependencies(
-        event, source, **args,
-        osv=live, provenance=fresh_provenance,
-    )
-
-    assert rg.valid_dependencies(d, OTHER)
-    assert d["sha"] == OTHER
-    assert d["osv"] == live
-    assert d["provenance"] == fresh_provenance
-    assert d["provenance"] != source["provenance"]
-    assert d["historical_source"] == {
-        "sha": SHA,
-        "digest": event["digest"],
-        "osv_reused": False,
-    }
-
-    packet = rg.review_packet(
-        "seerxo/os", PARENT, OTHER, DIFF, NONCE, d
-    )
-
-    assert rg.valid_packet(packet)
-    assert "fresh OSV query is mandatory" in rg.review_prompt(packet)
-
-    with pytest.raises(rg.Refused):
-        rg.rebind_applied_dependencies(
-            event, source, osv=live, provenance=fresh_provenance,
-            **(args | {
-                "lock_text": LOCK.replace("a==1.0", "a==9.0")
-            }),
-        )
-
-
-
-def test_host_independently_checks_historical_evidence():
-    source = deps()
-    m = manifest(sha=OTHER, approver="founder")
-
-    event = {
-        "sha": SHA,
-        "digest": "ab" * 32,
-        "bound_images": m["images"],
-        "inputs_digest": INPUTS,
-    }
-
-    d = rg.rebind_applied_dependencies(
-        event,
-        source,
-        sha=OTHER,
-        lock_text=LOCK,
-        running_lock=RUNNING_LOCK,
-        osv=source["osv"],
-        provenance=source["provenance"],
-    )
-
-    m["evidence"]["dependencies"] = d
-
-    host = facts(
-        sha=OTHER,
-        changed_paths=RECIPE,
-        historical_dependency_evidence=(event, source),
-        requirements={
-            "running": RUNNING_LOCK,
-            "release": LOCK,
-        },
-        build_record={
-            "inputs_digest": INPUTS,
-            **source["install"],
-            "installed": source["installed"],
-        },
-    )
-
-    rg._check_dependencies(m, host)
-
-    # The host must obtain evidence independently.
-    with pytest.raises(rg.Refused, match="no verified historical"):
-        rg._check_dependencies(
-            m, host | {"historical_dependency_evidence": None}
-        )
-
-    # A different archive cannot authorize this candidate.
-    with pytest.raises(rg.Refused, match="source mismatch"):
-        rg._check_dependencies(
-            m,
-            host | {
-                "historical_dependency_evidence": (
-                    event | {"digest": "ff" * 32}, source
-                )
-            },
-        )
-
-    # Historical evidence cannot enable gateway-only release.
-    with pytest.raises(rg.Refused, match="founder approval"):
-        rg._check_dependencies(
-            m | {"approver": "gateway"}, host
-        )
-
-    original = d["osv"]
-
-    d["osv"] = original | {
-        "queried_at": (NOW - timedelta(hours=3)).isoformat()
-    }
-
-    with pytest.raises(rg.Refused, match="recent OSV"):
-        rg._check_dependencies(m, host, now=NOW)
-
-    d["osv"] = original
-
-    with pytest.raises(rg.Refused, match="recent OSV"):
-        rg._check_dependencies(
-            m, host, now=NOW + timedelta(hours=3)
-        )
-
-    original_provenance = d["provenance"]
-
-    d["provenance"] = original_provenance | {
-        "queried_at": (NOW - timedelta(hours=3)).isoformat()
-    }
-
-    with pytest.raises(rg.Refused, match="recent PyPI"):
-        rg._check_dependencies(m, host, now=NOW)
-
-    d["provenance"] = original_provenance
-
-    d["historical_source"]["osv_reused"] = True
-
-    with pytest.raises(rg.Refused, match="malformed"):
-        rg._check_dependencies(m, host, now=NOW)
-
-    d["historical_source"]["osv_reused"] = False
-    rg._check_dependencies(m, host, now=NOW)
-
-
-@pytest.mark.parametrize("outcome", ["applied", "failed"])
-def test_dependency_archive_survives_interrupted_apply(
-    keys, policy, tmp_path, outcome
-):
-    import hashlib
-
-    ledger = tmp_path / "ledger.json"
-    seed(ledger, STATE)
-
-    d = deps()
-    m = dep_release(keys, policy, d)
-    prod = Production.from_state(STATE)
-
-    host = facts(
-        changed_paths=RECIPE,
-        build_record={
-            "inputs_digest": INPUTS,
-            **d["install"],
-            "installed": d["installed"],
-        },
-        requirements={
-            "running": RUNNING_LOCK,
-            "release": LOCK,
-        },
-    )
-
-    def interrupt(manifest):
-        if outcome == "applied":
-            prod.deploy(manifest["sha"], manifest["images"])
-        raise RuntimeError("interrupted deployment")
-
-    with pytest.raises(RuntimeError, match="interrupted"):
-        transact(
-            keys, ledger, m, "founder",
-            host=host, prod=prod, apply=interrupt,
-        )
-
-    digest = hashlib.sha256(rg.canonical(m)).hexdigest()
-    path = rg.dependency_archive_path(ledger, digest)
-
-    assert path.is_file()
-    assert rg.read_ledger(ledger)["pending"] == digest
-    assert rg.read_ledger(ledger)["pending_dependency_archive_expected"] is True
-
-    def select():
-        return rg.find_applied_dependency_evidence(
-            ledger, rg.read_ledger(ledger),
-            inputs=INPUTS, images=m["images"],
-            policy=policy, founder_key=keys["founder"][1],
-        )
-
-    with pytest.raises(rg.Refused, match="pending"):
-        select()
-
-    release_sha = SHA if outcome == "applied" else PARENT
-
-    statement = reconcile_statement(
-        keys, digest,
-        outcome=outcome,
-        release_sha=release_sha,
-        images={
-            c: prod.observe()[c]["image"]
-            for c in rg.COMPONENTS
-        },
-    )
-
-    state = do_reconcile(keys, ledger, statement, prod)
-
-    assert not state.get("pending")
-    assert path.is_file()
-    assert state["last_sha"] == release_sha
-
-    # Reconciliation does not promote an archive into
-    # an independently applied rollback authorization.
-    assert select() is None
-
-    path.unlink()
-    if outcome == "applied":
-        event = rg.read_history(ledger)[-1]
-        assert event["dependency_archive_expected"] is True
-        with pytest.raises(rg.Refused, match="BLOCKED: dependency archive unavailable"):
-            rg.check_archived_vulnerabilities(
-                ledger, state, None, d,
-                policy=policy, founder_key=keys["founder"][1],
-            )
+    before = {"demo==1": ["GHSA-a"]}
+    update = {"demo==1": ["GHSA-b"]}
+    rg.write_dependency_observations(ledger, before)
+    write_atomic, append_history = rg._write_atomic, rg._append_history
+    crashed = False
+
+    def crash_write(path, value):
+        nonlocal crashed
+        write_atomic(path, value)
+        if crash_after == "stage" and path == rg.pending_dependency_observation_path(ledger) and not crashed:
+            crashed = True
+            raise RuntimeError("crash after stage")
+        if crash_after == "record" and path == rg.dependency_observation_path(ledger) and not crashed:
+            crashed = True
+            raise RuntimeError("crash after record")
+
+    def crash_history(path, event):
+        nonlocal crashed
+        append_history(path, event)
+        if crash_after == "prepare" and event.get("phase") == "prepare" and not crashed:
+            crashed = True
+            raise RuntimeError("crash after prepare")
+        if crash_after == "commit" and event.get("event") == "dependency_observations_committed" and not crashed:
+            crashed = True
+            raise RuntimeError("crash after commit")
+
+    monkeypatch.setattr(rg, "_write_atomic", crash_write)
+    monkeypatch.setattr(rg, "_append_history", crash_history)
+    with pytest.raises(RuntimeError, match="crash after"):
+        rg.write_dependency_observations(ledger, update)
+    assert crashed
+    monkeypatch.setattr(rg, "_write_atomic", write_atomic)
+    monkeypatch.setattr(rg, "_append_history", append_history)
+
+    if crash_after == "stage":
+        assert rg.read_dependency_observations(ledger) == before
+        assert rg.write_dependency_observations(ledger, update) == {"demo==1": ["GHSA-a", "GHSA-b"]}
     else:
-        rg.check_archived_vulnerabilities(
-            ledger, state, None, d,
-            policy=policy, founder_key=keys["founder"][1],
-        )
+        assert rg.read_dependency_observations(ledger) == {"demo==1": ["GHSA-a", "GHSA-b"]}
+    assert rg._observation_history_state(ledger)[1] is None
 
 
-@pytest.mark.parametrize("field,reason", [
-    ("osv", "recent OSV"),
-    ("provenance", "recent PyPI"),
-])
-@pytest.mark.parametrize("offset", [-10800, 3600])
-def test_normal_release_refuses_invalid_query_age(
-    keys, policy, field, reason, offset
-):
-    d = deps()
-    d[field] = d[field] | {
-        "queried_at": (
-            NOW + timedelta(seconds=offset)
-        ).isoformat()
-    }
-
-    with pytest.raises(rg.Refused, match=reason):
-        dep_release(keys, policy, d)
+def test_orphaned_unprepared_payload_is_never_treated_as_observation_state(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    rg._write_atomic(rg.pending_dependency_observation_path(ledger), {"demo==1": ["GHSA-forged"]})
+    assert rg.read_dependency_observations(ledger) is None
+    assert rg.write_dependency_observations(ledger, {"demo==1": ["GHSA-authorized"]}) == {
+        "demo==1": ["GHSA-authorized"]}
+    assert "GHSA-forged" not in str(rg.read_dependency_observations(ledger))
 
 
-@pytest.mark.parametrize("field,value", [
-    ("attempt", 999),
-    ("recipe", "auto"),
-    ("built_at", "2020-01-01T00:00:00+00:00"),
-])
-def test_host_refuses_changed_install_claim(
-    keys, policy, field, value
-):
-    d = deps()
-    d["install"] = d["install"] | {field: value}
-
-    with pytest.raises(
-        rg.Refused, match="build record inventory"
-    ):
-        dep_release(keys, policy, d)
+def test_staged_payload_that_does_not_match_the_prepared_digest_blocks_without_replacement(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    committed = {"demo==1": ["GHSA-a"]}
+    rg.write_dependency_observations(ledger, committed)
+    authorized = {"demo==1": ["GHSA-a", "GHSA-b"]}
+    rg._append_history(ledger, {"event": rg.OBSERVATION_EVENT, "phase": "prepare",
+                               "observations_sha256": rg.observation_digest(authorized)})
+    forged = {"demo==1": ["GHSA-forged"]}
+    rg._write_atomic(rg.pending_dependency_observation_path(ledger), forged)
+    with pytest.raises(rg.Refused, match="does not match its prepared or authorized digest"):
+        rg.read_dependency_observations(ledger)
+    assert rg._read_observation_record(ledger, rg.dependency_observation_path(ledger)) == committed
+    assert rg._observation_history_state(ledger)[1] == rg.observation_digest(authorized)
 
 
-
-def test_explicit_pip_security_upgrade():
-    old = [["pip", "25.0.1"]]
-    new = [["pip", "26.3"]]
-    pins = [["pip", "26.3", ""]]
-
-    assert rg.inventory_problem(old, []) is None
-    assert rg.inventory_problem(new, pins) is None
-    assert rg.inventory_problem(new, []) is not None
-    assert rg.inventory_problem(old, pins) is not None
-    assert rg.inventory_problem(
-        new, [["pip", "26.3", "sys_platform == 'linux'"]]
-    ) is not None
-    assert rg.inventory_problem(
-        [["pip", "99"]], [["pip", "99", ""]]
-    ) is not None
+def test_pending_finalization_refuses_a_payload_that_shrinks_the_committed_union(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    committed = {"demo==1": ["GHSA-a", "GHSA-b"]}
+    shrinking = {"demo==1": ["GHSA-a"]}
+    rg.write_dependency_observations(ledger, committed)
+    rg._write_atomic(rg.pending_dependency_observation_path(ledger), shrinking)
+    rg._append_history(ledger, {"event": rg.OBSERVATION_EVENT, "phase": "prepare",
+                               "observations_sha256": rg.observation_digest(shrinking)})
+    with pytest.raises(rg.Refused, match="shrink the committed advisory union"):
+        rg.finalize_pending_dependency_observations(ledger)
+    assert rg._read_observation_record(ledger, rg.dependency_observation_path(ledger)) == committed
 
 
-def test_pip_upgrade_review_prompt_preserves_legacy():
-    old = {"dependencies": {"pins": []}}
-    new = {"dependencies": {"pins": [["pip", "26.3", ""]]}}
-
-    assert rg.review_prompt({}) == rg.RELEASE_REVIEW_PROMPT_V1
-    assert rg.review_prompt(old) == rg.RELEASE_REVIEW_PROMPT
-    assert "hash-locked pip 26.3" in rg.review_prompt(new)
-    assert rg.review_prompt_sha256(old) == rg.REVIEW_PROMPT_SHA256
-    assert rg.review_prompt_sha256(old) != rg.review_prompt_sha256(new)
+def _pending_observation_recovery_case(keys, ledger):
+    before, prepared = {"demo==1": ["GHSA-a"]}, {"demo==1": ["GHSA-a", "GHSA-b"]}
+    rg.write_dependency_observations(ledger, before)
+    digest = rg.observation_digest(prepared)
+    rg._append_history(ledger, {"event": rg.OBSERVATION_EVENT, "phase": "prepare", "observations_sha256": digest})
+    rg.dependency_observation_path(ledger).write_text("corrupt primary")
+    return prepared, _observation_recovery(keys, ledger, prepared)
 
 
-def test_legacy_archive_compatibility(keys, policy, tmp_path):
+def test_founder_recovery_restores_pending_digest_over_a_corrupt_primary(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    prepared, (raw, signature) = _pending_observation_recovery_case(keys, ledger)
+    result = rg.recover_dependency_observations(
+        ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
+        branch="main", now=NOW)
+    assert result == prepared
+    assert rg._observation_history_state(ledger) == (rg.observation_digest(prepared), None)
+    assert [e["event"] for e in rg.read_history(ledger) if e.get("event", "").startswith("dependency_observations_")][-2:] == [
+        "dependency_observations_committed", "dependency_observations_restored"]
+
+
+@pytest.mark.parametrize("crash_after", ["restore_prepare", "record", "commit", "restored"])
+def test_founder_recovery_resumes_durably_and_blocks_replay(keys, tmp_path, monkeypatch, crash_after):
+    ledger = tmp_path / "ledger.json"
+    prepared, (raw, signature) = _pending_observation_recovery_case(keys, ledger)
+    write_atomic, append_history = rg._write_atomic, rg._append_history
+    crashed = False
+
+    def crash_write(path, value):
+        nonlocal crashed
+        write_atomic(path, value)
+        if crash_after == "record" and path == rg.dependency_observation_path(ledger) and not crashed:
+            crashed = True
+            raise RuntimeError("crash after primary restore")
+
+    def crash_append(path, event):
+        nonlocal crashed
+        append_history(path, event)
+        wanted = {"restore_prepare": rg.OBSERVATION_RESTORE_PREPARE, "commit": "dependency_observations_committed",
+                  "restored": rg.OBSERVATION_RESTORED}.get(crash_after)
+        if event.get("event") == wanted and not crashed:
+            crashed = True
+            raise RuntimeError("crash after recovery history")
+
+    monkeypatch.setattr(rg, "_write_atomic", crash_write)
+    monkeypatch.setattr(rg, "_append_history", crash_append)
+    with pytest.raises(RuntimeError, match="crash after"):
+        rg.recover_dependency_observations(
+            ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
+            branch="main", now=NOW)
+    assert crashed
+    monkeypatch.setattr(rg, "_write_atomic", write_atomic)
+    monkeypatch.setattr(rg, "_append_history", append_history)
+
+    assert rg.read_dependency_observations(ledger) == prepared
+    events = rg.read_history(ledger)
+    assert sum(e.get("event") == rg.OBSERVATION_RESTORED for e in events) == 1
+    rg.dependency_observation_path(ledger).unlink()
+    with pytest.raises(rg.Refused, match="replay"):
+        rg.recover_dependency_observations(
+            ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
+            branch="main", now=NOW)
+    assert not rg.dependency_observation_path(ledger).exists()
+
+
+def test_missing_anchored_observation_record_blocks_reads_and_writes(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    rg.write_dependency_observations(ledger, {"demo==1": ["GHSA-a"]})
+    rg.dependency_observation_path(ledger).unlink()
+    with pytest.raises(rg.Refused, match="missing"):
+        rg.read_dependency_observations(ledger)
+    with pytest.raises(rg.Refused, match="missing"):
+        rg.write_dependency_observations(ledger, {"demo==1": ["GHSA-b"]})
+    assert not rg.dependency_observation_path(ledger).exists()
+
+
+def test_malformed_anchored_observation_record_blocks_and_needs_exact_founder_recovery(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    observations = {"demo==1": ["GHSA-a"]}
+    rg.write_dependency_observations(ledger, observations)
+    record = rg.dependency_observation_path(ledger)
+    record.write_text('{"demo==1":["GHSA-forged"]}')
+    with pytest.raises(rg.Refused, match="not the latest committed"):
+        rg.read_dependency_observations(ledger)
+    raw, signature = _observation_recovery(keys, ledger, observations)
+    assert rg.recover_dependency_observations(
+        ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
+        branch="main", now=NOW) == observations
+
+
+@pytest.mark.parametrize("corruption", ["invalid-json", "invalid-event", "invalid-digest", "supersession"])
+def test_malformed_or_superseding_observation_history_fails_closed(keys, tmp_path, corruption):
+    ledger = tmp_path / "ledger.json"
+    rg.write_dependency_observations(ledger, {"demo==1": ["GHSA-a"]})
+    history = rg.history_path(ledger)
+    if corruption == "invalid-json":
+        history.write_bytes(history.read_bytes() + b"{")
+    else:
+        event = ({"event": []} if corruption == "invalid-event" else
+                 {"event": "dependency_observations_committed", "observations_sha256": "bad"}
+                 if corruption == "invalid-digest" else
+                 {"event": "dependency_observations_recovered", "supersedes_sha256": "0" * 64,
+                  "observations_sha256": "1" * 64})
+        with history.open("ab") as stream:
+            stream.write(rg.canonical(event) + b"\n")
+    with pytest.raises(rg.Refused):
+        rg.read_dependency_observations(ledger)
+
+
+def test_founder_recovery_restores_only_the_exact_anchored_digest(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    observations = {"demo==1": ["GHSA-a"]}
+    rg.write_dependency_observations(ledger, observations)
+    rg.dependency_observation_path(ledger).unlink()
+    raw, signature = _observation_recovery(keys, ledger, observations)
+    args = dict(founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
+    assert rg.recover_dependency_observations(ledger, raw, signature, **args) == observations
+    with pytest.raises(rg.Refused, match="intact"):
+        rg.recover_dependency_observations(ledger, raw, signature, **args)
+
+
+def test_founder_cannot_recover_a_different_digest_or_another_host(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    observations = {"demo==1": ["GHSA-a"]}
+    rg.write_dependency_observations(ledger, observations)
+    rg.dependency_observation_path(ledger).unlink()
+    args = dict(founder_key=keys["founder"][1], repository="seerxo/os", branch="main", now=NOW)
+    raw, signature = _observation_recovery(keys, ledger, {"demo==1": ["GHSA-other"]})
+    with pytest.raises(rg.Refused, match="exact authorized digest"):
+        rg.recover_dependency_observations(ledger, raw, signature, host_id="host-1", **args)
+    raw, signature = _observation_recovery(keys, ledger, observations, host_id="another-host")
+    with pytest.raises(rg.Refused, match="another host"):
+        rg.recover_dependency_observations(ledger, raw, signature, host_id="host-1", **args)
+    assert not rg.dependency_observation_path(ledger).exists()
+
+
+def test_founder_recovery_restores_a_missing_pending_payload_without_supersession(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    before, prepared = {"demo==1": ["GHSA-a"]}, {"demo==1": ["GHSA-a", "GHSA-b"]}
+    rg.write_dependency_observations(ledger, before)
+    digest = rg.observation_digest(prepared)
+    rg._write_atomic(rg.pending_dependency_observation_path(ledger), prepared)
+    rg._append_history(ledger, {"event": rg.OBSERVATION_EVENT, "phase": "prepare", "observations_sha256": digest})
+    rg.pending_dependency_observation_path(ledger).unlink()
+    raw, signature = _observation_recovery(keys, ledger, prepared)
+    result = rg.recover_dependency_observations(
+        ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
+        branch="main", now=NOW)
+    assert result == prepared
+    assert rg._observation_history_state(ledger) == (digest, None)
+    assert all(e.get("event") != "dependency_observations_recovered" for e in rg.read_history(ledger))
+
+
+def test_founder_recovery_cannot_shrink_an_intact_prior_committed_union(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    committed, smaller = {"demo==1": ["GHSA-a", "GHSA-b"]}, {"demo==1": ["GHSA-a"]}
+    rg.write_dependency_observations(ledger, committed)
+    digest = rg.observation_digest(smaller)
+    rg._append_history(ledger, {"event": rg.OBSERVATION_EVENT, "phase": "prepare", "observations_sha256": digest})
+    raw, signature = _observation_recovery(keys, ledger, smaller)
+    with pytest.raises(rg.Refused, match="shrink the committed advisory union"):
+        rg.recover_dependency_observations(
+            ledger, raw, signature, founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os",
+            branch="main", now=NOW)
+    assert rg._read_observation_record(ledger, rg.dependency_observation_path(ledger)) == committed
+
+
+def _observation_envelope(keys, observations, *, sequence=1, candidate=SHA):
+    statement = rg.observation_envelope(
+        observations, host_id="host-1", repository="seerxo/os", branch="main", candidate_sha=candidate,
+        sequence=sequence, issued_at=NOW, queried_at=NOW.isoformat(), response_sha256="d" * 64,
+        scope=scope_of(facts()), nonce=f"{sequence:032x}",
+    )
+    return rg.observation_envelope_file(statement, rg.sign(statement, keys["gateway"][0], rg.NS_OBSERVATION))
+
+
+def test_authenticated_observation_import_ack_binds_envelope_and_committed_root_record(keys, tmp_path):
+    import hashlib
+    ledger = tmp_path / "ledger.json"
+    raw = _observation_envelope(keys, {"demo==1": ["GHSA-a"]})
+    args = dict(gateway_key=keys["gateway"][1], host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
+    ack = rg.import_dependency_observation_envelope(ledger, raw, **args)
+    assert ack["acknowledged"] is True
+    assert ack["envelope_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert ack["observations_sha256"] == rg.observation_digest({"demo==1": ["GHSA-a"]})
+    assert ack["record_sha256"] == hashlib.sha256(rg.dependency_observation_path(ledger).read_bytes()).hexdigest()
+    assert rg.import_dependency_observation_envelope(ledger, raw, **args) == ack | {"acknowledged": True}
+    assert rg.read_dependency_observations(ledger) == {"demo==1": ["GHSA-a"]}
+
+
+def test_authenticated_envelope_replay_recovers_stage_before_prepare_crash(keys, tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger.json"
+    raw = _observation_envelope(keys, {"demo==1": ["GHSA-a"]})
+    args = dict(gateway_key=keys["gateway"][1], host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
+    append = rg._append_history
+    crashed = False
+
+    def crash_before_prepare(path, event):
+        nonlocal crashed
+        if event.get("event") == rg.OBSERVATION_EVENT and not crashed:
+            crashed = True
+            raise RuntimeError("crash before prepare")
+        append(path, event)
+
+    monkeypatch.setattr(rg, "_append_history", crash_before_prepare)
+    with pytest.raises(RuntimeError, match="crash before prepare"):
+        rg.import_dependency_observation_envelope(ledger, raw, **args)
+    assert rg.pending_dependency_observation_path(ledger).exists()
+    monkeypatch.setattr(rg, "_append_history", append)
+    assert rg.import_dependency_observation_envelope(ledger, raw, **args)["acknowledged"] is True
+    assert rg.read_dependency_observations(ledger) == {"demo==1": ["GHSA-a"]}
+
+
+def test_unsigned_or_wrong_host_observation_envelopes_do_not_import_or_ack(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    raw = _observation_envelope(keys, {"demo==1": ["GHSA-a"]})
+    args = dict(gateway_key=keys["gateway"][1], host_id="other-host", repository="seerxo/os", branch="main", now=NOW)
+    with pytest.raises(rg.Refused, match="another host"):
+        rg.import_dependency_observation_envelope(ledger, raw, **args)
+    statement, signature = rg._observation_envelope_file(raw)
+    forged = rg.observation_envelope_file(statement, rg.sign(statement, keys["founder"][0], rg.NS_OBSERVATION))
+    with pytest.raises(rg.Refused, match="signature"):
+        rg.import_dependency_observation_envelope(ledger, forged, **(args | {"host_id": "host-1"}))
+    assert rg.observation_imports(ledger) == []
+    assert rg.read_dependency_observations(ledger) is None
+
+
+def test_dependency_archive_authority_stays_bound_to_its_applied_release(keys):
+    authority = {"repository": "seerxo/os", "branch": "main", "founder_key": keys["founder"][1],
+                 "gateway_key": keys["gateway"][1], "manifest_sha256": "a" * 64, "release_sha": SHA,
+                 "sequence": 3, "history_sha256": "b" * 64, "envelope_sha256": "c" * 64,
+                 "observations_sha256": "d" * 64, "record_sha256": "e" * 64}
+    event = {"digest": "a" * 64, "sha": SHA, "sequence": 3, "dependency_archive_authority": authority}
+    assert rg.applied_dependency_archive_authority(event) == authority
+    reconciled = {"event": "reconcile", "outcome": "applied", "digest": "f" * 64,
+                  "pending_digest": "a" * 64, "sha": SHA, "sequence": 3,
+                  "dependency_archive_authority": authority}
+    assert rg.applied_dependency_archive_authority(reconciled) == authority
+    with pytest.raises(rg.Refused, match="authority"):
+        rg.applied_dependency_archive_authority(event | {"sha": OTHER})
+
+
+# --------------------------------------------------------------------------- V1 integration: observations at admission
+
+def test_every_release_needs_an_authenticated_observation_receipt(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
+    m = manifest()
+    m["evidence"]["dependencies"] = {"envelope_sha256": "e" * 64, "sequence": 1, "record_sha256": "f" * 64,
+                                     "observations_sha256": "a" * 64, "vulnerable": {}}       # never acknowledged
+    refused("no matching host acknowledgement", transact, keys, ledger, m)
+    m = manifest()
+    m["evidence"]["dependencies"] = None
+    refused("no authenticated dependency observation receipt", transact, keys, ledger, m)
+    assert moves(ledger) == ["bootstrap"]
+
+
+def test_an_advisory_observed_for_an_earlier_candidate_still_refuses_an_applicable_dependency(keys, tmp_path):
+    """Cumulative: this candidate's own observation is clean, but the host's record already knows demo==1.0."""
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+    host = locked("demo==1.0\nwinonly==1 ; sys_platform == 'win32'\n")
+    observed(keys, ledger, OTHER, {"demo==1.0": ["GHSA-earlier"]})
+    m = manifest()
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, scope=scope_of(host))
+    refused(r"known vulnerable dependency: demo==1.0 \(GHSA-earlier\)", transact, keys, ledger, m, host=host)
+    assert moves(ledger) == ["bootstrap"] and "pending" not in json.loads(ledger.read_text())
+    # Not applicable: a pin whose marker does not hold, and a version the lock does not install.
+    seed(ledger, STATE)                              # a fresh host for the second half
+    rg.dependency_observation_path(ledger).unlink()
+    m = manifest()
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, {"winonly==1": ["GHSA-w"], "demo==0.9": ["GHSA-old"]},
+                                             scope=scope_of(host))
+    transact(keys, ledger, m, host=host)
+    assert moves(ledger) == ["bootstrap", "applied"]
+
+
+def test_the_base_image_pip_is_an_applicable_dependency_of_a_recipe_neutral_release(keys, tmp_path):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+    m = manifest()
+    host = locked("demo==1.0\n")
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, {f"pip=={rg.BASE_PACKAGES['pip']}": ["GHSA-pip"]},
+                                             scope=scope_of(host))
+    refused("known vulnerable dependency: pip==", transact, keys, ledger, m, host=host)
+
+
+def test_an_interrupted_observation_write_is_completed_before_admission(keys, tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+    m = manifest()
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, {"other==1": ["GHSA-a"]})
+    append = rg._append_history
+
+    def crash_before_commit(path, event):
+        if event.get("event") == "dependency_observations_committed":
+            raise OSError("crash")
+        append(path, event)
+    monkeypatch.setattr(rg, "_append_history", crash_before_commit)
+    with pytest.raises(OSError):                      # a later write (another candidate) stops after `prepare`
+        rg.write_dependency_observations(ledger, {"other==1": ["GHSA-b"]})
+    monkeypatch.setattr(rg, "_append_history", append)
+    assert rg._observation_history_state(ledger)[1] is not None
+    # Completing it changes the root record the receipt was bound to: admission refuses rather than guessing.
+    refused("no longer matches the committed root record", transact, keys, ledger, m)
+    assert rg._observation_history_state(ledger)[1] is None        # completed, exactly the prepared digest
+    assert rg.committed_dependency_observations(ledger) == {"other==1": ["GHSA-a", "GHSA-b"]}
+
+
+@pytest.mark.parametrize("queried", [NOW - timedelta(seconds=rg.MAX_LIFETIME_S + 60),
+                                     NOW + timedelta(seconds=rg.CLOCK_SKEW_S + 60)], ids=["expired", "future"])
+@pytest.mark.parametrize("signer", ["gateway", "founder"])   # founder: an approval signed long after the gateway queued it
+def test_a_recipe_neutral_release_needs_a_fresh_observation_receipt(keys, tmp_path, queried, signer):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+    m = manifest(approver=signer)                    # issued and reviewed at NOW: only the OSV query is out of window
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA, {"other==1": ["GHSA-kept"]}, at=queried)
+    refused("dependency observation evidence is stale or future-dated", transact, keys, ledger, m, signer)
+    assert moves(ledger) == ["bootstrap"] and "pending" not in json.loads(ledger.read_text())
+    # The stale envelope still imported: its advisory stays in the cumulative record.
+    assert rg.committed_dependency_observations(ledger) == {"other==1": ["GHSA-kept"]}
+    # A receipt cannot be rebound to another query time.
+    m = manifest(approver=signer)
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA) | {"queried_at": (NOW - timedelta(hours=1)).isoformat()}
+    refused("no matching host acknowledgement", transact, keys, ledger, m, signer)
+    # Refreshed through a new signed envelope: admitted, and the earlier advisory is never erased.
+    m = manifest(approver=signer)
+    m["evidence"]["dependencies"] = observed(keys, ledger, SHA)
+    transact(keys, ledger, m, signer)
+    assert moves(ledger) == ["bootstrap", "applied"]
+    assert rg.committed_dependency_observations(ledger) == {"other==1": ["GHSA-kept"]}
+
+
+def test_observation_sequences_never_count_as_release_sequences(keys, tmp_path):
+    """Many candidates are observed per release: their envelope sequence must not trip the ledger's floors."""
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, {**STATE, "last_sequence": 1})
+    for _ in range(4):
+        observed(keys, ledger, OTHER)
+    assert rg.observation_imports(ledger)[-1]["observation_sequence"] == 4
+    assert rg.history_problem(json.loads(ledger.read_text()), rg.read_history(ledger)) is None
+    # The baseline reader (main) takes the floor over every event, unfiltered: imports must not move it.
+    assert max(e.get("sequence", 0) for e in rg.read_history(ledger)) == 1
+    transact(keys, ledger, manifest(sequence=2))
+    assert json.loads(ledger.read_text())["last_sequence"] == 2
+
+
+def test_archive_authority_survives_applied_reconcile_recovery_and_a_rebase(keys, tmp_path):
+    ledger, m, digest, prod = pending_after_failed_apply(keys, tmp_path)
+    pending = json.loads(ledger.read_text())["pending_dependency_archive_authority"]
+    raw, sig = _observation_recovery(keys, ledger, {})
+    refused("reconcile it before recovering observations", rg.recover_dependency_observations, ledger, raw, sig,
+            founder_key=keys["founder"][1], host_id="host-1", repository="seerxo/os", branch="main", now=NOW)
+    prod.deploy(SHA, bound(PARENT))
+    do_reconcile(keys, ledger, reconcile_statement(keys, digest, outcome="applied", release_sha=SHA,
+                                                   images=images(PARENT)), prod)
+
+    def authority():
+        history = rg.read_history(ledger)
+        event, = [e for e in history if e.get("dependency_archive_authority")]
+        return rg.applied_dependency_archive_authority(event, history=history)
+    assert authority() == pending and pending["release_sha"] == SHA and pending["manifest_sha256"] == digest
+    ledger.unlink()                                                  # a lost ledger, rebuilt by the founder
+    _, run = recovery(keys, ledger, prod, last_sequence=1)
+    run()
+    assert authority() == pending
+    observed(keys, ledger, OTHER)                                     # imports continue on the recovered ledger
+    do_rebase(keys, ledger, prod, rebase_statement(keys, ledger, images=images(PARENT)))
+    assert authority() == pending and authority()["gateway_key"] == keys["gateway"][1]
+
+
+def test_legacy_observation_history_allows_fresh_import(keys, tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+    append = rg._append_history
+
+    def legacy_append(path, event):
+        # Only the persisted history copy uses the legacy format.
+        # The original acknowledgement remains unchanged.
+        if event.get("event") == rg.OBSERVATION_IMPORTED:
+            legacy_event = {
+                key: value for key, value in event.items()
+                if key not in ("queried_at", "response_sha256")
+            }
+            append(path, legacy_event)
+        else:
+            append(path, event)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rg, "_append_history", legacy_append)
+        legacy = observed(
+            keys, ledger, SHA, {"other==1": ["GHSA-kept"]}
+        )
+
+    history = rg.observation_imports(ledger)
+    assert len(history) == 1
+    assert "queried_at" not in history[0]
+
+    with pytest.raises(rg.Refused, match="no matching host acknowledgement"):
+        rg.verify_observation_receipt(ledger, SHA, legacy, NOW, scope_of(facts()))
+
+    fresh = observed(keys, ledger, SHA)
+    assert fresh["sequence"] == 2
+    rg.verify_observation_receipt(ledger, SHA, fresh, NOW, scope_of(facts()))
 
     m = manifest()
+    m["evidence"]["dependencies"] = fresh
     transact(keys, ledger, m)
 
-    state = rg.read_ledger(ledger)
+    assert moves(ledger) == ["bootstrap", "applied"]
+    assert rg.committed_dependency_observations(ledger) == {
+        "other==1": ["GHSA-kept"]
+    }
+
+
+def test_sequence_floor_includes_non_move_history_events(tmp_path):
+    ledger = tmp_path / "ledger.json"
+    seed(ledger, STATE)
+
+    state = json.loads(ledger.read_text())
     history = rg.read_history(ledger)
-    event = history[-1]
 
-    assert event["dependency_archive_expected"] is False
-    assert not rg.dependency_archive_path(
-        ledger, event["digest"]
-    ).exists()
+    history.append({
+        "event": "diagnostic",
+        "sequence": state["last_sequence"] + 1,
+    })
 
-    def check():
-        rg.check_archived_vulnerabilities(
-            ledger, state, None, deps(),
-            policy=policy, founder_key=keys["founder"][1],
-        )
-
-        assert rg.find_applied_dependency_evidence(
-            ledger, state,
-            inputs=INPUTS, images=m["images"],
-            policy=policy, founder_key=keys["founder"][1],
-        ) is None
-
-    check()
-
-    # A genuinely legacy history record.
-    event.pop("dependency_archive_expected")
-    rg.history_path(ledger).write_bytes(
-        b"".join(rg.canonical(e) + b"\n" for e in history)
+    assert rg.history_problem(state, history) == (
+        "the ledger's sequence floor differs from its history"
     )
-    check()
-
-    # A malformed explicit expectation must not mean legacy.
-    event["dependency_archive_expected"] = None
-    rg.history_path(ledger).write_bytes(
-        b"".join(rg.canonical(e) + b"\n" for e in history)
-    )
-
-    with pytest.raises(rg.Refused, match="BLOCKED:"):
-        check()
