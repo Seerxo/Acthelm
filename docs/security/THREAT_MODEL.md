@@ -214,8 +214,13 @@ public source → CI runner → artifact → release gateway → production host
   - *Bound:*
     - Every GitHub write of an import (push, PR creation) needs a single-use permit that production committed. The
       permit is bound to task, run, grant, lease, commit and kind of write, and arrives in a signed "open".
+    - A founder publication grant (`publish_commit`) needs the same permit while the feature is on: the founder's grant
+      authorizes the write on Stage C, and the permit is how production knows that its close must wait for the cleanup.
     - The run waits at most PERMIT_WAIT (about 3 min) for it. An outage or a close means no permit and nothing
-      published.
+      published. Production with the feature off issues none, so a Stage C with it on publishes nothing, not even under
+      a founder publication grant: turn it on on both sides, or on neither.
+    - Residual: with the feature off on Stage C, a founder-granted publication asks for no permit, so production
+      cannot know of it and applies a close at lease expiry without checking GitHub. That PR cannot merge through Acthelm (merge gate), but it stays open until the founder closes it.
     - The same per-write timing residual as B1 applies after each permit.
   - *Why it stays:* the permit and the GitHub write cannot be one transaction.
   - *Compensating control:*

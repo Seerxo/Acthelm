@@ -1145,8 +1145,11 @@ def _authority_ended(remote: dict, now: datetime) -> bool:
 
 def _finalize(db: Session, task: models.Task, remote: dict, now: datetime) -> None:
     """The close lifecycle after CLOSING: once Stage C's authority has ended (_authority_ended), the founder's close is
-    applied (CLOSED), locally, with no network, key or credentials. Stage C publishes nothing to GitHub in the first
-    delivery, so nothing is left to clean up. Caller holds the task lock and commits."""
+    applied (CLOSED), locally, with no network, key or credentials, unless production permitted a GitHub write of this
+    import (automatic or founder-granted: publication_permit): then only after its cleanup is verified. An import that
+    was never permitted one closes at once. Residual (docs/security/THREAT_MODEL.md): a Stage C with the feature off
+    publishes under a founder grant without asking, so production cannot know of it. Caller holds the task lock and
+    commits."""
     if not _closing(remote) or not _authority_ended(remote, now):
         return
     # R4a-2b: a GitHub write a permit authorized before the close may have completed: the close waits, visible, until
@@ -1981,11 +1984,15 @@ def publication_permit(db: Session, task, run_id: int, change: str, wait: Callab
     nonce, in a signed answer newer than every earlier one, under the current lease and this run's grant. Single use.
     Asks by putting the request in its report, then waits (committing, so no lock is held) at most PERMIT_WAIT:
     production unreachable, paused, closing or the task changed means no permit, and nothing is published (fail
-    closed). The caller re-checks its authority afterwards (its row lock was released while waiting)."""
+    closed). The caller re-checks its authority afterwards (its row lock was released while waiting).
+    Two grants may ask: an armed coding grant, and the founder's publication grant for exactly `change`. The founder's
+    grant authorizes Stage C's write, but production holds the founder's close: only its committed permit
+    (publication_permitted) makes that close wait for the cleanup of what was published (_finalize)."""
     rec = import_record(db, task)
     if rec is None or not rec[0]:
         return "stage_c_handoff_not_imported"
-    if not auto_publish_armed(db, task, run_id):
+    if not auto_publish_enabled() or not (
+            auto_publish_armed(db, task, run_id) or publish_grant(db, task, run_id) == change):
         return PUBLICATION_OFF
     hid = rec[0]
     if not isinstance(change, str) or not re.fullmatch(_SHA40, change) or kind not in ("push", "pr"):

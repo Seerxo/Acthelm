@@ -347,7 +347,6 @@ def execute(db, task, spec, usable):
     # B5: the delivery commit a founder publication grant names (consumed by this run), else None. Such a run only
     # publishes that commit; a run without one never publishes an import.
     publishing = stage_c_handoff.publish_grant(db, task, run.id)
-    auto = False   # R4a-2b: set when this run publishes its own delivery (auto_publish_armed), never otherwise
     attempt_base = owner_state(db, task.id)[1]  # the owner state this attempt started under
     before = audit.snapshot(task)
     def owns():
@@ -483,9 +482,10 @@ def execute(db, task, spec, usable):
                                 else "stage_c_import_never_published")):
                             db.commit()
                             raise PublishedPRRefused(denial)
-                        # R4a-2b: an automatic publication also needs production's committed permit for exactly this
-                        # write (it waits without holding locks); the authority is re-checked after the wait.
-                        if auto and kind is not None:
+                        # R4a-2b on: every write of an import, automatic or founder-granted, also needs production's
+                        # committed permit for exactly it (it waits without holding locks), so production's close waits
+                        # for its cleanup; the authority is re-checked after the wait.
+                        if kind is not None and stage_c_handoff.auto_publish_enabled():
                             if denial := stage_c_handoff.publication_permit(db, task, run.id, publishing, wait, kind):
                                 db.commit()
                                 raise PublishedPRRefused(denial)
@@ -533,7 +533,7 @@ def execute(db, task, spec, usable):
                             task.artifacts = {**(task.artifacts or {}), "delivery": out["evidence"], "commit": commit,
                                               "run_id": run.id}
                             db.commit()
-                            publishing, auto = commit, True
+                            publishing = commit
                             out = publish_now()
                     else:
                         out = publish_now()

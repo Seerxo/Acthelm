@@ -251,11 +251,12 @@ def test_open_permit_signed(w):
     assert _hv(w, old["id"]).get("open_publish") is None
 
 
-@pytest.mark.parametrize("case", ["auto", "outage"])
+@pytest.mark.parametrize("case", ["auto", "outage", "founder"])
 def test_auto_chain(w, tmp_path, case):
     """P1 end to end: a founder-armed coding grant's run records its delivery evidence, then publishes that exact
     commit through publish(), each write (push, PR creation) under its own committed permit, and the PR is recorded for
-    cleanup. Production unreachable: no permit, nothing pushed, the evidence stays for a founder publication grant."""
+    cleanup. Production unreachable: no permit, nothing pushed, the evidence stays for a founder publication grant, whose run takes the same
+    permits and leaves the same record (founder)."""
     from app import stage_c_worker
     from tests.test_b5 import _chain_worker, _run
     with Session(w.prod) as s:
@@ -264,12 +265,18 @@ def test_auto_chain(w, tmp_path, case):
         s.commit()
     fork, remote, hooks, scans = _chain_worker(w, tmp_path)
     old, imp = _live(w)   # the worker's own claim consumes the armed grant
-    assert _authorize(w, imp.key, handoff_id=old["id"], payload_sha256=old["payload_sha256"],
-                      auto_publish=True).status_code == 201
+    binding = {"handoff_id": old["id"], "payload_sha256": old["payload_sha256"]}
+    assert _authorize(w, imp.key, auto_publish=case != "founder", **binding).status_code == 201
     if case == "outage":
         w.mp.setattr(h, "PERMIT_WAIT", timedelta(0))
-    w.mp.setattr(stage_c_worker.time, "sleep", lambda s: _poll_now(w) if case == "auto" else None)
+    w.mp.setattr(stage_c_worker.time, "sleep", lambda s: _poll_now(w) if case != "outage" else None)
     out = _run(w)
+    if case == "founder":   # the unarmed coding run only delivers; the founder's grant then names that commit
+        assert out["verdict"] == "DELIVERY_READY" and hooks["opened"] == [], out
+        with Session(w.sc) as s:
+            commit = s.get(models.Task, imp.id).artifacts["commit"]
+        assert _authorize(w, imp.key, publish_commit=commit, **binding).status_code == 201
+        out = _run(w)
     hv = _hv(w, old["id"])
     with Session(w.sc) as s:
         [ev] = s.scalars(select(models.AuditLog).where(models.AuditLog.action == h.DELIVERY_EVIDENCE)).all()
@@ -355,3 +362,50 @@ def test_auto_other_commit(w, monkeypatch):
         assert h.publication_permit(s, task, _rid(w, imp), other, lambda _: None, "pr") \
             == "stage_c_publication_permit_missing"                                  # permit names CHANGE, not other
         assert h.publication_denial(s, task, _rid(w, imp), other, "pr") is not None   # no evidence for it
+
+
+def _founder_run(w):
+    """The founder's publication grant for the recorded delivery commit, consumed by a new run (none is armed)."""
+    from tests.test_b5 import _end_runs, _reviewed
+    old, imp = _live(w)
+    binding = {"handoff_id": old["id"], "payload_sha256": old["payload_sha256"]}
+    assert _authorize(w, imp.key, **binding).status_code == 201
+    assert _claim(w, imp.key) is None and _reviewed(w, imp, commit=CHANGE) is None
+    _end_runs(w)
+    assert _authorize(w, imp.key, publish_commit=CHANGE, **binding).status_code == 201
+    assert _claim(w, imp.key) is None
+    return old, imp
+
+
+def test_founder_pub_close_waits(w):
+    """C2: a founder-granted publication takes production's permit too, so the close waits for a verified cleanup; a
+    grant for another commit gets none, and an import whose founder grant never reached a write closes at once."""
+    old, imp = _founder_run(w)
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.publication_permit(s, s.get(models.Task, imp.id), _rid(w, imp), "e" * 40,
+                                    lambda _: pytest.fail("never asks")) == h.PUBLICATION_OFF
+    assert _permit(w, imp) is None
+    assert w.prod_task().context["remote_stage_c"]["publication_permitted"] is True
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    _expire(w)
+    assert w.prod_task().context["remote_stage_c"]["close_state"] == "CLEANUP_PENDING"
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.cleanup_withdrawn(s, lambda b, c: {7: "closed"})[0]["cleanup"] == "DONE"
+    _poll_now(w)
+    with w.on("prod"), Session(w.prod) as s:
+        assert h.verify_cleanup(s, lambda b: None) == []                             # GitHub unreadable: waits
+        assert h.verify_cleanup(s, lambda b: [{"number": 7, "state": "closed"}]) == ["TASK-0001"]
+    _expire(w)
+    assert w.prod_task().status == enums.TaskStatus.CANCELLED
+
+
+def test_founder_unpublished_closes(w):
+    """A founder publication grant whose run never reached a GitHub write holds nothing open on either side."""
+    old, imp = _founder_run(w)
+    _close(w)
+    assert w.sync()["requests"][0]["outcome"] == "WITHDRAWN"
+    _expire(w)
+    assert w.prod_task().status == enums.TaskStatus.CANCELLED
+    with w.on("sc"), Session(w.sc) as s:
+        assert h.cleanup_withdrawn(s, lambda b, c: {})[0]["cleanup"] == "DONE"
