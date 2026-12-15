@@ -14,7 +14,8 @@ from pathlib import Path
 
 CONFIG = Path("/etc/release-host/config.json")
 FENCE = Path("/var/lib/release-host/review-v2-cutover")
-# The signer's founder-only audit recipient (app/review_signer.seal_claims), mounted read-only into the signer.
+# The signer's founder-signed audit recipients, the founder and at least one operator (app/review_signer.seal_answer),
+# mounted read-only into the signer.
 AUDIT_DIR = Path("/etc/review-signer")
 AUDIT_FILES = ("audit-recipient.pem", "audit-recipient.pem.sig", "founder.pub")
 AUDIT_NAMESPACE = "acthelm-review-audit-recipient-v1"   # = app/review_signer.NS_AUDIT_RECIPIENT
@@ -88,13 +89,14 @@ def check_audit_recipient(directory, host_founder_key):
     )
 
 
-# Run inside the candidate signer image: its own audit_recipient and seal_claims, with its own OpenSSL, on the
-# installed files. A founder-signed certificate that is expired, not yet valid, unparseable or cannot encrypt fails.
+# Run inside the candidate signer image: its own audit_recipient and seal_answer, with its own OpenSSL, on the
+# installed files. A founder-signed file with fewer than two keys, or with any certificate that is expired, not yet
+# valid, unparseable or cannot encrypt, fails.
 USABLE_PROBE = (
     "import sys; sys.path.insert(0, '/app'); from app import review_signer as rs; d = sys.argv[1]; "
     "r = rs.audit_recipient(d + '/audit-recipient.pem', d + '/audit-recipient.pem.sig', "
     "open(d + '/founder.pub').read().strip()); "
-    "sys.exit(1 if r is None else 0 if rs.seal_claims(['preflight'], r[0]).startswith('-----BEGIN CMS-----') else 1)"
+    "sys.exit(1 if r is None else 0 if rs.seal_answer(['preflight'], r[0]).startswith('-----BEGIN CMS-----') else 1)"
 )
 
 
@@ -112,7 +114,7 @@ def check_audit_recipient_usable(image, directory, run=subprocess.run):
     require(
         result.returncode == 0,
         "the candidate signer does not accept the audit recipient "
-        "(expired, not yet valid, unparseable or unusable for encryption)",
+        "(fewer than two keys, or one expired, not yet valid, unparseable or unusable for encryption)",
     )
 
 

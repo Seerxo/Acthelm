@@ -177,21 +177,24 @@ def _cert(d, name, validity):
 
 
 @pytest.mark.skipif(shutil.which("ssh-keygen") is None or OPENSSL is None, reason="ssh-keygen or openssl not installed")
-@pytest.mark.parametrize("case", ["usable", "expired", "not_yet_valid", "not_a_certificate"])
+@pytest.mark.parametrize("case", ["usable", "founder_only", "expired", "not_yet_valid", "not_a_certificate"])
 def test_the_preflight_probe_refuses_a_signed_but_unusable_recipient(tmp_path, monkeypatch, case):
-    """USABLE_PROBE is what the candidate image runs: the signer's own audit_recipient and seal_claims."""
+    """USABLE_PROBE is what the candidate image runs: the signer's own audit_recipient and seal_answer. A founder-only
+    file is refused too; the bad certificate is always the second, which openssl alone would not read."""
     from app import review_signer
     monkeypatch.setattr(review_signer, "OPENSSL", OPENSSL)
     founder, founder_pub = _key(tmp_path, "founder")
     audit = tmp_path / "review-signer"
     audit.mkdir()
     validity = {"usable": ("-days", "30"), "not_a_certificate": ("-days", "30"),
+                "founder_only": ("-days", "30"),
                 "expired": ("-not_before", "20200101000000Z", "-not_after", "20200102000000Z"),
                 "not_yet_valid": ("-not_before", "20991201000000Z", "-not_after", "21001201000000Z")}[case]
     cert = audit / "audit-recipient.pem"
-    cert.write_bytes(_cert(tmp_path, case, validity).read_bytes())
-    if case == "not_a_certificate":
-        cert.write_text("not a certificate\n")
+    first = _cert(tmp_path, "founder-audit", ("-days", "30")).read_bytes()
+    second = {"not_a_certificate": b"not a certificate\n", "founder_only": b""}.get(
+        case, _cert(tmp_path, case, validity).read_bytes())
+    cert.write_bytes(first + second)
     subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(founder), "-n", GATE["AUDIT_NAMESPACE"], str(cert)],
                    check=True, capture_output=True)
     (audit / "founder.pub").write_text(founder_pub)

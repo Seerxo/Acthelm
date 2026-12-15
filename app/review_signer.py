@@ -17,13 +17,14 @@ The reviewer is fixed in this reviewed code, never chosen on the host (a root-ch
 2026-10-23): the provider asked is REVIEW_PROVIDER and the identity signed is REVIEWER_ID, which must be enrolled in
 the founder-signed policy and differ from every coder identity (release_gateway.verify_review). Each verdict's
 finding kinds, allowlisted reason codes (release_gateway.REASON_CODES), changed-path indices and hunk-validated line
-numbers are appended to the private 0600 log in plaintext. The reviewer's claims, exactly as given, are appended only
-encrypted (seal_claims: OpenSSL CMS, AES-256-GCM, to the founder's audit recipient certificate, which the founder signs
-with the founder SSH key in NS_AUDIT_RECIPIENT). The signer holds no decryption key. This is encrypted retention, not
-the absence of retention: whoever holds the founder's audit private key can read every claim, and a compromised signer
-runtime sees claims in plaintext before they are sealed. An answer that fails validation is never signed; its string
-claims, if any, are sealed the same way. Plaintext claims, raw response envelopes, prompts and the diff are never
-persisted.
+numbers are appended to the private 0600 log in plaintext. The reviewer's whole structured answer, exactly as given, is
+appended only encrypted (seal_answer: OpenSSL CMS, AES-256-GCM) to the founder and at least one operator, whose
+certificates the founder signs as one file with the founder SSH key in NS_AUDIT_RECIPIENT. Each of them reads it offline
+with their own key (scripts/read-review-findings.py); root on this host reads only the plaintext metadata. The signer
+holds no decryption key. This is encrypted retention, not the absence of retention: whoever holds one recipient's
+private key can read every answer sealed to it, and a compromised signer runtime sees answers in plaintext before they
+are sealed. An answer that fails validation is never signed; it is sealed the same way. Plaintext claims, the reasoner's
+response envelope, prompts and the diff are never persisted.
 If a valid verdict cannot be recorded, nothing is signed. Standard library only.
 
 Usage (container): python -m app.review_signer
@@ -49,62 +50,84 @@ MAX_BODY = 4_000_000
 REVIEW_TIMEOUT_S = 900
 REVIEW_PROVIDER = "codex"             # the model CLI company-reasoner runs for the review
 REVIEWER_ID = "codex"                 # the identity signed into the attestation; never a coder identity
-MAX_FINDINGS = 50
+MAX_FINDINGS = 50                     # plaintext metadata only; the sealed answer keeps every finding
+MAX_ANSWER = 1_000_000                # bytes of the reasoner's response; a larger one is no answer
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer
 REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
-# The founder authorizes the audit recipient certificate by signing its exact bytes with the founder SSH key in this
-# namespace; the signer encrypts claims to nothing else. The private key never reaches the server.
+# The founder authorizes who can read the answers by signing the exact bytes of one file, the recipients' certificates
+# concatenated, with the founder SSH key in this namespace; the signer encrypts to nothing else. Founder decision of
+# 2026-12-15: the founder and at least one operator, each with a separate key. No private key reaches the server.
 NS_AUDIT_RECIPIENT = "acthelm-review-audit-recipient-v1"
 OPENSSL = "/usr/bin/openssl"          # the pinned Debian openssl in the signer image (Dockerfile review-signer)
 OPENSSL_TIMEOUT_S = 30
+MIN_RECIPIENTS = 2
 
 
 class SealFailed(Exception):
-    """Claims could not be encrypted: nothing is recorded and nothing is signed."""
+    """The answer could not be encrypted: nothing is recorded and nothing is signed."""
+
+
+def _certificates(recipients: bytes) -> list[bytes]:
+    """The file's certificates one by one, or none if it holds anything else. Given a whole file, openssl silently
+    uses only its first certificate, so each is checked and passed to it on its own."""
+    begin, end = b"-----BEGIN CERTIFICATE-----\n", b"-----END CERTIFICATE-----\n"
+    *certs, rest = recipients.split(end)
+    if rest or not all(c.startswith(begin) and c.count(b"-----") == 2 for c in certs):
+        return []
+    return [c + end for c in certs]
 
 
 def audit_recipient(cert_path, sig_path, founder_key: str | None) -> tuple[bytes, str] | None:
-    """The founder-authorized recipient certificate and its sha256, or None. Only a certificate whose exact bytes the
-    founder key signed in NS_AUDIT_RECIPIENT, which OpenSSL parses and whose validity period includes now,
-    is used."""
+    """The founder-authorized recipients file and its sha256, or None. Only a file whose exact bytes the founder key
+    signed in NS_AUDIT_RECIPIENT is used, and only if it is nothing but certificates for at least MIN_RECIPIENTS
+    different keys, each of which OpenSSL parses and whose validity period includes now."""
     if not (cert_path and sig_path and founder_key):
         return None
     try:
-        cert, sig = Path(cert_path).read_bytes(), Path(sig_path).read_text()
+        certs, sig = Path(cert_path).read_bytes(), Path(sig_path).read_text()
     except (OSError, UnicodeDecodeError):
         return None
-    if not rg.verify(cert, sig, founder_key, NS_AUDIT_RECIPIENT):
+    if not rg.verify(certs, sig, founder_key, NS_AUDIT_RECIPIENT):
         return None
+    keys = [_current_key(cert) for cert in _certificates(certs)]
+    if None in keys or len(set(keys)) != len(keys) or len(keys) < MIN_RECIPIENTS:
+        return None
+    return certs, hashlib.sha256(certs).hexdigest()
+
+
+def _current_key(cert: bytes) -> str | None:
+    """The certificate's public key (PEM), or None unless OpenSSL parses it and it is valid now."""
     try:
         # -checkend 0 refuses an expired certificate; notBefore is compared here, since -checkend ignores it.
-        r = subprocess.run([OPENSSL, "x509", "-noout", "-startdate", "-dateopt", "iso_8601", "-checkend", "0"],
+        r = subprocess.run([OPENSSL, "x509", "-noout", "-startdate", "-dateopt", "iso_8601", "-pubkey", "-checkend", "0"],
                            input=cert, capture_output=True, timeout=OPENSSL_TIMEOUT_S)
-        start = r.stdout.decode("ascii").splitlines()[0]
-        not_before = datetime.strptime(start, "notBefore=%Y-%m-%d %H:%M:%SZ").replace(tzinfo=timezone.utc)
+        out = r.stdout.decode("ascii")
+        key = out[out.index("-----BEGIN PUBLIC KEY-----"):out.index("-----END PUBLIC KEY-----")]
+        not_before = datetime.strptime(out.splitlines()[0], "notBefore=%Y-%m-%d %H:%M:%SZ").replace(tzinfo=timezone.utc)
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError, IndexError, ValueError):
         return None
-    ok = r.returncode == 0 and not_before <= datetime.now(timezone.utc)
-    return (cert, hashlib.sha256(cert).hexdigest()) if ok else None
+    return key if r.returncode == 0 and not_before <= datetime.now(timezone.utc) else None
 
 
-def seal_claims(claims: list[str], cert: bytes) -> str:
-    """The claims as a PEM CMS AuthEnvelopedData (AES-256-GCM) for the recipient certificate only. OpenSSL's CMS,
-    no local cryptography. The certificate goes in through a private temporary file; the plaintext only through the
-    pipe. Any failure raises SealFailed."""
-    plain = json.dumps(claims, ensure_ascii=False).encode()
+def seal_answer(answer, certs: bytes) -> str:
+    """The answer as one PEM CMS AuthEnvelopedData (AES-256-GCM) that each recipient certificate's key opens alone.
+    OpenSSL's CMS, no local cryptography. The certificates go in through private temporary files; the plaintext only
+    through the pipe. Any failure, including one unusable certificate, raises SealFailed."""
+    plain = json.dumps(answer).encode()
     try:
-        fd, path = tempfile.mkstemp(prefix="audit-recipient-")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(cert)
-            r = subprocess.run([OPENSSL, "cms", "-encrypt", "-binary", "-aes-256-gcm", "-outform", "PEM",
-                                "-recip", path], input=plain, capture_output=True, timeout=OPENSSL_TIMEOUT_S)
-        finally:
-            os.unlink(path)
+        with tempfile.TemporaryDirectory(prefix="audit-recipients-") as d:
+            recipients = []
+            for i, cert in enumerate(_certificates(certs)):
+                path = Path(d) / f"{i}.pem"
+                path.write_bytes(cert)
+                recipients += ["-recip", str(path)]
+            r = subprocess.run([OPENSSL, "cms", "-encrypt", "-binary", "-aes-256-gcm", "-outform", "PEM", *recipients],
+                               input=plain, capture_output=True, timeout=OPENSSL_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as error:
         raise SealFailed(type(error).__name__) from None
     out = r.stdout.decode("ascii", "replace")
-    if r.returncode != 0 or not out.startswith("-----BEGIN CMS-----") or plain.decode() in out:
+    if (r.returncode != 0 or not recipients or not out.startswith("-----BEGIN CMS-----")
+            or plain.decode() in out):
         raise SealFailed("openssl cms -encrypt failed")
     return out
 
@@ -141,7 +164,7 @@ class Signer:
                 return "the review findings log cannot be written safely (missing directory, owner, mode or link)"
             os.close(fd)
         if self.findings_log is not None and audit_recipient(*self.audit) is None:
-            return "no founder-signed, currently valid audit recipient certificate: claims could not be sealed"
+            return "no founder-signed, currently valid audit recipients (founder and operator): answers could not be sealed"
         return None
 
     def _open_log(self) -> int | None:
@@ -214,30 +237,23 @@ class Signer:
         return 200, {"attestation": att, "signature": rg.sign(rg.canonical(att), self.key_path, rg.NS_REVIEW)}
 
     def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
-        """Persist the audit record before signing: metadata in plaintext, the exact claims only sealed to the
-        founder-authorized recipient (whose sha256 the record names). No recipient, or a failed seal: nothing is
-        recorded and nothing is signed."""
+        """Persist the audit record before signing: metadata in plaintext, the exact answer only sealed to the
+        founder-authorized recipients (the record names their file's sha256). No recipients, or a failed seal: nothing
+        is recorded and nothing is signed."""
         if self.findings_log is None:
             return True
 
         locations = []
         lines = []
         reasons = []
-        claims = []
         count = 0
-        recipient = audit_recipient(*self.audit)    # read again: the record binds the certificate actually used
+        recipient = audit_recipient(*self.audit)    # read again: the record binds the file actually used
         if recipient is None:
             return False
 
         if att["verdict"] == "INVALID":
             findings = ["invalid_review_output"]
             model = None
-            # An answer that failed validation (often a line just outside a hunk) can still give the reviewer's
-            # reasons: its string claims are kept, bounded and only sealed, like valid ones. Nothing else of it is
-            # written, and it is never signed.
-            listed = output.get("findings") if isinstance(output, dict) else None
-            claims = [f["claim"][:rg.MAX_CLAIM_CHARS] for f in (listed if isinstance(listed, list) else [])[:MAX_FINDINGS]
-                      if isinstance(f, dict) and isinstance(f.get("claim"), str) and f["claim"].strip()]
         else:
             count = len(output["findings"])
             selected = output["findings"][:MAX_FINDINGS]
@@ -260,7 +276,6 @@ class Signer:
                 locations.append(index)
                 lines.append(f["line"] if index is not None else None)
                 reasons.append(f["reason_code"])
-                claims.append(f["claim"])
 
             model = rg.REVIEW_MODEL
 
@@ -268,7 +283,8 @@ class Signer:
             "finding_locations": locations,
             "finding_lines": lines,
             "finding_reasons": reasons,
-            # Never the plaintext: the exact claims, sealed for the founder; None when there are none.
+            # The exact answer, sealed, never in plaintext; None when the reviewer gave no finding or no answer. Invalid
+            # answers too (often a line just outside a hunk): the operator can still read why, but nothing is signed.
             "finding_claims_cms": None,
             "audit_recipient_sha256": recipient[1],
             "finding_count": count,
@@ -285,9 +301,9 @@ class Signer:
             "model": model,
         }
 
-        if claims:
+        if count or (att["verdict"] == "INVALID" and output is not None):
             try:
-                entry["finding_claims_cms"] = seal_claims(claims, recipient[0])
+                entry["finding_claims_cms"] = seal_answer(output, recipient[0])
             except SealFailed:
                 return False
         with self.log_lock:
@@ -324,7 +340,10 @@ def reasoner_ask(url: str):
         req = urllib.request.Request(url.rstrip("/") + "/run", data=json.dumps(body).encode(), method="POST",
                                      headers={"content-type": "application/json"})
         with urllib.request.urlopen(req, timeout=REVIEW_TIMEOUT_S + 60) as resp:
-            return json.loads(resp.read())
+            data = resp.read(MAX_ANSWER + 1)
+            if len(data) > MAX_ANSWER:
+                raise ValueError("the reasoner's response is too large")
+            return json.loads(data)
     return ask
 
 

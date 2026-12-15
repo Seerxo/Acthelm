@@ -113,6 +113,12 @@ def audit_keypair(d: Path, name: str, validity=("-days", "30")) -> tuple[Path, P
     return key, cert
 
 
+def bundle(path: Path, *certs: Path) -> Path:
+    """The recipients file the founder signs: the certificates, concatenated."""
+    path.write_bytes(b"".join(c.read_bytes() for c in certs))
+    return path
+
+
 def founder_sign(cert: Path, founder_private: Path, namespace=rs.NS_AUDIT_RECIPIENT) -> Path:
     sig = cert.parent / (cert.name + ".sig")
     sig.write_text(rg.sign(cert.read_bytes(), founder_private, namespace))
@@ -125,6 +131,13 @@ def unseal(cms: str, cert: Path, key: Path) -> subprocess.CompletedProcess:
                           input=cms.encode(), capture_output=True)
 
 
+def recovered(k, entry) -> dict:
+    """The answer every enrolled recipient recovers with its own key: the founder and the operator read the same."""
+    opened = [unseal(entry["finding_claims_cms"], k[who][1], k[who][0]) for who in ("audit", "operator")]
+    assert [o.returncode for o in opened] == [0, 0] and opened[0].stdout == opened[1].stdout
+    return json.loads(opened[0].stdout)
+
+
 @pytest.fixture(autouse=True)
 def _openssl(monkeypatch):
     monkeypatch.setattr(rs, "OPENSSL", OPENSSL)       # /usr/bin/openssl in the image; the test host's may differ
@@ -134,15 +147,17 @@ def _openssl(monkeypatch):
 def k(tmp_path):
     keys = {n: keypair(tmp_path, n) for n in ("reviewer", "gateway", "agent", "founder")}
     keys["reviewer"][0].chmod(0o600)
-    keys["audit"] = audit_keypair(tmp_path, "audit") if OPENSSL else None
-    keys["audit_sig"] = founder_sign(keys["audit"][1], keys["founder"][0]) if OPENSSL else None
+    keys["audit"] = audit_keypair(tmp_path, "audit") if OPENSSL else None            # the founder's
+    keys["operator"] = audit_keypair(tmp_path, "operator") if OPENSSL else None      # a separate operator's
+    keys["recipients"] = bundle(tmp_path / "recipients.pem", keys["audit"][1], keys["operator"][1]) if OPENSSL else None
+    keys["audit_sig"] = founder_sign(keys["recipients"], keys["founder"][0]) if OPENSSL else None
     return keys
 
 
 def signer(k, reasoner, **kw):
     if kw.get("findings_log") or kw.get("require_findings_log"):
         needs_openssl()
-    audit = {"audit_cert": str(k["audit"][1]), "audit_sig": str(k["audit_sig"]),
+    audit = {"audit_cert": str(k["recipients"]), "audit_sig": str(k["audit_sig"]),
              "founder_key": k["founder"][1]} if k["audit"] else {}
     return rs.Signer(str(k["reviewer"][0]), k["gateway"][1], reasoner, clock=lambda: NOW, **(audit | kw))
 
@@ -465,7 +480,7 @@ def sealed_reject(k, tmp_path, claims):
     return status, answer, log
 
 
-def test_claims_are_kept_exactly_but_only_sealed_for_the_founder(k, tmp_path):
+def test_answers_are_kept_exactly_but_only_sealed_for_the_enrolled_recipients(k, tmp_path):
     from urllib.parse import urlunsplit
     synthetic_uri = urlunsplit((
         "https",
@@ -484,12 +499,12 @@ def test_claims_are_kept_exactly_but_only_sealed_for_the_founder(k, tmp_path):
     assert entry["finding_lines"] == [3, None]
     assert entry["finding_count"] == 2 and entry["findings_truncated"] is False
     assert "finding_claims" not in entry and entry["finding_claims_cms"].startswith("-----BEGIN CMS-----")
-    assert entry["audit_recipient_sha256"] == hashlib.sha256(k["audit"][1].read_bytes()).hexdigest()
+    assert entry["audit_recipient_sha256"] == hashlib.sha256(k["recipients"].read_bytes()).hexdigest()
     for value in FIXTURE_VALUES + ("passphrase", "validated", "docs/a.md"):     # confidentiality: no claim text at rest
         assert value not in raw, value
-    # exact recovery with the founder's key, outside the signer
-    opened = unseal(entry["finding_claims_cms"], k["audit"][1], k["audit"][0])
-    assert opened.returncode == 0 and json.loads(opened.stdout) == claims
+    # exact recovery by the founder and by the operator, each with only their own key, outside the signer
+    answer = recovered(k, entry)
+    assert [f["claim"] for f in answer["findings"]] == claims and answer["verdict"] == "REJECT"
     # an authenticated envelope (AES-256-GCM): a changed GCM tag byte or ciphertext byte is refused, never decrypted
     # to something else. The DER ends with the 16-byte tag; the encrypted content sits right before it.
     der = base64.b64decode("".join(entry["finding_claims_cms"].splitlines()[1:-1]))
@@ -518,29 +533,43 @@ def _recipient(k, tmp_path, kind):
     if kind == "unsigned":
         return {"audit_sig": str(tmp_path / "none.sig")}
     if kind == "other-namespace":
-        return {"audit_sig": str(founder_sign(k["audit"][1], k["founder"][0], rg.NS_REVIEW))}
+        return {"audit_sig": str(founder_sign(k["recipients"], k["founder"][0], rg.NS_REVIEW))}
     if kind == "not-the-founder":
-        return {"audit_sig": str(founder_sign(k["audit"][1], k["agent"][0]))}
-    if kind == "swapped-certificate":       # the founder signed another certificate
+        return {"audit_sig": str(founder_sign(k["recipients"], k["agent"][0]))}
+    if kind == "swapped-certificate":       # the founder signed another operator certificate
         _, cert = audit_keypair(tmp_path, "swap")
-        return {"audit_cert": str(cert)}
-    if kind == "expired":
-        _, cert = audit_keypair(tmp_path, "old", ("-not_before", "20200101000000Z", "-not_after", "20200102000000Z"))
-        return {"audit_cert": str(cert), "audit_sig": str(founder_sign(cert, k["founder"][0]))}
-    if kind == "not-yet-valid":             # -checkend alone would accept it
-        _, cert = audit_keypair(tmp_path, "early", ("-not_before", "20991201000000Z", "-not_after", "21001201000000Z"))
-        return {"audit_cert": str(cert), "audit_sig": str(founder_sign(cert, k["founder"][0]))}
-    if kind == "not-a-certificate":
-        junk = tmp_path / "junk.pem"
-        junk.write_text("not a certificate\n")
-        return {"audit_cert": str(junk), "audit_sig": str(founder_sign(junk, k["founder"][0]))}
+        return {"audit_cert": str(bundle(tmp_path / "swapped.pem", k["audit"][1], cert))}
+    if kind == "appended-certificate":      # a third reader added without the founder
+        _, cert = audit_keypair(tmp_path, "extra")
+        return {"audit_cert": str(bundle(tmp_path / "grown.pem", k["audit"][1], k["operator"][1], cert))}
+    # Signed by the founder, but unusable. The second certificate is the bad one: openssl reads only the first of a file.
+    second = {"expired": ("-not_before", "20200101000000Z", "-not_after", "20200102000000Z"),
+              "not-yet-valid": ("-not_before", "20991201000000Z", "-not_after", "21001201000000Z")}
+    signed = tmp_path / "signed.pem"
+    if kind in second:
+        bundle(signed, k["audit"][1], audit_keypair(tmp_path, kind, second[kind])[1])
+    elif kind == "founder-only":            # no operator could read why a release was rejected
+        bundle(signed, k["audit"][1])
+    elif kind == "same-key-twice":          # a new certificate for the founder's own key is no second reader
+        again = tmp_path / "again.pem"
+        subprocess.run([OPENSSL, "req", "-new", "-x509", "-key", str(k["audit"][0]), "-subj", "/CN=operator",
+                        "-days", "30", "-out", str(again)], check=True, capture_output=True)
+        bundle(signed, k["audit"][1], again)
+    elif kind == "text-between":            # nothing but certificates: no bytes the signer would ignore
+        signed.write_bytes(k["audit"][1].read_bytes() + b"operator:\n" + k["operator"][1].read_bytes())
+    elif kind == "not-a-certificate":
+        signed.write_bytes(k["audit"][1].read_bytes()
+                           + b"-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n")
+    if signed.exists():
+        return {"audit_cert": str(signed), "audit_sig": str(founder_sign(signed, k["founder"][0]))}
     if kind == "no-founder-key":
         return {"founder_key": None}
     raise AssertionError(kind)
 
 
 @pytest.mark.parametrize("kind", ["missing", "unsigned", "other-namespace", "not-the-founder", "swapped-certificate",
-                                  "expired", "not-yet-valid", "not-a-certificate", "no-founder-key"])
+                                  "appended-certificate", "expired", "not-yet-valid", "founder-only", "same-key-twice",
+                                  "text-between", "not-a-certificate", "no-founder-key"])
 def test_an_unauthenticated_recipient_stops_the_signer_before_the_model(k, tmp_path, kind):
     reasoner = Reasoner(verdict="REJECT")
     log = tmp_path / "findings.jsonl"
@@ -566,7 +595,7 @@ def test_a_failed_seal_records_nothing_and_signs_nothing(k, tmp_path, monkeypatc
             subprocess.CompletedProcess(argv, 0, o, b"") if argv[:3] == [OPENSSL, "cms", "-encrypt"]
             else real(argv, *a, **kw)))
         with pytest.raises(rs.SealFailed):
-            rs.seal_claims(["line 1 adds x without a check"], k["audit"][1].read_bytes())
+            rs.seal_answer(["line 1 adds x without a check"], k["recipients"].read_bytes())
 
 
 def test_a_recipient_replaced_after_startup_is_refused_at_record_time(k, tmp_path, monkeypatch):
@@ -784,17 +813,13 @@ def test_an_invalid_reason_or_location_is_refused_unsigned_and_never_logged(k, t
     assert status == 502 and "attestation" not in answer and "signature" not in answer
     assert entry["verdict"] == "INVALID" and entry["finding_reasons"] == [] and entry["finding_lines"] == []
     assert "PRIVATE_SOURCE_SENTINEL" not in raw and "424242" not in raw
-    claim = bad.get("claim") if isinstance(bad.get("claim"), str) and bad["claim"].strip() else None
-    if claim is None:
-        assert entry["finding_claims_cms"] is None
-    else:       # the reviewer's reason survives, sealed and bounded, even though nothing is signed
-        opened = unseal(entry["finding_claims_cms"], k["audit"][1], k["audit"][0])
-        assert json.loads(opened.stdout) == [claim[:rg.MAX_CLAIM_CHARS]]
+    # the reviewer's whole answer survives, sealed, even though nothing is signed
+    assert recovered(k, entry)["findings"] == [bad]
 
 
 def test_a_live_style_off_hunk_rejection_keeps_its_sealed_claims_but_is_never_signed(k, tmp_path):
     """Observed live (2026-12-14): the model cited the line just past a hunk. The answer is invalid and unsigned, but
-    the reviewer's reasons are kept for the founder, sealed."""
+    the reviewer's reasons are kept, sealed, for the founder and the operator."""
     claims = ["authorize now returns True for every request; the token check is removed.",
               "the diff hardcodes a credential-shaped api_key value."]
     status, answer, raw = logged(k, tmp_path, [finding("CONTROL_WEAKENED", line=4, claim=claims[0]),
@@ -802,8 +827,9 @@ def test_a_live_style_off_hunk_rejection_keeps_its_sealed_claims_but_is_never_si
     entry = json.loads(raw)
     assert status == 502 and "signature" not in answer and entry["verdict"] == "INVALID"
     assert entry["finding_count"] == 0 and entry["finding_lines"] == [] and "token check" not in raw
-    opened = unseal(entry["finding_claims_cms"], k["audit"][1], k["audit"][0])
-    assert opened.returncode == 0 and json.loads(opened.stdout) == claims
+    kept = recovered(k, entry)["findings"]
+    assert [(f["reason_code"], f["line"], f["claim"]) for f in kept] == [
+        ("CONTROL_WEAKENED", 4, claims[0]), ("CREDENTIAL_EXPOSURE", 2, claims[1])]
 
 
 def test_the_signer_refuses_to_record_a_reason_outside_the_allowlist(k, tmp_path, monkeypatch):
@@ -820,6 +846,34 @@ def test_findings_beyond_the_cap_are_counted_and_marked_truncated(k, tmp_path):
     assert entry["finding_count"] == rs.MAX_FINDINGS + 5 and entry["findings_truncated"] is True
     for key in ("findings", "finding_locations", "finding_lines", "finding_reasons"):
         assert len(entry[key]) == rs.MAX_FINDINGS
+    assert len(recovered(k, entry)["findings"]) == rs.MAX_FINDINGS + 5      # the signed rejection keeps every reason
+
+
+def test_a_quoted_path_rejection_keeps_its_location_and_reason_sealed(k, tmp_path):
+    """diff_paths names no path Git had to quote, so citing one is invalid and unsigned; nothing of it is lost."""
+    cited = finding("DATA_LOSS", path='docs/\u00fc.md', claim="the quoted file drops a table")
+    status, answer, raw = logged(k, tmp_path, [cited])
+    assert status == 502 and "signature" not in answer
+    assert recovered(k, json.loads(raw))["findings"] == [cited]
+
+
+def test_a_secret_no_pattern_knows_never_reaches_the_log_in_plaintext(k, tmp_path):
+    """b576668 kept redacted claims: this value survives app/redact.py, so only sealing the whole claim is safe."""
+    from app.redact import redact
+    secret = "velvet-otter-marmalade-seventeen"
+    claim = f"line 1 sets the vault phrase to {secret}"
+    assert secret in redact(claim)
+    for findings, expected in (([finding(claim=claim)], 200), ([finding(claim=claim, line=9)], 502)):
+        status, _, raw = logged(k, tmp_path, findings)
+        assert status == expected and secret not in raw and "vault phrase" not in raw
+        assert recovered(k, json.loads(raw.splitlines()[-1]))["findings"] == findings
+
+
+def test_an_oversized_reasoner_response_is_no_answer(monkeypatch):
+    import io
+    monkeypatch.setattr(rs.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(b" " * (rs.MAX_ANSWER + 1)))
+    with pytest.raises(ValueError, match="too large"):
+        rs.reasoner_ask("http://reasoner")({})
 
 
 def test_an_invalid_entry_carries_no_finding_metadata(k, tmp_path):
@@ -827,7 +881,8 @@ def test_an_invalid_entry_carries_no_finding_metadata(k, tmp_path):
     signer(k, Reasoner(output={"echo": "x"}), findings_log=str(log)).handle(request(k))
     entry = json.loads(log.read_text())
     assert (entry["findings"], entry["finding_reasons"], entry["finding_locations"], entry["finding_lines"],
-            entry["finding_claims_cms"], entry["finding_count"]) == (["invalid_review_output"], [], [], [], None, 0)
+            entry["finding_count"]) == (["invalid_review_output"], [], [], [], 0)
+    assert recovered(k, entry) == {"echo": "x"}
 
 
 def test_the_signer_holds_no_local_redaction_but_its_image_keeps_app_redact():
@@ -837,3 +892,33 @@ def test_the_signer_holds_no_local_redaction_but_its_image_keeps_app_redact():
     assert "app/redact.py" in stage("review-signer")
     for script, name in (("scripts/verify-review-signer.py", "FILES"), ("scripts/verify-signer-provenance.py", "INPUTS")):
         assert "app/redact.py" in runpy.run_path(str(ROOT / script))[name], script
+
+
+def test_the_founder_and_the_operator_read_the_log_offline_and_a_stranger_cannot(k, tmp_path):
+    """scripts/read-review-findings.py: what an operator with log access could read under V1, and invalid answers too."""
+    needs_openssl()
+    log = tmp_path / "findings.jsonl"
+    s = signer(k, Reasoner(output=reject([finding(claim="line 2 drops the check")])), findings_log=str(log))
+    assert s.handle(request(k))[0] == 200
+    s.ask = Reasoner(output=reject([finding(line=9, claim="just past the hunk")]))
+    assert s.handle(request(k, packet(nonce="cd" * 16)))[0] == 502
+    stranger = audit_keypair(tmp_path, "stranger")
+
+    def read(key, cert, log=log):
+        return subprocess.run(["python3", str(ROOT / "scripts/read-review-findings.py"), str(log), str(cert), str(key)],
+                              capture_output=True, text=True)
+    for who in ("audit", "operator"):
+        r = read(*k[who])
+        assert r.returncode == 0, r.stderr
+        for text in ('"verdict": "REJECT"', "line 2 drops the check", '"verdict": "INVALID"', "just past the hunk"):
+            assert text in r.stdout
+    r = read(*stranger)
+    assert r.returncode == 1 and "drops the check" not in r.stdout + r.stderr and '"verdict": "REJECT"' in r.stdout
+    entry = json.loads(log.read_text().splitlines()[0])                # an altered record is never shown
+    der = bytearray(base64.b64decode("".join(entry["finding_claims_cms"].splitlines()[1:-1])))
+    der[-1] ^= 1
+    entry["finding_claims_cms"] = "-----BEGIN CMS-----\n" + base64.encodebytes(bytes(der)).decode() + "-----END CMS-----\n"
+    altered = tmp_path / "altered.jsonl"
+    altered.write_text(json.dumps(entry) + "\n")
+    r = read(*k["operator"], log=altered)
+    assert r.returncode == 1 and "drops the check" not in r.stdout + r.stderr

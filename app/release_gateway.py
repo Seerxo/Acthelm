@@ -795,7 +795,7 @@ def valid_review_output(output, packet: dict) -> bool:
     and findings that are evidence: APPROVE has none (an INSUFFICIENT_CONTEXT finding can never approve), REJECT has
     at least one, every finding gives a reason code allowlisted for its kind and a non-empty claim of at most
     MAX_CLAIM_CHARS, and every location resolves in this diff (_located). Anything else is no verdict: nothing is
-    signed. The signer stores claims only encrypted to the founder (review_signer.seal_claims)."""
+    signed. The signer stores answers only encrypted to the founder and operators (review_signer.seal_answer)."""
     if not (isinstance(output, dict) and set(output) == {"verdict", "fingerprint", "findings"}
             and output["verdict"] in ("APPROVE", "REJECT") and output["fingerprint"] == packet["fingerprint"]
             and isinstance(output["findings"], list)):
