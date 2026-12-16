@@ -327,6 +327,11 @@ def test_version_spelling_blocked():
     assert same("Demo_x==1.0") == same("demo-x==1.0.0") == same("demo.x==v1") and same("a==1.0RC1") == same("a==1-rc.1")
     assert same("a==1.0c1") == same("a==1rc1") and same("a==1.0") != same("a==1.0.1") and same("a==10") != same("a==1")
     assert same("a==1.0") != same("a==1.0.post1") and same("a==1.0") != same("b==1.0")
+    assert same("a==1.0-1") == same("a==1.0.post1") == same("a==1-r1") == same("a==1.0.rev.1") != same("a==11")
+    assert same("a==1.0.post") == same("a==1.0-post0") and same("a==1.0dev") == same("a==1.0.dev0")
+    assert same("a==1.0rc") == same("a==1rc0") and same("a==1.0+Local_1") == same("a==1+local.1")
+    assert same("a==1.0-1") != same("a==1.0") and same("a==1.0.post1") != same("a==1.0.post2")
+    assert len({same(f"a=={v}") for v in ("1", "1a1", "1b1", "1rc1", "1.post1", "1.dev1", "1+l", "1.0.1", "11")}) == 9
 
 
 @pytest.mark.parametrize(

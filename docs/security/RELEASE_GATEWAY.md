@@ -508,7 +508,9 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   driver to the previously authorized images, with no new admission and no OSV query. A new revert commit is a new
   release, admitted only with a fresh, host-acknowledged OSV observation of its own commit, like every release. No
   earlier observation is reused and no outage exception exists. The founder explicitly accepts the resulting limit:
-  while OSV cannot be queried, no new release, a revert included, can be admitted.
+  while OSV cannot be queried, no new release, a revert included, can be admitted. A failed OSV query is an
+  infrastructure failure (G3): it counts toward `MAX_ATTEMPTS`, and after that the commit is GIVEN_UP for the
+  founder. A revert given up during an outage is proposed again as a new commit once OSV answers.
 
 
 ## Image binding and recovery

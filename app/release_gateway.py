@@ -1443,9 +1443,20 @@ def _dependency_packet(m: dict, host_facts: dict, now: datetime) -> dict:
     return dependencies
 
 
+# PEP 440 pre, post, dev and local segments after the release number, every permitted spelling.
+_VERSION_SUFFIX = re.compile(
+    r"(?:[-_.]?(?P<pre>alpha|a|beta|b|preview|pre|c|rc)[-_.]?(?P<pre_n>\d+)?)?"
+    r"(?:-(?P<post_implicit>\d+)|[-_.]?(?P<post>post|rev|r)[-_.]?(?P<post_n>\d+)?)?"
+    r"(?:[-_.]?dev[-_.]?(?P<dev_n>\d+)?(?P<dev>))?"
+    r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?")
+_PRE = {"alpha": "a", "a": "a", "beta": "b", "b": "b", "preview": "rc", "pre": "rc", "c": "rc", "rc": "rc"}
+
+
 def _same_release(package: str) -> str:
-    """A `name==version` key under which every spelling of one Python release (1.0 and 1.0.0, 1.0-RC.1 and 1.0rc1) is
-    equal, so an advisory recorded under one spelling blocks all of them. Used only to refuse, never to admit."""
+    """A `name==version` key under which every spelling of one Python release (1.0 and 1.0.0, 1.0-RC.1 and 1.0rc1,
+    1.0-1 and 1.0.post1) is equal, so an advisory recorded under one spelling blocks all of them (PEP 440
+    normalization). A suffix PEP 440 does not define keeps the earlier separator-free key. Used only to refuse,
+    never to admit."""
     name, _, version = package.partition("==")
     m = re.fullmatch(r"v?(?:0!)?(\d+(?:\.\d+)*)(.*)", version.strip().lower(), re.S)
     if not m:
@@ -1453,10 +1464,20 @@ def _same_release(package: str) -> str:
     release = [str(int(x)) for x in m[1].split(".")]
     while len(release) > 1 and release[-1] == "0":
         release.pop()
-    suffix = re.sub(r"[-_.]", "", m[2])
-    for long, short in (("alpha", "a"), ("beta", "b"), ("preview", "rc"), ("pre", "rc")):
-        suffix = suffix.replace(long, short)
-    return f"{pep503(name)}=={'.'.join(release)}{re.sub(r'^c(?=[0-9])', 'rc', suffix)}"
+    s = _VERSION_SUFFIX.fullmatch(m[2])
+    if s is None:                       # not PEP 440: the earlier separator-free key, so nothing matches less than before
+        suffix = re.sub(r"[-_.]", "", m[2])
+        for long, short in (("alpha", "a"), ("beta", "b"), ("preview", "rc"), ("pre", "rc")):
+            suffix = suffix.replace(long, short)
+        return f"{pep503(name)}=={'.'.join(release)}{re.sub(r'^c(?=[0-9])', 'rc', suffix)}"
+    suffix = f"{_PRE[s['pre']]}{int(s['pre_n'] or 0)}" if s["pre"] else ""
+    if s["post_implicit"] is not None or s["post"]:
+        suffix += f".post{int(s['post_implicit'] or s['post_n'] or 0)}"
+    if s["dev"] is not None:
+        suffix += f".dev{int(s['dev_n'] or 0)}"
+    if s["local"]:
+        suffix += "+" + re.sub(r"[-_]", ".", s["local"])
+    return f"{pep503(name)}=={'.'.join(release)}{suffix}"
 
 
 def check_known_vulnerabilities(m: dict, host_facts: dict, observations: dict | None) -> None:
