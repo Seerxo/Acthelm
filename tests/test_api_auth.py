@@ -1,5 +1,6 @@
 """Caller scopes for company-api: youtube-auto's network neighbours cannot drive the company."""
 
+import itertools
 import pytest
 from fastapi.testclient import TestClient
 
@@ -64,7 +65,7 @@ def test_an_unset_or_short_token_variable_never_matches():
     ("anonymous", "POST", "/learnings", False),
     ("local", "POST", "/notes/compact", True),
     ("admin", "DELETE", "/anything", True),
-])
+], ids=itertools.count())
 def test_scopes(who, method, path, ok):
     assert api_auth.allowed(who, method, path) is ok
 
@@ -146,7 +147,8 @@ def test_the_host_gateway_is_trusted_only_when_configured():
     assert api_auth.caller("10.0.6.1", None, {**TOK, "API_HOST_IPS": ""}) == "anonymous"
 
 
-@pytest.mark.parametrize("base_url", ["http://localhost:8099", "http://127.0.0.1:8099", "http://api.example.invalid"])
+@pytest.mark.parametrize("base_url", ["http://localhost:8099", "http://127.0.0.1:8099", "http://api.example.invalid"],
+                         ids=["localhost", "loopback", "api-host"])
 @pytest.mark.parametrize("mode", ["log", "enforce"])
 def test_browser_origin_checks_apply_on_every_host_but_machine_posts_still_work(monkeypatch, base_url, mode):
     from fastapi import FastAPI, Request
@@ -197,7 +199,7 @@ def _metric(unit, source):
 @pytest.mark.parametrize("unit,source,why", [
     ("seerxo", "youtube-data-api", "business unit 'seerxo'"),
     ("youtube", "stripe", "source(s) ['stripe']"),
-])
+], ids=["other-unit", "other-src"])
 def test_youtube_token_writes_only_its_own_unit_and_sources(monkeypatch, unit, source, why):
     c = _client(monkeypatch, "enforce")
     yt = {"authorization": "Bearer " + "y" * 40}
@@ -231,7 +233,8 @@ def test_log_mode_refuses_out_of_scope_metrics_without_writing(monkeypatch, unit
 
 @pytest.mark.parametrize("mode", ["log", "enforce"])
 @pytest.mark.parametrize("caller,unit,source", [("youtube", "youtube", "youtube-data-api"),
-                                               ("host", "seerxo", "google-analytics")])
+                                               ("host", "seerxo", "google-analytics")],
+                         ids=["youtube", "host"])
 def test_allowed_metrics_still_reach_the_writer(monkeypatch, mode, caller, unit, source):
     from app import metrics_store
     monkeypatch.setattr(metrics_store, "record", lambda db, body: {"inserted": 1})
@@ -255,7 +258,7 @@ def test_allowed_metrics_still_reach_the_writer(monkeypatch, mode, caller, unit,
     # ...or a youtube token reaches a route outside its scope by naming one of its own in Host.
     ("POST", "/approvals/APR-1", "testserver/webhooks/youtube-auto?x=", "y"),
     ("POST", "/control/agents", "testserver/metrics/observations#", "y"),
-])
+], ids=["health-q", "port-root-q", "sw-frag", "yt-webhook", "yt-metrics"])
 def test_a_crafted_host_header_cannot_change_the_authorized_path(monkeypatch, method, path, host, auth):
     from app import approval_identity
     monkeypatch.setattr(approval_identity, "founder", lambda email: pytest.fail("reached Access"))
@@ -267,7 +270,9 @@ def test_a_crafted_host_header_cannot_change_the_authorized_path(monkeypatch, me
 
 @pytest.mark.parametrize("host", ["evil@desk.example.com", "desk.example.com/x", "a b", "desk.example.com:80:80",
                                   "desk.example.com:99999", "desk.example.com:", "desk.example.com..",
-                                  "[::::]", "[desk.example.com]", "", ".desk.example.com"])
+                                  "[::::]", "[desk.example.com]", "", ".desk.example.com"],
+                         ids=["userinfo", "path", "space", "two-ports", "big-port", "empty-port",
+                              "trail-dots", "bad-ipv6", "bracket-name", "empty", "lead-dot"])
 def test_a_malformed_host_header_is_refused(monkeypatch, host):
     # GHSA-jp82-jpqv-5vv3 class: the Desk-host decision must not come from a Host that is not a hostname.
     monkeypatch.setenv("CF_ACCESS_DESK_HOST", "desk.example.com")
@@ -319,7 +324,7 @@ def test_scopes_follow_the_routed_path_under_a_root_path(monkeypatch):
     ([], "1.1", False),                                            # HTTP/1.1 requires a Host
     ([(b"host", b"api:8000"), (b"host", b"desk.example.com")], "1.1", False),   # duplicate Host
     ([(b"Host", b"api"), (b"host", b"desk.example.com")], "1.1", False),
-])
+], ids=["one-11", "none-10", "none-11", "dup-11", "dup-case"])
 def test_host_field_count_follows_rfc_9112(headers, version, ok):
     assert api_auth._host_header({"headers": headers, "http_version": version})[0] is ok
 

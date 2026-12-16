@@ -14,7 +14,7 @@ from tests.test_worker import SPECS, FakeProvider, _db, _good, _task
     ("Delete stale production rows", "analysis", "FORBIDDEN"),
     ("Draft next quarter plan", "planning", "BACKLOG"),
     ("Fix flaky test in goals", "code_change", "BACKLOG"),
-])
+], ids=["research", "analysis", "research-side-effect", "delete", "planning", "code-change"])
 def test_routes(monkeypatch, title, kind, route):
     monkeypatch.setenv("PROPOSAL_AUTO_READY", "true")
     assert task_policy.classify(title, "because", kind).route == route
