@@ -280,10 +280,18 @@ def test_the_host_rebuilds_every_dependency_fact_itself(keys, policy, host_over,
     refused(match, recipe_release, keys, policy, host_over=host_over)
 
 
-def test_missing_previous_lock_fact_refuses():
+@pytest.mark.parametrize("unreadable", [True, False], ids=["none", "absent"])
+def test_missing_previous_lock_fact_refuses(unreadable):
+    # _lock_text gives None for an unreadable or oversized running lock: refused, never read as an empty lock.
+    host = facts(changed_paths=RECIPE, inputs_digest=NEW_INPUTS, lock=LOCK, build_record=record())
+    if unreadable:
+        host["previous_lock"] = None
+    else:
+        host.pop("previous_lock", None)
     m = manifest(changed_paths=RECIPE, images=IMAGES, evidence=evidence(record()))
-    refused("running release's requirements.txt", rg._dependency_packet, m,
-            facts(changed_paths=RECIPE, inputs_digest=NEW_INPUTS, lock=LOCK, build_record=record()), NOW)
+    refused("running release's requirements.txt", rg._dependency_packet, m, host, NOW)
+    refused("running release's requirements.txt", rg.observation_scope, record()["installed"], NEW_INPUTS, LOCK,
+            host.get("previous_lock"))
 
 
 @pytest.mark.parametrize("measurements,match", [

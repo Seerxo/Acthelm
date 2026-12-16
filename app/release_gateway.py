@@ -292,9 +292,10 @@ def observation_scope(installed, inputs_digest: str, lock, previous) -> dict:
         raise Refused("no measured package inventory to scope a dependency observation")
     if not isinstance(lock, str):
         raise Refused("missing dependency lock")
+    if not isinstance(previous, str):     # unreadable or oversized: never an empty lock that hides replaced versions
+        raise Refused("the host could not read the running release's requirements.txt")
     pins = parse_pins(lock)
-    queries = osv_queries(installed["packages"], pins,
-                          pins_changed(parse_pins(previous) if isinstance(previous, str) else [], pins))
+    queries = osv_queries(installed["packages"], pins, pins_changed(parse_pins(previous), pins))
     return {"image": installed["image"], "inputs_digest": inputs_digest,
             "queries_sha256": hashlib.sha256(canonical(queries)).hexdigest()}
 
@@ -1425,10 +1426,10 @@ def _dependency_packet(m: dict, host_facts: dict, now: datetime) -> dict:
                       "this release")
     lock = host_facts["lock"]
     pins = parse_pins(lock, hashed=True)
-    if "previous_lock" not in host_facts:
+    previous = host_facts.get("previous_lock")
+    if not isinstance(previous, str):     # absent, unreadable or oversized (_lock_text): refuse, never an empty lock
         raise Refused("the host could not read the running release's requirements.txt")
-    previous = host_facts["previous_lock"]
-    changed = pins_changed(parse_pins(previous) if isinstance(previous, str) else [], pins)
+    changed = pins_changed(parse_pins(previous), pins)
     measured = m["evidence"].get(MEASUREMENTS)
     if not isinstance(measured, dict) or set(measured) != {"osv", "provenance"}:
         raise Refused("a recipe change needs the gateway's PyPI provenance and OSV evidence")

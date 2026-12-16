@@ -83,14 +83,15 @@ def facts(**over):
     return {"repository": "seerxo/os", "branch": "main", "sha": SHA, "payload_digest": DIGEST, "changed_paths": LOW,
             "ancestor_of_parent": True, "diff": DIFF, "inputs_digest": INPUTS, "driver_bound": True,
             "driver_sha256": DRIVER, "images_present": True, "anchored_images": True,
-            "lock": "fixture-dependency==1.0\n", "build_record": RUNNING_RECORD,
+            "lock": "fixture-dependency==1.0\n", "previous_lock": "fixture-dependency==1.0\n",
+            "build_record": RUNNING_RECORD,
             "migration_heads": {"abc123def456"}, "parent_migration_heads": {"abc123def456"}} | over
 
 
 def locked(lock: str) -> dict:
     """Host facts for a release reusing the running images, whose founder record measured exactly what `lock` installs."""
     packages = sorted([n, v] for n, v in rg.applicable_packages(rg.parse_pins(lock)).items())
-    return facts(lock=lock, build_record=RUNNING_RECORD | {"installed": {"image": bound(PARENT)["api"],
+    return facts(lock=lock, previous_lock=lock, build_record=RUNNING_RECORD | {"installed": {"image": bound(PARENT)["api"],
                                                                          "packages": packages}})
 
 
