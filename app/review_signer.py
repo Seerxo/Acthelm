@@ -309,10 +309,10 @@ class Signer:
             return 403, {"error": "review requests must be signed by the gateway and recent"}
         with self.lock:                                    # check-and-set atomically under ThreadingMixIn
             stamp = now.timestamp()
-            if self.nonces_created is not None and stamp - self.nonces_created <= 2 * rg.CLOCK_SKEW_S:
+            if self.nonces_created is not None and stamp - self.nonces_created <= rg.SIGNER_NOT_READY_MAX_S:
                 return 503, {"error": "the nonce store is new: requests a previous signer may have accepted are "
-                                      "still fresh; retry later", "retry_after_s": int(
-                                          2 * rg.CLOCK_SKEW_S - (stamp - self.nonces_created)) + 1}
+                                      "still fresh; retry later", "reason": rg.SIGNER_NOT_READY, "retry_after_s": int(
+                                          rg.SIGNER_NOT_READY_MAX_S - (stamp - self.nonces_created)) + 1}
             for old in [n for n, at in self.nonces.items() if stamp - at > 2 * rg.CLOCK_SKEW_S]:
                 del self.nonces[old]
             if packet["nonce"] in self.nonces:

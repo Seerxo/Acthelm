@@ -395,6 +395,15 @@ signer replacement, reasoner smoke and identity verification.
 A reboot or interrupted installation does not authorize
 removing the marker.
 
+A new signer's nonce store refuses every review for
+`rg.SIGNER_NOT_READY_MAX_S` after it is created (503, reason
+`rg.SIGNER_NOT_READY`). When scheduling resumes inside that
+window, the gateway waits on that exact refusal without
+counting an attempt, for at most that window per commit
+(RELEASE_GATEWAY.md, "Signer readiness"); any other refusal
+still counts toward `MAX_ATTEMPTS`. So resuming scheduling
+early cannot exhaust a candidate's attempts.
+
 Remove only the transition marker and its dedicated drop-ins
 after successful acceptance. Restore the previously recorded
 scheduling state; do not automatically enable new timers.

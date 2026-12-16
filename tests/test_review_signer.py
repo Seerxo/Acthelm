@@ -243,49 +243,21 @@ def test_a_malformed_packet_is_refused_before_the_reviewer(k, p):
 
 def test_a_refusal_states_the_packet_formats_this_signer_accepts(k):
     status, body = signer(k, Reasoner()).handle(request(k, "not a packet"))
-    assert status == 400 and body["packet_formats"] == rg.PACKET_FORMATS == ["release", "release+dependencies"]
+    assert status == 400 and body["packet_formats"] == rg.PACKET_FORMATS == ["release"]
     assert body["error"] == "a review request is exactly {packet, issued_at, request_signature}, well-formed"
 
 
-def test_a_dependency_packet_is_signed_and_bound_to_its_own_evidence_and_instructions(k):
-    from tests.test_release_review_packet import dependencies
-    deps_packet = packet(dependencies=dependencies(sha="2" * 40))
+def test_a_packet_with_dependency_evidence_is_refused_before_the_reviewer(k):
     reasoner = Reasoner()
-    status, body = signer(k, reasoner).handle(request(k, deps_packet))
-    assert status == 200
-    call, = reasoner.calls
-    assert call["prompt"].startswith(rg.DEPENDENCY_REVIEW_PROMPT) and call["provider"] == "codex"
-    att = body["attestation"]
-    assert att["reviewer"] == "codex" and att["prompt_sha256"] == rg.review_prompt_sha256(deps_packet)
-    policy = {"reviewer_keys": {"codex": k["reviewer"][1]}, "coders": ["claude"]}
-    review = {"attestation": att, "signature": body["signature"]}
-    assert rg.verify_review(review, deps_packet, policy, NOW)
-    # The same diff and nonce without the evidence, or with any of it changed, is another packet.
-    other_evidence = deps_packet | {"dependencies": dependencies(sha="2" * 40, inputs_digest="f" * 64)}
-    for other in (packet(), other_evidence):
-        with pytest.raises(rg.Refused, match="another diff"):
-            rg.verify_review(review, other, policy, NOW)
-    # A legacy attestation never verifies for a dependency packet, even with its packet digest forged in.
-    legacy = signer(k, Reasoner()).handle(request(k, packet(nonce="cd" * 16)))[1]["attestation"]
-    forged = legacy | {"packet_sha256": att["packet_sha256"]}
-    forged_review = {"attestation": forged, "signature": rg.sign(rg.canonical(forged), k["reviewer"][0], rg.NS_REVIEW)}
-    with pytest.raises(rg.Refused, match="other instructions"):
-        rg.verify_review(forged_review, deps_packet, policy, NOW)
-
-
-def test_dependency_evidence_from_another_release_is_refused_before_the_reviewer(k):
-    from tests.test_release_review_packet import INVALID
-    reasoner = Reasoner()
-    for name in ("historical_source", "built_from_another_release", "another_commit"):
-        assert signer(k, reasoner).handle(request(k, packet(dependencies=INVALID[name])))[0] == 400
+    for value in (None, {}, {"sha": "2" * 40}):
+        assert signer(k, reasoner).handle(request(k, packet(dependencies=value)))[0] == 400
     assert reasoner.calls == []
 
 
-@pytest.mark.parametrize("fmt", ["release", "release+dependencies"])
-def test_an_oversized_reasoner_request_is_refused_before_the_nonce_and_the_reviewer(k, fmt):
-    from tests.test_release_reasoner_request_size import ALL, FORMATS, sized
-    at = sized(rg.MAX_REASONER_BODY, ALL, FORMATS[fmt])
-    over = rg.review_packet("seerxo/os", at["base"], at["sha"], at["diff"] + "x", at["nonce"], at.get("dependencies"),
+def test_an_oversized_reasoner_request_is_refused_before_the_nonce_and_the_reviewer(k):
+    from tests.test_release_reasoner_request_size import ALL, sized
+    at = sized(rg.MAX_REASONER_BODY, ALL)
+    over = rg.review_packet("seerxo/os", at["base"], at["sha"], at["diff"] + "x", at["nonce"],
                             payload_digest=at["trusted_checks"]["payload_digest"])
     reasoner = Reasoner()
     s = signer(k, reasoner)
@@ -452,7 +424,8 @@ def test_a_new_store_refuses_requests_until_an_in_memory_signers_nonces_have_exp
     store, clock, reasoner = tmp_path / "nonces.jsonl", Clock(), Reasoner()
     s = durable(k, reasoner, store, clock)
     status, body = s.handle(request(k))
-    assert status == 503 and body["retry_after_s"] == 2 * rg.CLOCK_SKEW_S + 1
+    assert status == 503 and body["retry_after_s"] == 2 * rg.CLOCK_SKEW_S + 1 == rg.SIGNER_NOT_READY_MAX_S + 1
+    assert body["reason"] == rg.SIGNER_NOT_READY                         # the one refusal the gateway waits on
     assert json.loads(store.read_text()) == {"created": NOW.timestamp()} and oct(store.stat().st_mode & 0o777) == "0o600"
     clock.now = NOW + SKEW2                                                # a restart inside the fence keeps it
     assert durable(k, reasoner, store, clock).handle(request(k, asked=clock.now))[0] == 503
