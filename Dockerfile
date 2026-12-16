@@ -96,7 +96,9 @@ CMD ["python", "-m", "app.reasoner"]
 # uid. It asks company-reasoner for the review itself and signs only a strictly valid answer for the gateway.
 # Python 3.12.16 (CVE 2026-12345, tempfile cleanup race, in code the signer runs). Only this stage moved: the
 # reasoner, coder and api keep their base. The apt pins below are the current trixie versions on this base too.
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS review-signer
+# Several pins name :amd64, the production host's architecture, so the stage is fixed to linux/amd64: a build on
+# another architecture then builds the same amd64 image instead of failing to resolve those packages.
+FROM --platform=linux/amd64 python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS review-signer
 RUN apt-get -o APT::Update::Error-Mode=any update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         'apt=3.0.4' \
@@ -109,11 +111,11 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
         'libpcre2-8-0:amd64=10.46-1~deb13u3' \
         'libssl3t64:amd64=3.5.10-1~deb13u1' \
         'libzstd1:amd64=1.5.7+dfsg-1+deb13u1' \
-        'login.defs=1:4.17.4-2+deb13u1' \
+        'login.defs=1:4.17.5-0+deb13u1' \
         'openssh-client=1:10.0p1-7+deb13u4' \
         'openssl=3.5.10-1~deb13u1' \
         'openssl-provider-legacy=3.5.10-1~deb13u1' \
-        'passwd=1:4.17.4-2+deb13u1' \
+        'passwd=1:4.17.5-0+deb13u1' \
         'tzdata=2026f-0+deb13u1' \
         'zlib1g:amd64=1:1.3.dfsg+really1.3.1-1+deb13u1' \
     && apt-get clean \
