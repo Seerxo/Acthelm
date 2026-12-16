@@ -1458,18 +1458,20 @@ def _same_release(package: str) -> str:
     normalization). A suffix PEP 440 does not define keeps the earlier separator-free key. Used only to refuse,
     never to admit."""
     name, _, version = package.partition("==")
-    m = re.fullmatch(r"v?(?:0!)?(\d+(?:\.\d+)*)(.*)", version.strip().lower(), re.S)
+    m = re.fullmatch(r"v?(?:(\d+)!)?(\d+(?:\.\d+)*)(.*)", version.strip().lower(), re.S)
     if not m:
         return f"{pep503(name)}=={version}"
-    release = [str(int(x)) for x in m[1].split(".")]
+    epoch = f"{int(m[1])}!" if m[1] and int(m[1]) else ""           # 0! and no epoch are the same release
+    numbers, rest = m[2], m[3]
+    release = [str(int(x)) for x in numbers.split(".")]
     while len(release) > 1 and release[-1] == "0":
         release.pop()
-    s = _VERSION_SUFFIX.fullmatch(m[2])
+    s = _VERSION_SUFFIX.fullmatch(rest)
     if s is None:                       # not PEP 440: the earlier separator-free key, so nothing matches less than before
-        suffix = re.sub(r"[-_.]", "", m[2])
+        suffix = re.sub(r"[-_.]", "", rest)
         for long, short in (("alpha", "a"), ("beta", "b"), ("preview", "rc"), ("pre", "rc")):
             suffix = suffix.replace(long, short)
-        return f"{pep503(name)}=={'.'.join(release)}{re.sub(r'^c(?=[0-9])', 'rc', suffix)}"
+        return f"{pep503(name)}=={epoch}{'.'.join(release)}{re.sub(r'^c(?=[0-9])', 'rc', suffix)}"
     suffix = f"{_PRE[s['pre']]}{int(s['pre_n'] or 0)}" if s["pre"] else ""
     if s["post_implicit"] is not None or s["post"]:
         suffix += f".post{int(s['post_implicit'] or s['post_n'] or 0)}"
@@ -1477,7 +1479,7 @@ def _same_release(package: str) -> str:
         suffix += f".dev{int(s['dev_n'] or 0)}"
     if s["local"]:
         suffix += "+" + re.sub(r"[-_]", ".", s["local"])
-    return f"{pep503(name)}=={'.'.join(release)}{suffix}"
+    return f"{pep503(name)}=={epoch}{'.'.join(release)}{suffix}"
 
 
 def check_known_vulnerabilities(m: dict, host_facts: dict, observations: dict | None) -> None:
