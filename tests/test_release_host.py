@@ -2175,3 +2175,31 @@ def test_rebase_checks_old_configuration_observations(hw, monkeypatch):
             hw.tmp / "unused.sig",
             now=NOW,
         )
+
+
+def test_outage_blocks_revert(hw):
+    """Founder decision 2026-12-16 (RELEASE_GATEWAY.md G4): a new revert needs its own fresh OSV observation, so while
+    OSV cannot be queried it is not reviewed, queued or admitted; the earlier release's observation is never reused."""
+    signed_docs_release(hw)
+    assert step(hw)["outcome"] == "APPLIED"
+    x_sha = hw.commit("broken", **{"app/main.py": "x = 2\n"})
+    hw.push()
+    assert hw.tick()["outcome"] == "FOUNDER_REQUIRED"
+    draft = next(hw.cfg.founder_queue.iterdir())
+    raw = rg.canonical(json.loads(draft.read_text()))
+    draft.unlink()
+    inbox = hw.tmp / "founder-inbox"
+    inbox.mkdir()
+    (inbox / "000008.json").write_bytes(raw)
+    (inbox / "000008.sig").write_text(rg.sign(raw, hw.keys["founder"][0], rg.NS_RELEASE))
+    assert step(hw) == {"outcome": "APPLIED", "sha": x_sha, "sequence": 8, "approver": "founder"}
+    hw.commit("revert broken", **{"app/main.py": "x = 1\n"})
+    hw.push()
+    reviews = len(hw.review_calls)
+
+    def down(*args):
+        raise OSError("OSV is unavailable")
+    out = svc.tick(hw.cfg, now=NOW, clock=lambda: NOW, checks=hw.checks, review=hw.review, collect_observations=down)
+    assert out["outcome"] == "RETRY_LATER" and out["detail"].startswith("dependency observation failed"), out
+    assert len(hw.review_calls) == reviews and not any(hw.cfg.founder_queue.iterdir())
+    assert step(hw) == {"outcome": "IDLE"} and json.loads(hw.hcfg.ledger.read_text())["last_sha"] == x_sha

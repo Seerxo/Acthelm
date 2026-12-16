@@ -2339,6 +2339,7 @@ def _in_range(r, target: tuple) -> bool:
         opened = kind == "introduced"
         previous = point
 
+    # `last_affected` is inclusive (OSV): at equality the open range stays affected; `fixed` and `introduced` apply.
     affected = False
     for point, kind in parsed:
         if point < target or (point == target and kind != "last_affected"):
@@ -2568,6 +2569,9 @@ def release_transaction(ledger: Path, manifest_bytes: bytes, signature: str, *, 
         # An interrupted observation write is completed (exact prepared digest only) before anything is admitted.
         _finalize_pending_dependency_observations(ledger)
         dependency_evidence = m["evidence"].get("dependencies")
+        # Every release, a new revert included, needs a fresh observation of its own commit: none is admitted while
+        # OSV cannot be queried. The founder accepted this availability limit (RELEASE_GATEWAY.md, G4); a failed
+        # deploy is still restored by the driver to the previously authorized images, with no admission.
         if not isinstance(dependency_evidence, dict):
             raise Refused("no authenticated dependency observation receipt for this release")
         # The host rebuilds what the observation must have covered from its own facts: the measured inventory of the

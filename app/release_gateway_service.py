@@ -802,6 +802,9 @@ def _outstanding(cfg: Config, state: dict, ledger: dict, sha: str, now: datetime
     skew = timedelta(seconds=rg.CLOCK_SKEW_S)
     floor = rg.advisory_corrections(rg.read_history(cfg.ledger))[1]
 
+    # An entry for `sha` itself is skipped: a signed or queued sha is in state["done"] and never reaches this point
+    # (ALREADY_DECIDED); only a crash between writing it and _decide can, and it is re-observed only once its receipt
+    # is no longer current, when that entry is inadmissible anyway.
     def until(entry):                      # when it stops being admissible; None once resolved or never admissible
         if not isinstance(entry, dict) or entry.get("sha") == sha \
                 or entry.get("parent_sha") != rg.chain_parent(ledger) or type(entry.get("sequence")) is not int \

@@ -504,6 +504,11 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   COMPANY_OS_GIT_SHA, so no earlier release's recorded configuration can equal production and a history check could
   only refuse every real rollback. Recovery is the forward revert above; a failed deploy keeps the driver's own
   automatic restore of the previous images.
+  Recovery and OSV (founder decision, 2026-12-16): two cases stay distinct. A failed deploy is restored by the
+  driver to the previously authorized images, with no new admission and no OSV query. A new revert commit is a new
+  release, admitted only with a fresh, host-acknowledged OSV observation of its own commit, like every release. No
+  earlier observation is reused and no outage exception exists. The founder explicitly accepts the resulting limit:
+  while OSV cannot be queried, no new release, a revert included, can be admitted.
 
 
 ## Image binding and recovery
