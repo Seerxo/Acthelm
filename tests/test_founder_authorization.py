@@ -34,7 +34,8 @@ def env(monkeypatch):
             models.Incident(key="INC-0001", title="down", description="d", severity=enums.IncidentSeverity.SEV3,
                             status=enums.IncidentStatus.OPEN, detected_by="watchdog",
                             started_at=datetime.now(timezone.utc)),
-            models.Task(key="TASK-0045", title="pilot", success_criteria="s", status=enums.TaskStatus.READY)])
+            models.Task(key="TASK-0045", title="pilot", success_criteria="s", status=enums.TaskStatus.READY,
+                        context={"stage_c": {"paths": PATHS}})])
         s.commit()
     for k, v in {"COMPANY_API_TOKEN_ADMIN": ADMIN, "COMPANY_API_TOKEN_DESK": DESK, "COMPANY_API_TOKEN_YOUTUBE": YT,
                  "API_HOST_IPS": "10.0.6.1", "CF_ACCESS_DESK_HOST": DESK_HOST, "API_AUTH_MODE": "enforce",
@@ -165,6 +166,10 @@ def test_legacy_approved_rows_are_left_alone(env):
 
 # ---------------------------------------------------------------- Stage C pilot authorization
 
+PATHS = ["docs/pilot.md"]
+SHOWN = {"expected_sha": SHA, "expected_paths": PATHS}
+
+
 def _issue(engine, task="TASK-0045", sha=SHA, founder=FID, **kw):
     with Session(engine) as s:
         return control.authorize_pilot(s, task, sha, founder=founder, **kw)
@@ -181,13 +186,13 @@ def _auth_state(engine):
 def test_only_the_verified_founder_can_issue_a_stage_c_authorization(env, monkeypatch, mode, label, headers, host):
     engine, _ = env
     monkeypatch.setenv("API_AUTH_MODE", mode)
-    r = _c(host).post("/stage-c/authorization", json={"task_key": "TASK-0045", "minutes": 30}, headers=headers)
+    r = _c(host).post("/stage-c/authorization", json={"task_key": "TASK-0045", "minutes": 30, **SHOWN}, headers=headers)
     assert r.status_code in (401, 403) and _auth_state(engine) == (None, 0), (label, mode)
 
 
 def test_founder_issues_bound_to_the_deployed_sha_and_cannot_choose_it(env):
     engine, _ = env
-    r = _founder().post("/stage-c/authorization", json={"task_key": "TASK-0045", "minutes": 20, "source_sha": "e" * 40},
+    r = _founder().post("/stage-c/authorization", json={"task_key": "TASK-0045", "minutes": 20, "source_sha": "e" * 40, **SHOWN},
                         headers=ASSERT)
     assert r.status_code == 201 and r.json()["source_sha"] == SHA and r.json()["issued_by"] == FID
     value, writer = _auth_state(engine)[0]
@@ -201,9 +206,9 @@ def test_founder_issues_bound_to_the_deployed_sha_and_cannot_choose_it(env):
 def test_api_and_worker_must_agree_on_the_source_sha(env, monkeypatch):
     engine, _ = env
     monkeypatch.setattr(main.worker, "worker_state", lambda db: {"runtime": {"git_sha": "f" * 40}})
-    assert _founder().post("/stage-c/authorization", json={"task_key": "TASK-0045"}, headers=ASSERT).status_code == 409
+    assert _founder().post("/stage-c/authorization", json={"task_key": "TASK-0045", **SHOWN}, headers=ASSERT).status_code == 409
     monkeypatch.setattr(main.worker, "worker_state", lambda db: {"runtime": None})
-    assert _founder().post("/stage-c/authorization", json={"task_key": "TASK-0045"}, headers=ASSERT).status_code == 409
+    assert _founder().post("/stage-c/authorization", json={"task_key": "TASK-0045", **SHOWN}, headers=ASSERT).status_code == 409
     assert _auth_state(engine) == (None, 0)
 
 
@@ -536,3 +541,27 @@ def test_an_in_progress_task_cannot_be_reassigned_while_an_attempt_owns_it(env):
         assert task.assigned_agent_id is None or task.assigned_agent_id != s.scalar(
             select(models.Agent.id).where(models.Agent.key == "dev"))
         assert s.scalar(select(models.AuditLog).where(models.AuditLog.action == "task.assign")) is None
+
+
+def test_the_grant_binds_exactly_the_commit_and_files_the_founder_saw(env, monkeypatch):
+    """The Desk sends what it showed; the server refuses, writing nothing, if either changed since the preview."""
+    engine, _ = env
+    post = lambda body: _founder().post("/stage-c/authorization", json={"task_key": "TASK-0045", **body}, headers=ASSERT)
+    assert post({"expected_paths": PATHS}).status_code == 422                                  # no commit shown
+    assert post({"expected_sha": SHA}).status_code == 422                                      # no files shown
+    assert post({"expected_sha": "e" * 40, "expected_paths": PATHS}).status_code == 409        # commit changed
+    assert post({"expected_sha": SHA, "expected_paths": ["docs/other.md"]}).status_code == 409  # files changed
+    assert _auth_state(engine) == (None, 0)
+    r = post(SHOWN)
+    assert r.status_code == 201 and _auth_state(engine)[0][0]["paths"] == PATHS
+
+
+def test_a_grant_is_void_once_the_task_files_change(env):
+    engine, _ = env
+    assert _founder().post("/stage-c/authorization", json={"task_key": "TASK-0045", **SHOWN}, headers=ASSERT).status_code == 201
+    with Session(engine) as s:
+        assert control.pilot_authorization_denial(s, "TASK-0045", SHA) is None
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0045"))
+        task.context = {"stage_c": {"paths": ["app/main.py"]}}
+        s.commit()
+        assert control.pilot_authorization_denial(s, "TASK-0045", SHA) == "stage_c_authorization_invalid"

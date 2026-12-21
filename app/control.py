@@ -151,6 +151,11 @@ def _authorization_denial(db: Session, row, task_key: str, sha: str, now: dateti
             or not (timedelta(0) < expires - issued <= AUTH_MAX_TTL) or issued > now + timedelta(minutes=1)
             or not _issue_audited(db, value)):
         return "stage_c_authorization_invalid"
+    # Bound to the task's files at issue: a later change to them voids the grant (an older grant without the key
+    # binds nothing and is refused).
+    task = db.scalar(select(models.Task).where(models.Task.key == task_key))
+    if "paths" not in value or task is None or _task_paths(task) != value["paths"]:
+        return "stage_c_authorization_invalid"
     if value.get("consumed_at") is not None:
         return "stage_c_authorization_consumed"
     if now >= expires:
@@ -163,8 +168,12 @@ def pilot_authorization_denial(db: Session, task_key: str, sha: str, now: dateti
                                  now or datetime.now(timezone.utc))
 
 
+class ScopeChanged(ValueError):
+    """The task's files differ from those the founder was shown: nothing is written."""
+
+
 def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: timedelta = timedelta(minutes=30),
-                    now: datetime | None = None) -> dict:
+                    now: datetime | None = None, paths: list[str] | None = None) -> dict:
     """Record the authorization for the verified founder `founder` (a Principal.id from require_founder).
     It enables nothing by itself: the flag, acceptance and readiness still apply. Anything but a founder
     principal id raises PermissionError and writes nothing."""
@@ -173,12 +182,17 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
     now = now or datetime.now(timezone.utc)
     if not _TASK_KEY.match(task_key) or not _SHA.match(sha) or not (timedelta(0) < ttl <= AUTH_MAX_TTL):
         raise ValueError("authorization needs a task key, a 40-hex source SHA and a ttl up to one hour")
-    if db.scalar(select(models.Task.id).where(models.Task.key == task_key)) is None:
+    task = db.scalar(select(models.Task).where(models.Task.key == task_key))
+    if task is None:
         raise ValueError(f"{task_key} does not exist")
+    # The grant binds the task's files as they are now; when the caller passes the files it showed, they must match.
+    bound = _task_paths(task)
+    if paths is not None and bound != paths:
+        raise ScopeChanged(f"the files {task_key} may change differ from the preview; review it again")
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
     before = dict(row.value) if row and isinstance(row.value, dict) else None
-    value = {"task_key": task_key, "repository": AUTH_REPOSITORY, "source_sha": sha, "action": PILOT_ACTION,
+    value = {"task_key": task_key, "repository": AUTH_REPOSITORY, "source_sha": sha, "paths": bound, "action": PILOT_ACTION,
              "issued_at": now.isoformat(), "expires_at": (now + ttl).isoformat(), "issued_by": founder,
              "consumed_at": None, "consumed_by_run_id": None}
     if row is None:

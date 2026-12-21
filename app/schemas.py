@@ -295,9 +295,17 @@ class ExperimentAction(BaseModel):
 
 
 class StageCAuthorize(BaseModel):
-    """The SHA is never client-supplied: the server binds the authorization to the deployed source."""
+    """The server binds the authorization to the deployed source and the task's files; `expected_*` are what the
+    founder was shown, and the server refuses (409) if either differs. They are a precondition, never the binding."""
     task_key: str = Field(pattern=r"^[A-Z]+-\d{1,6}$")
     minutes: int = Field(default=30, ge=1, le=60)
+    expected_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    expected_paths: list[str] = Field(min_length=1, max_length=20)
+
+
+class StageCAccept(BaseModel):
+    """The commit the founder was shown; the server accepts only the deployed one and refuses (409) on a mismatch."""
+    expected_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
 
 class StageCStanding(BaseModel):

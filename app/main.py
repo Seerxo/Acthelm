@@ -15,8 +15,9 @@ from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from starlette._utils import get_route_path
 from sqlalchemy.orm import Session
@@ -1106,24 +1107,36 @@ def stage_c_authorize(body: schemas.StageCAuthorize, request: Request, db: Sessi
     worker_sha = ((worker.worker_state(db).get("runtime") or {}).get("git_sha")) or ""
     if not api_sha or api_sha != worker_sha:
         raise HTTPException(409, "the API and the worker do not report the same deployed source SHA")
+    if body.expected_sha != api_sha:
+        raise HTTPException(409, "the deployed commit changed since the preview; review it again")
     try:
         value = control.authorize_pilot(db, body.task_key, api_sha, founder=who.id,
-                                        ttl=timedelta(minutes=body.minutes))
+                                        ttl=timedelta(minutes=body.minutes), paths=body.expected_paths)
+    except control.ScopeChanged as e:
+        db.rollback()
+        raise HTTPException(409, str(e))
     except ValueError as e:
         db.rollback()
         raise HTTPException(422, str(e))
-    return {k: value[k] for k in ("task_key", "source_sha", "expires_at", "issued_by", "action")}
+    return {k: value[k] for k in ("task_key", "source_sha", "paths", "expires_at", "issued_by", "action")}
 
 
 @app.post("/stage-c/acceptance", status_code=201)
-def stage_c_acceptance(request: Request, db: Session = Depends(get_db)) -> dict:
+def stage_c_acceptance(request: Request, raw: dict | None = Body(default=None), db: Session = Depends(get_db)) -> dict:
     """The verified founder accepts the Stage C host for the deployed SHA, from the fresh all-PASS candidate the host
-    wizard recorded. Nothing is taken from the request body; the API and the worker must agree on the SHA."""
-    who = approval_identity.require_founder(request)
+    wizard recorded. The body only carries the commit the founder was shown (a precondition, never the binding); the
+    API and the worker must agree on the SHA and it must be that commit."""
+    who = approval_identity.require_founder(request)        # who first: a non-founder never learns what a body needs
+    try:
+        body = schemas.StageCAccept.model_validate(raw or {})
+    except ValidationError:
+        raise HTTPException(422, "acceptance needs the commit you were shown (expected_sha)") from None
     api_sha = os.environ.get("COMPANY_OS_GIT_SHA") or ""
     worker_sha = ((worker.worker_state(db).get("runtime") or {}).get("git_sha")) or ""
     if not api_sha or api_sha != worker_sha:
         raise HTTPException(409, "the API and the worker do not report the same deployed source SHA")
+    if body.expected_sha != api_sha:
+        raise HTTPException(409, "the deployed commit changed since the preview; review it again")
     try:
         value = control.accept_host(db, api_sha, founder=who.id)
     except ValueError as e:

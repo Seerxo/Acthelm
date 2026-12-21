@@ -5,7 +5,7 @@ import { useState } from "react"
 import { AlertTriangle, Check, Loader2, Pause, Play, RotateCw, ShieldCheck, ShieldOff, X } from "lucide-react"
 import type { Approval } from "@/lib/api"
 import { standingRevokeMessage } from "@/lib/stage-c"
-import { acceptancePreview, grantPreview } from "@/lib/stage-c-grant"
+import { acceptancePreview, grantPreview, grantRequest } from "@/lib/stage-c-grant"
 import { cn } from "@/lib/utils"
 import { useData, useDesk } from "@/state"
 import { Facts, Status } from "@/components/desk"
@@ -141,10 +141,10 @@ export function AuthorizeStageC({ task }: { task: { key: string; context: unknow
   const [typed, setTyped] = useState("")
   const [minutes, setMinutes] = useState(30)
   const [busy, setBusy] = useState(false)
-  const [openedAt, setOpenedAt] = useState(() => Date.now())
-  const p = grantPreview(task, data?.runtime, minutes, openedAt)
+  const p = grantPreview(task, data?.runtime, minutes)
+  const req = grantRequest(p, minutes)
   return (
-    <AlertDialog onOpenChange={() => { setTyped(""); setOpenedAt(Date.now()) }}>
+    <AlertDialog onOpenChange={() => setTyped("")}>
       <AlertDialogTrigger asChild><Button variant="outline" disabled={busy} className="h-9">{busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}Authorize Stage C</Button></AlertDialogTrigger>
       <AlertDialogContent className="border-warning/40">
         <AlertDialogHeader>
@@ -155,7 +155,7 @@ export function AuthorizeStageC({ task }: { task: { key: string; context: unknow
               <Facts items={[
                 ["Deployed commit", <span key="c" className="break-all font-mono text-xs text-foreground">{p.sha ?? "unknown"}</span>],
                 ["Files it may change", p.paths ? <ul key="f" className="grid gap-0.5 font-mono text-xs text-foreground">{p.paths.map(f => <li key={f}>{f}</li>)}</ul> : "none valid"],
-                ["Expires about", p.expiresAt ? new Date(p.expiresAt).toLocaleString() : "unknown"],
+                ["Expires", `${minutes} minutes after you confirm (the server starts the clock)`],
               ]} />
               {p.problem && <p className="text-destructive">Cannot authorize: {p.problem}.</p>}
               <label className="grid gap-1.5 text-muted-foreground"><span>Minutes (1–60)</span>
@@ -167,8 +167,8 @@ export function AuthorizeStageC({ task }: { task: { key: string; context: unknow
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction disabled={typed.trim() !== taskKey || p.problem !== null}
-            onClick={() => { setBusy(true); void act("/stage-c/authorization", { task_key: taskKey, minutes }, `Stage C authorized for ${taskKey} (${minutes} min)`).finally(() => setBusy(false)) }}>
+          <AlertDialogAction disabled={typed.trim() !== taskKey || req === null}
+            onClick={() => { if (!req) return; setBusy(true); void act("/stage-c/authorization", req, `Stage C authorized for ${taskKey} (${minutes} min)`).finally(() => setBusy(false)) }}>
             Authorize {taskKey}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -176,9 +176,9 @@ export function AuthorizeStageC({ task }: { task: { key: string; context: unknow
   )
 }
 
-/** Accept the Stage C host for the deployed commit (POST /stage-c/acceptance). The server takes nothing from the body:
- *  it accepts the fresh all-PASS host candidate for the commit API and worker both run, or refuses. Offered only when
- *  that commit is known, agreed and not yet accepted. */
+/** Accept the Stage C host for the deployed commit (POST /stage-c/acceptance). The body carries only the commit shown
+ *  (expected_sha); the server accepts the fresh all-PASS host candidate for the commit API and worker both run, and
+ *  refuses if it is not the one shown. Offered only when that commit is known, agreed and not yet accepted. */
 export function AcceptHost({ rt, onDone }: {
   rt: { api_sha: string | null; worker_sha: string | null; acceptance: { valid: boolean | null; source_sha: string | null } }
   onDone: () => void
@@ -191,7 +191,7 @@ export function AcceptHost({ rt, onDone }: {
     <Confirm title="Accept the Stage C host for this commit?" action="Accept host"
       description={<><p>Records your acceptance of the host's latest all-PASS check for the deployed commit. The server refuses if
         that check is missing, stale or for another commit.</p><p className="break-all font-mono text-xs text-foreground">{p.sha}</p></>}
-      onConfirm={() => { setBusy(true); void act("/stage-c/acceptance", {}, "Stage C host accepted for the deployed commit")
+      onConfirm={() => { setBusy(true); void act("/stage-c/acceptance", { expected_sha: p.sha }, "Stage C host accepted for the deployed commit")
         .then(ok => { if (ok) onDone() }).finally(() => setBusy(false)) }}>
       <Button size="sm" variant="outline" disabled={busy} className="h-9 w-fit">{busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}Accept host</Button>
     </Confirm>

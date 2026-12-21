@@ -1,12 +1,13 @@
 /** What a Stage C grant or host acceptance from the Desk will bind, shown before the founder confirms. The server
- *  never takes a SHA from the client: it binds the deployed commit itself and refuses if API and worker disagree.
- *  The Desk shows that same commit, and offers nothing while any part is unknown. */
+ *  binds the deployed commit and the task's files itself; the Desk sends what it showed (expected_sha,
+ *  expected_paths) and the server refuses, writing nothing, if either changed since. Offers nothing while any part is
+ *  unknown. The grant's clock starts when the server records it, so the expiry is shown as a duration, not a time. */
 const SHA = /^[0-9a-f]{40}$/
 const KEY = /^[A-Z]+-\d{1,6}$/
 
 type Runtime = { api: { git_sha: string | null }; worker: { git_sha: string | null } }
 type GrantTask = { key: string; context: unknown }
-export type GrantPreview = { taskKey: string; sha: string | null; paths: string[] | null; expiresAt: string | null; problem: string | null }
+export type GrantPreview = { taskKey: string; sha: string | null; paths: string[] | null; problem: string | null }
 
 function deployed(api: string | null | undefined, worker: string | null | undefined): { sha: string | null; problem: string | null } {
   if (!api || !worker || !SHA.test(api) || !SHA.test(worker)) return { sha: null, problem: "deployed commit unknown" }
@@ -23,15 +24,20 @@ function scopePaths(context: unknown): string[] | null {
   return p as string[]
 }
 
-export function grantPreview(task: GrantTask, rt: Runtime | null | undefined, minutes: number, now: number): GrantPreview {
+export function grantPreview(task: GrantTask, rt: Runtime | null | undefined, minutes: number): GrantPreview {
   const d = deployed(rt?.api.git_sha, rt?.worker.git_sha)
   const paths = scopePaths(task.context)
   const okMinutes = Number.isInteger(minutes) && minutes >= 1 && minutes <= 60
   const problem = !KEY.test(task.key) ? "invalid task key" : d.problem
     ?? (paths ? null : "the task names no valid files to change")
     ?? (okMinutes ? null : "minutes must be 1–60")
-  return { taskKey: task.key, sha: d.sha, paths, problem,
-    expiresAt: okMinutes ? new Date(now + minutes * 60_000).toISOString() : null }
+  return { taskKey: task.key, sha: d.sha, paths, problem }
+}
+
+/** The request body for a confirmed preview: the founder's shown commit and files go with it, or nothing is sent. */
+export function grantRequest(p: GrantPreview, minutes: number):
+    { task_key: string; minutes: number; expected_sha: string; expected_paths: string[] } | null {
+  return p.problem || !p.sha || !p.paths ? null : { task_key: p.taskKey, minutes, expected_sha: p.sha, expected_paths: p.paths }
 }
 
 type AcceptRuntime = { api_sha: string | null; worker_sha: string | null; acceptance: { valid: boolean | null; source_sha: string | null } }

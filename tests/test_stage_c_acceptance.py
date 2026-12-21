@@ -82,10 +82,14 @@ def test_only_the_verified_founder_can_accept_over_http(env, label, headers, hos
 
 def test_the_founder_accepts_the_candidate_for_the_deployed_sha(env):   # noqa: F811
     engine, _ = env
-    assert _founder().post("/stage-c/acceptance", headers=ASSERT).status_code == 422      # no candidate yet
+    assert _founder().post("/stage-c/acceptance", json={"expected_sha": SHA}, headers=ASSERT).status_code == 422  # no candidate
     with Session(engine) as s:
         control.record_acceptance_candidate(s, SHA, ALL)
-    r = _founder().post("/stage-c/acceptance", headers=ASSERT)
+    assert _founder().post("/stage-c/acceptance", headers=ASSERT).status_code == 422      # no commit shown
+    assert _founder().post("/stage-c/acceptance", json={"expected_sha": "e" * 40}, headers=ASSERT).status_code == 409
+    with Session(engine) as s:
+        assert not control.acceptance_valid(s, SHA)                                      # a changed commit writes nothing
+    r = _founder().post("/stage-c/acceptance", json={"expected_sha": SHA}, headers=ASSERT)
     assert r.status_code == 201 and r.json()["source_sha"] == SHA and r.json()["issued_by"] == FID
     with Session(engine) as s:
         assert control.acceptance_valid(s, SHA)
@@ -97,9 +101,9 @@ def test_the_route_refuses_when_api_and_worker_disagree_and_ignores_a_body(env, 
         control.record_acceptance_candidate(s, SHA, ALL)
     from app import main
     monkeypatch.setattr(main.worker, "worker_state", lambda db: {"runtime": {"git_sha": "e" * 40}})
-    assert _founder().post("/stage-c/acceptance", headers=ASSERT).status_code == 409
+    assert _founder().post("/stage-c/acceptance", json={"expected_sha": SHA}, headers=ASSERT).status_code == 409
     monkeypatch.setattr(main.worker, "worker_state", lambda db: {"runtime": {"git_sha": SHA}})
-    r = _founder().post("/stage-c/acceptance", json={"source_sha": "e" * 40, "checks": {}}, headers=ASSERT)
+    r = _founder().post("/stage-c/acceptance", json={"expected_sha": SHA, "source_sha": "e" * 40, "checks": {}}, headers=ASSERT)
     assert r.status_code == 201 and r.json()["source_sha"] == SHA
 
 
