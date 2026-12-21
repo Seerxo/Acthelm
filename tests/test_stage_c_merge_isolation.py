@@ -91,7 +91,7 @@ def test_merge_call_gets_only_minimal_env(monkeypatch):
 
 def test_key_bytes_not_in_exceptions_or_logs(tmp_path, caplog, monkeypatch):
     from app import stage_c_merge_app as app
-    from tests.test_stage_c_merge_app import installed
+    from tests.test_c6_app import installed
     pem = tmp_path / "k.pem"
     pem.write_text("-----BEGIN PRIVATE KEY-----\nTOPSECRETKEYMATERIAL\n-----END PRIVATE KEY-----\n")
     installed(monkeypatch, pem)

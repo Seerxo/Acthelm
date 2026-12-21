@@ -3,10 +3,28 @@
 Stage C checks run pytest with -rp, one `PASSED <node id>` line per test, into a launcher stdout bound of 1 MiB that
 fails closed when it overflows. A parametrize value used as its own id (a 1 MiB string) once made every checks run
 overflow, so collection refuses oversized ids here."""
+import hashlib
+import re
+
 import pytest
 
 MAX_NODE_ID = 8192                 # characters in one node id
 MAX_PASSED_LINES = 512 * 1024      # bytes of all `PASSED <id>\n` lines: half the launcher's stdout bound
+
+
+AUTO_ID_MAX = 20                   # longer automatic parametrize ids are shortened (explicit ids= are untouched)
+
+
+def pytest_make_parametrize_id(config, val, argname):
+    """A long parameter VALUE used as its own id (a 70-digit number, a YAML document, a command line) becomes a short
+    readable prefix plus a hash of the value: unique, stable, and printable. The test and its assertions are unchanged;
+    only the `PASSED <id>` evidence line gets shorter (the launcher keeps only the file part of it)."""
+    if isinstance(val, (str, bytes, int)) and not isinstance(val, bool):
+        text = val.decode("utf-8", "backslashreplace") if isinstance(val, bytes) else str(val)
+        if len(text) > AUTO_ID_MAX:
+            head = re.sub(r"[^A-Za-z0-9_.:@-]+", "_", text[:8])
+            return f"{head}~{hashlib.sha1(text.encode('utf-8', 'surrogatepass')).hexdigest()[:6]}"
+    return None
 
 
 @pytest.hookimpl(trylast=True)     # after xdist and other plugins have finished rewriting node ids
