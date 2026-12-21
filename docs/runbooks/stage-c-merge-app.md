@@ -32,8 +32,8 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
   nothing runs, reconciliation included), cooling (an App auth failure: no MERGE token is minted for 5 minutes; reads of open attempts go on) or
   github_unreadable (its last reads failed).
 
-GitHub's own gate is unchanged: `main` stays protected, required checks still apply, the App is on no bypass list and
-cannot approve a PR. If `main` requires an approving or Code Owner review (`.github/CODEOWNERS` names the founder for
+GitHub's own gate is unchanged: `main` stays protected, required checks still apply to the App (it may be
+the one actor allowed to update `main`, through a pull request only; it never bypasses the checks) and it cannot approve a PR. If `main` requires an approving or Code Owner review (`.github/CODEOWNERS` names the founder for
 `.github/`, `agents/`, the release, auth and signer files), GitHub refuses the App's merge until that review exists: the
 grant is spent before the call and a refusal cannot be told from a lost answer, so no new grant follows it. Approve the PR
 in GitHub BEFORE authorizing the merge in the Desk; after such a refusal, merge it yourself (recovery 1 below). Merging without GitHub at all
@@ -68,25 +68,31 @@ credential (no `GH_TOKEN`; `tests/test_c6_merge.py::test_merge_service_has_no_gi
 
 Residual: root on the host, and any host process in the dedicated group, can read the key. Keep that group empty.
 
-The database is NOT a boundary: the API, the worker and the merge host share one database credential. What a compromised
-worker could therefore do, and what stops it:
+The database is NOT a boundary: the API, the worker and the merge host share one database credential (a superuser). So the
+founder's authority is kept outside it, in the merge authority ledger (`app/merge_authority.py`): a host directory mounted
+into the API and the merge host only, holding one create-once file per grant issued, withdrawn or used. A compromised
+worker holding the database credential:
 
-| With the database credential alone | Result |
+| Attempt | Result |
 |---|---|
-| Write a founder merge grant, with or without its audit row | refused: the API signs each grant (HMAC-SHA256 over task, repository, PR, head, issue and expiry time, founder) with `STAGE_C_MERGE_GRANT_KEY`, which only the API and the merge host hold |
-| Change the PR, head, expiry or issuer of a real grant | refused, at the spend and again under the lock held through the call |
-| Undo the spend or the revocation of a real grant | NOT prevented until that grant expires (at most 30 minutes): it can only repeat the merge of the exact PR and head the founder authorized |
-| Forge the recorded review or delivery evidence | NOT prevented by the signature; no merge follows without a signed grant for that head, CI is read from GitHub, and GitHub's own protection of `main` still applies |
+| Write a merge grant, or change the PR, head, expiry or issuer of a real one | refused: the API signs each grant (`STAGE_C_MERGE_GRANT_KEY`, API and merge host only) and records it as issued |
+| Undo a spend or a revocation, or swap the row while the founder revokes | refused: the ledger decides; a revocation voids every grant issued for the task, whatever the database says |
+| Erase an unresolved attempt to obtain a second grant | refused: a task with a recorded merge call never gets another grant or call |
+| Break the database lock held through the merge call | a revocation still waits: it takes the ledger's own lock |
+| Forge the recorded review or delivery evidence | NOT prevented: the worker is the service that writes that evidence, so neither the ledger nor a separate database role changes it. No merge follows without the founder's grant for that exact head and CI read from GitHub, and production needs the binding release review |
 
-A separate database role for the merge host would close the last two; it is not done here.
+No directory, or any error: no grant is issued, no call is made; a revocation is applied to the database and reported as
+incomplete (503). A lost directory voids unspent grants. Do not empty it: it is the only record the worker cannot change.
 The merge host runs as its own uid 10004 (no other service, the coder included, uses it) in its own container and
 PID namespace; while `gh` runs, its environment holds the short-lived token, readable only to that uid or root.
 The key file is protected by its group.
 Recovery for an unsettled attempt (no new grant is ever accepted for that task); one of:
-1. Merge the PR yourself (scripts/merge-pr or GitHub). The merge host records it from GitHub.
+1. Merge the PR yourself (scripts/merge-pr or GitHub). The merge host records it from GitHub. NOT available while a ruleset
+   lets only the App update `main`: GitHub refuses everyone else, the founder included. Use 2.
 2. Give up on it: close the PR, wait for Needs you to say the PR is closed, then press "Revoke merge authorization" on
    the task in the Desk. The task becomes ABANDONED; continue in a new task (an abandoned task cannot publish again).
-   Do not reopen the old PR. The host keeps watching it: a reopened PR or a late merge is shown in Needs you.
+   This needs a merge host that can read GitHub: while it is paused, stopped or `github_unreadable`, restore that first,
+   then press revoke again. Do not reopen the old PR. The host keeps watching it: a reopened PR or a late merge is shown in Needs you.
 A merge-token INTENT record is committed before each mint and removed only when GitHub confirms the revocation (or
 nothing was minted). A host that stops anywhere in between leaves it, and the Desk shows "merge token may be unrevoked"
 until the latest expiry such a token can have, whatever happens to the attempt or the grant afterwards; this covers a
@@ -126,7 +132,9 @@ the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing on
    `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
    `STAGE_C_MERGE_GRANT_KEY` (random, at least 32 characters, never shown to an agent; create it on the host in one step:
    `sudo sh -c 'umask 077; grep -q "^STAGE_C_MERGE_GRANT_KEY=" <env file> || echo "STAGE_C_MERGE_GRANT_KEY=$(openssl rand -hex 32)" >> <env file>'`;
-   changing it invalidates unspent grants), `ENABLE_STAGE_C_MERGE_EXECUTOR=false`; start the service with the `stage-c-merge` profile in the next release.
+   changing it invalidates unspent grants), `STAGE_C_MERGE_AUTHORITY_HOST=/var/lib/acthelm-merge-authority` (create it first:
+   `sudo install -d -o 10004 -g 10004 -m 0700 /var/lib/acthelm-merge-authority`), then recreate `company-api` so it gets
+   both, `ENABLE_STAGE_C_MERGE_EXECUTOR=false`; start the service with the `stage-c-merge` profile in the next release.
 4. Verify before enabling: a merge attempt without the grant does nothing; with the key absent the executor refuses
    (the read token cannot be minted first: the grant stays unspent and the Desk shows the merge host
    `github_unreadable`); a revoked token is rejected by GitHub; with the executor enabled and no grant, the Desk shows

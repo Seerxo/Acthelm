@@ -1,0 +1,99 @@
+"""The merge authority ledger: which founder merge grants were issued, withdrawn or used, kept where the worker cannot write.
+
+Every service shares one database credential, so a database row can be edited or erased by a compromised worker. This is a
+host directory mounted into the API and the merge host only (docker-compose.yml). A record is a file that is created once
+and never changed or removed by this code; its existence is the whole statement:
+  <task>.<grant signature>.issued   the API issued this grant
+  <task>.<grant signature>.void     withdrawn (API), or refused after the spend without a call (merge host)
+  <task>.<grant signature>.called   written before the merge call: a merge of this task may have been requested
+No directory, or any error: no grant is issued and no merge call is made."""
+import contextlib
+import fcntl
+import os
+import re
+import time
+
+DIR_ENV = "STAGE_C_MERGE_AUTHORITY_DIR"
+LOCK_WAIT = 120                                   # longer than the bounded merge call the merge host holds the lock for
+_NAME = re.compile(r"^(TASK-\d{1,6})\.([0-9a-f]{64})\.(issued|void|called)$")
+
+
+class Unavailable(RuntimeError):
+    """The ledger cannot be read or written: nothing is authorized."""
+
+
+def _open() -> int:
+    try:
+        return os.open(os.environ.get(DIR_ENV) or "/nonexistent", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise Unavailable(f"the merge authority directory is not available ({type(exc).__name__})") from None
+
+
+def records(task_key: str) -> set[tuple[str, str]]:
+    """(signature, kind) of every record of this task."""
+    fd = _open()
+    try:
+        found = (_NAME.fullmatch(name) for name in os.listdir(fd))
+        return {(m[2], m[3]) for m in found if m and m[1] == task_key}
+    except OSError as exc:
+        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+
+
+def record(task_key: str, signature: str, kind: str) -> None:
+    """Durable when this returns. A record that is already there stays as it is."""
+    name = f"{task_key}.{signature}.{kind}"
+    if not _NAME.fullmatch(name):
+        raise Unavailable("not a merge authority record")
+    fd = _open()
+    try:
+        with contextlib.suppress(FileExistsError):
+            os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd))
+        os.fsync(fd)
+    except OSError as exc:
+        raise Unavailable(f"the merge authority record was not written ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+
+
+def denial(task_key: str, signature) -> str | None:
+    """None only for a grant the API issued, that was not withdrawn, on a task no merge call was ever made for."""
+    try:
+        seen = records(task_key)
+    except Unavailable:
+        return "merge_authority_unavailable"
+    if any(kind == "called" for _, kind in seen):
+        return "merge_grant_consumed"
+    if (signature, "issued") not in seen:
+        return "merge_grant_not_issued"
+    return "merge_grant_revoked" if (signature, "void") in seen else None
+
+
+@contextlib.contextmanager
+def lock(wait: float = LOCK_WAIT):
+    """Serializes a withdrawal with the merge call, independently of database locks (the kernel drops it with the process)."""
+    fd = _open()
+    try:
+        end = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= end:
+                    raise Unavailable("the merge authority directory is locked") from None
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
+def withdraw(task_key: str) -> bool:
+    """Void EVERY grant issued for the task, whatever the database says about them. True if one was still live."""
+    with lock():
+        seen = records(task_key)
+        live = [s for s, kind in seen if kind == "issued" and (s, "void") not in seen]
+        for signature in live:
+            record(task_key, signature, "void")
+        return bool(live) and not any(kind == "called" for _, kind in seen)

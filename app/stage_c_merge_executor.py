@@ -22,6 +22,7 @@ merge the executor mints a short-lived installation token limited to that reposi
 write, uses it only for the merge call, and never logs or keeps it. No App configuration, or any App-auth error, means no
 merge: never a fallback to another token. ENABLE_STAGE_C_MERGE_EXECUTOR defaults off.
 """
+import contextlib
 import hashlib
 import hmac
 import json
@@ -36,7 +37,8 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import approval_identity, audit, enums, models, repo_guardian_github, stage_c, stage_c_ci, stage_c_merge_app, stage_c_merge_gate
+from app import (approval_identity, audit, enums, merge_authority, models, repo_guardian_github, stage_c,
+                 stage_c_ci, stage_c_merge_app, stage_c_merge_gate)
 
 log = logging.getLogger("company.stage_c_merge_executor")
 
@@ -161,6 +163,13 @@ def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founde
     if value["signature"] is None or value["pr_number"] is None:
         raise ValueError(f"the merge authorization cannot be signed: {GRANT_KEY_ENV} is not set on the API, or the task "
                          "has no PR of this repository")
+    try:
+        if any(kind == "called" for _, kind in merge_authority.records(task.key)):
+            raise ValueError("a merge call was already made for this task, whatever the database says; no new grant is "
+                             "accepted (close the PR and continue in a new task)")
+        merge_authority.record(task.key, value["signature"], "issued")
+    except merge_authority.Unavailable as exc:
+        raise ValueError(f"the merge authorization cannot be recorded: {exc}") from None
     if row is None:
         db.add(models.ControlState(key=key, value=value, updated_by=founder))
     else:
@@ -198,6 +207,22 @@ def _retire(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
 
 
 def revoke_grant(db: Session, task_key: str, *, actor: str, reason: str = "revoked") -> bool:
+    """The withdrawal is recorded in the merge authority ledger first (the worker cannot undo it there), then in the
+    database. If the ledger cannot be written the database is still updated, and Unavailable is raised."""
+    if not isinstance(actor, str) or not (approval_identity.is_founder_id(actor) or actor.startswith("operator:")):
+        raise PermissionError("revocation needs a verified founder or operator identity")
+    withdrawn, failed = False, None
+    try:
+        withdrawn = merge_authority.withdraw(task_key)
+    except merge_authority.Unavailable as exc:
+        failed = exc
+    revoked = _revoke_row(db, task_key, actor=actor, reason=reason)
+    if failed is not None and revoked:
+        raise failed
+    return revoked or withdrawn
+
+
+def _revoke_row(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
     """Withdrawing authority is the safe direction (founder or host operator), as for the coding grant. For an unresolved
     attempt whose PR is closed, the founder's revocation also retires it (_retire)."""
     if not isinstance(actor, str) or not (approval_identity.is_founder_id(actor) or actor.startswith("operator:")):
@@ -233,6 +258,12 @@ def revoke_grant(db: Session, task_key: str, *, actor: str, reason: str = "revok
 
 
 SIGNATURE_INVALID = "merge_grant_signature_invalid"
+_ALTERED = "the merge authority ledger says otherwise than the database: the database record may have been altered"
+UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify: it was not written by the API, or the API "
+             f"and the merge host have different {GRANT_KEY_ENV} values",
+             "merge_authority_unavailable": f"the merge host cannot read the merge authority directory "
+             f"({merge_authority.DIR_ENV})", "merge_grant_not_issued": _ALTERED, "merge_grant_revoked": _ALTERED,
+             "merge_grant_consumed": _ALTERED}          # a live-looking row (tick skips rows that say spent or revoked)
 
 
 def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None = None, *, lock: bool = False) -> str | None:
@@ -263,7 +294,7 @@ def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None
         return "merge_grant_consumed"
     if now >= expires:
         return "merge_grant_expired"
-    return None
+    return merge_authority.denial(task.key, v["signature"])
 
 
 # ---------------------------------------------------------------- the merge attempt (durable, written before the call)
@@ -334,7 +365,7 @@ def _late_denial(v: dict, number: int, head: str, now: datetime | None, spend_id
         return "merge_grant_revoked"
     if expires is None or _now(now) >= expires:
         return "merge_grant_expired"
-    return None
+    return merge_authority.denial(str(v.get("task_key")), v["signature"])
 
 
 def _spend(db: Session, task: models.Task, head: str, now: datetime | None, login: str, authorization_id,
@@ -732,7 +763,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         _heartbeat(db, now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
         db.commit()
         return {"outcome": "APP_AUTH_FAILED", "reason": str(exc)[:200]}
-    called, rc = False, None
+    called, rc, authority = False, None, contextlib.ExitStack()
     try:                                                         # the token lives only until the merge call returns
         if _now(now) + stage_c_merge_app.TOKEN_MIN_LEFT >= expires:
             db.rollback()
@@ -768,9 +799,21 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
                 except ValueError as exc:
                     late = str(exc)[:300]
         # Last: the grant itself, under its row lock; both locks are then held through the call (revocation waits).
-        late = late or _late_denial(_grant_row(db, task.key, lock=True).value, number, head, now, spend_id)
+        # The authority ledger's lock is held with them, so a withdrawal waits even if the database locks are broken.
+        granted = _grant_row(db, task.key, lock=True).value
+        late = late or _late_denial(granted, number, head, now, spend_id)
+        if late is None:
+            try:
+                authority.enter_context(merge_authority.lock())
+                late = _late_denial(granted, number, head, now, spend_id)
+                if late is None:
+                    merge_authority.record(task.key, granted["signature"], "called")   # durable before the call
+            except merge_authority.Unavailable as exc:
+                late = str(exc)
         if late is not None:                                     # no call was made: settled, not merged
             row = _grant_row(db, task.key, lock=True)
+            with contextlib.suppress(merge_authority.Unavailable):   # spent without a call: never usable again either
+                merge_authority.record(task.key, str(granted.get("signature")), "void")
             mine = ((row.value or {}).get("attempt") or {}).get("spend_id") == spend_id
             if mine and ((row.value or {}).get("attempt") or {}).get("state") == "IN_FLIGHT":   # never another grant's
                 _set_attempt(db, row, task, state="NOT_MERGED", no_call=True, settled_at=_now(now).isoformat(),
@@ -782,6 +825,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         _set_attempt(db, _grant_row(db, task.key), task, call_returned_at=_now(now).isoformat(), rc=rc)
         db.commit()                                              # releases the row lock
     finally:
+        authority.close()
         _revoke(db, task, app_token, expires, revoke_fn, sleep, notes)   # a failure writes its own warning (to expiry)
         _token_done(db, intent)                                          # same transaction as that outcome
         db.commit()
@@ -850,11 +894,10 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
         else:
             head = ready_head(task)
             denial = grant_denial(db, task, head, now) if head is not None else "merge_grant_head_mismatch"
-            if denial == SIGNATURE_INVALID and (v.get("last_refusal") or {}).get("outcome") != denial:
+            if denial in UNTRUSTED and (v.get("last_refusal") or {}).get("outcome") != denial:
                 g = _grant_row(db, task.key, lock=True)           # never merged under, and never skipped silently
                 g.value = {**g.value, "last_refusal": {"at": _now(now).isoformat(), "outcome": denial, "reason":
-                           "this authorization's signature does not verify: it was not written by the API, or the API and "
-                           f"the merge host have different {GRANT_KEY_ENV} values"}}
+                           UNTRUSTED[denial]}}
                 db.commit()
             if cooling or calls >= MAX_PER_TICK or denial is not None:
                 continue

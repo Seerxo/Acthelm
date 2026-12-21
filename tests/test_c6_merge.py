@@ -15,8 +15,10 @@ FUTURE = datetime.now(timezone.utc) + timedelta(minutes=50)
 
 
 @pytest.fixture(autouse=True)
-def _grant_key(monkeypatch):
+def _grant_key(monkeypatch, tmp_path):
     monkeypatch.setenv("STAGE_C_MERGE_GRANT_KEY", "k" * 48)
+    (tmp_path / "authority").mkdir(mode=0o700)
+    monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "authority"))
 
 
 class GitHub:
@@ -1036,7 +1038,7 @@ def _intents(db):
     return [r.key for r in db.scalars(select(models.ControlState).where(models.ControlState.key.like(ex.INTENT_PREFIX + "%")))]
 
 
-def test_crash_token_survives_settlement(ready):
+def test_crash_token_survives_settlement(ready, tmp_path):
     """The binding review's case: the host dies after minting; the attempt later settles or is replaced. The token may still be valid, so the Desk keeps showing it until its latest expiry, then never again."""
     db, task, gh = ready
     t0 = datetime.now(timezone.utc)
@@ -1050,6 +1052,7 @@ def test_crash_token_survives_settlement(ready):
     later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=5)
     ex._set_attempt(db, ex._grant_row(db, task.key, lock=True), task, state="NOT_MERGED", no_call=True, reason="x")
     db.commit()
+    next((tmp_path / "authority").glob("*.called")).unlink()                            # as if no call had been made
     assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]          # still shown after settling
     _grant(db, task, now=later)                                                          # a new grant replaces the attempt
     assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]          # ... and it is still shown
@@ -1505,7 +1508,7 @@ def test_forged_grant_never_merges(host):
 def test_grant_changed_after_spend_no_call(ready):
     """The signature is checked again under the lock held through the call: a grant extended after the spend is refused."""
     db, task, gh = ready
-    _grant(db, task)
+    real = _grant(db, task)
     reads = []
     def read(number):
         reads.append(number)
@@ -1516,6 +1519,17 @@ def test_grant_changed_after_spend_no_call(ready):
         return gh.read(number)
     out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
     assert out["outcome"] == "REFUSED" and out["reason"] == "merge_grant_signature_invalid" and gh.calls == []
+    ex._grant_row(db, task.key).value = real                     # the spend undone in the database: still never usable
+    db.commit()
+    assert ex.grant_denial(db, task, SHA) == "merge_grant_revoked"
+    _grant(db, task)
+    def withdrawn(number):                                       # withdrawn after the spend, the database row untouched
+        reads.append(number)
+        if len(reads) == 4:
+            ex.merge_authority.withdraw(task.key)
+        return gh.read(number)
+    out = ex.execute(db, task, facts_fn=withdrawn, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert out["reason"] == "merge_grant_revoked" and gh.calls == []
 
 
 def test_no_grant_key_no_merge(ready, monkeypatch):
@@ -1529,3 +1543,55 @@ def test_no_grant_key_no_merge(ready, monkeypatch):
         if len(key) < 32:
             with pytest.raises(ValueError, match="cannot be signed"):
                 _grant(db, task)
+
+
+def test_database_cannot_undo_authority(host, monkeypatch, tmp_path):
+    """The worker's database credential restores, swaps or erases rows; the ledger it cannot write decides."""
+    db, task, gh = host
+    def restore(value):
+        db.query(models.ControlState).filter_by(key=ex.KEY_PREFIX + task.key).delete()
+        db.add(models.ControlState(key=ex.KEY_PREFIX + task.key, value=value, updated_by=FID))
+        db.commit()
+    revoked = _grant(db, task)
+    restore({"task_key": task.key})                              # swapped away while the founder revokes
+    assert ex.revoke_grant(db, task.key, actor=FID)
+    restore(revoked)
+    assert ex.grant_denial(db, task, SHA) == "merge_grant_revoked"
+    _tick(db, gh)
+    assert gh.calls == [] and "altered" in ex.attention(db)[0]["why"]
+    live = _grant(db, task)
+    monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", "/dev/null")   # not provisioned
+    assert ex.grant_denial(db, task, SHA) == "merge_authority_unavailable"
+    with pytest.raises(ValueError, match="cannot be recorded"):
+        _grant(db, task)
+    with pytest.raises(ex.merge_authority.Unavailable):
+        ex.revoke_grant(db, task.key, actor=FID)
+    (tmp_path / "new").mkdir()
+    monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "new"))   # lost and recreated empty
+    restore(live)
+    assert ex.grant_denial(db, task, SHA) == "merge_grant_not_issued"
+    spent = _grant(db, task)
+    gh.completes = False                                         # GitHub never shows the result: ambiguous
+    assert _run(db, task, gh)["outcome"] == "UNKNOWN" and len(gh.calls) == 1
+    restore(spent)
+    assert ex.grant_denial(db, task, SHA) == "merge_grant_consumed" and _run(db, task, gh)["outcome"] == "NO_AUTHORITY"
+    db.delete(ex._grant_row(db, task.key))                       # the open attempt erased
+    db.commit()
+    with pytest.raises(ValueError, match="already made"):
+        _grant(db, task)
+    assert len(gh.calls) == 1
+
+
+def test_withdrawal_waits_for_call(ready):
+    """Even with every database lock broken: a withdrawal lands before the call, or after it returned."""
+    import threading
+    db, task, gh = ready
+    key, done, during = task.key, threading.Event(), []
+    _grant(db, task)
+    def merge(number, head, token):
+        t = threading.Thread(target=lambda: (ex.merge_authority.withdraw(key), done.set()))
+        t.start()
+        during.append(done.wait(0.3))
+        return gh.merge(number, head, token)
+    out = ex.execute(db, task, facts_fn=gh.read, merge_fn=merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert out["outcome"] == "MERGED" and during == [False] and done.wait(5)

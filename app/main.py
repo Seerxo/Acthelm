@@ -890,6 +890,8 @@ def revoke_merge(key: str, request: Request, db: Session = Depends(get_db)) -> d
                 stage_c_merge_executor.ATTEMPT_OPEN else attempt.get("state")}
     except PermissionError:
         raise HTTPException(403, "only the founder or a host operator may revoke a merge grant")
+    except stage_c_merge_executor.merge_authority.Unavailable as e:
+        raise HTTPException(503, f"revoked in the database only: {e}")
 
 
 @app.post("/tasks/{key}/run-report", status_code=201)

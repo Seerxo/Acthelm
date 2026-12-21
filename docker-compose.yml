@@ -67,6 +67,7 @@ services:
       # Signs the founder's Stage C merge grants. API and company-stage-c-merge only, NEVER the worker: they share the
       # database credential, so the signature is what makes a grant the founder's. Empty = no merge grant is issued.
       STAGE_C_MERGE_GRANT_KEY: ${STAGE_C_MERGE_GRANT_KEY:-}
+      STAGE_C_MERGE_AUTHORITY_DIR: /run/stage-c-merge-authority
       # Founder switch, turned ON by the founder 2026-10-06: goal planning tasks
       # (GOAL_NO_WORK/GOAL_BEHIND) are opted in to the unattended worker; proposals land as
       # BACKLOG. Set false in the host .env to pause it. app/business_reconciler.py.
@@ -101,6 +102,9 @@ services:
       - ${BACKUP_LOCAL_DIR:-/opt/company-os/backups}:/backups
       # The company's real permanent facts stay on the host; the image only carries the public template.
       - /opt/company-os/facts:/run/company-facts:ro
+      # Which merge grants were issued, withdrawn or used (app/merge_authority.py): API and merge host only, NEVER the
+      # worker. A host directory 10004:10004 0700. Unset: /dev/null, which is refused (no grant, no merge).
+      - ${STAGE_C_MERGE_AUTHORITY_HOST:-/dev/null}:/run/stage-c-merge-authority
     networks:
       - default
       # Joined so youtube-auto can POST to http://company-api:8000/webhooks/youtube-auto
@@ -192,12 +196,16 @@ services:
       STAGE_C_MERGE_APP_KEY_FILE: /run/secrets/stage-c-merge-app.pem
       # Verifies the founder's merge grants (the API signs them). Empty = every grant is refused.
       STAGE_C_MERGE_GRANT_KEY: ${STAGE_C_MERGE_GRANT_KEY:-}
+      STAGE_C_MERGE_AUTHORITY_DIR: /run/stage-c-merge-authority
       HOME: /tmp
       TZ: UTC
     volumes:
       # A host file root:<STAGE_C_MERGE_APP_KEY_GID> 0440 outside /srv/company-coder (one owned by uid 10001 is
       # refused), read-only, in this service only. Unset: /dev/null, which read_key refuses.
       - ${STAGE_C_MERGE_APP_KEY_HOST:-/dev/null}:/run/secrets/stage-c-merge-app.pem:ro
+      # Which merge grants were issued, withdrawn or used (app/merge_authority.py): API and merge host only, NEVER the
+      # worker. A host directory 10004:10004 0700. Unset: /dev/null, which is refused (no grant, no merge).
+      - ${STAGE_C_MERGE_AUTHORITY_HOST:-/dev/null}:/run/stage-c-merge-authority
     # The key is read through a DEDICATED host group, never the worker uid's own group.
     group_add:
       - "${STAGE_C_MERGE_APP_KEY_GID:-10003}"
