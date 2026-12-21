@@ -236,7 +236,9 @@ def test_unanswered_mint_maybe_minted(key_file):
             return Fake()(request)
         return httpx.Client(transport=httpx.MockTransport(handler))
     cases = [(fails_on("POST"), True), (fails_on("GET"), False), (Fake(status=500).client(), True),
-             (Fake(status=401).client(), False), (Fake(status=403).client(), False), (Fake(status=422).client(), False)]
+             (Fake(status=401).client(), False), (Fake(status=403).client(), False), (Fake(status=404).client(), False),
+             (Fake(status=422).client(), False), (Fake(status=408).client(), True), (Fake(status=429).client(), True),
+             (Fake(status=302).client(), True), (Fake(status=400).client(), True)]
     for client, maybe in cases:
         with pytest.raises(app.AppAuthError) as e:
             app.installation_token(client=client, now=NOW)
@@ -249,3 +251,10 @@ def test_unanswered_mint_maybe_minted(key_file):
     with pytest.raises(app.AppAuthError) as e:                    # minted, refused, revoked: nothing left
         mint(Fake(ttl=timedelta(hours=3)))
     assert e.value.maybe_minted is False
+
+
+def test_unrevoked_expiry_conservative(key_file):
+    with pytest.raises(app.AppAuthError) as e:                    # minted, refused, revocation failed
+        mint(Fake(repositories=[], delete_status=500))
+    shown = datetime.fromisoformat(e.value.unrevoked["expires_by"])
+    assert shown == app.latest_expiry(NOW) and shown - NOW >= app.TOKEN_MAX_LIFETIME + app.VISIBILITY_MARGIN

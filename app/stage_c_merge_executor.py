@@ -371,7 +371,8 @@ def _revoke(db: Session, task: models.Task, token: str, expires: datetime, revok
                      entity_key=task.key, task_id=task.id, reason="installation token revoked by GitHub (204)")
         notes["token_revoked"] = True
     else:
-        _warn_unrevoked(db, task, expires.isoformat(), failure, notes)
+        # GitHub's expiry is on GitHub's clock: shown with the same margin, never shorter than the token can live
+        _warn_unrevoked(db, task, (expires + stage_c_merge_app.VISIBILITY_MARGIN).isoformat(), failure, notes)
 
 
 def _token_intent(db: Session, task: models.Task, now: datetime | None) -> str:
@@ -380,7 +381,7 @@ def _token_intent(db: Session, task: models.Task, now: datetime | None) -> str:
     key = f"{INTENT_PREFIX}{task.key}:{secrets.token_hex(8)}"
     db.add(models.ControlState(key=key, updated_by=ACTOR, value={
         "task_key": task.key, "minted_at": _now(now).isoformat(),
-        "expires_at": (_now(now) + stage_c_merge_app.TOKEN_MAX_LIFETIME).isoformat()}))
+        "expires_at": stage_c_merge_app.latest_expiry(_now(now)).isoformat()}))
     db.commit()
     return key
 

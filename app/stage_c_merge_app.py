@@ -37,6 +37,16 @@ JWT_LIFETIME = timedelta(minutes=9)          # GitHub allows at most 10
 TOKEN_MAX_LIFETIME = timedelta(hours=1, seconds=60)
 TOKEN_MIN_LEFT = timedelta(seconds=120)      # a token with less life left than a merge call needs is refused
 TIMEOUT = 15.0
+# How long a token we may not have revoked stays shown: GitHub's own expiry is counted from ITS mint time and clock, so the
+# host's estimate (taken before the request) is widened by the request time and any clock difference.
+VISIBILITY_MARGIN = timedelta(minutes=10)
+# The token request's only answers that prove nothing was minted (GitHub's documented refusals for this endpoint).
+DEFINITE_REFUSALS = frozenset({401, 403, 404, 422})
+
+
+def latest_expiry(start: datetime) -> datetime:
+    """The latest a token requested at or after `start` (host clock) can still be valid, conservatively."""
+    return start + TOKEN_MAX_LIFETIME + VISIBILITY_MARGIN
 MAX_KEY_BYTES = 16384
 _DIGITS = re.compile(r"^[0-9]{1,20}$")
 
@@ -131,14 +141,14 @@ def installation_token(client: httpx.Client | None = None, now: datetime | None 
     try:
         return _checked(slug, resp, now, permissions)
     except AppAuthError as exc:
-        if not (isinstance(minted, str) and minted) and not 400 <= resp.status_code < 500:
-            exc.maybe_minted = True                       # 201 without a readable token, or a 5xx: not a definite refusal
+        if not (isinstance(minted, str) and minted) and resp.status_code not in DEFINITE_REFUSALS:
+            exc.maybe_minted = True                       # 201 without a readable token, 3xx, 408, 429, 5xx, ...: not a refusal
         if isinstance(minted, str) and minted:
             failure = revoke_installation_token(minted, None if own else client)
             err = AppAuthError(f"{exc}; the minted token was "
                                + ("revoked" if failure is None else f"NOT revoked ({failure})"))
             if failure is not None:                       # the caller records a founder-visible warning for it
-                err.unrevoked = {"failure": failure, "expires_by": (now + TOKEN_MAX_LIFETIME).isoformat()}
+                err.unrevoked = {"failure": failure, "expires_by": latest_expiry(now).isoformat()}
             raise err from None
         raise
 

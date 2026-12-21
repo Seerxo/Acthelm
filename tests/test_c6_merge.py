@@ -998,7 +998,9 @@ def test_crash_token_survives_settlement(ready):
     assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]          # still shown after settling
     _grant(db, task, now=later)                                                          # a new grant replaces the attempt
     assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]          # ... and it is still shown
-    gone = t0 + stage_c_merge_app.TOKEN_MAX_LIFETIME + timedelta(seconds=1)
+    still = t0 + stage_c_merge_app.TOKEN_MAX_LIFETIME + timedelta(seconds=1)       # GitHub's hour may start later
+    assert "merge_token" in [i["kind"] for i in ex.attention(db, now=still)]
+    gone = stage_c_merge_app.latest_expiry(t0) + timedelta(seconds=1)
     assert "merge_token" not in [i["kind"] for i in ex.attention(db, now=gone)]
 
 
@@ -1042,7 +1044,9 @@ def test_timed_out_mint_stays_shown(ready):
     assert out["outcome"] == "APP_AUTH_FAILED" and len(_intents(db)) == 1 and gh.calls == []
     later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=1)
     assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]
-    gone = t0 + stage_c_merge_app.TOKEN_MAX_LIFETIME + timedelta(seconds=1)
+    still = t0 + stage_c_merge_app.TOKEN_MAX_LIFETIME + timedelta(seconds=1)       # GitHub's hour may start later
+    assert "merge_token" in [i["kind"] for i in ex.attention(db, now=still)]
+    gone = stage_c_merge_app.latest_expiry(t0) + timedelta(seconds=1)
     assert ex.attention(db, now=gone) == []
 
 
@@ -1054,3 +1058,19 @@ def test_warning_keeps_latest_expiry(ready):
     ex._warn_unrevoked(db, task, early, "HTTP_500", {})                   # an earlier expiry never shortens the warning
     db.commit()
     assert [w["task"] for w in ex.active_warnings(db, now=t0 + timedelta(minutes=30))] == [task.key]
+
+
+def test_failed_revoke_shown_past_github_expiry(ready):
+    """GitHub's expires_at is on GitHub's clock: a token whose revocation failed stays shown past it by the margin."""
+    db, task, gh = ready
+    _grant(db, task)
+    minted = []
+    def mint():
+        minted.append(gh.mint())
+        return minted[-1]
+    out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=mint, revoke_fn=lambda token: "HTTP_500",
+                     sleep=lambda s: None)
+    github_expiry = minted[0][1]
+    assert out["outcome"] == "MERGED" and _intents(db) == []
+    assert ex.active_warnings(db, now=github_expiry + timedelta(minutes=5))          # past GitHub's expiry: still shown
+    assert not ex.active_warnings(db, now=github_expiry + stage_c_merge_app.VISIBILITY_MARGIN + timedelta(seconds=1))
