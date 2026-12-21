@@ -19,6 +19,7 @@ import {
   AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
 } from "@/components/ui/alert-dialog"
 import { ErrorBoundary } from "@/components/error-boundary"
+import { MergePanel } from "@/pages/merge"
 import { checkAgentDetail, checkTaskDetail } from "@/lib/validate"
 import { canOfferReady, isCodeWrite, readyNote } from "@/lib/ready"
 import { AuthorizeStageC, MarkReady } from "@/components/controls"
@@ -175,6 +176,7 @@ function TaskBody({ t }: { t: TaskDetail }) {
   return (
     <div className="grid min-w-0 grid-cols-1 gap-6">
       <StandsNow t={t} />
+      <MergePanel taskKey={t.key} context={t.context} />
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted-foreground">
         <Tag tone={priorityTone(t.priority)}>{t.priority}</Tag>
         <span>{t.risk.toLowerCase()} risk</span>

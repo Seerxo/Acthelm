@@ -1,0 +1,68 @@
+# Stage C merge from the Desk: the merge App, its isolation and the founder setup (C6)
+
+The founder authorizes the merge of one Stage C task's PR in the Desk (task detail, "Merge" panel: type the exact head
+again). That records a merge grant for exactly that head (`POST /tasks/{key}/merge`, verified founder only, at most 30
+minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/stage_c_merge_host.py`) then runs
+`stage_c_merge_executor.tick` every 30 s:
+
+1. grant: present, for this head, not expired, not revoked, not spent, and its issuer matches the audited founder grant;
+2. `stage_c_merge_gate.authorize` on live GitHub facts: independent review APPROVE for that head, reviewer not the coder,
+   CI success on the exact head, delivery evidence for that commit;
+3. mint one installation token (below); spend the grant; authorize again (same authorization id);
+4. `gh pr merge --merge --match-head-commit <head>` with only that token in its environment, bounded by `timeout`;
+5. revoke the token; read the PR again; record `improvement.merge_completed` only if GitHub says merged at that head by
+   the App's own login. A timed-out call is UNKNOWN, never "not merged".
+
+GitHub's own gate is unchanged: `main` stays protected, required checks still apply, the App is on no bypass list and
+cannot approve a PR. If `main` requires an approving or Code Owner review (`.github/CODEOWNERS` names the founder for
+`.github/`, `agents/`, the release, auth and signer files), GitHub refuses the App's merge until that review exists: the
+grant is spent before the call, so the founder then approves in GitHub and grants again. Merging without GitHub at all
+needs a founder decision on branch protection; this code does not change it. Every other merge path (scripts/merge-pr, the GitHub UI) still needs the founder's own merge to be
+recorded as authorized: `stage_c_merge_gate.complete` accepts the App's login only when the executor passes it.
+
+## What the App may do
+
+| Permission | Level | Why |
+|---|---|---|
+| Contents | write | the merge endpoint |
+| Pull requests | write | `gh pr merge` uses the GraphQL `mergePullRequest` mutation |
+| Metadata | read | implicit |
+
+Nothing else. The token request names `repositories: ["Acthelm"]` and exactly those permissions; a broader answer is refused.
+
+## Who can read the key
+
+| Claim | Evidence |
+|---|---|
+| Only the merge host gets the key | the `/run/secrets/stage-c-merge-app.pem:ro` mount, `group_add` and every `STAGE_C_MERGE_APP_*` setting exist on `company-stage-c-merge` only (`tests/test_stage_c_merge_isolation.py`) |
+| The worker, coder and reasoner never see it | none of them mounts it or gets the group; the coder is a separate `docker run` with only its job copy and ack dir; the reasoner has no mount; no service mounts `docker.sock` |
+| Not readable through the shared uid 10001 | the key is `root:<dedicated gid> 0440`; `read_key` refuses a key owned by its own uid, group- or world-writable modes, symlinks and the process's primary group |
+| The merge host runs no repository or model content | it runs only the tick; `gh` children get PATH/HOME/LANG and the short-lived token, not the database URL or key path |
+| The key is in no image and no shared path | Dockerfile has no key; host path `/etc/acthelm/`, outside `/srv/company-coder` |
+| Profile-gated, off by default | the service has `profiles: ["stage-c-merge"]`; `ENABLE_STAGE_C_MERGE_EXECUTOR` defaults to false and is ignored without App id, installation id and key |
+
+Residual: root on the host, and any host process in the dedicated group, can read the key. Keep that group empty.
+
+## Tokens and revocation
+
+Each merge mints a fresh token (never cached) and revokes it right after (`DELETE /installation/token`, also on error or
+timeout; 3 retries, failure class only in the audit). To shut the App off: delete its private key in GitHub AND suspend
+the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing one grant: Desk or
+`POST /tasks/{key}/merge/revoke`.
+
+## Founder setup (once; nothing here is run by an agent)
+
+1. GitHub, Seerxo org, Settings, Developer settings, GitHub Apps, New GitHub App: name `acthelm-stagec-merge`, webhook off,
+   repository permissions exactly the table above, "Only on this account". Install it on Seerxo/Acthelm only. Note the App
+   id and the installation id (the number at the end of the installation's settings URL).
+2. "Generate a private key" (downloads one `.pem`). Put it on the host in one step, from the Mac, through the existing
+   Touch ID admin path, then delete the download:
+   `ssh seerxo-admin 'sudo sh -c "getent group acthelm-merge-key || groupadd -g 10003 acthelm-merge-key; install -d -m 0755 /etc/acthelm; install -o root -g 10003 -m 0440 /dev/stdin /etc/acthelm/stage-c-merge-app.pem"' < ~/Downloads/<app>.private-key.pem`
+   (if sudo asks for a password it needs a terminal: `scp` the file to a 0700 directory first, run the same `install`
+   from it with `ssh -t`, then `shred -u` the copy).
+3. Host `.env`: `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
+   `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
+   `ENABLE_STAGE_C_MERGE_EXECUTOR=false`; start the service with the `stage-c-merge` profile in the next release.
+4. Verify before enabling: a merge attempt without the grant does nothing; with the key absent the executor refuses
+   (`APP_AUTH_FAILED`, the grant stays unspent); a revoked token is rejected by GitHub. Then set
+   `ENABLE_STAGE_C_MERGE_EXECUTOR=true` and restart only `company-stage-c-merge`.

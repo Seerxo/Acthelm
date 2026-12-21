@@ -166,6 +166,41 @@ services:
     networks: [default, reasoner-net]
     logging: *logging
 
+  # C6 merge host (app/stage_c_merge_host.py): the only process given the GitHub App key. Profile-gated: a normal
+  # `up` never starts it; it merges nothing unless ENABLE_STAGE_C_MERGE_EXECUTOR=true and the App is configured, and
+  # then only a head the verified founder granted (docs/runbooks/stage-c-merge-app.md).
+  company-stage-c-merge:
+    image: ${COMPANY_OS_IMAGE_WORKER:?bound image ID required}
+    container_name: company-stage-c-merge
+    profiles: ["stage-c-merge"]
+    restart: unless-stopped
+    command: ["python", "-m", "app.stage_c_merge_host"]
+    depends_on:
+      company-postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-company}:${POSTGRES_PASSWORD}@company-postgres:5432/${POSTGRES_DB:-company}
+      ENABLE_STAGE_C_MERGE_EXECUTOR: ${ENABLE_STAGE_C_MERGE_EXECUTOR:-false}
+      STAGE_C_MERGE_APP_ID: ${STAGE_C_MERGE_APP_ID:-}
+      STAGE_C_MERGE_APP_INSTALLATION_ID: ${STAGE_C_MERGE_APP_INSTALLATION_ID:-}
+      STAGE_C_MERGE_APP_KEY_FILE: /run/secrets/stage-c-merge-app.pem
+      TZ: UTC
+    volumes:
+      # A host file root:<STAGE_C_MERGE_APP_KEY_GID> 0440 outside /srv/company-coder (one owned by uid 10001 is
+      # refused), read-only, in this service only. Unset: /dev/null, which read_key refuses.
+      - ${STAGE_C_MERGE_APP_KEY_HOST:-/dev/null}:/run/secrets/stage-c-merge-app.pem:ro
+    # The key is read through a DEDICATED host group, never the worker uid's own group.
+    group_add:
+      - "${STAGE_C_MERGE_APP_KEY_GID:-10003}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 256m
+    logging: *logging
+
   # Stage B model runtime (app/reasoner.py). The provider CLIs and their logins live here,
   # away from the worker's DATABASE_URL, Telegram and GitHub tokens: not on the database
   # network, no control-plane secret, no Docker socket, no published port. The worker is
