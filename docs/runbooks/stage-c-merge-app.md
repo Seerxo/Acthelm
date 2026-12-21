@@ -128,13 +128,17 @@ the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing on
    `ssh seerxo-admin 'sudo sh -c "getent group acthelm-merge-key || groupadd -g 10003 acthelm-merge-key; install -d -m 0755 /etc/acthelm; install -o root -g 10003 -m 0440 /dev/stdin /etc/acthelm/stage-c-merge-app.pem"' < ~/Downloads/<app>.private-key.pem`
    (if sudo asks for a password it needs a terminal: `scp` the file to a 0700 directory first, run the same `install`
    from it with `ssh -t`, then `shred -u` the copy).
-3. Host `.env`: `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
+3. BEFORE the release that ships the merge authority ledger is applied: create the directory,
+   `sudo install -d -o 10004 -g 10004 -m 0700 /var/lib/acthelm-merge-authority`, and add to the host `.env`:
+   `STAGE_C_MERGE_AUTHORITY_HOST=/var/lib/acthelm-merge-authority` and `STAGE_C_MERGE_GRANT_KEY` (random, at least 32
+   characters, never shown to an agent; created on the host in one step:
+   `sudo sh -c 'umask 077; grep -q "^STAGE_C_MERGE_GRANT_KEY=" <env file> || echo "STAGE_C_MERGE_GRANT_KEY=$(openssl rand -hex 32)" >> <env file>'`).
+   That release's deploy gives both to `company-api`. Never recreate `company-api` by hand for this: its environment and
+   mounts are part of the recorded production identity, so the next release would be BLOCKED. Changing the key (which
+   voids unspent grants) therefore also goes with a release. The merge host is not part of that identity: then add
+   `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
    `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
-   `STAGE_C_MERGE_GRANT_KEY` (random, at least 32 characters, never shown to an agent; create it on the host in one step:
-   `sudo sh -c 'umask 077; grep -q "^STAGE_C_MERGE_GRANT_KEY=" <env file> || echo "STAGE_C_MERGE_GRANT_KEY=$(openssl rand -hex 32)" >> <env file>'`;
-   changing it invalidates unspent grants), `STAGE_C_MERGE_AUTHORITY_HOST=/var/lib/acthelm-merge-authority` (create it first:
-   `sudo install -d -o 10004 -g 10004 -m 0700 /var/lib/acthelm-merge-authority`), then recreate `company-api` so it gets
-   both, `ENABLE_STAGE_C_MERGE_EXECUTOR=false`; start the service with the `stage-c-merge` profile in the next release.
+   `ENABLE_STAGE_C_MERGE_EXECUTOR=false` and start `company-stage-c-merge` with the `stage-c-merge` profile.
 4. Verify before enabling: a merge attempt without the grant does nothing; with the key absent the executor refuses
    (the read token cannot be minted first: the grant stays unspent and the Desk shows the merge host
    `github_unreadable`); a revoked token is rejected by GitHub; with the executor enabled and no grant, the Desk shows
