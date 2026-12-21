@@ -42,7 +42,10 @@ _DIGITS = re.compile(r"^[0-9]{1,20}$")
 
 
 class AppAuthError(Exception):
-    """Any App-auth failure. The message never carries a token, a key or a response body."""
+    """Any App-auth failure. The message never carries a token, a key or a response body.
+    `maybe_minted` is True when GitHub may hold a token we never received (the token request was sent and not
+    answered with a definite refusal): it cannot be revoked, so the caller keeps it visible until it expires."""
+    maybe_minted = False
 
 
 def configured() -> bool:
@@ -104,11 +107,17 @@ def installation_token(client: httpx.Client | None = None, now: datetime | None 
     headers = {"Authorization": f"Bearer {token_jwt}", "Accept": "application/vnd.github+json",
                "X-GitHub-Api-Version": "2022-11-28"}
     try:
-        slug = client.get(f"{API}/app", headers=headers)
-        resp = client.post(f"{API}/app/installations/{installation}/access_tokens", headers=headers,
-                           json={"repositories": REPOSITORIES, "permissions": permissions})
-    except httpx.HTTPError as exc:
-        raise AppAuthError(f"the GitHub App request failed ({type(exc).__name__})") from None
+        try:
+            slug = client.get(f"{API}/app", headers=headers)
+        except httpx.HTTPError as exc:                    # nothing was asked to be minted yet
+            raise AppAuthError(f"the GitHub App request failed ({type(exc).__name__})") from None
+        try:
+            resp = client.post(f"{API}/app/installations/{installation}/access_tokens", headers=headers,
+                               json={"repositories": REPOSITORIES, "permissions": permissions})
+        except httpx.HTTPError as exc:                    # sent, unanswered: GitHub may have minted one we never saw
+            err = AppAuthError(f"the GitHub App token request failed ({type(exc).__name__})")
+            err.maybe_minted = True
+            raise err from None
     finally:
         if own:
             client.close()
@@ -122,6 +131,8 @@ def installation_token(client: httpx.Client | None = None, now: datetime | None 
     try:
         return _checked(slug, resp, now, permissions)
     except AppAuthError as exc:
+        if not (isinstance(minted, str) and minted) and not 400 <= resp.status_code < 500:
+            exc.maybe_minted = True                       # 201 without a readable token, or a 5xx: not a definite refusal
         if isinstance(minted, str) and minted:
             failure = revoke_installation_token(minted, None if own else client)
             err = AppAuthError(f"{exc}; the minted token was "

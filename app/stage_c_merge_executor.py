@@ -402,8 +402,10 @@ def _warn_unrevoked(db: Session, task: models.Task, expires_by: str, failure, no
     value = {"task_key": task.key, "expires_at": expires_by, "failure": str(failure)[:60]}
     if row is None:
         db.add(models.ControlState(key=WARNING_PREFIX + task.key, value=value, updated_by=ACTOR))
-    else:
-        row.value, row.updated_by = value, ACTOR
+    else:                                   # one row per task: it keeps the LATEST expiry of every unrevoked token
+        prior = _utc((row.value or {}).get("expires_at")) if isinstance(row.value, dict) else None
+        if prior is None or (_utc(expires_by) or prior) >= prior:
+            row.value, row.updated_by = value, ACTOR
     notes.update(token_revoked=False, warning=warning)
 
 
@@ -607,7 +609,8 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         db.rollback()
         if getattr(exc, "unrevoked", None):                       # GitHub minted a token we refused and could not revoke
             _warn_unrevoked(db, task, exc.unrevoked["expires_by"], exc.unrevoked["failure"], notes)
-        _token_done(db, intent)
+        if not exc.maybe_minted:                                  # a token we never received stays shown until expiry
+            _token_done(db, intent)
         _heartbeat(db, now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
         db.commit()
         return {"outcome": "APP_AUTH_FAILED", "reason": str(exc)[:200]}

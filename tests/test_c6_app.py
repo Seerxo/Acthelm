@@ -224,3 +224,28 @@ def test_no_mint_no_revoke(key_file):
     with pytest.raises(app.AppAuthError):
         mint(fake)
     assert not [r for r in fake.requests if r.method == "DELETE"]
+
+
+def test_unanswered_mint_maybe_minted(key_file):
+    """Only a definite answer clears a token request: one sent and unanswered (timeout), a 5xx, or a 201 without a
+    readable token may have left a write-capable token we never received, which cannot be revoked."""
+    def fails_on(method):
+        def handler(request):
+            if request.method == method:
+                raise httpx.ReadTimeout("timed out")
+            return Fake()(request)
+        return httpx.Client(transport=httpx.MockTransport(handler))
+    cases = [(fails_on("POST"), True), (fails_on("GET"), False), (Fake(status=500).client(), True),
+             (Fake(status=401).client(), False), (Fake(status=403).client(), False), (Fake(status=422).client(), False)]
+    for client, maybe in cases:
+        with pytest.raises(app.AppAuthError) as e:
+            app.installation_token(client=client, now=NOW)
+        assert e.value.maybe_minted is maybe, (maybe, str(e.value))
+    no_token = httpx.Client(transport=httpx.MockTransport(
+        lambda r: Fake()(r) if r.url.path == "/app" else httpx.Response(201, json={"expires_at": NOW.isoformat()})))
+    with pytest.raises(app.AppAuthError) as e:
+        app.installation_token(client=no_token, now=NOW)
+    assert e.value.maybe_minted is True
+    with pytest.raises(app.AppAuthError) as e:                    # minted, refused, revoked: nothing left
+        mint(Fake(ttl=timedelta(hours=3)))
+    assert e.value.maybe_minted is False

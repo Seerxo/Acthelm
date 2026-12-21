@@ -1025,3 +1025,32 @@ def test_no_token_no_intent_left(ready):
     def refuse():
         raise stage_c_merge_app.AppAuthError("GitHub refused the App request (401/401)")
     assert _run(db, task, gh, mint=refuse)["outcome"] == "APP_AUTH_FAILED" and _intents(db) == []
+
+
+def test_timed_out_mint_stays_shown(ready):
+    """The binding review of 2239b23: a token request that timed out may have minted a token we never received. Its
+    intent stays (Desk warning until the latest expiry); a definite refusal clears it."""
+    db, task, gh = ready
+    t0 = datetime.now(timezone.utc)
+    _grant(db, task, now=t0)
+    def timed_out():
+        err = stage_c_merge_app.AppAuthError("the GitHub App token request failed (ReadTimeout)")
+        err.maybe_minted = True
+        raise err
+    out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=timed_out, revoke_fn=gh.revoke,
+                     sleep=lambda s: None, now=t0)
+    assert out["outcome"] == "APP_AUTH_FAILED" and len(_intents(db)) == 1 and gh.calls == []
+    later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=1)
+    assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]
+    gone = t0 + stage_c_merge_app.TOKEN_MAX_LIFETIME + timedelta(seconds=1)
+    assert ex.attention(db, now=gone) == []
+
+
+def test_warning_keeps_latest_expiry(ready):
+    db, task, _ = ready
+    t0 = datetime.now(timezone.utc)
+    late, early = (t0 + timedelta(minutes=50)).isoformat(), (t0 + timedelta(minutes=20)).isoformat()
+    ex._warn_unrevoked(db, task, late, "Timeout", {})
+    ex._warn_unrevoked(db, task, early, "HTTP_500", {})                   # an earlier expiry never shortens the warning
+    db.commit()
+    assert [w["task"] for w in ex.active_warnings(db, now=t0 + timedelta(minutes=30))] == [task.key]
