@@ -68,9 +68,9 @@ Residual: root on the host, and any host process in the dedicated group, can rea
 The merge host runs as its own uid 10004 (no other service, the coder included, uses it) in its own container and
 PID namespace; while `gh` runs, its environment holds the short-lived token, readable only to that uid or root.
 The key file is protected by its group.
-Assumption: `main` has no merge queue and no auto-merge (the planned rulesets add neither): GitHub's merge is then
-synchronous, which settling NOT_MERGED from a still-open PR after the bounded call relies on. Adding a merge queue
-needs this executor changed first.
+A merge attempt is settled only by what GitHub shows: merged (recorded), closed, or a different head (not merged).
+A PR that stays open after a call that timed out or failed is never assumed unmerged: the attempt stays UNRESOLVED in
+the Desk and no new grant is accepted; close the PR (or merge it yourself with scripts/merge-pr) to settle it.
 A merge-token INTENT record is committed before each mint and removed only when GitHub confirms the revocation (or
 nothing was minted). A host that stops anywhere in between leaves it, and the Desk shows "merge token may be unrevoked"
 until the latest expiry such a token can have, whatever happens to the attempt or the grant afterwards; this covers a

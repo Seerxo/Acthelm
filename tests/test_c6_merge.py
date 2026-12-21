@@ -356,7 +356,9 @@ def test_unsettled_attempt_goes_unresolved(host):
     assert [o["outcome"] for o in out] == ["MERGED"] and len(gh.calls) == 1 and ex.attention(db) == []
 
 
-def test_stale_open_pr_settles_not_merged(host):
+def test_open_pr_never_assumed_unmerged(host):
+    """Preflight finding on 19c7ddb: a request GitHub received may still complete, so an open PR after a timed-out call
+    settles nothing; the attempt stays open (no new grant) until GitHub shows it closed (or merged, or moved)."""
     db, task, _ = host
     gh = GitHub(_ready()[2], rc=124, completes=False)
     t0 = datetime.now(timezone.utc)
@@ -364,9 +366,14 @@ def test_stale_open_pr_settles_not_merged(host):
     assert ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
                       sleep=lambda s: None, now=t0)["outcome"] == "UNKNOWN"
     assert [o["outcome"] for o in _tick(db, gh)] == ["UNKNOWN"]                        # too early to settle
-    out = ex.tick(db, facts_fn=gh.read, merge_fn=gh.merge, now=t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=5))
+    later = t0 + ex.STALE_IN_FLIGHT + ex.RECONCILE_WINDOW + timedelta(seconds=5)
+    out = ex.tick(db, facts_fn=gh.read, merge_fn=gh.merge, now=later)
+    assert [o["outcome"] for o in out] in (["UNKNOWN"], ["UNRESOLVED"]) and len(gh.calls) == 1   # still open: unsettled
+    with pytest.raises(ValueError):
+        _grant(db, task)                                                               # no new grant while it is open
+    gh.facts["state"] = "closed"                                                       # the founder closes the PR
+    out = ex.tick(db, facts_fn=gh.read, merge_fn=gh.merge, now=later)
     assert [o["outcome"] for o in out] == ["NOT_MERGED"] and len(gh.calls) == 1
-    _grant(db, task)                                                                   # a new grant is accepted again
 
 
 def test_exit_code_never_settles(host):
@@ -839,9 +846,9 @@ def test_revoked_token_not_shown(ready):
     assert "merge_token" not in [i["kind"] for i in ex.attention(db, now=later)] and _intents(db) == []
 
 
-def test_crash_mid_call_settles_after_bound(ready):
-    """No call_returned_at (the host died in the call): once the bounded call is surely over, a PR GitHub still shows
-    open at the same head settles NOT_MERGED instead of staying open for ever."""
+def test_crash_mid_call_stays_open_until_github(ready):
+    """No call_returned_at (the host died in the call): however long ago, a PR GitHub still shows open at the same head
+    settles nothing (the request may still complete); GitHub closing it settles it, with no new call."""
     db, task, gh = ready
     t0 = datetime.now(timezone.utc)
     _grant(db, task, now=t0)
@@ -852,8 +859,13 @@ def test_crash_mid_call_settles_after_bound(ready):
                    sleep=lambda s: None, now=t0)
     db.rollback()
     assert _run(db, task, gh)["outcome"] == "UNKNOWN"                     # too early: the call might still be running
+    long_after = t0 + ex.STALE_IN_FLIGHT + ex.RECONCILE_WINDOW + timedelta(hours=1)
     out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
-                     sleep=lambda s: None, now=t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=5))
+                     sleep=lambda s: None, now=long_after)
+    assert out["outcome"] in ("UNKNOWN", "UNRESOLVED") and ex.attempt_of(db, task.key)["state"] in ex.ATTEMPT_OPEN
+    gh.facts["state"] = "closed"
+    out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
+                     sleep=lambda s: None, now=long_after)
     assert out["outcome"] == "NOT_MERGED" and gh.calls == []
 
 
@@ -992,6 +1004,7 @@ def test_crash_token_survives_settlement(ready):
                     revoke_fn=lambda t: (_ for _ in ()).throw(SystemExit("killed again")), sleep=lambda s: None, now=t0)
     db.rollback()
     later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=5)
+    gh.facts["state"] = "closed"                                                         # settled by GitHub: closed
     out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
                      sleep=lambda s: None, now=later)
     assert out["outcome"] == "NOT_MERGED" and ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
@@ -1180,3 +1193,10 @@ def test_pg_task_evidence_locked_through_call(monkeypatch):
         db.close()
         models.Base.metadata.drop_all(engine)
         engine.dispose()
+
+
+def test_operator_can_revoke_merge_grant(env):   # noqa: F811
+    """Preflight finding on 19c7ddb (not a defect): FOUNDER_SCOPE only adds routes for the founder; a host operator is a
+    trusted caller and reaches the revocation handler, which records the operator as the actor."""
+    r = _c(host="127.0.0.1").post("/tasks/TASK-0045/merge/revoke")
+    assert r.status_code == 200 and r.json() == {"revoked": False, "attempt": None}

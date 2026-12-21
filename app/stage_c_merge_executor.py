@@ -214,9 +214,9 @@ def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None
 #   durable evidence: this task's spent grant carries an open attempt for exactly that head. Any other merge (another
 #   client, another token) keeps the gate's founder-only rule and is never recorded as authorized by the executor.
 # - Ambiguity is never settled optimistically: IN_FLIGHT ends only when GitHub shows the PR merged (MERGED) or, after the
-#   PR is closed unmerged, its head moved off the attempt's head (--match-head-commit can then never merge it), or GitHub
-#   still shows it open and unmerged STALE_IN_FLIGHT after the call returned (GitHub merges synchronously): NOT_MERGED.
-#   An exit code alone never settles anything. A failure known locally (GitHub unreadable, or the gate refusing, after
+#   PR is closed unmerged or its head moved off the attempt's head (--match-head-commit can then never merge it):
+#   NOT_MERGED. A PR that merely stays open settles nothing (a request GitHub received may still complete). An exit
+#   code alone never settles anything. A failure known locally (GitHub unreadable, or the gate refusing, after
 #   the spend and before the call) settles NOT_MERGED at once: no call was made. Otherwise it stays IN_FLIGHT for RECONCILE_WINDOW, then UNRESOLVED; the
 #   host keeps reading GitHub for both, so a later merge (by the founder, e.g. merge-pr) or a close settles them. Both
 #   appear in the Desk (attention()); a new grant for the task is refused while one is open.
@@ -561,18 +561,15 @@ def _settle(db: Session, task: models.Task, number: int, head: str, facts, *, no
     if facts is not None and facts.get("merged"):
         db.commit()                                     # _record re-reads the attempt and binds its evidence to `ident`
         return _record(db, task, number, head, facts, ident)
-    # A host that stopped during the call never wrote call_returned_at; its call (bounded by timeout -k and killed with
-    # the process) is over STALE_IN_FLIGHT after the spend either way, and GitHub merges synchronously (no merge queue
-    # on main: docs/runbooks/stage-c-merge-app.md).
-    returned = _utc(a.get("call_returned_at")) or _utc(a.get("started_at"))
     why = None
     if facts is not None:
         if facts.get("state") == "closed":
             why = "GitHub shows the PR closed unmerged"
         elif facts.get("head_sha") and facts.get("head_sha") != head:
             why = "the PR head moved: a merge pinned to the attempt's head can no longer happen"
-        elif returned is not None and _now(now) - returned > STALE_IN_FLIGHT:
-            why = "GitHub still shows the PR open and unmerged well after the merge call ended"
+        # A PR still open and unmerged settles nothing: a merge request GitHub already received may still complete,
+        # and the call's exit (timeout, crash, gh's exit 1) does not say whether it did. It stays open (UNRESOLVED,
+        # shown in the Desk, no new grant) until GitHub shows it merged, closed, or at another head.
     if why is not None:
         _set_attempt(db, row, task, state="NOT_MERGED", settled_at=_now(now).isoformat(), reason=why)
         db.commit()
