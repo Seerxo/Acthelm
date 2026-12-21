@@ -66,9 +66,11 @@ def task_for_pr(db, number: int, facts: dict) -> models.Task:
     return task
 
 
-def authorize(db, task: models.Task, number: int, head: str, facts: dict, via: str = ACTOR) -> dict:
+def authorize(db, task: models.Task, number: int, head: str, facts: dict, via: str = ACTOR, *, commit: bool = True) -> dict:
     """`via`: which component asked (scripts/merge-pr, or the C6 executor); it is written to the audit reason only, so
-    the authorization record and its matching rules stay one."""
+    the authorization record and its matching rules stay one. commit=False (the C6 executor's final re-check) flushes
+    instead, so the caller's row locks, taken before this check, stay held through its merge call."""
+    end = db.commit if commit else db.flush
     if facts.get("head_sha") != head:
         raise ValueError("PR head changed before authorization")
     approval = ((task.context or {}).get("improvement") or {}).get("approval") or {}
@@ -84,7 +86,7 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict, via: s
     if facts.get("merged"):
         if prior is None:
             raise ValueError("merged PR has no prior Stage C merge authorization")
-        db.commit()
+        end()
         return {"authorization_id": prior.id, **after}
 
     if task.status != enums.TaskStatus.REVIEW:
@@ -97,7 +99,7 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict, via: s
     if not decision.eligible:
         raise ValueError("merge refused: " + "; ".join(decision.reasons or ["task is not merge eligible"]))
     if prior is not None:
-        db.commit()
+        end()
         return {"authorization_id": prior.id, **after}
 
     event = audit.record(db, actor=ACTOR, action="improvement.merge_authorized", entity_type="task",
@@ -105,7 +107,7 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict, via: s
                          after=after, task_id=task.id)
     db.flush()
     receipt = {"authorization_id": event.id, **after}
-    db.commit()
+    end()
     return receipt
 
 

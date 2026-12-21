@@ -1079,31 +1079,25 @@ def test_failed_revoke_shown_past_github_expiry(ready):
 def test_late_check_binds_the_spent_grant(ready):
     """Binding review of 1b3e3ba: reconciliation settles the attempt (head moved) while this pass prepares its call, a
     new grant replaces it and the head is restored. The pass must not merge under the replacement grant, and must not
-    touch the replacement's state."""
+    touch the replacement's state. (The race is injected at the pre-call GitHub read, the last point outside the locks.)"""
     db, task, gh = ready
     _grant(db, task)
-    from app import stage_c_merge_gate as gate
-    real_authorize = gate.authorize
-    calls = {"n": 0}
-    def authorize(db_, task_, number, head, facts, via):
-        calls["n"] += 1
-        if calls["n"] == 2:                                   # the pass's last gate re-check: the race happens here
-            row = ex._grant_row(db_, task_.key, lock=True)
-            ex._set_attempt(db_, row, task_, state="NOT_MERGED", settled_at=datetime.now(timezone.utc).isoformat(),
+    reads = {"n": 0}
+    def read(number):
+        reads["n"] += 1
+        if reads["n"] == 2:                                   # the read right before the call: the race happens here
+            row = ex._grant_row(db, task.key, lock=True)
+            ex._set_attempt(db, row, task, state="NOT_MERGED", settled_at=datetime.now(timezone.utc).isoformat(),
                             reason="reconciliation: the PR head moved")
-            db_.commit()
-            _grant(db_, task_)                                # the founder grants again; the head is back
-            db_.commit()
-        return real_authorize(db_, task_, number, head, facts, via=via)
-    gate.authorize = authorize
-    try:
-        out = _run(db, task, gh)
-    finally:
-        gate.authorize = real_authorize
+            db.commit()
+            _grant(db, task)                                  # the founder grants again; the head is back
+            db.commit()
+        return gh.read(number)
+    out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
+                     sleep=lambda s: None)
     assert out["outcome"] == "REFUSED" and out["reason"] == "merge_grant_replaced" and gh.calls == []
     v = ex._grant_row(db, task.key).value
     assert v.get("consumed_at") is None and (v.get("attempt") or {}).get("state") is None   # the new grant: untouched
-
 
 def test_stale_settle_never_judges_newer_attempt(ready):
     """Facts read for attempt A (head moved) must not settle attempt B that replaced it meanwhile (B may have merged)."""
@@ -1148,3 +1142,41 @@ def test_stale_merged_facts_never_settle_newer(ready):
     out = ex._record(db, task, 7, SHA, merged, old)                          # evidence bound to the attempt
     b_after = ex.attempt_of(db, task.key)
     assert not out.get("authorized_by_grant") and b_after["state"] == "IN_FLIGHT" and not b_after.get("merged_on_github")
+
+
+def test_pg_task_evidence_locked_through_call(monkeypatch):
+    """Binding review of ec8d1d3: from the final gate re-check to the merge call, the task's approval and delivery
+    evidence cannot change: another session's write to the task row is blocked until the call has returned."""
+    from sqlalchemy import text
+    from sqlalchemy.orm import Session as _S
+    from app import stage_c_merge_gate as gate
+    engine = _pg_engine()
+    try:
+        db, task, facts = _ready(engine)
+        db.commit()
+        gh = GitHub(facts)
+        _grant(db, task)
+        real, attempts = gate.authorize, []
+        def authorize(*a, **kw):
+            out = real(*a, **kw)
+            if len(attempts) == 1:                                 # the executor's final re-check (the 2nd call)
+                with _S(engine) as other:
+                    other.execute(text("SET lock_timeout = '300ms'"))
+                    try:
+                        other.execute(text("UPDATE tasks SET context = '{}' WHERE id = :i"), {"i": task.id})
+                        other.commit()
+                        attempts.append("evidence_changed")
+                    except Exception:
+                        other.rollback()
+                        attempts.append("blocked")
+            else:
+                attempts.append("first_check")
+            return out
+        monkeypatch.setattr(gate, "authorize", authorize)
+        out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
+                         sleep=lambda s: None)
+        assert attempts[:2] == ["first_check", "blocked"] and out["outcome"] == "MERGED" and len(gh.calls) == 1
+    finally:
+        db.close()
+        models.Base.metadata.drop_all(engine)
+        engine.dispose()

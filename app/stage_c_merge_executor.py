@@ -644,15 +644,29 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             return {"outcome": "NO_AUTHORITY", "reason": denial}
         db.commit()                                              # durable: spent grant + IN_FLIGHT attempt, before any call
         mine = _ident(attempt_of(db, task.key))                  # this pass's attempt, for every later settlement
-        try:                                                     # the last re-check of the gate, right before the call
-            again = gate.authorize(db, task, number, head, facts_fn(number), via=ACTOR)
-            late = None if again["authorization_id"] == receipt["authorization_id"] else "authorization changed"
-        except ValueError as exc:
-            late = str(exc)[:300]
+        late = None
+        try:                                                     # GitHub first: no row lock is held over the network read
+            facts_now = facts_fn(number)
         except Exception as exc:  # noqa: BLE001 - known here: no call was made, so the attempt settles NOT_MERGED
             db.rollback()
             late = f"GitHub unreadable right before the call ({type(exc).__name__})"
-        # Last: the grant itself, re-read under its row lock, which is then held through the call (revocation waits).
+        if late is None:
+            # The last re-check, under the TASK row lock (re-read from the database), then the grant lock; nothing is
+            # committed until the call returns, so neither the task's approval and delivery evidence nor the grant
+            # can change between this decision and the call.
+            locked = db.scalar(select(models.Task).where(models.Task.id == task.id).with_for_update()
+                               .execution_options(populate_existing=True))
+            imp = ((locked.context or {}).get("improvement") or {}) if locked is not None else {}
+            if locked is None or locked.status != enums.TaskStatus.REVIEW or imp.get("stage") != "READY_TO_MERGE" \
+                    or ready_head(locked) != head:
+                late = "the task is no longer ready to merge at this head"
+            else:
+                try:
+                    again = gate.authorize(db, locked, number, head, facts_now, via=ACTOR, commit=False)
+                    late = None if again["authorization_id"] == receipt["authorization_id"] else "authorization changed"
+                except ValueError as exc:
+                    late = str(exc)[:300]
+        # Last: the grant itself, under its row lock; both locks are then held through the call (revocation waits).
         late = late or _late_denial(_grant_row(db, task.key, lock=True).value, head, now, spend_id)
         if late is not None:                                     # no call was made: settled, not merged
             row = _grant_row(db, task.key, lock=True)
