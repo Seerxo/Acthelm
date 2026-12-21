@@ -190,6 +190,18 @@ def validate_v2(entry, cms):
                 raise ValueError("invalid finding location")
 
 
+def valid_finding(f):
+    """The per-finding rules release_gateway.valid_review_output applies before anything is signed: an allowlisted
+    kind and reason code, a non-empty claim of at most 1000 characters, an integer line, and a global location (empty
+    path) only for INSUFFICIENT_CONTEXT at line 0. Whether a path is in the diff needs the diff, so it is not checked."""
+    return (isinstance(f, dict) and set(f) == {"kind", "reason_code", "path", "line", "claim"}
+            and isinstance(f["kind"], str) and isinstance(f["reason_code"], str)
+            and f["reason_code"] in REASON_CODES.get(f["kind"], ())
+            and isinstance(f["path"], str) and type(f["line"]) is int and f["line"] >= 0
+            and isinstance(f["claim"], str) and bool(f["claim"].strip()) and len(f["claim"]) <= 1000
+            and (f["path"] != "" or (f["kind"] == "INSUFFICIENT_CONTEXT" and f["line"] == 0)))
+
+
 def check_answer(entry, answer):
     """A sealed rejection is the answer its record describes; anything else is refused. An invalid review's answer is
     whatever the reviewer returned, so it has no structure to check."""
@@ -199,8 +211,7 @@ def check_answer(entry, answer):
     ok = (isinstance(answer, dict) and set(answer) == {"verdict", "fingerprint", "findings"}
           and answer["verdict"] == "REJECT" and answer["fingerprint"] == entry["fingerprint"]
           and isinstance(selected, list) and len(selected) == entry["finding_count"]
-          and all(isinstance(f, dict) and set(f) == {"kind", "reason_code", "path", "line", "claim"}
-                  for f in selected))
+          and all(valid_finding(f) for f in selected))
     if ok:
         head = selected[:50]
         ok = ([f["kind"] for f in head] == entry["findings"]

@@ -560,8 +560,16 @@ def _answer(**over):
     _answer(findings=[{"kind": "DEFECT", "reason_code": "WEAKENED_CHECK", "path": "app/x.py", "line": 2,
                        "claim": "wrong"}]),
     {**_answer(), "extra": 1},
+    _answer(findings=[{"kind": "DEFECT", "reason_code": "INCORRECT_BEHAVIOUR", "path": "app/x.py", "line": 2,
+                       "claim": 7}]),
+    _answer(findings=[{"kind": "DEFECT", "reason_code": "INCORRECT_BEHAVIOUR", "path": "app/x.py", "line": 2,
+                       "claim": " "}]),
+    _answer(findings=[{"kind": "DEFECT", "reason_code": "INCORRECT_BEHAVIOUR", "path": "app/x.py", "line": 2,
+                       "claim": "x" * 1001}]),
+    _answer(findings=[{"kind": "DEFECT", "reason_code": "INCORRECT_BEHAVIOUR", "path": "app/x.py", "line": True,
+                       "claim": "wrong"}]),
 ], ids=["null", "list", "text", "zero", "verdict", "fingerprint", "count", "findings-type", "kind", "reason",
-        "extra-key"])
+        "extra-key", "claim-type", "claim-blank", "claim-long", "line-bool"])
 def test_a_sealed_rejection_must_be_the_answer_its_metadata_describes(reader, tmp_path, capsys, monkeypatch, answer):
     """Whoever holds a recipient certificate can seal anything: the opened answer is checked against the record."""
     monkeypatch.setitem(reader.__globals__, "open_answer", lambda cms, key: answer)
@@ -569,6 +577,34 @@ def test_a_sealed_rejection_must_be_the_answer_its_metadata_describes(reader, tm
     log.write_text(json.dumps(record(cms="sealed")) + "\n")
     assert reader(str(log), "unused") == 1
     assert "record 1: sealed answer does not match its record" in capsys.readouterr().err
+
+
+def _finding(kind="DEFECT", reason="INCORRECT_BEHAVIOUR", path="app/x.py", line=2, claim="wrong"):
+    return {"kind": kind, "reason_code": reason, "path": path, "line": line, "claim": claim}
+
+
+@pytest.mark.parametrize("finding", [
+    _finding(kind="INSUFFICIENT_CONTEXT", reason="CONTEXT_MISSING", path="", line=5),   # global: line 0 only
+    _finding(path=""),                                                                  # global: only INSUFFICIENT_CONTEXT
+    _finding(claim=None),                                                               # past the 50 in metadata
+], ids=["global-line", "global-kind", "beyond-50"])
+def test_every_sealed_finding_is_a_valid_finding(reader, tmp_path, capsys, monkeypatch, finding):
+    """The same per-finding rules the gateway applies before signing, for every finding, not only the first 50."""
+    head = [_finding() for _ in range(50)]
+    findings = head + [finding] if finding["claim"] is None else [finding]
+    if finding["claim"] is None:
+        findings[-1]["claim"] = 3
+    answer = {"verdict": "REJECT", "fingerprint": "d" * 64, "findings": findings}
+    selected = findings[:50]
+    entry = record(cms="sealed", finding_count=len(findings), findings_truncated=len(findings) > 50,
+                   findings=[f["kind"] for f in selected], finding_reasons=[f["reason_code"] for f in selected],
+                   finding_locations=[None if f["path"] == "" else 0 for f in selected],
+                   finding_lines=[None if f["path"] == "" else f["line"] for f in selected])
+    monkeypatch.setitem(reader.__globals__, "open_answer", lambda cms, key: answer)
+    log = tmp_path / "findings.jsonl"
+    log.write_text(json.dumps(entry) + "\n")
+    assert reader(str(log), "unused") == 1
+    assert "sealed answer does not match its record" in capsys.readouterr().err
 
 
 def test_the_matching_sealed_rejection_is_read(reader, tmp_path, capsys, monkeypatch):
