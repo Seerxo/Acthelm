@@ -57,7 +57,7 @@ def test_the_daily_cap_stops_further_runs_and_resets_the_next_day(monkeypatch, t
 def test_a_one_task_authorization_is_spent_first_and_leaves_the_standing_count_alone(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
     control.issue_standing(db, [PATH], SHA_A, founder=FOUNDER_ID)
-    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID)
     assert control.consume_write_authorization(db, task, SHA_A, 7) is None
     assert authorization(db).value["consumed_at"] and standing(db).value["used"]["count"] == 0
 

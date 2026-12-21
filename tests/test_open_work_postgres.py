@@ -16,6 +16,13 @@ from sqlalchemy.orm import Session
 
 from app import enums, keys, models
 
+
+def _granted_paths(db, key):
+    """The task's files as the founder's preview shows them (what the Desk sends as expected_paths)."""
+    from sqlalchemy import select as _select
+    return control._task_paths(db.scalar(_select(models.Task).where(models.Task.key == key)))
+
+
 WRITERS = 4
 
 FOUNDER_ID = "founder:access:founder@example.invalid"
@@ -339,7 +346,7 @@ def test_a_second_claimant_waits_on_the_row_lock_and_then_finds_the_authorizatio
         keys.add_with_key(db, task, "TASK")
         db.commit()
         key = task.key
-        control.authorize_pilot(db, key, sha, founder=FOUNDER_ID)
+        control.authorize_pilot(db, key, sha, paths=_granted_paths(db, key), founder=FOUNDER_ID)
     result = {}
 
     def claimant_b():

@@ -362,7 +362,7 @@ def test_unknown_host_acceptance_waits_without_claim_or_stage_b_call(monkeypatch
     db = _db()
     task = write_task(db)
     runtime_report(db, "a" * 40)
-    control.authorize_pilot(db, task.key, "a" * 40, founder=FOUNDER_ID)
+    control.authorize_pilot(db, task.key, "a" * 40, paths=control._task_paths(task), founder=FOUNDER_ID)
     ps = {n: Reviewer(n) for n in ("claude", "codex")}
     out = worker.run_once(db, ps, SPECS)
     assert out.get("blocked") == "stage_c_host_not_accepted"
@@ -529,7 +529,7 @@ def saved_review(monkeypatch, tmp_path):
     coded = record_coders(monkeypatch)
     db = _db()
     task = write_task(db)
-    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID)
     ps = {n: Reviewer(n) for n in ("claude", "codex")}
     with pytest.raises(SystemExit):
         worker.run_once(db, ps, SPECS)
@@ -540,7 +540,7 @@ def saved_review(monkeypatch, tmp_path):
     db.commit()
     hooks.clear()
     # A pilot is one attempt; recovery needs separately issued authority too.
-    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID)
     return db, task, ps, coded
 
 
@@ -607,10 +607,10 @@ def test_saved_review_never_bypasses_current_contract_proof_or_authority(saved_r
     elif change == "authorization_consumed":
         assert control.consume_pilot_authorization(db, task.key, SHA_A, db.query(models.AgentRun).one().id) is None
     elif change == "authorization_expired":
-        control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID,
+        control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID,
                                 now=datetime.now(timezone.utc) - timedelta(hours=1))
     elif change == "authorization_sha":
-        control.authorize_pilot(db, task.key, SHA_B, founder=FOUNDER_ID)
+        control.authorize_pilot(db, task.key, SHA_B, paths=control._task_paths(task), founder=FOUNDER_ID)
     elif change == "write_disabled":
         monkeypatch.setattr(worker, "ENABLE_AUTONOMOUS_CODE_WRITE", False)
     task.context = {**task.context, "improvement": {**imp, "approval": approval}}
@@ -1213,7 +1213,7 @@ def test_no_authorization_means_no_claim_and_no_model(monkeypatch, tmp_path):
 
 def test_the_global_flag_still_blocks_a_valid_authorization(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
-    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID)
     monkeypatch.setattr(worker, "ENABLE_AUTONOMOUS_CODE_WRITE", False)
     out, skipped = tick(db, ps)
     assert skipped == {"code_write_disabled"} and authorization(db).value["consumed_at"] is None
@@ -1222,11 +1222,12 @@ def test_the_global_flag_still_blocks_a_valid_authorization(monkeypatch, tmp_pat
 
 def test_an_authorization_is_for_one_task_one_sha_and_a_short_time(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
-    other = _task(db, key="TASK-0200", status=enums.TaskStatus.BACKLOG)  # exists, but not runnable
+    other = _task(db, key="TASK-0200", status=enums.TaskStatus.BACKLOG,  # exists, but not runnable
+                  context={"stage_c": {"paths": ["tests/test_metrics.py"]}})
     for label, issue in {
-            "wrong task": lambda: control.authorize_pilot(db, other.key, SHA_A, founder=FOUNDER_ID),
-            "wrong sha": lambda: control.authorize_pilot(db, task.key, SHA_B, founder=FOUNDER_ID),
-            "expired": lambda: control.authorize_pilot(db, task.key, SHA_A, ttl=timedelta(minutes=5),
+            "wrong task": lambda: control.authorize_pilot(db, other.key, SHA_A, paths=control._task_paths(other), founder=FOUNDER_ID),
+            "wrong sha": lambda: control.authorize_pilot(db, task.key, SHA_B, paths=control._task_paths(task), founder=FOUNDER_ID),
+            "expired": lambda: control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), ttl=timedelta(minutes=5),
                                                        now=datetime.now(timezone.utc) - timedelta(hours=1), founder=FOUNDER_ID)}.items():
         issue()
         out, skipped = tick(db, ps)
@@ -1250,8 +1251,8 @@ def test_malformed_or_unknown_authorization_is_denied(monkeypatch, tmp_path, val
 def test_an_expiry_beyond_the_bound_is_refused_at_issue_and_at_use(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
     with pytest.raises(ValueError):
-        control.authorize_pilot(db, task.key, SHA_A, ttl=timedelta(hours=2), founder=FOUNDER_ID)
-    value = control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+        control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), ttl=timedelta(hours=2), founder=FOUNDER_ID)
+    value = control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID)
     row = authorization(db)
     row.value = {**value, "expires_at": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()}; db.commit()
     assert tick(db, ps)[1] == {"stage_c_authorization_invalid"}
@@ -1259,7 +1260,7 @@ def test_an_expiry_beyond_the_bound_is_refused_at_issue_and_at_use(monkeypatch, 
 
 def test_a_valid_authorization_is_spent_by_the_attempt_and_cannot_run_twice(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
-    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID)
     out = worker.run_once(db, ps, SPECS)
     assert out["task"] == task.key and out["run_id"]                      # claimed through normal admission
     value = authorization(db).value
@@ -1276,7 +1277,7 @@ def test_an_unfinished_job_directory_refuses_the_attempt_before_spending_the_aut
     """Independent review P2-b of #388's fix: a retry set READY before the job directory was discarded must not burn
     the one-task authorization and end in RUNTIME_ERROR. It is refused first, BLOCKED, and retryable after."""
     db, task, ps = armed(monkeypatch, tmp_path)
-    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID)
     job = stage_c_worker.jobs_root() / task.key
     job.mkdir(parents=True)
     (job / "request.json").write_text("{}")                               # an unfinished launcher request
@@ -1290,7 +1291,7 @@ def test_an_unfinished_job_directory_refuses_the_attempt_before_spending_the_aut
 
 def test_a_restart_or_interrupted_recovery_never_recreates_the_authorization(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
-    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID)
     out = worker.run_once(db, ps, SPECS)
     task.status = enums.TaskStatus.IN_PROGRESS
     run = db.get(models.AgentRun, out["run_id"])
@@ -1306,7 +1307,7 @@ def test_a_restart_or_interrupted_recovery_never_recreates_the_authorization(mon
 
 def test_pause_readiness_and_host_acceptance_stay_absolute_stops(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
-    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID)
     control.set_agents_paused(db, True, actor="founder", reason="test")
     out = worker.run_once(db, ps, SPECS)
     assert out["paused"] is True and authorization(db).value["consumed_at"] is None
@@ -1323,7 +1324,7 @@ def test_pause_readiness_and_host_acceptance_stay_absolute_stops(monkeypatch, tm
 
 def test_revoking_removes_the_authorization_and_is_audited(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
-    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID)
     assert control.revoke_pilot_authorization(db, actor="operator:local") is True and control.revoke_pilot_authorization(db, actor="operator:local") is False
     assert tick(db, ps)[1] == {"stage_c_authorization_missing"}
     actions = [a.action for a in db.query(models.AuditLog).filter_by(entity_key="stage-c-pilot-authorization")]
@@ -1349,7 +1350,7 @@ def test_a_worker_dying_between_claim_and_run_leaves_no_permanent_orphan_stage_b
 
 def test_that_window_for_stage_c_neither_spends_nor_restores_the_authorization(monkeypatch, tmp_path):
     db, task, ps = armed(monkeypatch, tmp_path)
-    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID)
     before = dict(authorization(db).value)
     def die(*a, **k):
         raise KeyboardInterrupt("process died after claim")

@@ -17,6 +17,13 @@ from sqlalchemy.orm import Session
 
 from app import control, enums, models
 
+
+def _granted_paths(db, key):
+    """The task's files as the founder's preview shows them (what the Desk sends as expected_paths)."""
+    from sqlalchemy import select as _select
+    return control._task_paths(db.scalar(_select(models.Task).where(models.Task.key == key)))
+
+
 ROOT = Path(__file__).parents[1]
 COMPANYCTL = ROOT / "scripts" / "companyctl"
 SHA = "d" * 40
@@ -52,7 +59,7 @@ def host(tmp_path):
     with Session(engine) as db:
         db.add(models.Task(key="TASK-0045", title="pilot", success_criteria="s",
                            status=enums.TaskStatus.READY, priority=enums.Priority.P2,
-                           risk_level=enums.RiskLevel.LOW))
+                           risk_level=enums.RiskLevel.LOW, context={"stage_c": {"paths": ["docs/pilot.md"]}}))
         db.commit()
     env = os.environ | {"PATH": f"{bin_dir}:{os.environ['PATH']}", "DATABASE_URL": url, "PYTHONPATH": str(ROOT),
                         "FAKE_DOCKER_LOG": str(tmp_path / "docker.log"), "FAKE_PYTHON": sys.executable,
@@ -82,7 +89,7 @@ FOUNDER = "founder:access:founder@example.invalid"
 def issue(host, task="TASK-0045"):
     """Stands in for POST /stage-c/authorization: the only issuer is a verified founder principal."""
     with Session(host.engine) as db:
-        return control.authorize_pilot(db, task, SHA, founder=FOUNDER)
+        return control.authorize_pilot(db, task, SHA, paths=_granted_paths(db, task), founder=FOUNDER)
 
 
 def test_root_on_the_host_can_no_longer_issue_a_founder_authorization(host):
@@ -146,7 +153,7 @@ def test_no_command_enables_writes_or_deploys_anything(host):
 
 def test_stop_pauses_agents_and_withdraws_both_authorizations_in_one_command(host):
     with Session(host.engine) as db:
-        control.authorize_pilot(db, "TASK-0045", SHA, founder=FOUNDER)
+        control.authorize_pilot(db, "TASK-0045", SHA, paths=_granted_paths(db, "TASK-0045"), founder=FOUNDER)
         control.issue_standing(db, ["tests/test_metrics.py"], SHA, founder=FOUNDER, days=1, max_per_day=1)
     res = host("stop")
     assert res.returncode == 0, res.stderr

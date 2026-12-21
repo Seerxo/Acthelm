@@ -10,7 +10,14 @@ from sqlalchemy.orm import Session
 
 from app import audit, control, enums, main, models, stage_c_worker
 from tests.test_founder_authorization import (ADMIN, ASSERT, DESK, FID, FOUNDER, SHA, YT, _bearer, _c, _founder,  # noqa: F401
+
                                               env)
+
+
+def _granted_paths(db, key):
+    """The task's files as the founder's preview shows them (what the Desk sends as expected_paths)."""
+    from sqlalchemy import select as _select
+    return control._task_paths(db.scalar(_select(models.Task).where(models.Task.key == key)))
 
 PATH = "tests/test_metrics.py"
 HEAD, OLD = "1" * 40, "2" * 40
@@ -108,7 +115,7 @@ def test_the_contract_has_exactly_these_keys(env, monkeypatch):
     heartbeat(monkeypatch)
     with db(env) as s:
         green(s)
-        control.authorize_pilot(s, "TASK-0045", SHA, founder=FID)
+        control.authorize_pilot(s, "TASK-0045", SHA, paths=_granted_paths(s, "TASK-0045"), founder=FID)
         control.issue_standing(s, [PATH], SHA, founder=FID)
         hist, approval = published()
         task(s, history=hist, approval=approval)
@@ -289,7 +296,7 @@ def test_a_spent_daily_cap_names_the_standing_limit_not_the_consumed_pilot(env, 
     with db(env) as s:
         green(s)
         control.issue_standing(s, [PATH], SHA, founder=FID, max_per_day=2)
-        control.authorize_pilot(s, "TASK-0045", SHA, founder=FID)
+        control.authorize_pilot(s, "TASK-0045", SHA, paths=_granted_paths(s, "TASK-0045"), founder=FID)
         pilot = s.get(models.ControlState, control.PILOT_AUTHORIZATION)
         pilot.value = {**pilot.value, "consumed_at": NOW.isoformat(), "consumed_by_run_id": 1}
         row = s.get(models.ControlState, control.STANDING_AUTHORIZATION)
@@ -428,8 +435,10 @@ def test_task_keys_are_bounded_ascii_identifiers_in_every_view(env, monkeypatch,
     heartbeat(monkeypatch)
     with db(env) as s:
         hist, _ = published()
-        task(s, key=key, history=hist)
-        control.authorize_pilot(s, key, SHA, founder=FID)
+        t = task(s, key=key, history=hist)
+        t.context = {**t.context, "stage_c": {"paths": [PATH]}}    # a grant needs the files the founder was shown
+        s.flush()
+        control.authorize_pilot(s, key, SHA, paths=[PATH], founder=FID)
     out = get(env)
     assert out["tasks"][0]["key"] == out["last_ready_pr"]["task_key"] == expected
     assert out["authorizations"]["one_task"]["task_key"] == expected
@@ -751,7 +760,7 @@ GRANTS = {
                                                        [PATH], SHA, datetime.now(timezone.utc)),
                  "stage_c_standing_missing", "stage_c_standing_invalid"),
     "one_task": (control.PILOT_AUTHORIZATION, "/stage-c/authorization/revoke", "stage-c.authorization.revoke",
-                 lambda s: control.authorize_pilot(s, "TASK-0301", SHA, founder=FID),
+                 lambda s: control.authorize_pilot(s, "TASK-0301", SHA, paths=_granted_paths(s, "TASK-0301"), founder=FID),
                  lambda s, t: control.pilot_authorization_denial(s, t.key, SHA),
                  "stage_c_authorization_missing", "stage_c_authorization_invalid"),
 }
@@ -838,7 +847,7 @@ def test_an_attempt_already_running_is_not_stopped_by_a_revoke_current_behaviour
     if grant == "standing":
         control.issue_standing(s, [PATH], SHA_A, founder=FID)
     else:
-        control.authorize_pilot(s, t.key, SHA_A, founder=FID)
+        control.authorize_pilot(s, t.key, SHA_A, paths=control._task_paths(t), founder=FID)
     monkeypatch.setenv("STAGE_C_JOBS_ROOT", str(tmp_path))
     monkeypatch.setattr(stage_c_worker, "ready", lambda db: None)
     monkeypatch.setattr(stage_c_worker, "publication_role", lambda: ("PASS", "test"))

@@ -88,7 +88,7 @@ def test_a_standing_grant_for_the_old_name_is_denied(monkeypatch, tmp_path):
 
 def test_a_one_task_grant_for_the_old_name_is_denied(monkeypatch, tmp_path):
     db, task, _ = armed(monkeypatch, tmp_path)
-    control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID)
+    control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID)
     now = datetime.now(timezone.utc)
     assert control.pilot_authorization_denial(db, task.key, SHA_A, now) is None
     _rename(db, control.PILOT_AUTHORIZATION, LEGACY)

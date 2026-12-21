@@ -338,7 +338,7 @@ with SessionLocal() as db:
         # A Stage C authorization is the verified founder's. Root on the host is an operator, not proof of the
         # founder, so this command no longer issues one: POST /stage-c/authorization behind Cloudflare Access.
         echo "companyctl stage-c authorize: refused. A pilot authorization needs a verified founder identity (Cloudflare Access)." >&2
-        echo "Issue it with POST /stage-c/authorization {\"task_key\":\"$2\",\"minutes\":${3:-30}} from the Founder Desk session; see docs/APPROVAL_IDENTITY.md." >&2
+        echo "Issue it from the Founder Desk (Authorize Stage C on the task): it sends the commit and files you were shown; see docs/APPROVAL_IDENTITY.md." >&2
         exit 1 ;;
       revoke)
         [ "$(id -u)" = 0 ] || { echo "companyctl stage-c $1: revoking needs root on the host (sudo)" >&2; exit 1; }

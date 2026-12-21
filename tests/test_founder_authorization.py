@@ -16,6 +16,13 @@ from sqlalchemy.pool import StaticPool
 
 from app import approval_identity as ai, cloudflare_access, control, enums, main, models
 
+
+def _granted_paths(db, key):
+    """The task's files as the founder's preview shows them (what the Desk sends as expected_paths)."""
+    from sqlalchemy import select as _select
+    return control._task_paths(db.scalar(_select(models.Task).where(models.Task.key == key)))
+
+
 ADMIN, DESK, YT = "a" * 40, "d" * 40, "y" * 40
 DESK_HOST, FOUNDER = "desk.example.invalid", "founder@example.invalid"
 FID = f"founder:access:{FOUNDER}"
@@ -172,7 +179,7 @@ SHOWN = {"expected_sha": SHA, "expected_paths": PATHS}
 
 def _issue(engine, task="TASK-0045", sha=SHA, founder=FID, **kw):
     with Session(engine) as s:
-        return control.authorize_pilot(s, task, sha, founder=founder, **kw)
+        return control.authorize_pilot(s, task, sha, paths=_granted_paths(s, task), founder=founder, **kw)
 
 
 def _auth_state(engine):
@@ -565,3 +572,20 @@ def test_a_grant_is_void_once_the_task_files_change(env):
         task.context = {"stage_c": {"paths": ["app/main.py"]}}
         s.commit()
         assert control.pilot_authorization_denial(s, "TASK-0045", SHA) == "stage_c_authorization_invalid"
+
+
+def test_no_grant_without_the_files_the_founder_was_shown(env):
+    """The precondition is part of authorize_pilot itself, not only of the route: it cannot be omitted or bypassed."""
+    engine, _ = env
+    with Session(engine) as s:
+        with pytest.raises(TypeError):
+            control.authorize_pilot(s, "TASK-0045", SHA, founder=FID)                       # files are required
+        for shown in ([], ["docs/other.md"], PATHS + PATHS):
+            with pytest.raises(control.ScopeChanged):
+                control.authorize_pilot(s, "TASK-0045", SHA, paths=shown, founder=FID)
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0045"))
+        task.context = {"stage_c": {"paths": ["a", "a"]}}                                  # not a valid scope
+        s.commit()
+        with pytest.raises(control.ScopeChanged):
+            control.authorize_pilot(s, "TASK-0045", SHA, paths=["a", "a"], founder=FID)
+    assert _auth_state(engine) == (None, 0)

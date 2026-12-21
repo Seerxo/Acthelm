@@ -12,6 +12,13 @@ from sqlalchemy.pool import StaticPool
 
 from app import cloudflare_access, control, enums, main, models, stage_c_worker, worker
 
+
+def _granted_paths(db, key):
+    """The task's files as the founder's preview shows them (what the Desk sends as expected_paths)."""
+    from sqlalchemy import select as _select
+    return control._task_paths(db.scalar(_select(models.Task).where(models.Task.key == key)))
+
+
 SHA = "a" * 40
 DESK_HOST, FOUNDER = "desk.example.invalid", "founder@example.invalid"
 FID = f"founder:access:{FOUNDER}"
@@ -77,7 +84,7 @@ def _stage_c_ready(engine, *, authorize=True, minutes=30, now=None, code_write=T
             "ready": True, "checked_at": (datetime.now(timezone.utc) - timedelta(minutes=preflight_age)).isoformat(), "source_sha": SHA, "failed": []}))
         db.commit()
         if authorize:
-            control.authorize_pilot(db, "TASK-0010", SHA, founder=FID, ttl=timedelta(minutes=minutes), now=now)
+            control.authorize_pilot(db, "TASK-0010", SHA, paths=_granted_paths(db, "TASK-0010"), founder=FID, ttl=timedelta(minutes=minutes), now=now)
 
 
 def test_founder_marks_a_blocked_task_ready_and_it_is_audited_as_the_founder(engine):
@@ -134,7 +141,7 @@ def test_a_code_writing_task_needs_every_stage_c_condition_now(engine, setup, re
             t.context = {**t.context, "improvement": {"stage": "PR_OPEN", "history": [{"stage": "PR_OPEN", "evidence": {"pr": "https://github.com/seerxo/acthelm/pull/9"}}]}}
         if setup == "other_task_authorized":
             _task(engine, "TASK-0011", T.BLOCKED, write=True)
-            control.authorize_pilot(db, "TASK-0011", SHA, founder=FID)
+            control.authorize_pilot(db, "TASK-0011", SHA, paths=_granted_paths(db, "TASK-0011"), founder=FID)
         db.commit()
     if setup == "paused":
         with Session(engine) as db:

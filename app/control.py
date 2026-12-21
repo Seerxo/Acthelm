@@ -151,10 +151,10 @@ def _authorization_denial(db: Session, row, task_key: str, sha: str, now: dateti
             or not (timedelta(0) < expires - issued <= AUTH_MAX_TTL) or issued > now + timedelta(minutes=1)
             or not _issue_audited(db, value)):
         return "stage_c_authorization_invalid"
-    # Bound to the task's files at issue: a later change to them voids the grant (an older grant without the key
-    # binds nothing and is refused).
+    # Valid only while the task's files equal those granted (an older grant without them is refused). Files changed
+    # back to exactly the granted ones are the same scope the founder approved; nothing wider is ever coded.
     task = db.scalar(select(models.Task).where(models.Task.key == task_key))
-    if "paths" not in value or task is None or _task_paths(task) != value["paths"]:
+    if "paths" not in value or task is None or value["paths"] is None or _task_paths(task) != value["paths"]:
         return "stage_c_authorization_invalid"
     if value.get("consumed_at") is not None:
         return "stage_c_authorization_consumed"
@@ -173,7 +173,7 @@ class ScopeChanged(ValueError):
 
 
 def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: timedelta = timedelta(minutes=30),
-                    now: datetime | None = None, paths: list[str] | None = None) -> dict:
+                    paths: list[str], now: datetime | None = None) -> dict:
     """Record the authorization for the verified founder `founder` (a Principal.id from require_founder).
     It enables nothing by itself: the flag, acceptance and readiness still apply. Anything but a founder
     principal id raises PermissionError and writes nothing."""
@@ -187,9 +187,10 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
                      .with_for_update().execution_options(populate_existing=True))
     if task is None:
         raise ValueError(f"{task_key} does not exist")
-    # The grant binds the task's files as they are now; when the caller passes the files it showed, they must match.
+    # Required: the files the founder was shown. The grant is valid only while the task's files equal them (checked
+    # again at every claim); the worker codes only the files it verified under the claim lock.
     bound = _task_paths(task)
-    if paths is not None and bound != paths:
+    if bound is None or bound != paths:
         raise ScopeChanged(f"the files {task_key} may change differ from the preview; review it again")
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == PILOT_AUTHORIZATION)
                     .with_for_update().execution_options(populate_existing=True))
@@ -257,8 +258,14 @@ _STANDING_FIELDS = ("source_sha", "paths", "max_per_day", "issued_at", "expires_
 
 
 def _task_paths(task):
+    """context.stage_c.paths exactly as the worker requires it (1-20 distinct non-empty strings), else None. The grant
+    and the worker compare this same value."""
     scope = (task.context or {}).get("stage_c") if isinstance(task.context, dict) else None
-    return scope.get("paths") if isinstance(scope, dict) else None
+    p = scope.get("paths") if isinstance(scope, dict) else None
+    if (not isinstance(p, list) or not 1 <= len(p) <= 20 or len(set(map(str, p))) != len(p)
+            or not all(isinstance(x, str) and x for x in p)):
+        return None
+    return list(p)
 
 
 def _standing_denial(db: Session, row, wanted, sha: str, now: datetime) -> str | None:

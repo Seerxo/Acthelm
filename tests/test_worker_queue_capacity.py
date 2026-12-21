@@ -63,7 +63,7 @@ def test_a_waiting_coder_does_not_hold_read_only_work_or_consume_its_authorizati
     runtime_report(db, "a" * 40)
     monkeypatch.setattr(worker, "ENABLE_AUTONOMOUS_CODE_WRITE", True)
     write = write_task(db, priority=enums.Priority.P1)
-    control.authorize_pilot(db, write.key, "a" * 40, founder=FOUNDER_ID)
+    control.authorize_pilot(db, write.key, "a" * 40, paths=control._task_paths(write), founder=FOUNDER_ID)
     read = _task(db, key="TASK-8201", priority=enums.Priority.P2)
     claude = FakeProvider("claude", [], health=Health.QUOTA_EXHAUSTED)
     codex = FakeProvider("codex", [_good(read.key)])

@@ -36,9 +36,9 @@ def set_pilot(db, task, state, now):
     if state == "none":
         return
     if state == "expired":
-        control.authorize_pilot(db, task.key, SHA_A, founder=FOUNDER_ID, now=now - timedelta(hours=2))
+        control.authorize_pilot(db, task.key, SHA_A, paths=control._task_paths(task), founder=FOUNDER_ID, now=now - timedelta(hours=2))
         return
-    control.authorize_pilot(db, task.key, SHA_B if state == "invalid_this_task" else SHA_A,
+    control.authorize_pilot(db, task.key, SHA_B if state == "invalid_this_task" else SHA_A, paths=control._task_paths(task),
                             founder=FOUNDER_ID, now=now)
     if state == "consumed":
         assert control.consume_pilot_authorization(db, task.key, SHA_A, 99, now) is None
