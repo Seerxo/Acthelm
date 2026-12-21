@@ -14,7 +14,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
-from app import enums, keys, models
+from app import control, enums, keys, models
 
 
 def _granted_paths(db, key):
@@ -343,6 +343,7 @@ def test_a_second_claimant_waits_on_the_row_lock_and_then_finds_the_authorizatio
     sha = "c" * 40
     with Session(engine) as db:
         task = _task(f"authz-{uuid.uuid4()}")
+        task.context = {**(task.context or {}), "stage_c": {"paths": ["docs/pilot.md"]}}   # the files a grant binds
         keys.add_with_key(db, task, "TASK")
         db.commit()
         key = task.key

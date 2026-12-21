@@ -369,7 +369,8 @@ def test_postgres_concurrent_authorization_consumption_and_issue(monkeypatch):
     models.Base.metadata.create_all(engine)
     try:
         with Session(engine) as s:
-            s.add(models.Task(key="TASK-0045", title="p", success_criteria="s", status=enums.TaskStatus.READY))
+            s.add(models.Task(key="TASK-0045", title="p", success_criteria="s", status=enums.TaskStatus.READY,
+                              context={"stage_c": {"paths": PATHS}}))
             s.commit()
         _issue(engine)
         gate, results = Barrier(4), []
