@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { acceptancePreview, grantPreview, grantRequest } from "./stage-c-grant.ts"
+import { acceptancePreview, confirmedGrantRequest, grantPreview, grantRequest, scopeChanged } from "./stage-c-grant.ts"
 
 const S = "a".repeat(40), T = "b".repeat(40)
 const rt = (api: string | null, worker: string | null) => ({ api: { git_sha: api }, worker: { git_sha: worker } })
@@ -30,4 +30,15 @@ test("host acceptance is offered only for one agreed deployed commit not yet acc
   assert.equal(acceptancePreview({ api_sha: S, worker_sha: S, acceptance: { valid: true, source_sha: S } }).problem, "already accepted")
   assert.match(acceptancePreview({ api_sha: S, worker_sha: T, acceptance: { valid: null, source_sha: null } }).problem ?? "", /same commit/)
   assert.match(acceptancePreview({ api_sha: null, worker_sha: null, acceptance: { valid: null, source_sha: null } }).problem ?? "", /unknown/)
+})
+
+test("a confirmation covers only the scope shown when the dialog opened", () => {
+  const shown = grantPreview(task(["app/goals.py"]), rt(S, S), 30)
+  assert.deepEqual(confirmedGrantRequest(shown, shown, 30)?.expected_paths, ["app/goals.py"])
+  const widened = grantPreview(task(["app/goals.py", "app/main.py"]), rt(S, S), 30)
+  const redeployed = grantPreview(task(["app/goals.py"]), rt(T, T), 30)
+  assert.equal(scopeChanged(shown, widened), true)
+  assert.equal(confirmedGrantRequest(shown, widened, 30), null)           // files changed while open: nothing sent
+  assert.equal(confirmedGrantRequest(shown, redeployed, 30), null)        // commit changed while open: nothing sent
+  assert.equal(confirmedGrantRequest(null, shown, 30), null)              // never shown: nothing sent
 })

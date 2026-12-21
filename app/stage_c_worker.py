@@ -388,7 +388,7 @@ def execute(db, task, spec, usable):
                     # The files the grant verified under the claim lock (granted_paths): any edit to the task's
                     # files since, by any session, stops publication here.
                     if (reason or ready(db) or control.agents_paused(db)
-                            or tuple(task.context["stage_c"]["paths"]) != granted_paths
+                            or tuple(control._task_paths(task) or ()) != granted_paths   # None if malformed
                             or tuple(job.paths) != granted_paths
                             or task_context_files(task) != job.context
                             or task.objective != original_objective or task.success_criteria != job.success_criteria):

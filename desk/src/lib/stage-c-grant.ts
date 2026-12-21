@@ -48,3 +48,16 @@ export function acceptancePreview(rt: AcceptRuntime): { sha: string | null; prob
   if (rt.acceptance.valid === true && rt.acceptance.source_sha === d.sha) return { sha: d.sha, problem: "already accepted" }
   return { sha: d.sha, problem: null }
 }
+
+/** The scope a confirmation covers is the one shown when the dialog opened. If the live task files or deployed commit
+ *  differ from it, the founder never reviewed the new scope: nothing is sent until the dialog is reopened. */
+export function scopeChanged(shown: { sha: string | null; paths?: string[] | null },
+                             live: { sha: string | null; paths?: string[] | null }): boolean {
+  return shown.sha !== live.sha || JSON.stringify(shown.paths ?? null) !== JSON.stringify(live.paths ?? null)
+}
+
+/** The request for what the founder saw (shown), or null if it is invalid or the live scope moved away from it. */
+export function confirmedGrantRequest(shown: GrantPreview | null, live: GrantPreview, minutes: number):
+    ReturnType<typeof grantRequest> {
+  return shown === null || scopeChanged(shown, live) ? null : grantRequest(shown, minutes)
+}

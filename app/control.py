@@ -182,7 +182,9 @@ def authorize_pilot(db: Session, task_key: str, sha: str, *, founder: str, ttl: 
     now = now or datetime.now(timezone.utc)
     if not _TASK_KEY.match(task_key) or not _SHA.match(sha) or not (timedelta(0) < ttl <= AUTH_MAX_TTL):
         raise ValueError("authorization needs a task key, a 40-hex source SHA and a ttl up to one hour")
-    # Locked until the grant commits, so the files compared here are the files the grant records.
+    # Locked until the grant commits, so the files compared here are the files the grant records. Lock order is the
+    # same on every authorization path: the task row first, then the authorization row (the worker's claim holds the
+    # task row when it consumes, and revocation takes only the authorization row), so no two paths wait on each other.
     task = db.scalar(select(models.Task).where(models.Task.key == task_key)
                      .with_for_update().execution_options(populate_existing=True))
     if task is None:

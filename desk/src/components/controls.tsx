@@ -5,7 +5,7 @@ import { useState } from "react"
 import { AlertTriangle, Check, Loader2, Pause, Play, RotateCw, ShieldCheck, ShieldOff, X } from "lucide-react"
 import type { Approval } from "@/lib/api"
 import { standingRevokeMessage } from "@/lib/stage-c"
-import { acceptancePreview, grantPreview, grantRequest } from "@/lib/stage-c-grant"
+import { acceptancePreview, confirmedGrantRequest, grantPreview, scopeChanged, type GrantPreview } from "@/lib/stage-c-grant"
 import { cn } from "@/lib/utils"
 import { useData, useDesk } from "@/state"
 import { Facts, Status } from "@/components/desk"
@@ -141,10 +141,14 @@ export function AuthorizeStageC({ task }: { task: { key: string; context: unknow
   const [typed, setTyped] = useState("")
   const [minutes, setMinutes] = useState(30)
   const [busy, setBusy] = useState(false)
-  const p = grantPreview(task, data?.runtime, minutes)
-  const req = grantRequest(p, minutes)
+  // Frozen when the dialog opens: the founder confirms what was shown, never a scope that changed while it was open.
+  const [shown, setShown] = useState<GrantPreview | null>(null)
+  const live = grantPreview(task, data?.runtime, minutes)
+  const p = shown ?? live
+  const moved = shown !== null && scopeChanged(shown, live)
+  const req = confirmedGrantRequest(shown, live, minutes)
   return (
-    <AlertDialog onOpenChange={() => setTyped("")}>
+    <AlertDialog onOpenChange={open => { setTyped(""); setShown(open ? grantPreview(task, data?.runtime, minutes) : null) }}>
       <AlertDialogTrigger asChild><Button variant="outline" disabled={busy} className="h-9">{busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}Authorize Stage C</Button></AlertDialogTrigger>
       <AlertDialogContent className="border-warning/40">
         <AlertDialogHeader>
@@ -158,6 +162,7 @@ export function AuthorizeStageC({ task }: { task: { key: string; context: unknow
                 ["Expires", `${minutes} minutes after you confirm (the server starts the clock)`],
               ]} />
               {p.problem && <p className="text-destructive">Cannot authorize: {p.problem}.</p>}
+              {moved && <p className="text-destructive">The task's files or the deployed commit changed since this dialog opened. Close it and open it again to review the new scope.</p>}
               <label className="grid gap-1.5 text-muted-foreground"><span>Minutes (1–60)</span>
                 <Input type="number" min={1} max={60} value={minutes} onChange={e => setMinutes(Math.max(1, Math.min(60, Number(e.target.value) || 30)))} aria-label="Minutes" /></label>
               <label className="grid gap-1.5 text-muted-foreground"><span>Type <span className="font-mono text-foreground">{taskKey}</span> to authorize</span>
@@ -185,13 +190,17 @@ export function AcceptHost({ rt, onDone }: {
 }) {
   const { act } = useDesk()
   const [busy, setBusy] = useState(false)
+  const [shown, setShown] = useState<string | null>(null)     // the commit shown when the dialog opened
   const p = acceptancePreview(rt)
-  if (p.problem) return null
+  if (p.problem && shown === null) return null
+  const moved = shown !== null && (p.problem !== null || p.sha !== shown)
   return (
-    <Confirm title="Accept the Stage C host for this commit?" action="Accept host"
+    <Confirm title="Accept the Stage C host for this commit?" action="Accept host" disabled={moved || shown === null}
+      onOpenChange={open => setShown(open ? p.sha : null)}
       description={<><p>Records your acceptance of the host's latest all-PASS check for the deployed commit. The server refuses if
-        that check is missing, stale or for another commit.</p><p className="break-all font-mono text-xs text-foreground">{p.sha}</p></>}
-      onConfirm={() => { setBusy(true); void act("/stage-c/acceptance", { expected_sha: p.sha }, "Stage C host accepted for the deployed commit")
+        that check is missing, stale or for another commit.</p><p className="break-all font-mono text-xs text-foreground">{shown ?? p.sha}</p>
+        {moved && <p className="text-destructive">The deployed commit changed since this dialog opened. Close it and open it again.</p>}</>}
+      onConfirm={() => { if (moved || shown === null) return; setBusy(true); void act("/stage-c/acceptance", { expected_sha: shown }, "Stage C host accepted for the deployed commit")
         .then(ok => { if (ok) onDone() }).finally(() => setBusy(false)) }}>
       <Button size="sm" variant="outline" disabled={busy} className="h-9 w-fit">{busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}Accept host</Button>
     </Confirm>

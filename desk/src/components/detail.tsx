@@ -27,11 +27,12 @@ import { deliverableItems } from "@/lib/deliverable"
 import { useReturnFocus } from "@/lib/return-focus"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 
-export function Confirm({ title, description, action, destructive, onConfirm, children }: {
+export function Confirm({ title, description, action, destructive, onConfirm, children, disabled, onOpenChange }: {
   title: string; description: ReactNode; action: string; destructive?: boolean; onConfirm: () => void; children: ReactNode
+  disabled?: boolean; onOpenChange?: (open: boolean) => void
 }) {
   return (
-    <AlertDialog>
+    <AlertDialog onOpenChange={onOpenChange}>
       <AlertDialogTrigger asChild>{children}</AlertDialogTrigger>
       <AlertDialogContent>
         <AlertDialogHeader>
@@ -40,7 +41,7 @@ export function Confirm({ title, description, action, destructive, onConfirm, ch
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel className="h-11">Cancel</AlertDialogCancel>
-          <AlertDialogAction className="h-11" variant={destructive ? "destructive" : "default"} onClick={onConfirm}>{action}</AlertDialogAction>
+          <AlertDialogAction className="h-11" variant={destructive ? "destructive" : "default"} disabled={disabled} onClick={onConfirm}>{action}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

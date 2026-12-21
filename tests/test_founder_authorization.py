@@ -590,3 +590,65 @@ def test_no_grant_without_the_files_the_founder_was_shown(env):
         with pytest.raises(control.ScopeChanged):
             control.authorize_pilot(s, "TASK-0045", SHA, paths=["a", "a"], founder=FID)
     assert _auth_state(engine) == (None, 0)
+
+
+def test_postgres_claim_grant_and_task_edit_never_deadlock(monkeypatch):
+    """Every authorization path locks the task row before the authorization row: a claim consuming the grant, a new
+    grant and a task-scope edit racing together always finish (no deadlock, no lock timeout)."""
+    url = os.environ.get("EXTERNAL_RELEASE_TEST_DATABASE_URL")
+    if not url:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail("CI requires the disposable PostgreSQL URL; skipping is forbidden")
+        pytest.skip("disposable PostgreSQL URL not supplied")
+    if make_url(url).database != "company_external_release_test":
+        pytest.fail("Only the disposable external-release test database is allowed")
+    from sqlalchemy import event, text
+    engine = create_engine(url, pool_size=8)
+    event.listen(engine, "connect", lambda c, _: c.cursor().execute("SET lock_timeout = '10s'"))
+    models.Base.metadata.drop_all(engine)
+    models.Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as s:
+            s.add(models.Task(key="TASK-0045", title="p", success_criteria="s", status=enums.TaskStatus.READY,
+                              context={"stage_c": {"paths": PATHS}}))
+            s.commit()
+        for round_ in range(10):
+            _issue(engine)
+            gate, errors = Barrier(3), []
+
+            def claim():
+                with Session(engine) as s:
+                    gate.wait()
+                    s.scalar(select(models.Task).where(models.Task.key == "TASK-0045").with_for_update())
+                    control.consume_pilot_authorization(s, "TASK-0045", SHA, round_)
+                    s.commit()
+
+            def grant():
+                with Session(engine) as s:
+                    gate.wait()
+                    try:
+                        control.authorize_pilot(s, "TASK-0045", SHA, paths=PATHS, founder=FID)
+                    except control.ScopeChanged:
+                        s.rollback()
+
+            def edit():
+                with Session(engine) as s:
+                    gate.wait()
+                    t = s.scalar(select(models.Task).where(models.Task.key == "TASK-0045").with_for_update())
+                    t.context = {"stage_c": {"paths": list(PATHS)}}       # same scope, a real row write
+                    s.commit()
+
+            def run(fn):
+                try:
+                    fn()
+                except Exception as e:                                     # a deadlock or lock timeout lands here
+                    errors.append(f"{fn.__name__}: {type(e).__name__}")
+            ts = [Thread(target=run, args=(f,)) for f in (claim, grant, edit)]
+            [t.start() for t in ts]
+            [t.join(30) for t in ts]
+            assert not any(t.is_alive() for t in ts) and errors == [], (round_, errors)
+        with Session(engine) as s:
+            assert s.execute(text("select 1")).scalar() == 1
+    finally:
+        models.Base.metadata.drop_all(engine)
+        engine.dispose()

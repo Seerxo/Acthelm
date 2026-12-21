@@ -2331,3 +2331,26 @@ def test_the_granted_files_are_a_snapshot_the_job_cannot_change(monkeypatch, tmp
     out = worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
     assert out["verdict"] == "WAITING_BEFORE_PUBLISH", out
     assert subprocess.run(["git", "--git-dir", str(remote), "show-ref"], capture_output=True).returncode != 0
+
+
+@pytest.mark.parametrize("scope", [None, {}, {"paths": "tests/test_metrics.py"}, {"paths": [1]}],
+                         ids=["removed", "no-paths", "string", "not-strings"])
+def test_a_malformed_scope_during_review_waits_and_never_raises(monkeypatch, tmp_path, scope):
+    from sqlalchemy.orm import Session as _Session
+    remote = pipeline(monkeypatch, tmp_path)
+    db = _db()
+    task = write_task(db)
+    original = stage_c_runner.review
+    def break_scope(*args, **kwargs):
+        out = original(*args, **kwargs)
+        with _Session(db.get_bind()) as other:
+            t = other.get(models.Task, task.id)
+            ctx = {k: v for k, v in t.context.items() if k != "stage_c"}
+            t.context = ctx if scope is None else {**ctx, "stage_c": {**t.context["stage_c"], **scope}
+                                                    if scope else {}}
+            other.commit()
+        return out
+    monkeypatch.setattr(stage_c_runner, "review", break_scope)
+    out = worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
+    assert out["verdict"] == "WAITING_BEFORE_PUBLISH", out
+    assert subprocess.run(["git", "--git-dir", str(remote), "show-ref"], capture_output=True).returncode != 0
