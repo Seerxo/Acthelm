@@ -12,13 +12,14 @@ ships is LibreSSL, which cannot open these records.
 
 Usage: read-review-findings.py LOG PRIVATE_KEY
 
-Historical V1 records require all three options:
-  --boundary
-  --boundary-signature
-  --founder-key
+Historical V1 records require the boundary options together with --founder-key:
+  --boundary --boundary-signature --release-sha --image-id --previous-container
+
+A founder audit recovery record is accepted only if its SSH signature verifies against --founder-key (namespace
+acthelm-review-audit-recovery-v1); without --founder-key it is reported as unverified (exit status 1).
 
 The founder public key must be independently trusted.
-Without these options, only V2 records are accepted.
+Without the boundary options, only V2 records are accepted.
 """
 import argparse
 import hashlib
@@ -191,7 +192,10 @@ def open_answer(cms: str, key: str):
     return json.loads(r.stdout)
 
 
-def main(log: str, key: str, *, trusted_boundary=None) -> int:
+RECOVERY_NAMESPACE = "acthelm-review-audit-recovery-v1"
+
+
+def main(log: str, key: str, *, trusted_boundary=None, founder_key=None) -> int:
     version = subprocess.run(["openssl", "version"], capture_output=True, text=True).stdout
     if not version.startswith("OpenSSL ") or int(version.split()[1].split(".")[0]) < 3:
         sys.exit(f"OpenSSL 3 or later is required; this openssl is {version.strip() or 'unknown'}")
@@ -241,8 +245,8 @@ def main(log: str, key: str, *, trusted_boundary=None) -> int:
 
             if "audit_recovery" in entry:
                 # A founder recovery statement ending an audit failure. It acknowledges the failure; the records it
-                # follows stay reported as they are. The signer verifies its signature on every load; here its binding
-                # to the exact preceding bytes is checked.
+                # follows stay reported as they are. A copy of the log is not trusted: the statement must bind the
+                # exact preceding bytes and carry the founder's signature.
                 recovery = entry.get("audit_recovery")
                 try:
                     statement = json.loads(recovery["statement"])
@@ -260,6 +264,14 @@ def main(log: str, key: str, *, trusted_boundary=None) -> int:
                 if not bound:
                     failed = 1
                     print(f"record {number}: audit recovery does not bind the preceding log", file=sys.stderr)
+                elif founder_key is None:
+                    failed = 1
+                    print(f"record {number}: audit recovery signature not verified: --founder-key is required",
+                          file=sys.stderr)
+                elif not audit_boundary.verify_founder_signature(
+                        recovery["statement"].encode(), recovery["signature"], founder_key, RECOVERY_NAMESPACE):
+                    failed = 1
+                    print(f"record {number}: audit recovery is not signed by the founder", file=sys.stderr)
                 entry["answer"] = None
                 print(json.dumps(entry, indent=2, sort_keys=True))
                 continue
@@ -324,22 +336,21 @@ def cli():
     supplied = (
         args.boundary,
         args.boundary_signature,
-        args.founder_key,
         args.release_sha,
         args.image_id,
         args.previous_container,
     )
 
-    if any(supplied) and not all(supplied):
+    if any(supplied) and not (all(supplied) and args.founder_key):
         parser.error(
             "all boundary authentication and transition "
-            "identity arguments must be supplied together"
+            "identity arguments must be supplied together, with --founder-key"
         )
 
     boundary = None
 
     try:
-        if all(supplied):
+        if all(supplied) and args.founder_key:
             boundary = audit_boundary.verify_authorization(
                 args.boundary,
                 args.boundary_signature,
@@ -357,6 +368,7 @@ def cli():
             args.log,
             args.private_key,
             trusted_boundary=boundary,
+            founder_key=args.founder_key,
         )
 
     except (

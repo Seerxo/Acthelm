@@ -75,8 +75,9 @@ only V2 records.
 
 Historical records are labelled V1_LEGACY_UNSEALED.
 Their findings are shown in plaintext, exactly as the V1
-signer wrote them (size-capped, never redacted), so treat
-them as possibly sensitive. They have no recoverable
+signer wrote them (never redacted; the reader does not limit
+their size and reads the whole log copy into memory), so
+treat them as possibly sensitive. They have no recoverable
 sealed answer.
 
 ## Interrupted activation

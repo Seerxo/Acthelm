@@ -175,6 +175,31 @@ def verify_prefix(data, boundary):
 NAMESPACE = "acthelm-v1-audit-boundary"
 
 
+def verify_founder_signature(data: bytes, signature: str, founder_key, namespace: str) -> bool:
+    """True only if signature is the founder key's SSH signature over data in namespace."""
+    try:
+        return _verify_founder_signature(data, signature, founder_key, namespace)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _verify_founder_signature(data, signature, founder_key, namespace):
+    parts = Path(founder_key).read_text().split()
+    if len(parts) < 2 or not isinstance(signature, str):
+        return False
+    with tempfile.TemporaryDirectory() as directory:
+        allowed = Path(directory) / "allowed_signers"
+        allowed.write_text(f'founder namespaces="{namespace}" {parts[0]} {parts[1]}\n')
+        sig = Path(directory) / "signature"
+        sig.write_text(signature)
+        result = subprocess.run(
+            ["/usr/bin/ssh-keygen", "-Y", "verify", "-f", str(allowed), "-I", "founder", "-n", namespace,
+             "-s", str(sig)],
+            input=data, capture_output=True, timeout=30,
+        )
+    return result.returncode == 0
+
+
 def verify_authorization(statement, signature, founder_key):
     data = Path(statement).read_bytes()
     boundary = decode(data)

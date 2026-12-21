@@ -473,7 +473,8 @@ def test_audit_recovery_record(reader, tmp_path, capsys):
     log.write_bytes(failure + recovery)
     assert reader(str(log), "unused") == 1           # the lost answer is still reported, never recovered
     err = capsys.readouterr().err
-    assert "record 1: incomplete audit evidence" in err and "record 2" not in err
+    assert "record 1: incomplete audit evidence" in err
+    assert "record 2: audit recovery signature not verified" in err   # a log copy proves nothing without the key
     log.write_bytes(recovery + failure)               # bound to other bytes than the ones before it
     assert reader(str(log), "unused") == 1
     assert "record 1: audit recovery does not bind" in capsys.readouterr().err
@@ -493,3 +494,46 @@ def test_audit_recovery_record(reader, tmp_path, capsys):
     log.write_bytes(failure + json.dumps({"audit_recovery": {"statement": legacy, "signature": "sig"}}).encode() + b"\n")
     assert reader(str(log), "unused") == 1            # a statement that does not name the marker binds nothing
     assert "record 2: audit recovery does not bind" in capsys.readouterr().err
+
+
+def test_audit_recovery_needs_the_founder_signature(tmp_path, capsys, monkeypatch):
+    """A copied log is untrusted: a recovery that binds the preceding bytes still needs the founder's SSH signature
+    (real ssh-keygen; only `openssl version` is stubbed)."""
+    import hashlib
+    real = subprocess.run
+
+    def run(args, *a, **kw):
+        if list(args)[:2] == ["openssl", "version"]:
+            return subprocess.CompletedProcess(args, 0, stdout="OpenSSL 3.5.0", stderr="")
+        return real(args, *a, **kw)
+    main = runpy.run_path(str(READER))["main"]
+    monkeypatch.setattr(subprocess, "run", run)
+    keys = {}
+    for who in ("founder", "other"):
+        real(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", who, "-f", tmp_path / who], check=True)
+        keys[who] = tmp_path / who
+    failure = json.dumps(record(findings=["SECURITY", "answer_not_sealed"])).encode() + b"\n"
+    statement = json.dumps({"action": "resolve-audit-failure", "findings_log_sha256": hashlib.sha256(failure).hexdigest(),
+                            "pending_marker_sha256": None})
+    log = tmp_path / "findings.jsonl"
+
+    def signed_by(who, namespace="acthelm-review-audit-recovery-v1"):
+        (tmp_path / "statement").write_text(statement)
+        real(["/usr/bin/ssh-keygen", "-q", "-Y", "sign", "-f", keys[who], "-n", namespace, tmp_path / "statement"],
+             check=True, capture_output=True)
+        return (tmp_path / "statement.sig").read_text()
+
+    for who, namespace, ok in (("founder", "acthelm-review-audit-recovery-v1", True),
+                               ("other", "acthelm-review-audit-recovery-v1", False),
+                               ("founder", "acthelm-v1-audit-boundary", False)):
+        signature = signed_by(who, namespace)
+        (tmp_path / "statement.sig").unlink()
+        log.write_bytes(failure + json.dumps({"audit_recovery": {"statement": statement, "signature": signature}})
+                        .encode() + b"\n")
+        assert main(str(log), "unused", founder_key=str(keys["founder"]) + ".pub") == 1   # record 1 stays lost
+        err = capsys.readouterr().err
+        assert ("record 2" not in err) is ok, err
+    log.write_bytes(failure + json.dumps({"audit_recovery": {"statement": statement, "signature": "forged"}})
+                    .encode() + b"\n")
+    main(str(log), "unused", founder_key=str(keys["founder"]) + ".pub")
+    assert "record 2: audit recovery is not signed by the founder" in capsys.readouterr().err
