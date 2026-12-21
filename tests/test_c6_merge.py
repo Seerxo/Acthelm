@@ -1103,3 +1103,25 @@ def test_late_check_binds_the_spent_grant(ready):
     assert out["outcome"] == "REFUSED" and out["reason"] == "merge_grant_replaced" and gh.calls == []
     v = ex._grant_row(db, task.key).value
     assert v.get("consumed_at") is None and (v.get("attempt") or {}).get("state") is None   # the new grant: untouched
+
+
+def test_stale_settle_never_judges_newer_attempt(ready):
+    """Facts read for attempt A (head moved) must not settle attempt B that replaced it meanwhile (B may have merged)."""
+    db, task, gh = ready
+    _grant(db, task)
+    assert ex._spend(db, task, SHA, None, "acthelm-stagec-merge[bot]", "auth-a", "spend-a") is None
+    db.commit()
+    old = ex._ident(ex.attempt_of(db, task.key))
+    row = ex._grant_row(db, task.key, lock=True)                          # A settles elsewhere; the founder grants B
+    ex._set_attempt(db, row, task, state="NOT_MERGED", settled_at=datetime.now(timezone.utc).isoformat(), reason="x")
+    db.commit()
+    _grant(db, task)
+    assert ex._spend(db, task, SHA, None, "acthelm-stagec-merge[bot]", "auth-b", "spend-b") is None
+    db.commit()
+    moved = {**gh.facts, "merged": False, "state": "open", "head_sha": "f" * 40}
+    out = ex._settle(db, task, 7, SHA, moved, now=None, ident=old)
+    assert out["outcome"] == "SUPERSEDED"
+    a = ex.attempt_of(db, task.key)
+    assert a["spend_id"] == "spend-b" and a["state"] == "IN_FLIGHT"
+    out = ex._settle(db, task, 7, SHA, moved, now=None, ident=ex._ident(a))    # its own facts do settle it
+    assert out["outcome"] == "NOT_MERGED"

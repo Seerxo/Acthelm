@@ -544,12 +544,22 @@ def _read(facts_fn, number):
         return None
 
 
-def _settle(db: Session, task: models.Task, number: int, head: str, facts, *, now) -> dict:
-    """Settle an open attempt from GitHub's PR state only (never from an exit code), conservatively."""
+def _ident(a: dict | None) -> tuple:
+    """Which attempt this is: its spend (and start, for records written before spend ids existed)."""
+    return ((a or {}).get("spend_id"), (a or {}).get("started_at"))
+
+
+def _settle(db: Session, task: models.Task, number: int, head: str, facts, *, now, ident: tuple) -> dict:
+    """Settle an open attempt from GitHub's PR state only (never from an exit code), conservatively. The facts were read
+    for the attempt `ident`; under the row lock nothing is settled unless it is still that attempt, still open (a newer
+    attempt is never judged on facts read for an older one). A merge GitHub shows is final and is recorded as such."""
     if facts is not None and facts.get("merged"):
         return _record(db, task, number, head, facts)
     row = _grant_row(db, task.key, lock=True)
     a = (row.value or {}).get("attempt") or {}
+    if (row.value or {}).get("consumed_at") is None or _ident(a) != ident or a.get("state") not in ATTEMPT_OPEN:
+        db.commit()
+        return {"outcome": "SUPERSEDED", "reason": "the attempt these facts were read for is no longer the open one"}
     # A host that stopped during the call never wrote call_returned_at; its call (bounded by timeout -k and killed with
     # the process) is over STALE_IN_FLIGHT after the spend either way, and GitHub merges synchronously (no merge queue
     # on main: docs/runbooks/stage-c-merge-app.md).
@@ -586,7 +596,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         return {"outcome": "NOT_READY"}
     a = attempt_of(db, task.key)
     if a is not None and a.get("state") in ATTEMPT_OPEN:        # an earlier attempt: reconcile it, never call again
-        return _settle(db, task, number, a.get("head", ""), _read(facts_fn, number), now=now)
+        return _settle(db, task, number, a.get("head", ""), _read(facts_fn, number), now=now, ident=_ident(a))
     head = ready_head(task)
     if head is None:
         return {"outcome": "NOT_READY"}
@@ -632,6 +642,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             db.rollback()
             return {"outcome": "NO_AUTHORITY", "reason": denial}
         db.commit()                                              # durable: spent grant + IN_FLIGHT attempt, before any call
+        mine = _ident(attempt_of(db, task.key))                  # this pass's attempt, for every later settlement
         try:                                                     # the last re-check of the gate, right before the call
             again = gate.authorize(db, task, number, head, facts_fn(number), via=ACTOR)
             late = None if again["authorization_id"] == receipt["authorization_id"] else "authorization changed"
@@ -663,7 +674,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
     while (facts is None or not facts.get("merged")) and tries < VERIFY_TRIES:
         sleep(VERIFY_INTERVAL)
         facts, tries = _read(facts_fn, number), tries + 1
-    out = _settle(db, task, number, head, facts, now=now)
+    out = _settle(db, task, number, head, facts, now=now, ident=mine)
     if out["outcome"] == "UNKNOWN":
         audit.record(db, actor=ACTOR, action="improvement.merge_executor.unknown", entity_type="task", entity_key=task.key,
                      task_id=task.id, reason="merge call timed out or the PR could not be read; reconciled by the host",
