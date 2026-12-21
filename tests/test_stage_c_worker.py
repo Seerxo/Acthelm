@@ -2267,3 +2267,24 @@ def test_closed_pr_without_head_data_does_not_abandon():
 def test_repair_stage_without_history_is_unreadable():
     task = SimpleNamespace(context={"improvement": {"stage": "IMPLEMENTING"}})
     assert stage_c_worker.published_pr(task) == {"pr": None, "unreadable_history": True}
+
+
+def test_an_attempt_codes_only_the_files_its_grant_verified_even_if_the_task_changes(monkeypatch, tmp_path):
+    """The files are captured under the task row lock, where the grant was checked against them. A later edit to the
+    task cannot widen what the coder may change, and the attempt stops before publishing."""
+    pipeline(monkeypatch, tmp_path)
+    db = _db()
+    task = write_task(db)
+    granted = list(task.context["stage_c"]["paths"])
+    real_consume = control.consume_write_authorization
+    def consume_then_edit(db_, task_, *a, **kw):
+        denial = real_consume(db_, task_, *a, **kw)
+        task_.context = {**task_.context, "stage_c": {**task_.context["stage_c"], "paths": ["app/main.py"]}}
+        return denial
+    monkeypatch.setattr(control, "consume_write_authorization", consume_then_edit)
+    jobs = []
+    real_job = stage_c_runner.Job
+    monkeypatch.setattr(stage_c_runner, "Job", lambda *a, **kw: jobs.append(a[4]) or real_job(*a, **kw))
+    out = worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
+    assert jobs and all(p == granted for p in jobs), jobs
+    assert out["verdict"] != "PR_OPEN" and "pr" not in (task.artifacts or {}), out
