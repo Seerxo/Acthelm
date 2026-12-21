@@ -445,7 +445,9 @@ def test_cms_only(
 
 
 def test_v2_line_zero(reader, tmp_path, capsys, monkeypatch):
-    answer = {"verdict": "REJECT"}
+    answer = {"verdict": "REJECT", "fingerprint": "d" * 64,
+              "findings": [{"kind": "DEFECT", "reason_code": "INCORRECT_BEHAVIOUR", "path": "app/x.py", "line": 0,
+                            "claim": "wrong"}]}
 
     monkeypatch.setitem(
         reader.__globals__,
@@ -537,3 +539,41 @@ def test_audit_recovery_needs_the_founder_signature(tmp_path, capsys, monkeypatc
                     .encode() + b"\n")
     main(str(log), "unused", founder_key=str(keys["founder"]) + ".pub")
     assert "record 2: audit recovery is not signed by the founder" in capsys.readouterr().err
+
+
+def _answer(**over):
+    a = {"verdict": "REJECT", "fingerprint": "d" * 64,
+         "findings": [{"kind": "DEFECT", "reason_code": "INCORRECT_BEHAVIOUR", "path": "app/x.py", "line": 2,
+                       "claim": "wrong"}]}
+    a.update(over)
+    return a
+
+
+@pytest.mark.parametrize("answer", [
+    None, [], "text", 0,
+    _answer(verdict="APPROVE"),
+    _answer(fingerprint="0" * 64),
+    _answer(findings=[]),
+    _answer(findings="DEFECT"),
+    _answer(findings=[{"kind": "SECURITY", "reason_code": "INCORRECT_BEHAVIOUR", "path": "app/x.py", "line": 2,
+                       "claim": "wrong"}]),
+    _answer(findings=[{"kind": "DEFECT", "reason_code": "WEAKENED_CHECK", "path": "app/x.py", "line": 2,
+                       "claim": "wrong"}]),
+    {**_answer(), "extra": 1},
+], ids=["null", "list", "text", "zero", "verdict", "fingerprint", "count", "findings-type", "kind", "reason",
+        "extra-key"])
+def test_a_sealed_rejection_must_be_the_answer_its_metadata_describes(reader, tmp_path, capsys, monkeypatch, answer):
+    """Whoever holds a recipient certificate can seal anything: the opened answer is checked against the record."""
+    monkeypatch.setitem(reader.__globals__, "open_answer", lambda cms, key: answer)
+    log = tmp_path / "findings.jsonl"
+    log.write_text(json.dumps(record(cms="sealed")) + "\n")
+    assert reader(str(log), "unused") == 1
+    assert "record 1: sealed answer does not match its record" in capsys.readouterr().err
+
+
+def test_the_matching_sealed_rejection_is_read(reader, tmp_path, capsys, monkeypatch):
+    monkeypatch.setitem(reader.__globals__, "open_answer", lambda cms, key: _answer())
+    log = tmp_path / "findings.jsonl"
+    log.write_text(json.dumps(record(cms="sealed")) + "\n")
+    assert reader(str(log), "unused") == 0
+    assert json.loads(capsys.readouterr().out)["answer"] == _answer()

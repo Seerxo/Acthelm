@@ -73,6 +73,14 @@ from the statement being verified.
 Without boundary authentication, the reader accepts
 only V2 records.
 
+What the reader authenticates: only founder-signed data (the
+V1 boundary and audit recovery records). Every other record
+in a copied log is checked for consistency, not origin: a
+sealed answer can be produced by anyone holding a recipient
+certificate, and nothing in the log authenticates an
+approval. Compare approvals with the gateway ledger's signed
+attestations, and copy the log over a trusted channel.
+
 Historical records are labelled V1_LEGACY_UNSEALED.
 Their findings are shown in plaintext, exactly as the V1
 signer wrote them (never redacted; the reader does not limit

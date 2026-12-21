@@ -5,7 +5,17 @@ For the founder and each enrolled operator, on their own machine, with their own
 audit private key must not reach it. Copy /var/lib/review-signer/findings.jsonl off the host first.
 
 Each record is printed as JSON with its plaintext metadata and "answer": the reviewer's whole structured answer, also
-for INVALID (never signed) ones. Only a legitimate approval has a null answer: an invalid review always keeps one.
+for INVALID (never signed) ones. A well-formed approval has a null answer: an invalid review always keeps one.
+
+Trust model. A copy of the log is only as authentic as the channel it was copied over. This reader checks that each
+record is internally consistent; it authenticates only what carries a founder signature:
+  - a founder audit recovery record (SSH signature, --founder-key);
+  - the V1 history prefix (founder-signed boundary).
+Nothing in the log authenticates an APPROVE record, and a sealed answer proves confidentiality, not origin: anyone
+holding a recipient certificate can seal one. An opened rejection is therefore checked against its own record
+(verdict, fingerprint, finding count, kinds, reason codes, lines), but an edited copy can still turn a record into a
+well-formed approval or drop records. The authenticated release decisions are the gateway ledger's signed
+attestations: compare approvals with the ledger, and take the copy over a trusted channel.
 Missing required evidence, failed sealing, malformed records and decryption failures are reported with exit status 1.
 Readable metadata is still printed. This reader does not authenticate the entire log or detect every record deletion. Standard library and OpenSSL 3 or later only: the `openssl` macOS
 ships is LibreSSL, which cannot open these records.
@@ -180,6 +190,27 @@ def validate_v2(entry, cms):
                 raise ValueError("invalid finding location")
 
 
+def check_answer(entry, answer):
+    """A sealed rejection is the answer its record describes; anything else is refused. An invalid review's answer is
+    whatever the reviewer returned, so it has no structure to check."""
+    if entry["verdict"] != "REJECT":
+        return
+    selected = answer.get("findings") if isinstance(answer, dict) else None
+    ok = (isinstance(answer, dict) and set(answer) == {"verdict", "fingerprint", "findings"}
+          and answer["verdict"] == "REJECT" and answer["fingerprint"] == entry["fingerprint"]
+          and isinstance(selected, list) and len(selected) == entry["finding_count"]
+          and all(isinstance(f, dict) and set(f) == {"kind", "reason_code", "path", "line", "claim"}
+                  for f in selected))
+    if ok:
+        head = selected[:50]
+        ok = ([f["kind"] for f in head] == entry["findings"]
+              and [f["reason_code"] for f in head] == entry["finding_reasons"]
+              and all((loc is None) == (f["path"] == "") and (loc is None or f["line"] == line)
+                      for f, loc, line in zip(head, entry["finding_locations"], entry["finding_lines"])))
+    if not ok:
+        raise ValueError("sealed answer does not match its record")
+
+
 def open_answer(cms: str, key: str):
     # The key alone, no -recip: openssl then tries every recipient entry. With a certificate it picks one by issuer and
     # serial number, and two enrolled certificates may share those.
@@ -306,7 +337,9 @@ def main(log: str, key: str, *, trusted_boundary=None, founder_key=None) -> int:
                 else:
                     if not isinstance(cms, str) or not cms.strip():
                         raise ValueError("invalid sealed-answer field")
-                    entry["answer"] = open_answer(cms, key)
+                    answer = open_answer(cms, key)
+                    check_answer(entry, answer)
+                    entry["answer"] = answer
 
             except (ValueError, OSError, subprocess.TimeoutExpired) as error:
                 failed = 1
