@@ -652,3 +652,20 @@ def test_postgres_claim_grant_and_task_edit_never_deadlock(monkeypatch):
     finally:
         models.Base.metadata.drop_all(engine)
         engine.dispose()
+
+
+def test_paths_bound_to_issue_audit(env):
+    """Binding review of 1b3e3ba: changing both the stored grant's paths and the task's paths must not make the grant
+    valid for files the founder did not approve; the issue audit row binds the paths (and repository, action)."""
+    engine, _ = env
+    _issue(engine)
+    with Session(engine) as s:
+        assert control.pilot_authorization_denial(s, "TASK-0045", SHA) is None
+        wider = ["app/main.py", "app/control.py"]
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0045"))
+        task.context = {**(task.context or {}), "stage_c": {"paths": wider}}
+        row = s.get(models.ControlState, control.PILOT_AUTHORIZATION)
+        row.value = {**row.value, "paths": wider}
+        s.commit()
+        assert control.pilot_authorization_denial(s, "TASK-0045", SHA) == "stage_c_authorization_invalid"
+        assert control.consume_pilot_authorization(s, "TASK-0045", SHA, 9) == "stage_c_authorization_invalid"

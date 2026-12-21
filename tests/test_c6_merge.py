@@ -1074,3 +1074,32 @@ def test_failed_revoke_shown_past_github_expiry(ready):
     assert out["outcome"] == "MERGED" and _intents(db) == []
     assert ex.active_warnings(db, now=github_expiry + timedelta(minutes=5))          # past GitHub's expiry: still shown
     assert not ex.active_warnings(db, now=github_expiry + stage_c_merge_app.VISIBILITY_MARGIN + timedelta(seconds=1))
+
+
+def test_late_check_binds_the_spent_grant(ready):
+    """Binding review of 1b3e3ba: reconciliation settles the attempt (head moved) while this pass prepares its call, a
+    new grant replaces it and the head is restored. The pass must not merge under the replacement grant, and must not
+    touch the replacement's state."""
+    db, task, gh = ready
+    _grant(db, task)
+    from app import stage_c_merge_gate as gate
+    real_authorize = gate.authorize
+    calls = {"n": 0}
+    def authorize(db_, task_, number, head, facts, via):
+        calls["n"] += 1
+        if calls["n"] == 2:                                   # the pass's last gate re-check: the race happens here
+            row = ex._grant_row(db_, task_.key, lock=True)
+            ex._set_attempt(db_, row, task_, state="NOT_MERGED", settled_at=datetime.now(timezone.utc).isoformat(),
+                            reason="reconciliation: the PR head moved")
+            db_.commit()
+            _grant(db_, task_)                                # the founder grants again; the head is back
+            db_.commit()
+        return real_authorize(db_, task_, number, head, facts, via=via)
+    gate.authorize = authorize
+    try:
+        out = _run(db, task, gh)
+    finally:
+        gate.authorize = real_authorize
+    assert out["outcome"] == "REFUSED" and out["reason"] == "merge_grant_replaced" and gh.calls == []
+    v = ex._grant_row(db, task.key).value
+    assert v.get("consumed_at") is None and (v.get("attempt") or {}).get("state") is None   # the new grant: untouched

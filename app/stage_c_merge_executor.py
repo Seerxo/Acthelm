@@ -251,9 +251,13 @@ def _set_attempt(db: Session, row, task: models.Task, **changes) -> None:
                  reason=str(changes.get("reason", ""))[:300] or None)
 
 
-def _late_denial(v: dict, head: str, now: datetime | None) -> str | None:
-    """Under the row lock, after the spend: None only while the grant is still for this head, unrevoked and unexpired."""
+def _late_denial(v: dict, head: str, now: datetime | None, spend_id: str) -> str | None:
+    """Under the row lock, after the spend: None only while the grant is still THE one this pass spent (same spend, its
+    attempt still IN_FLIGHT: not settled, not replaced by a new grant), for this head, unrevoked and unexpired."""
     expires = _utc(v.get("expires_at"))
+    a = v.get("attempt") if isinstance(v.get("attempt"), dict) else {}
+    if v.get("spend_id") != spend_id or a.get("spend_id") != spend_id or a.get("state") != "IN_FLIGHT":
+        return "merge_grant_replaced"
     if v.get("head_sha") != head:
         return "merge_grant_head_mismatch"
     if v.get("revoked_at"):
@@ -263,7 +267,8 @@ def _late_denial(v: dict, head: str, now: datetime | None) -> str | None:
     return None
 
 
-def _spend(db: Session, task: models.Task, head: str, now: datetime | None, login: str, authorization_id) -> str | None:
+def _spend(db: Session, task: models.Task, head: str, now: datetime | None, login: str, authorization_id,
+           spend_id: str) -> str | None:
     """Spend the grant once and record the attempt, in the caller's transaction, under the TASK row lock and then the
     grant row lock (the one order used everywhere). The task lock serializes with the Stage C worker, which judges a PR
     only under that lock and skips it once an attempt exists: so the worker never sees this merge without the attempt."""
@@ -277,11 +282,11 @@ def _spend(db: Session, task: models.Task, head: str, now: datetime | None, logi
         return denial
     row = _grant_row(db, task.key)
     before = dict(row.value)
-    row.value = {**before, "consumed_at": _now(now).isoformat()}
+    row.value = {**before, "consumed_at": _now(now).isoformat(), "spend_id": spend_id}
     audit.record(db, actor=ACTOR, action="stage-c.merge-grant.consume", entity_type="control_state",
                  entity_key=row.key, reason=f"{task.key} @ {head[:7]}", before=before, after=row.value, task_id=task.id)
     _set_attempt(db, row, task, state="IN_FLIGHT", head=head, started_at=_now(now).isoformat(), merger_login=login,
-                 authorization_id=authorization_id, reason="grant spent; the merge call comes next")
+                 authorization_id=authorization_id, spend_id=spend_id, reason="grant spent; the merge call comes next")
     return None
 
 
@@ -622,7 +627,8 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             _heartbeat(db, now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
             db.commit()
             return {"outcome": "APP_AUTH_FAILED", "reason": "the installation token is about to expire"}
-        if (denial := _spend(db, task, head, now, login, receipt["authorization_id"])) is not None:
+        spend_id = secrets.token_hex(8)                          # binds this pass to the grant and attempt it spends
+        if (denial := _spend(db, task, head, now, login, receipt["authorization_id"], spend_id)) is not None:
             db.rollback()
             return {"outcome": "NO_AUTHORITY", "reason": denial}
         db.commit()                                              # durable: spent grant + IN_FLIGHT attempt, before any call
@@ -635,10 +641,12 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             db.rollback()
             late = f"GitHub unreadable right before the call ({type(exc).__name__})"
         # Last: the grant itself, re-read under its row lock, which is then held through the call (revocation waits).
-        late = late or _late_denial(_grant_row(db, task.key, lock=True).value, head, now)
+        late = late or _late_denial(_grant_row(db, task.key, lock=True).value, head, now, spend_id)
         if late is not None:                                     # no call was made: settled, not merged
             row = _grant_row(db, task.key, lock=True)
-            _set_attempt(db, row, task, state="NOT_MERGED", settled_at=_now(now).isoformat(), reason="no call: " + late)
+            mine = ((row.value or {}).get("attempt") or {}).get("spend_id") == spend_id
+            if mine and ((row.value or {}).get("attempt") or {}).get("state") == "IN_FLIGHT":   # never another grant's
+                _set_attempt(db, row, task, state="NOT_MERGED", settled_at=_now(now).isoformat(), reason="no call: " + late)
             db.commit()
             return {"outcome": "REFUSED", "reason": late, "grant_spent": True}
         called = True

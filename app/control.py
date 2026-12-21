@@ -126,8 +126,11 @@ def _utc(text) -> datetime | None:
     return at if at.tzinfo is not None else None
 
 
+_PILOT_FIELDS = ("task_key", "repository", "source_sha", "paths", "action", "issued_at", "expires_at", "issued_by")
+
+
 def _issue_audited(db: Session, value: dict, *, action="stage-c.authorization.issue", key=PILOT_AUTHORIZATION,
-                   fields=("task_key", "source_sha", "issued_at", "expires_at", "issued_by")) -> bool:
+                   fields=_PILOT_FIELDS) -> bool:
     """The endpoint-written issue audit row for exactly this authorization (same actor, task, SHA, times)."""
     entry = db.scalars(select(models.AuditLog).where(
         models.AuditLog.action == action, models.AuditLog.entity_key == key,
