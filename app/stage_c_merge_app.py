@@ -115,8 +115,11 @@ def installation_token(client: httpx.Client | None = None, now: datetime | None 
     except AppAuthError as exc:
         if isinstance(minted, str) and minted:
             failure = revoke_installation_token(minted, None if own else client)
-            raise AppAuthError(f"{exc}; the minted token was "
-                               + ("revoked" if failure is None else f"NOT revoked ({failure})")) from None
+            err = AppAuthError(f"{exc}; the minted token was "
+                               + ("revoked" if failure is None else f"NOT revoked ({failure})"))
+            if failure is not None:                       # the caller records a founder-visible warning for it
+                err.unrevoked = {"failure": failure, "expires_by": (now + TOKEN_MAX_LIFETIME).isoformat()}
+            raise err from None
         raise
 
 

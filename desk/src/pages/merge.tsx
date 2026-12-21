@@ -4,7 +4,7 @@
 import { useState } from "react"
 import { toast } from "sonner"
 import { api, ApiError } from "@/lib/api"
-import { canAuthorize, mergeBody, nextStep, readyHead, type MergeGrant } from "@/lib/merge"
+import { canAuthorize, mergeBody, nextStep, readyHead, revokeOutcome, type MergeGrant } from "@/lib/merge"
 import { Muted, Panel } from "@/components/desk"
 import { Button } from "@/components/ui/button"
 
@@ -15,6 +15,14 @@ export function MergePanel({ taskKey, context }: { taskKey: string; context: unk
   const [done, setDone] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   if (head === null) return null
+  const revoke = async () => {
+    if (busy) return
+    setBusy(true); setError(null)
+    try {
+      const r = await api<{ revoked: boolean; attempt: string | null }>(`/tasks/${taskKey}/merge/revoke`, {})
+      setDone(revokeOutcome(r)); toast.success(`${taskKey} merge authorization revoked`)
+    } catch (e) { setError(e instanceof ApiError ? e.message : "Could not reach the API") } finally { setBusy(false) }
+  }
   const authorize = async () => {
     if (!canAuthorize(head, typed) || busy) return
     setBusy(true); setError(null)
@@ -33,6 +41,8 @@ export function MergePanel({ taskKey, context }: { taskKey: string; context: unk
         <div><Button size="sm" disabled={busy || !canAuthorize(head, typed)} onClick={authorize}>Authorize merge</Button></div>
         <Muted>The merge is refused unless the independent review, CI on this exact head and the delivery evidence all hold.</Muted>
       </div>}
+      {/* Always offered: withdrawing authority is the safe direction, and the API says what it found. */}
+      <div><Button size="sm" variant="outline" disabled={busy} onClick={revoke}>Revoke merge authorization</Button></div>
       {error && <p role="alert" className="text-[13px] text-destructive">{error}</p>}
     </Panel>
   )

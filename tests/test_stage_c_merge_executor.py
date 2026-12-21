@@ -188,6 +188,17 @@ def test_the_founder_is_refused_for_a_task_that_is_not_ready(env):   # noqa: F81
     assert r.status_code == 422
 
 
+def test_the_founder_revokes_through_the_api_and_is_told_the_attempt_state(env):   # noqa: F811
+    r = _founder().post("/tasks/TASK-0045/merge/revoke", headers=ASSERT)
+    assert r.status_code == 200 and r.json() == {"revoked": False, "attempt": None}
+
+
+@pytest.mark.parametrize("label,headers,host", [c for c in CALLERS if c[0] in ("anonymous", "desk token")])
+def test_an_anonymous_or_desk_token_caller_cannot_revoke(env, label, headers, host):   # noqa: F811
+    r = _c(host=host).post("/tasks/TASK-0045/merge/revoke", headers=headers)
+    assert r.status_code in (401, 403), label
+
+
 @pytest.fixture
 def host(ready, monkeypatch):
     """The merge host's tick with the App calls replaced by the fake GitHub."""
@@ -248,7 +259,8 @@ def test_an_unknown_merge_that_never_happened_is_never_retried_by_the_host(host)
     _grant(db, task)
     assert _run(db, task, gh)["outcome"] == "UNKNOWN"
     out = _tick(db, gh)
-    assert [o["outcome"] for o in out] == ["NO_AUTHORITY"] and len(gh.calls) == 1      # a spent grant authorizes nothing
+    assert [o["outcome"] for o in out] == ["UNKNOWN"] and len(gh.calls) == 1           # read again, never called again
+    assert ex.attempt_of(db, task.key)["state"] == "IN_FLIGHT"
 
 
 def test_a_grant_that_cannot_merge_never_holds_up_a_valid_one(host):
@@ -268,3 +280,295 @@ def test_an_expired_grant_is_skipped_without_a_call(host):
     db, task, gh = host
     _grant(db, task, now=datetime.now(timezone.utc) - timedelta(hours=1))
     assert _tick(db, gh) == [] and gh.calls == []
+
+
+# ---------------------------------------------------------------- durable attempts, fault injection, Desk visibility
+def test_a_crash_during_the_merge_call_leaves_a_durable_attempt_the_host_settles_from_github(host):
+    db, task, _ = host
+    gh = GitHub(_ready()[2])
+    _grant(db, task)
+    def crash(number, head, token):
+        gh.calls.append((number, head, token))
+        gh.facts.update(state="closed", merged=True, merged_by=BOT, merge_commit=MERGE)  # GitHub merged it...
+        raise SystemExit("process killed")                                               # ...and the process died
+    with pytest.raises(SystemExit):
+        ex.execute(db, task, facts_fn=gh.read, merge_fn=crash, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert ex.attempt_of(db, task.key)["state"] == "IN_FLIGHT" and gh.revoked == ["ghs_one_merge_token"]
+    out = _tick(db, gh)
+    assert [o["outcome"] for o in out] == ["MERGED"] and out[0]["authorized_by_grant"] is True and len(gh.calls) == 1
+    assert ex.attempt_of(db, task.key)["state"] == "MERGED"
+
+
+def test_an_unreadable_pr_after_the_call_is_unknown_and_reconciled_later(host):
+    db, task, _ = host
+    gh = GitHub(_ready()[2])
+    _grant(db, task)
+    reads = []
+    def read(number):
+        reads.append(number)
+        if len(reads) >= 3:                                   # every read after the call fails
+            raise RuntimeError("GitHub unavailable")
+        return gh.read(number)
+    out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert out["outcome"] == "UNKNOWN" and ex.attempt_of(db, task.key)["state"] == "IN_FLIGHT"
+    assert "improvement.merge_completed" not in _actions(db)
+    assert [o["outcome"] for o in _tick(db, gh)] == ["MERGED"] and len(gh.calls) == 1
+
+
+def test_an_app_merge_without_a_spent_grant_is_never_recorded_as_authorized(ready):
+    db, task, _ = ready
+    gh = GitHub({**_ready()[2], "state": "closed", "merged": True, "merged_by": BOT, "merge_commit": MERGE})
+    _grant(db, task)                                          # a live, UNSPENT grant is not evidence of this merge
+    out = _run(db, task, gh)
+    assert out["outcome"] == "UNRECORDED" and gh.calls == []
+    assert "improvement.merge_completed" not in _actions(db)
+
+
+def test_an_attempt_github_cannot_settle_becomes_unresolved_is_shown_blocks_a_new_grant_and_still_settles(host):
+    """GitHub unreadable for the whole window after a timed-out call: UNRESOLVED (shown, never retried, no new grant);
+    the host keeps reading, and a merge GitHub later shows (e.g. the founder's own) settles and records it."""
+    db, task, _ = host
+    gh = GitHub(_ready()[2], rc=124, completes=False)
+    down = {"on": False}
+    def read(number):
+        if down["on"]:
+            raise RuntimeError("GitHub unavailable")
+        return gh.read(number)
+    def merge(number, head, token):
+        down["on"] = True                                     # from the call on, GitHub cannot be read
+        return gh.merge(number, head, token)
+    t0 = datetime.now(timezone.utc)
+    _grant(db, task, now=t0)
+    assert ex.execute(db, task, facts_fn=read, merge_fn=merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
+                      sleep=lambda s: None, now=t0)["outcome"] == "UNKNOWN"
+    assert ex.attention(db, now=t0) == []                                              # still within one bounded call
+    assert [a["kind"] for a in ex.attention(db, now=t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=1))] == ["merge_outcome"]
+    late = t0 + ex.RECONCILE_WINDOW + timedelta(minutes=1)
+    assert [o["outcome"] for o in ex.tick(db, facts_fn=read, merge_fn=merge, now=late)] == ["UNRESOLVED"]
+    assert ex.attempt_of(db, task.key)["state"] == "UNRESOLVED" and len(gh.calls) == 1
+    assert "unresolved" in ex.attention(db)[0]["title"]
+    with pytest.raises(ValueError, match="no settled outcome"):
+        _grant(db, task)                                                               # never overwrites the evidence
+    down["on"] = False
+    gh.facts.update(state="closed", merged=True, merged_by="semihbugrasezer", merge_commit=MERGE)  # founder merged it
+    out = ex.tick(db, facts_fn=read, merge_fn=merge, now=late)                         # UNRESOLVED is still reconciled
+    assert [o["outcome"] for o in out] == ["MERGED"] and len(gh.calls) == 1 and ex.attention(db) == []
+
+
+def test_a_timed_out_call_github_still_shows_open_long_after_settles_not_merged_and_frees_the_task(host):
+    db, task, _ = host
+    gh = GitHub(_ready()[2], rc=124, completes=False)
+    t0 = datetime.now(timezone.utc)
+    _grant(db, task, now=t0)
+    assert ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
+                      sleep=lambda s: None, now=t0)["outcome"] == "UNKNOWN"
+    assert [o["outcome"] for o in _tick(db, gh)] == ["UNKNOWN"]                        # too early to settle
+    out = ex.tick(db, facts_fn=gh.read, merge_fn=gh.merge, now=t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=5))
+    assert [o["outcome"] for o in out] == ["NOT_MERGED"] and len(gh.calls) == 1
+    _grant(db, task)                                                                   # a new grant is accepted again
+
+
+def test_an_exit_code_alone_never_settles_an_attempt(host):
+    db, task, _ = host
+    gh = GitHub(_ready()[2], rc=1, completes=False)                                   # gh failed, e.g. a lost response
+    _grant(db, task)
+    out = _run(db, task, gh)
+    assert out["outcome"] == "UNKNOWN" and ex.attempt_of(db, task.key)["state"] == "IN_FLIGHT"
+
+
+def test_a_moved_head_settles_the_attempt_not_merged(host):
+    db, task, _ = host
+    gh = GitHub(_ready()[2], rc=124, completes=False)
+    _grant(db, task)
+    assert _run(db, task, gh)["outcome"] == "UNKNOWN"
+    gh.facts["head_sha"] = "f" * 40                                                    # the branch was pushed again
+    assert [o["outcome"] for o in _tick(db, gh)] == ["NOT_MERGED"]
+
+
+def test_a_failed_token_revocation_and_an_unsettled_merge_reach_the_desk_attention_queue(host):
+    from app import desk
+    db, task, _ = host
+    gh = GitHub(_ready()[2], rc=124, completes=False)
+    gh.revoke = lambda token: "HTTP_500"
+    t0 = datetime.now(timezone.utc) - ex.STALE_IN_FLIGHT - timedelta(minutes=1)
+    _grant(db, task, now=t0)
+    ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None,
+               now=t0)
+    items = desk.needs_you([], [], [], {}, None, False, merge_attention=desk._merge_attention(db))
+    kinds = {i["evidence"]: i for i in items if i["evidence"] in ("merge_token", "merge_outcome")}
+    assert set(kinds) == {"merge_token", "merge_outcome"}
+    assert all(i["kind"] == "SECURITY" and i["level"] == "critical" and i["target"] == {"page": "tasks", "key": task.key}
+               for i in kinds.values())
+
+
+def test_a_refusal_after_the_spend_settles_the_attempt_as_not_merged_without_a_call(ready):
+    db, task, gh = ready
+    _grant(db, task)
+    reads = []
+    def read(number):
+        reads.append(number)
+        if len(reads) == 2:
+            ex.revoke_grant(db, task.key, actor=FID)
+        return gh.read(number)
+    ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert ex.attempt_of(db, task.key)["state"] == "NOT_MERGED" and gh.calls == [] and ex.attention(db) == []
+
+
+def _pg_engine():
+    import os
+    from sqlalchemy import create_engine
+    from sqlalchemy.engine import make_url
+    url = os.environ.get("EXTERNAL_RELEASE_TEST_DATABASE_URL")
+    if not url:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail("CI requires the disposable PostgreSQL URL; skipping is forbidden")
+        pytest.skip("disposable PostgreSQL URL not supplied")
+    if make_url(url).database != "company_external_release_test":
+        pytest.fail("Only the disposable external-release test database is allowed")
+    engine = create_engine(url, pool_size=4)
+    models.Base.metadata.drop_all(engine)
+    return engine
+
+
+def test_postgres_a_revocation_during_the_merge_call_waits_for_it_then_lands():
+    """Revocation and the merge call serialize on the grant row: a revoke issued during the call waits for it (the call
+    is bounded), then lands. The call's outcome is GitHub's (here: merged) and is recorded from the durable attempt."""
+    import threading
+    import time as _time
+    from sqlalchemy.orm import Session as _S
+    engine = _pg_engine()
+    try:
+        db, task, facts = _ready(engine)
+        db.commit()
+        gh = GitHub(facts)
+        _grant(db, task)
+        in_call, timeline = threading.Event(), []
+        def slow_merge(number, head, token):
+            in_call.set()
+            _time.sleep(1.5)
+            timeline.append("merge_returned")
+            return gh.merge(number, head, token)
+        def revoke():
+            in_call.wait(10)
+            with _S(engine) as other:
+                ex.revoke_grant(other, task.key, actor=FID)
+            timeline.append("revoke_committed")
+        t = threading.Thread(target=revoke)
+        t.start()
+        out = ex.execute(db, task, facts_fn=gh.read, merge_fn=slow_merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
+                         sleep=lambda s: None)
+        t.join(20)
+        assert timeline == ["merge_returned", "revoke_committed"]
+        assert out["outcome"] == "MERGED" and out["authorized_by_grant"] is True and len(gh.calls) == 1
+    finally:
+        db.close()                                                         # no session may hold the tables open
+        models.Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_postgres_a_revocation_committed_after_the_spend_but_before_the_call_lock_prevents_the_call(monkeypatch):
+    from sqlalchemy.orm import Session as _S
+    engine = _pg_engine()
+    try:
+        db, task, facts = _ready(engine)
+        db.commit()
+        gh = GitHub(facts)
+        _grant(db, task)
+        real, fired = ex._grant_row, []
+        def grant_row(session, key, *, lock=False):
+            if lock and not fired and ex.attempt_of(session, key):             # spent and committed, lock not yet taken
+                fired.append(1)
+                with _S(engine) as other:                                     # the founder revokes from the Desk
+                    ex.revoke_grant(other, key, actor=FID)
+            return real(session, key, lock=lock)
+        monkeypatch.setattr(ex, "_grant_row", grant_row)
+        out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
+                         sleep=lambda s: None)
+        assert fired and out["outcome"] == "REFUSED" and out["reason"] == "merge_grant_revoked" and gh.calls == []
+        assert ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
+    finally:
+        db.close()                                                         # no session may hold the tables open
+        models.Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_a_founder_merge_without_any_attempt_is_recorded_against_the_founder_not_blocked(ready):
+    db, task, gh = ready
+    gate.authorize(db, task, 7, SHA, gh.facts)                            # scripts/merge-pr authorizes, then the founder merges
+    db.commit()
+    gh.facts.update(state="closed", merged=True, merged_by=gate.FOUNDER, merge_commit=MERGE)
+    out = _run(db, task, gh)
+    assert out["outcome"] == "MERGED", out
+    assert out["authorized_by_grant"] is False and gh.calls == []
+    assert task.status != enums.TaskStatus.BLOCKED and "improvement.merge_completed" in _actions(db)
+
+
+def test_the_app_merge_is_recorded_against_the_app_with_the_attempt_and_the_task_is_not_blocked(ready):
+    db, task, gh = ready
+    _grant(db, task)
+    out = _run(db, task, gh)
+    assert out["outcome"] == "MERGED" and out["authorized_by_grant"] is True and out["recorded"] != "BLOCKED"
+    assert task.status != enums.TaskStatus.BLOCKED
+
+
+def test_the_worker_leaves_a_pr_with_an_open_merge_attempt_to_the_executor(ready):
+    from app import stage_c_worker
+    db, task, _ = ready
+    gh = GitHub(_ready()[2], rc=124, completes=False)
+    _grant(db, task)
+    assert _run(db, task, gh)["outcome"] == "UNKNOWN"
+    assert stage_c_worker._merge_attempt_open(db, task.key) is True
+    gh.facts.update(state="closed", merged=True, merged_by=BOT, merge_commit=MERGE)
+    assert ex.attempt_of(db, task.key)["state"] == "IN_FLIGHT"           # nothing but the executor settles it
+
+
+def test_the_api_reports_the_merge_host_state_not_its_own(ready):
+    db, task, gh = ready
+    now = datetime.now(timezone.utc)
+    assert ex.host_state(db, now) == "disabled"                          # no heartbeat: no merge will happen
+    ex._heartbeat(db, now)
+    db.commit()
+    assert ex.host_state(db, now) == "enabled"
+    assert ex.host_state(db, now + ex.HEARTBEAT_FRESH + timedelta(seconds=1)) == "disabled"   # a stopped host
+
+
+def test_a_grant_refused_without_a_call_never_takes_the_slot_of_a_valid_one(host, monkeypatch):
+    db, task, gh = host
+    other = models.Task(key="TASK-0069", title="refused", success_criteria="s", status=enums.TaskStatus.REVIEW,
+                        priority=enums.Priority.P1)
+    db.add(other)
+    db.add(models.ControlState(key=ex.KEY_PREFIX + "TASK-0069", updated_by=FID,
+                               value={"task_key": "TASK-0069", "head_sha": SHA, "consumed_at": None}))
+    db.commit()
+    _grant(db, task)
+    monkeypatch.setattr(ex, "ready_head", lambda t: SHA)
+    real_denial, real_execute = ex.grant_denial, ex.execute
+    monkeypatch.setattr(ex, "grant_denial", lambda d, t, h, now=None, **k: None if t.key == "TASK-0069"
+                        else real_denial(d, t, h, now, **k))
+    monkeypatch.setattr(ex, "execute", lambda d, t, **kw: {"outcome": "REFUSED", "reason": "CI failed"}
+                        if t.key == "TASK-0069" else real_execute(d, t, **kw))
+    out = _tick(db, gh)
+    assert [(o["task"], o["outcome"]) for o in out] == [("TASK-0069", "REFUSED"), ("TASK-0070", "MERGED")]
+
+
+def test_a_refused_token_github_would_not_revoke_reaches_the_desk_and_minting_cools_down(host):
+    db, task, gh = host
+    _grant(db, task)
+    mints = []
+    def mint():
+        mints.append(1)
+        err = stage_c_merge_app.AppAuthError("the installation token carries other permissions; the minted token was "
+                                              "NOT revoked (HTTP_500)")
+        err.unrevoked = {"failure": "HTTP_500", "expires_by": FUTURE.isoformat()}
+        raise err
+    monkeypatch_mint = stage_c_merge_app.installation_token
+    stage_c_merge_app.installation_token = mint
+    try:
+        assert [o["outcome"] for o in _tick(db, gh)] == ["APP_AUTH_FAILED"]
+        assert [o["outcome"] for o in _tick(db, gh)] == []                 # cooling down: no new token is minted
+    finally:
+        stage_c_merge_app.installation_token = monkeypatch_mint
+    assert len(mints) == 1 and gh.calls == []
+    assert [a["kind"] for a in ex.attention(db)] == ["merge_token"]
+    assert "improvement.merge_executor.token_revoke_failed" in _actions(db)
+    assert ex.grant_denial(db, task, SHA) is None                          # the grant was never spent

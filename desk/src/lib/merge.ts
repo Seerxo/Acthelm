@@ -32,3 +32,13 @@ export const nextStep = (g: Pick<MergeGrant, "executor" | "expires_at">): string
   g.executor === "enabled"
     ? `Merge authorized until ${g.expires_at}. The merge host merges it within a minute and records it.`
     : `Merge authorized until ${g.expires_at}, but this host has no merge executor: merge the PR yourself (scripts/merge-pr).`
+
+/** What a revocation did (POST /tasks/{key}/merge/revoke). A call already in flight finished before the revocation
+ *  landed (they serialize on the grant); its outcome is GitHub's, so it is reported, never assumed. */
+export const revokeOutcome = (r: { revoked: boolean; attempt: string | null }): string =>
+  !r.revoked ? "Nothing to revoke: no live merge authorization for this task."
+    : r.attempt === null ? "Merge authorization revoked before any merge started."
+    : r.attempt === "IN_FLIGHT" || r.attempt === "UNRESOLVED"
+      ? "Revoked, but a merge call had already started: its outcome is not settled yet and is shown under Needs you."
+    : r.attempt === "MERGED" ? "Revoked after the merge had already completed on GitHub."
+    : "Revoked; the merge was not made."

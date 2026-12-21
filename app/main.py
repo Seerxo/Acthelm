@@ -871,7 +871,7 @@ def merge_task(key: str, body: schemas.MergeRequest, request: Request, db: Sessi
         db.rollback()
         raise HTTPException(422, str(e))
     return {"task": key, "state": "MERGE_AUTHORIZED", "head_sha": grant["head_sha"], "expires_at": grant["expires_at"],
-            "issued_by": grant["issued_by"], "executor": "enabled" if stage_c_merge_executor.enabled() else "disabled"}
+            "issued_by": grant["issued_by"], "executor": stage_c_merge_executor.host_state(db)}
 
 
 @app.post("/tasks/{key}/merge/revoke")
@@ -879,7 +879,11 @@ def revoke_merge(key: str, request: Request, db: Session = Depends(get_db)) -> d
     """Withdrawing merge authority is the safe direction: the founder or a host operator."""
     who = approval_identity.principal_of(request)
     try:
-        return {"revoked": stage_c_merge_executor.revoke_grant(db, key, actor=who.id)}
+        revoked = stage_c_merge_executor.revoke_grant(db, key, actor=who.id)
+        attempt = stage_c_merge_executor.attempt_of(db, key) or {}
+        # A revocation stops any merge call not yet made. One already in flight finished before this returned (they
+        # serialize on the grant); its outcome is GitHub's and is shown here, never assumed.
+        return {"revoked": revoked, "attempt": attempt.get("state")}
     except PermissionError:
         raise HTTPException(403, "only the founder or a host operator may revoke a merge grant")
 
