@@ -34,8 +34,12 @@ test("the next step says whether a merge executor exists", () => {
 
 test("a revocation reports what happened to a merge already started, never assumes it", () => {
   assert.match(revokeOutcome({ revoked: true, attempt: null }), /before any merge started/)
-  assert.match(revokeOutcome({ revoked: true, attempt: "IN_FLIGHT" }), /not settled yet/)
-  assert.match(revokeOutcome({ revoked: true, attempt: "UNRESOLVED" }), /not settled yet/)
+  // A spent grant: a call not yet made will not be made; one made is settled from GitHub. Never "it merged" or "it didn't".
+  for (const a of ["IN_FLIGHT", "UNRESOLVED"]) {
+    assert.match(revokeOutcome({ revoked: true, attempt: a }), /not yet made will not be made/)
+    assert.match(revokeOutcome({ revoked: true, attempt: a }), /settled from GitHub/)
+  }
+  assert.match(revokeOutcome({ revoked: true, attempt: "MERGED_UNRECORDED" }), /Handed to your merge review/)
   assert.match(revokeOutcome({ revoked: true, attempt: "MERGED" }), /already completed/)
   assert.match(revokeOutcome({ revoked: true, attempt: "NOT_MERGED" }), /was not made/)
   assert.match(revokeOutcome({ revoked: false, attempt: null }), /Nothing to revoke/)

@@ -32,7 +32,7 @@ export interface MergeGrant { task: string; state: string; head_sha: string; exp
 export const nextStep = (g: Pick<MergeGrant, "executor" | "expires_at">): string => {
   const until = `Merge authorized until ${g.expires_at}`
   switch (g.executor) {
-    case "enabled": return `${until}. The merge host merges it within a minute and records it.`
+    case "enabled": return `${until}. The merge host merges it within a minute if the merge gate still passes; a refusal is shown under Needs you.`
     case "paused": return `${until}, but agents are paused: nothing merges until they are resumed.`
     case "cooling": return `${until}. The merge App failed to authenticate; the host retries in a few minutes.`
     case "github_unreadable": return `${until}, but the merge host cannot read GitHub: nothing merges until it can.`
@@ -46,6 +46,7 @@ export const revokeOutcome = (r: { revoked: boolean; attempt: string | null }): 
   !r.revoked ? "Nothing to revoke: no live merge authorization for this task."
     : r.attempt === null ? "Merge authorization revoked before any merge started."
     : r.attempt === "IN_FLIGHT" || r.attempt === "UNRESOLVED"
-      ? "Revoked, but a merge call had already started: its outcome is not settled yet and is shown under Needs you."
+      ? "Revoked after the grant was spent: a merge call not yet made will not be made; one already made is settled from GitHub, and shown under Needs you until it is."
+    : r.attempt === "MERGED_UNRECORDED" ? "Handed to your merge review: GitHub shows it merged, and it is held as not recorded."
     : r.attempt === "MERGED" ? "Revoked after the merge had already completed on GitHub."
     : "Revoked; the merge was not made."

@@ -65,6 +65,11 @@ credential (no `GH_TOKEN`; `tests/test_c6_merge.py::test_merge_service_has_no_gi
 | Profile-gated, off by default | the service has `profiles: ["stage-c-merge"]`; `ENABLE_STAGE_C_MERGE_EXECUTOR` defaults to false and is ignored without App id, installation id and key |
 
 Residual: root on the host, and any host process in the dedicated group, can read the key. Keep that group empty.
+Residual: the merge host runs as the worker image's uid 10001, like the worker and the coder; while `gh` runs, its
+environment holds the short-lived token, readable to a host process of that uid. The key file is protected by its group.
+Assumption: `main` has no merge queue and no auto-merge (the planned rulesets add neither): GitHub's merge is then
+synchronous, which settling NOT_MERGED from a still-open PR after the bounded call relies on. Adding a merge queue
+needs this executor changed first.
 Residual: if the token request itself times out after GitHub minted a token, that token is unknown to the host and
 cannot be revoked; it was never held by any process and expires within the hour.
 
@@ -89,8 +94,8 @@ the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing on
    `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
    `ENABLE_STAGE_C_MERGE_EXECUTOR=false`; start the service with the `stage-c-merge` profile in the next release.
 4. Verify before enabling: a merge attempt without the grant does nothing; with the key absent the executor refuses
-   (`APP_AUTH_FAILED`, the grant stays unspent); a revoked token is rejected by GitHub; with the executor enabled and
-   no grant, the Desk shows the merge host `enabled` (a fresh heartbeat and a working read token), not
-   `github_unreadable`; if GitHub answers a token request with other permissions than the table, it is refused (fix
+   (the read token cannot be minted first: the grant stays unspent and the Desk shows the merge host
+   `github_unreadable`); a revoked token is rejected by GitHub; with the executor enabled and no grant, the Desk shows
+   `enabled` within 10 minutes (an idle host proves its read token that often), not `github_unreadable`; if GitHub answers a token request with other permissions than the table, it is refused (fix
    the App's permissions, never the check). Then set
    `ENABLE_STAGE_C_MERGE_EXECUTOR=true` and restart only `company-stage-c-merge`.

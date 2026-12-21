@@ -867,6 +867,9 @@ def merge_task(key: str, body: schemas.MergeRequest, request: Request, db: Sessi
     try:
         grant = stage_c_merge_executor.issue_grant(db, task, body.head_sha, body.typed_head, founder=who.id,
                                                    ttl=timedelta(minutes=body.minutes))
+    except PermissionError as e:
+        db.rollback()
+        raise HTTPException(403, str(e))
     except ValueError as e:
         db.rollback()
         raise HTTPException(422, str(e))
