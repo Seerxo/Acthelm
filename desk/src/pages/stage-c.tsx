@@ -14,7 +14,7 @@ import {
 import { cn } from "@/lib/utils"
 import { useDesk, useNow } from "@/state"
 import { EmptyState, Facts, FigureStrip, Muted, PageHeader, Panel, PanelEmpty, Section, Status, TaskKey } from "@/components/desk"
-import { RevokeStanding } from "@/components/controls"
+import { AcceptHost, RevokeStanding } from "@/components/controls"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 
@@ -97,14 +97,14 @@ export function StageCPage() {
     {header}
     {failure && <p role="alert" className="text-[13px] text-warning">Refresh failed ({failure.message}); showing the last read, marked stale.</p>}
     {!state.version_ok && <Note>This API reports a contract version this Desk does not know. Fields it could not read show as unknown.</Note>}
-    <Overview s={state} />
+    <Overview s={state} onChanged={() => void read()} />
     <StandingPanel s={state} onRevoked={() => void read()} />
     <Pipeline tasks={state.tasks} />
     <MetricsPanel s={state} />
   </>
 }
 
-function Overview({ s }: { s: StageCState }) {
+function Overview({ s, onChanged }: { s: StageCState; onChanged: () => void }) {
   const rt = s.runtime
   const running = s.tasks?.filter(t => t.status === "IN_PROGRESS") ?? null
   const last = lastReadyPr(s)
@@ -138,7 +138,8 @@ function Overview({ s }: { s: StageCState }) {
           ["Worker commit", <Sha key="w" s={rt.worker_sha} />],
           ["Reasoner commit", <Sha key="rs" s={rt.reasoner_sha} />],
           ["Drift", <Badge key="d" v={driftView(rt)} />],
-          ["Host acceptance", <span key="ac" className="flex flex-wrap items-center gap-2"><Badge v={acceptanceView(rt.acceptance.valid)} /><Sha s={rt.acceptance.source_sha} /></span>],
+          ["Host acceptance", <span key="ac" className="flex flex-wrap items-center gap-2"><Badge v={acceptanceView(rt.acceptance.valid)} /><Sha s={rt.acceptance.source_sha} />
+            <AcceptHost rt={rt} onDone={onChanged} /></span>],
           ["Preflight", <span key="p" className="flex flex-wrap items-center gap-2"><Badge v={preflightView(rt.preflight)} />
             {rt.preflight.checked_at && <Muted>checked {ago(rt.preflight.checked_at)} ago</Muted>}<Sha s={rt.preflight.source_sha} /></span>],
           ["Host facts", <Badge key="hf" v={{ badge: "NOT_VERIFIED", label: "Not verified by the API" }} />],
