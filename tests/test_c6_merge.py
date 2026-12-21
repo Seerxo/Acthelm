@@ -358,7 +358,7 @@ def test_unsettled_attempt_goes_unresolved(host):
 
 def test_open_pr_never_assumed_unmerged(host):
     """Preflight finding on 19c7ddb: a request GitHub received may still complete, so an open PR after a timed-out call
-    settles nothing; the attempt stays open (no new grant) until GitHub shows it closed (or merged, or moved)."""
+    settles nothing; the attempt stays open (no new grant), also once the PR is closed (it can be reopened)."""
     db, task, _ = host
     gh = GitHub(_ready()[2], rc=124, completes=False)
     t0 = datetime.now(timezone.utc)
@@ -373,7 +373,9 @@ def test_open_pr_never_assumed_unmerged(host):
         _grant(db, task)                                                               # no new grant while it is open
     gh.facts["state"] = "closed"                                                       # the founder closes the PR
     out = ex.tick(db, facts_fn=gh.read, merge_fn=gh.merge, now=later)
-    assert [o["outcome"] for o in out] == ["NOT_MERGED"] and len(gh.calls) == 1
+    assert [o["outcome"] for o in out] == ["UNRESOLVED"] and len(gh.calls) == 1
+    with pytest.raises(ValueError, match="no settled outcome"):
+        _grant(db, task)
 
 
 def test_exit_code_never_settles(host):
@@ -384,13 +386,20 @@ def test_exit_code_never_settles(host):
     assert out["outcome"] == "UNKNOWN" and ex.attempt_of(db, task.key)["state"] == "IN_FLIGHT"
 
 
-def test_moved_head_not_merged(host):
+def test_moved_head_settles_nothing(host):
+    """Binding review of 7695e99: a different head does not prove a pending request cannot complete (the branch can move
+    back first). The attempt stays open, also when the PR is then closed."""
     db, task, _ = host
     gh = GitHub(_ready()[2], rc=124, completes=False)
     _grant(db, task)
     assert _run(db, task, gh)["outcome"] == "UNKNOWN"
     gh.facts["head_sha"] = "f" * 40                                                    # the branch was pushed again
-    assert [o["outcome"] for o in _tick(db, gh)] == ["NOT_MERGED"]
+    assert [o["outcome"] for o in _tick(db, gh)] == ["UNKNOWN"]
+    assert ex.attempt_of(db, task.key)["state"] in ex.ATTEMPT_OPEN
+    with pytest.raises(ValueError):
+        _grant(db, task)                                                               # still no new grant
+    gh.facts["state"] = "closed"
+    assert [o["outcome"] for o in _tick(db, gh)] == ["UNKNOWN"]
 
 
 def test_failures_reach_desk_queue(host):
@@ -732,7 +741,8 @@ def test_desk_action_follows_host_state(ready):
     assert "merge host is disabled" in ex.attention(db, now=later)[0]["action"]       # no heartbeat
     ex._heartbeat(db, later)
     db.commit()
-    assert "keeps reading the PR" in ex.attention(db, now=later)[0]["action"]
+    action = ex.attention(db, now=later)[0]["action"]
+    assert "disabled" not in action and "scripts/merge-pr" in action and "close it, then revoke" in action
 
 
 def test_attempt_settled_when_recorded_elsewhere(ready):
@@ -848,7 +858,7 @@ def test_revoked_token_not_shown(ready):
 
 def test_crash_mid_call_stays_open_until_github(ready):
     """No call_returned_at (the host died in the call): however long ago, a PR GitHub still shows open at the same head
-    settles nothing (the request may still complete); GitHub closing it settles it, with no new call."""
+    settles nothing (the request may still complete), and neither does GitHub closing it; never a new call."""
     db, task, gh = ready
     t0 = datetime.now(timezone.utc)
     _grant(db, task, now=t0)
@@ -866,7 +876,7 @@ def test_crash_mid_call_stays_open_until_github(ready):
     gh.facts["state"] = "closed"
     out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
                      sleep=lambda s: None, now=long_after)
-    assert out["outcome"] == "NOT_MERGED" and gh.calls == []
+    assert out["outcome"] == "UNRESOLVED" and gh.calls == []
 
 
 def test_revoke_hands_unrecorded_merge_to_founder(ready, monkeypatch):
@@ -992,8 +1002,7 @@ def _intents(db):
 
 
 def test_crash_token_survives_settlement(ready):
-    """The binding review's case: the host dies after minting; reconciliation later settles the attempt NOT_MERGED.
-    The token may still be valid, so the Desk keeps showing it until its latest expiry, then never again."""
+    """The binding review's case: the host dies after minting; the attempt later settles or is replaced. The token may still be valid, so the Desk keeps showing it until its latest expiry, then never again."""
     db, task, gh = ready
     t0 = datetime.now(timezone.utc)
     _grant(db, task, now=t0)
@@ -1004,10 +1013,8 @@ def test_crash_token_survives_settlement(ready):
                     revoke_fn=lambda t: (_ for _ in ()).throw(SystemExit("killed again")), sleep=lambda s: None, now=t0)
     db.rollback()
     later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=5)
-    gh.facts["state"] = "closed"                                                         # settled by GitHub: closed
-    out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
-                     sleep=lambda s: None, now=later)
-    assert out["outcome"] == "NOT_MERGED" and ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
+    ex._set_attempt(db, ex._grant_row(db, task.key, lock=True), task, state="NOT_MERGED", no_call=True, reason="x")
+    db.commit()
     assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]          # still shown after settling
     _grant(db, task, now=later)                                                          # a new grant replaces the attempt
     assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]          # ... and it is still shown
@@ -1090,8 +1097,7 @@ def test_failed_revoke_shown_past_github_expiry(ready):
 
 
 def test_late_check_binds_the_spent_grant(ready):
-    """Binding review of 1b3e3ba: reconciliation settles the attempt (head moved) while this pass prepares its call, a
-    new grant replaces it and the head is restored. The pass must not merge under the replacement grant, and must not
+    """Binding review of 1b3e3ba: the attempt is settled while this pass prepares its call and a new grant replaces it. The pass must not merge under the replacement grant, and must not
     touch the replacement's state. (The race is injected at the pre-call GitHub read, the last point outside the locks.)"""
     db, task, gh = ready
     _grant(db, task)
@@ -1100,8 +1106,8 @@ def test_late_check_binds_the_spent_grant(ready):
         reads["n"] += 1
         if reads["n"] == 2:                                   # the read right before the call: the race happens here
             row = ex._grant_row(db, task.key, lock=True)
-            ex._set_attempt(db, row, task, state="NOT_MERGED", settled_at=datetime.now(timezone.utc).isoformat(),
-                            reason="reconciliation: the PR head moved")
+            ex._set_attempt(db, row, task, state="NOT_MERGED", no_call=True,
+                            settled_at=datetime.now(timezone.utc).isoformat(), reason="another pass refused before its call")
             db.commit()
             _grant(db, task)                                  # the founder grants again; the head is back
             db.commit()
@@ -1120,7 +1126,7 @@ def test_stale_settle_never_judges_newer_attempt(ready):
     db.commit()
     old = ex._ident(ex.attempt_of(db, task.key))
     row = ex._grant_row(db, task.key, lock=True)                          # A settles elsewhere; the founder grants B
-    ex._set_attempt(db, row, task, state="NOT_MERGED", settled_at=datetime.now(timezone.utc).isoformat(), reason="x")
+    ex._set_attempt(db, row, task, state="NOT_MERGED", no_call=True, reason="x")
     db.commit()
     _grant(db, task)
     assert ex._spend(db, task, SHA, None, "acthelm-stagec-merge[bot]", "auth-b", "spend-b") is None
@@ -1130,8 +1136,11 @@ def test_stale_settle_never_judges_newer_attempt(ready):
     assert out["outcome"] == "SUPERSEDED"
     a = ex.attempt_of(db, task.key)
     assert a["spend_id"] == "spend-b" and a["state"] == "IN_FLIGHT"
-    out = ex._settle(db, task, 7, SHA, moved, now=None, ident=ex._ident(a))    # its own facts do settle it
-    assert out["outcome"] == "NOT_MERGED"
+    closed = {**moved, "state": "closed"}
+    assert ex._settle(db, task, 7, SHA, closed, now=None, ident=old)["outcome"] == "SUPERSEDED"
+    assert "pr_state" not in ex.attempt_of(db, task.key)                  # nothing of A's facts lands on B
+    out = ex._settle(db, task, 7, SHA, closed, now=None, ident=ex._ident(a))   # its own facts are B's, and settle nothing
+    assert out["outcome"] == "UNKNOWN" and ex.attempt_of(db, task.key)["pr_state"] == "closed"
 
 
 def test_stale_merged_facts_never_settle_newer(ready):
@@ -1142,7 +1151,7 @@ def test_stale_merged_facts_never_settle_newer(ready):
     db.commit()
     old = ex._ident(ex.attempt_of(db, task.key))
     row = ex._grant_row(db, task.key, lock=True)
-    ex._set_attempt(db, row, task, state="NOT_MERGED", settled_at=datetime.now(timezone.utc).isoformat(), reason="x")
+    ex._set_attempt(db, row, task, state="NOT_MERGED", no_call=True, reason="x")
     db.commit()
     _grant(db, task)
     assert ex._spend(db, task, SHA, None, "acthelm-stagec-merge[bot]", "auth-b", "spend-b") is None
@@ -1200,3 +1209,195 @@ def test_operator_can_revoke_merge_grant(env):   # noqa: F811
     trusted caller and reaches the revocation handler, which records the operator as the actor."""
     r = _c(host="127.0.0.1").post("/tasks/TASK-0045/merge/revoke")
     assert r.status_code == 200 and r.json() == {"revoked": False, "attempt": None}
+
+
+# ---------------------------------------------------------------- only a merge settles a call; only "no call" frees a grant
+def _lost_call(db, task, gh):
+    """A merge call whose answer never came; GitHub does not show the merge (yet)."""
+    gh.completes, gh.rc = False, 124
+    _grant(db, task)
+    assert _run(db, task, gh)["outcome"] == "UNKNOWN" and len(gh.calls) == 1
+
+
+def _refused(db, task):
+    with pytest.raises(ValueError, match="no settled outcome"):
+        _grant(db, task)
+
+
+def _merge_lands(gh):
+    gh.facts.update(state="closed", merged=True, merged_by=BOT, merge_commit=MERGE)
+
+
+def test_close_reopen_late_merge(host):
+    """Closing proves nothing: the PR is closed, reopened, and the first request then completes. No grant was accepted
+    anywhere in between, there was one call, and the merge is recorded against the grant that made it."""
+    db, task, gh = host
+    _lost_call(db, task, gh)
+    for state in ("closed", "open", "closed", "open"):
+        gh.facts["state"] = state
+        assert [o["outcome"] for o in _tick(db, gh)] == ["UNKNOWN"]
+        _refused(db, task)
+    _merge_lands(gh)
+    out = _tick(db, gh)
+    assert [o["outcome"] for o in out] == ["MERGED"] and out[0]["authorized_by_grant"] is True and len(gh.calls) == 1
+    with pytest.raises(ValueError):
+        _grant(db, task)                                                               # merged: still never a new grant
+
+
+def test_move_close_restore_reopen(host):
+    """The worst order: head moved, PR closed at the other head, head restored, PR reopened, then the merge lands."""
+    db, task, gh = host
+    _lost_call(db, task, gh)
+    for change in ({"head_sha": "f" * 40}, {"state": "closed"}, {"head_sha": SHA}, {"state": "open"}):
+        gh.facts.update(change)
+        assert [o["outcome"] for o in _tick(db, gh)] == ["UNKNOWN"]
+        _refused(db, task)
+    _merge_lands(gh)
+    assert [o["outcome"] for o in _tick(db, gh)] == ["MERGED"] and len(gh.calls) == 1
+
+
+UNPROVEN = (
+    None, "x", {}, {"state": "IN_FLIGHT"}, {"state": "UNRESOLVED"}, {"state": "UNRESOLVED", "pr_state": "closed"},
+    {"state": "MERGED"}, {"state": "MERGED_UNRECORDED"}, {"state": "NOT_MERGED"}, {"state": "NEW_STATE", "no_call": True},
+    {"state": "NOT_MERGED", "no_call": "yes"})
+
+
+def test_grant_needs_no_call_proof(ready):
+    """One test over every state (not parametrized: the release test-id budget is shared with the whole repository)."""
+    db, task, _ = ready
+    _grant(db, task)
+    for attempt in UNPROVEN:
+        row = ex._grant_row(db, task.key, lock=True)
+        row.value = {**row.value, "consumed_at": "2026-01-01T00:00:00+00:00", "attempt": attempt}
+        db.commit()
+        _refused(db, task)
+        assert ex._grant_row(db, task.key).value["attempt"] == attempt, attempt        # the evidence is untouched
+
+
+def test_no_call_frees_the_grant(ready):
+    """A refusal before the call is proven: a new grant works, and only that branch writes the proof."""
+    db, task, gh = ready
+    _grant(db, task)
+    reads = []
+    def read(number):
+        reads.append(number)
+        if len(reads) == 2:
+            raise RuntimeError("GitHub down")
+        return gh.read(number)
+    ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert ex.attempt_of(db, task.key)["no_call"] is True and gh.calls == []
+    _grant(db, task)
+    assert _run(db, task, gh)["outcome"] == "MERGED" and "no_call" not in ex.attempt_of(db, task.key)
+
+
+def test_crash_after_spend_keeps_blocking(host):
+    """The host dies between the spend and the call: nobody can prove no call was made, so no grant is accepted."""
+    db, task, gh = host
+    _grant(db, task)
+    assert ex._spend(db, task, SHA, None, BOT, "auth", "spend") is None
+    db.commit()
+    assert [o["outcome"] for o in _tick(db, gh)] == ["UNKNOWN"] and gh.calls == []
+    _refused(db, task)
+
+
+def test_founder_merge_settles_unresolved(host):
+    """Recovery 1: the founder merges the PR; the host records it, also after it was closed and reopened."""
+    db, task, gh = host
+    _lost_call(db, task, gh)
+    gh.facts["state"] = "closed"
+    _tick(db, gh)
+    gh.facts.update(state="closed", merged=True, merged_by="semihbugrasezer", merge_commit=MERGE)
+    assert [o["outcome"] for o in _tick(db, gh)] == ["MERGED"] and ex.attention(db) == []
+
+
+def _late(db):
+    return ex.attention(db, now=datetime.now(timezone.utc) + ex.STALE_IN_FLIGHT + timedelta(seconds=5))
+
+
+def test_retire_closed_attempt(host):
+    """Recovery 2, all in the Desk: close the PR, revoke. The task is abandoned and never accepts a grant; the host keeps
+    watching, so a reopened PR and a late merge are both shown again."""
+    db, task, gh = host
+    _lost_call(db, task, gh)
+    assert ex.revoke_grant(db, task.key, actor=FID) is True                            # PR open: revoked, not retired
+    assert "retired_at" not in ex.attempt_of(db, task.key) and ex.ready_head(task) == SHA
+    assert ex._retire(db, task.key, actor=FID, reason="x") is False                    # re-checked under the lock too
+    gh.facts["state"] = "closed"
+    _tick(db, gh)
+    assert "does not prove" in _late(db)[0]["action"] and "Revoke the merge authorization" in _late(db)[0]["action"]
+    assert ex.revoke_grant(db, task.key, actor=FID) is True                            # already revoked: now retires it
+    a = ex.attempt_of(db, task.key)
+    assert a["retired_at"] and a["state"] in ex.ATTEMPT_OPEN and _late(db) == []
+    assert task.context["improvement"]["stage"] == "ABANDONED" and "stage-c.merge-attempt.retired" in _actions(db)
+    with pytest.raises(ValueError):
+        _grant(db, task)
+    _tick(db, gh)
+    assert _late(db) == []
+    gh.facts["state"] = "open"
+    _tick(db, gh)
+    assert "reopened" in _late(db)[0]["title"]
+    _merge_lands(gh)
+    assert [o["outcome"] for o in _tick(db, gh)] == ["UNRECORDED"] and len(gh.calls) == 1
+    assert "merged on GitHub, not recorded" in _late(db)[0]["title"] and "acknowledges" in _late(db)[0]["action"]
+    assert ex.revoke_grant(db, task.key, actor=FID) is True and _late(db) == []        # acknowledged
+
+
+def test_operator_cannot_retire(host):
+    db, task, gh = host
+    _lost_call(db, task, gh)
+    gh.facts["state"] = "closed"
+    _tick(db, gh)
+    assert ex.revoke_grant(db, task.key, actor="operator:host") is True                # withdraws authority only
+    assert "retired_at" not in ex.attempt_of(db, task.key) and task.context["improvement"]["stage"] == "READY_TO_MERGE"
+
+
+def test_worker_defers_closed_attempt(host):
+    """A closed PR with an unsettled call is still the executor's: the worker neither abandons nor judges it."""
+    from app import stage_c_worker
+    db, task, gh = host
+    _lost_call(db, task, gh)
+    gh.facts["state"] = "closed"
+    _tick(db, gh)
+    assert stage_c_worker._merge_attempt_open(db, task.key) is True
+
+
+def test_pg_retire_waits_for_call():
+    """A founder's retirement and a new grant race a merge that is landing: the locks serialize them, the merge wins,
+    and neither abandons a merged task nor replaces its attempt."""
+    import threading
+    import time as _time
+    from sqlalchemy.orm import Session as _S
+    engine = _pg_engine()
+    try:
+        db, task, facts = _ready(engine)
+        db.commit()
+        gh = GitHub(facts)
+        _lost_call(db, task, gh)
+        gh.facts["state"] = "closed"
+        ident = ex._ident(ex.attempt_of(db, task.key))
+        assert ex._settle(db, task, 7, SHA, gh.read(7), now=None, ident=ident)["outcome"] == "UNKNOWN"
+        ex._grant_row(db, task.key, lock=True)                                         # the executor holds both locks
+        got, key, tid = {}, task.key, task.id
+        def founder(name, fn):
+            with _S(engine) as other:
+                try:
+                    got[name] = fn(other)
+                except Exception as exc:  # noqa: BLE001
+                    got[name] = type(exc).__name__
+        ths = [threading.Thread(target=founder, args=("retire", lambda o: ex.revoke_grant(o, key, actor=FID))),
+               threading.Thread(target=founder, args=("grant", lambda o: ex.issue_grant(o, o.get(models.Task, tid), SHA, SHA,
+                                                                                        founder=FID)))]
+        [t.start() for t in ths]
+        _time.sleep(1)
+        assert got == {}                                                               # both wait
+        ex._set_attempt(db, ex._grant_row(db, key), task, merged_on_github=True, merge_commit=MERGE)
+        db.commit()
+        [t.join(20) for t in ths]
+        db.expire_all()
+        a = ex.attempt_of(db, key)
+        assert got == {"retire": True, "grant": "ValueError"} and a["state"] == "MERGED_UNRECORDED" and "retired_at" not in a
+        assert task.context["improvement"]["stage"] == "READY_TO_MERGE"                # the worker's merge review takes it
+    finally:
+        db.close()
+        models.Base.metadata.drop_all(engine)
+        engine.dispose()

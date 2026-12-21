@@ -21,12 +21,13 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
   PR with an open attempt to the executor, so both never judge one merge.
 - Revocation: the final grant re-read takes the grant row lock and holds it through the call. A revocation before it
   prevents the call; one during it waits for the bounded call, then lands. The call's outcome is GitHub's.
-- Settling: only from GitHub's PR state. MERGED when GitHub shows it merged (recorded once; if another path such as
-  scripts/merge-pr recorded it, only the attempt is settled). NOT_MERGED when the PR is closed, its head moved, GitHub
-  still shows it open well after the call returned, or a failure known locally happened before the call (GitHub
-  unreadable, the gate refusing). An exit code alone settles nothing. Otherwise IN_FLIGHT, then UNRESOLVED after 24 h;
-  both stay in the Desk's Needs you and block a new grant; the host keeps reading GitHub for both. A merge GitHub shows
-  that cannot be recorded stays open with the refusal shown, and is never merged again.
+- Settling: once the merge call may have been made, only GitHub showing the PR merged settles the attempt (recorded once;
+  if another path such as scripts/merge-pr recorded it, only the attempt is settled). An open PR, a moved or restored
+  head, a closed PR (it can be reopened), an exit code and elapsed time settle nothing. The attempt stays IN_FLIGHT, then
+  UNRESOLVED after 24 h; both are shown in the Desk's Needs you, and the host keeps reading GitHub for both. A merge
+  GitHub shows that cannot be recorded stays open with the refusal shown, and is never merged again.
+- NOT_MERGED means only that the host knows it made no call (GitHub unreadable, or the gate, task or grant refusing,
+  after the spend and before the call). It is the only spent attempt after which a new grant is accepted for the task.
 - The Desk reports the merge host's own heartbeat: enabled, disabled (no fresh heartbeat), paused (agents paused:
   nothing runs, reconciliation included), cooling (an App auth failure: no MERGE token is minted for 5 minutes; reads of open attempts go on) or
   github_unreadable (its last reads failed).
@@ -34,7 +35,8 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
 GitHub's own gate is unchanged: `main` stays protected, required checks still apply, the App is on no bypass list and
 cannot approve a PR. If `main` requires an approving or Code Owner review (`.github/CODEOWNERS` names the founder for
 `.github/`, `agents/`, the release, auth and signer files), GitHub refuses the App's merge until that review exists: the
-grant is spent before the call, so the founder then approves in GitHub and grants again. Merging without GitHub at all
+grant is spent before the call and a refusal cannot be told from a lost answer, so no new grant follows it. Approve the PR
+in GitHub BEFORE authorizing the merge in the Desk; after such a refusal, merge it yourself (recovery 1 below). Merging without GitHub at all
 needs a founder decision on branch protection; this code does not change it. Every other merge path (scripts/merge-pr, the GitHub UI) still needs the founder's own merge to be
 recorded as authorized: `stage_c_merge_gate.complete` accepts the App's login only when the executor passes it.
 
@@ -68,9 +70,11 @@ Residual: root on the host, and any host process in the dedicated group, can rea
 The merge host runs as its own uid 10004 (no other service, the coder included, uses it) in its own container and
 PID namespace; while `gh` runs, its environment holds the short-lived token, readable only to that uid or root.
 The key file is protected by its group.
-A merge attempt is settled only by what GitHub shows: merged (recorded), closed, or a different head (not merged).
-A PR that stays open after a call that timed out or failed is never assumed unmerged: the attempt stays UNRESOLVED in
-the Desk and no new grant is accepted; close the PR (or merge it yourself with scripts/merge-pr) to settle it.
+Recovery for an unsettled attempt (no new grant is ever accepted for that task); one of:
+1. Merge the PR yourself (scripts/merge-pr or GitHub). The merge host records it from GitHub.
+2. Give up on it: close the PR, wait for Needs you to say the PR is closed, then press "Revoke merge authorization" on
+   the task in the Desk. The task becomes ABANDONED; continue in a new task (an abandoned task cannot publish again).
+   Do not reopen the old PR. The host keeps watching it: a reopened PR or a late merge is shown in Needs you.
 A merge-token INTENT record is committed before each mint and removed only when GitHub confirms the revocation (or
 nothing was minted). A host that stops anywhere in between leaves it, and the Desk shows "merge token may be unrevoked"
 until the latest expiry such a token can have, whatever happens to the attempt or the grant afterwards; this covers a

@@ -886,7 +886,8 @@ def revoke_merge(key: str, request: Request, db: Session = Depends(get_db)) -> d
         attempt = stage_c_merge_executor.attempt_of(db, key) or {}
         # A revocation stops any merge call not yet made. One already in flight finished before this returned (they
         # serialize on the grant); its outcome is GitHub's and is shown here, never assumed.
-        return {"revoked": revoked, "attempt": attempt.get("state")}
+        return {"revoked": revoked, "attempt": "RETIRED" if attempt.get("retired_at") and attempt.get("state") in
+                stage_c_merge_executor.ATTEMPT_OPEN else attempt.get("state")}
     except PermissionError:
         raise HTTPException(403, "only the founder or a host operator may revoke a merge grant")
 

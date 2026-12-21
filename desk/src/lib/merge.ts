@@ -47,6 +47,8 @@ export const revokeOutcome = (r: { revoked: boolean; attempt: string | null }): 
     : r.attempt === null ? "Merge authorization revoked before any merge started."
     : r.attempt === "IN_FLIGHT" || r.attempt === "UNRESOLVED"
       ? "Revoked after the grant was spent: a merge call not yet made will not be made; one already made is settled from GitHub, and shown under Needs you until it is."
+    : r.attempt === "RETIRED"
+      ? "Merge attempt retired: this task is abandoned and accepts no new merge authorization. Continue in a new task and do not reopen the PR; a late merge is still shown under Needs you."
     : r.attempt === "MERGED_UNRECORDED" ? "Handed to your merge review: GitHub shows it merged, and it is held as not recorded."
     : r.attempt === "MERGED" ? "Revoked after the merge had already completed on GitHub."
     : "Revoked; the merge was not made."

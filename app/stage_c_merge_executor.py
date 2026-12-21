@@ -10,7 +10,7 @@ Authority, in the order the executor checks it (any miss refuses; nothing here w
   3. authorize again right before the merge call (the re-check merge-pr makes; it must return the same authorization id).
 The merge call is bounded (timeout -k) like scripts/merge-pr. Before it, the spent grant and a durable merge ATTEMPT are
 committed; the call runs under the grant row's lock so revocation serializes with it; afterwards GitHub's PR state settles
-the attempt (MERGED / NOT_MERGED), and anything ambiguous stays IN_FLIGHT, then UNRESOLVED, visible in the Desk and never
+the attempt only when it shows the merge; anything else stays IN_FLIGHT, then UNRESOLVED, visible in the Desk and never
 retried (see "the merge attempt" below for exactly what is and is not guaranteed). Recording goes through
 stage_c_merge_gate.complete, which accepts the App's login as merger only with that durable attempt for the exact head.
 Acthelm never claims who performed the merge beyond GitHub's merged_by.
@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import approval_identity, audit, enums, models, repo_guardian_github, stage_c_ci, stage_c_merge_app, stage_c_merge_gate
+from app import approval_identity, audit, enums, models, repo_guardian_github, stage_c, stage_c_ci, stage_c_merge_app, stage_c_merge_gate
 
 log = logging.getLogger("company.stage_c_merge_executor")
 
@@ -126,9 +126,11 @@ def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founde
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == key).with_for_update()
                     .execution_options(populate_existing=True))
     before = dict(row.value) if row is not None and isinstance(row.value, dict) else None
-    open_attempt = (before or {}).get("attempt") if (before or {}).get("consumed_at") is not None else None
-    if isinstance(open_attempt, dict) and open_attempt.get("state") in ATTEMPT_OPEN:
-        raise ValueError("an earlier merge of this task has no settled outcome; it must be resolved first")
+    # A spent grant is replaced only when it is proven that no merge call was made under it. Every other state, known or
+    # not (open, retired, merged, unrecorded, unreadable), refuses: a request GitHub received may still complete.
+    if (before or {}).get("consumed_at") is not None and not _no_call(before.get("attempt")):
+        raise ValueError("an earlier merge of this task has no settled outcome that proves no merge call was made; no new "
+                         "grant is accepted (merge the PR yourself, or close it and continue in a new task)")
     value = {"task_key": task.key, "action": ACTION, "head_sha": head, "issued_at": now.isoformat(),
              "expires_at": (now + ttl).isoformat(), "issued_by": founder, "consumed_at": None, "revoked_at": None}
     if row is None:
@@ -141,11 +143,41 @@ def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founde
     return value
 
 
+def _no_call(attempt) -> bool:
+    """The one proof that a spent grant reached no merge call: written by the pre-call refusal branch only."""
+    return isinstance(attempt, dict) and attempt.get("state") == "NOT_MERGED" and attempt.get("no_call") is True
+
+
+def _retire(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
+    """The founder gives up on an attempt whose PR the host last saw closed: the task becomes ABANDONED. This claims
+    nothing about the merge: the attempt stays open for the host, and no grant can ever replace it."""
+    row = _grant_row(db, task_key, lock=True)
+    a = (row.value or {}).get("attempt") or {} if row is not None else {}
+    task = db.scalar(select(models.Task).where(models.Task.key == task_key).execution_options(populate_existing=True))
+    if (task is None or a.get("state") not in ATTEMPT_OPEN or a.get("pr_state") != "closed" or a.get("merged_on_github")
+            or a.get("retired_at") or ready_head(task) is None):
+        db.rollback()
+        return False
+    now = _now(None).isoformat()
+    before = dict(row.value)
+    row.value = {**before, "revoked_at": before.get("revoked_at") or now, "attempt": {**a, "retired_at": now}}
+    audit.record(db, actor=actor, action="stage-c.merge-attempt.retired", entity_type="control_state", entity_key=row.key,
+                 reason=reason, before=before, after=row.value, task_id=task.id)
+    stage_c.advance(db, task, "ABANDONED", actor, {"commit": a.get("head"), "reason": "PR closed; the founder retired its "
+                                                   "unresolved merge attempt"})
+    db.commit()
+    return True
+
+
 def revoke_grant(db: Session, task_key: str, *, actor: str, reason: str = "revoked") -> bool:
-    """Withdrawing authority is the safe direction (founder or host operator), as for the coding grant."""
+    """Withdrawing authority is the safe direction (founder or host operator), as for the coding grant. For an unresolved
+    attempt whose PR is closed, the founder's revocation also retires it (_retire)."""
     if not isinstance(actor, str) or not (approval_identity.is_founder_id(actor) or actor.startswith("operator:")):
         raise PermissionError("revocation needs a verified founder or operator identity")
     key = KEY_PREFIX + task_key
+    if (attempt_of(db, task_key) or {}).get("pr_state") == "closed" and approval_identity.is_founder_id(actor) \
+            and _retire(db, task_key, actor=actor, reason=reason):
+        return True
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == key).with_for_update()
                     .execution_options(populate_existing=True))
     if row is None or not isinstance(row.value, dict):
@@ -213,13 +245,16 @@ def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None
 # - GitHub's PR state is the only truth about whether a merge happened. A merge is recorded as AUTHORIZED only with
 #   durable evidence: this task's spent grant carries an open attempt for exactly that head. Any other merge (another
 #   client, another token) keeps the gate's founder-only rule and is never recorded as authorized by the executor.
-# - Ambiguity is never settled optimistically: IN_FLIGHT ends only when GitHub shows the PR merged (MERGED) or, after the
-#   PR is closed unmerged or its head moved off the attempt's head (--match-head-commit can then never merge it):
-#   NOT_MERGED. A PR that merely stays open settles nothing (a request GitHub received may still complete). An exit
-#   code alone never settles anything. A failure known locally (GitHub unreadable, or the gate refusing, after
-#   the spend and before the call) settles NOT_MERGED at once: no call was made. Otherwise it stays IN_FLIGHT for RECONCILE_WINDOW, then UNRESOLVED; the
-#   host keeps reading GitHub for both, so a later merge (by the founder, e.g. merge-pr) or a close settles them. Both
-#   appear in the Desk (attention()); a new grant for the task is refused while one is open.
+# - Ambiguity is never settled optimistically. Once the merge call may have been made, the ONLY thing that settles the
+#   attempt is GitHub showing the PR merged. An open PR, a moved or restored head, a closed PR (it can be reopened), an
+#   exit code and elapsed time prove nothing: a request GitHub received may still complete. The attempt stays IN_FLIGHT
+#   for RECONCILE_WINDOW, then UNRESOLVED, and the host keeps reading GitHub for it.
+# - NOT_MERGED means one thing: this process knows it made no call (a refusal after the spend and before the call). It is
+#   written with no_call=True by that branch only, and it is the only spent attempt a new grant may replace (issue_grant).
+# - Recovery without a new grant: the founder merges the PR (scripts/merge-pr or GitHub) and the host records it; or
+#   closes the PR and revokes the authorization in the Desk, which retires the attempt (revoke_grant): the task becomes
+#   ABANDONED and the work continues as a new task. The host still watches a retired attempt, and a reopened PR or a
+#   late merge is shown in the Desk again (attention()).
 ATTEMPT_OPEN = ("IN_FLIGHT", "UNRESOLVED")
 STALE_IN_FLIGHT = timedelta(seconds=MERGE_CALL_TIMEOUT + KILL_GRACE + VERIFY_TRIES * VERIFY_INTERVAL + 60)
 
@@ -441,10 +476,12 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
     token_action = "The token expires on its own by the time shown; revoke the App installation token if it must end sooner"
     out = [{"task": w["task"], "kind": "merge_token", "title": f"{w['task']}: merge token may be unrevoked",
             "why": w["warning"], "since": None, "action": token_action} for w in active_warnings(db, now)]
-    host = ("The merge host keeps reading the PR: a merge GitHub shows is recorded; closing the PR settles it as not merged"
-            if state in ("enabled", "cooling") else
-            f"The merge host is {state.replace('_', ' ')}: nothing reads this PR until it runs again. "
-            "Closing the PR, or merging it yourself, is settled once it does")
+    host = ("" if state in ("enabled", "cooling") else
+            f"The merge host is {state.replace('_', ' ')}: nothing reads this PR until it runs again. ")
+    todo = {"open": "Merge the PR yourself (scripts/merge-pr) and the host records it; or close it, then revoke the merge "
+                    "authorization here to abandon this task and continue in a new one",
+            "closed": "The PR is closed, which does not prove the merge cannot complete. Revoke the merge authorization here "
+                      "to abandon this task and continue in a new one; do not reopen the PR"}
     for row in db.scalars(select(models.ControlState).where(models.ControlState.key.like(KEY_PREFIX + "%"))
                           .order_by(models.ControlState.key)):
         v = row.value if isinstance(row.value, dict) else {}
@@ -464,14 +501,23 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
             out.append({"task": key, "kind": "merge_outcome", "title": f"{key}: merged on GitHub, not recorded",
                         "why": f"GitHub shows {head} merged, but recording it was refused: {a.get('last_error')}",
                         "since": a.get("started_at"),
-                        "action": "Review the refusal. It is retried for recording each pass and never merged again; "
+                        "action": "Review the merge on GitHub (revert it there if unwanted). The task was abandoned, so it "
+                                  f"cannot be recorded on it; POST /tasks/{key}/merge/revoke acknowledges this item"
+                                  if a.get("retired_at") else
+                                  "Review the refusal. It is retried for recording each pass and never merged again; "
                                   "revoking the merge authorization hands it to your merge review (MERGE_NOT_RECORDED)"})
+        elif a.get("retired_at"):
+            if a.get("pr_state") != "closed":
+                out.append({"task": key, "kind": "merge_outcome", "title": f"{key}: the PR of a retired merge was reopened",
+                            "why": f"the earlier merge call for {head} was never proven dead; while the PR is open it may "
+                                   "still complete", "since": a.get("started_at"), "action": host + "Close the PR again"})
         elif a.get("state") == "UNRESOLVED" or (started is None or now - started > STALE_IN_FLIGHT):
             out.append({"task": key, "kind": "merge_outcome",
                         "title": f"{key}: merge outcome {a.get('state').lower().replace('_', ' ')}",
-                        "why": f"the merge call for {head} was made and GitHub has not shown it merged or settled; nothing "
-                               "is recorded and no new grant is accepted until it is",
-                        "since": a.get("started_at"), "action": host})
+                        "why": f"the merge call for {head} may have been made and GitHub does not show it merged; nothing is "
+                               "recorded, and no new merge authorization is accepted for this task",
+                        "since": a.get("started_at"),
+                        "action": host + todo["closed" if a.get("pr_state") == "closed" else "open"]})
     return out
 
 
@@ -550,7 +596,7 @@ def _ident(a: dict | None) -> tuple:
 
 
 def _settle(db: Session, task: models.Task, number: int, head: str, facts, *, now, ident: tuple) -> dict:
-    """Settle an open attempt from GitHub's PR state only (never from an exit code), conservatively. The facts were read
+    """Settle an open attempt only when GitHub shows the PR merged; nothing else proves an outcome. The facts were read
     for the attempt `ident`; under the row lock nothing is settled unless it is still that attempt, still open (a newer
     attempt is never judged on facts read for an older one). A merge GitHub shows is final and is recorded as such."""
     row = _grant_row(db, task.key, lock=True)
@@ -561,25 +607,18 @@ def _settle(db: Session, task: models.Task, number: int, head: str, facts, *, no
     if facts is not None and facts.get("merged"):
         db.commit()                                     # _record re-reads the attempt and binds its evidence to `ident`
         return _record(db, task, number, head, facts, ident)
-    why = None
-    if facts is not None:
-        if facts.get("state") == "closed":
-            why = "GitHub shows the PR closed unmerged"
-        elif facts.get("head_sha") and facts.get("head_sha") != head:
-            why = "the PR head moved: a merge pinned to the attempt's head can no longer happen"
-        # A PR still open and unmerged settles nothing: a merge request GitHub already received may still complete,
-        # and the call's exit (timeout, crash, gh's exit 1) does not say whether it did. It stays open (UNRESOLVED,
-        # shown in the Desk, no new grant) until GitHub shows it merged, closed, or at another head.
-    if why is not None:
-        _set_attempt(db, row, task, state="NOT_MERGED", settled_at=_now(now).isoformat(), reason=why)
-        db.commit()
-        return {"outcome": "NOT_MERGED", "grant_spent": True, "reason": why}
+    # Not merged now is never "will not merge": an open PR, any head, and a closed PR (it can be reopened) all leave a
+    # request GitHub received able to complete. Whether the PR is closed is kept for the Desk and for _retire only.
+    seen = (facts or {}).get("state")
+    if seen in ("open", "closed") and (seen == "closed") != (a.get("pr_state") == "closed"):
+        _set_attempt(db, row, task, pr_state=seen, reason=f"GitHub shows the PR {seen}, not merged; the outcome stays open")
+        a = row.value["attempt"]
     started = _utc(a.get("started_at"))
     if a.get("state") == "IN_FLIGHT" and (started is None or _now(now) - started > RECONCILE_WINDOW):
         _set_attempt(db, row, task, state="UNRESOLVED", reason="no settled GitHub outcome within the reconcile window")
         db.commit()
         return {"outcome": "UNRESOLVED"}
-    db.rollback()
+    db.commit()
     return {"outcome": "UNKNOWN" if a.get("state") == "IN_FLIGHT" else a.get("state", "UNKNOWN")}
 
 
@@ -669,7 +708,8 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             row = _grant_row(db, task.key, lock=True)
             mine = ((row.value or {}).get("attempt") or {}).get("spend_id") == spend_id
             if mine and ((row.value or {}).get("attempt") or {}).get("state") == "IN_FLIGHT":   # never another grant's
-                _set_attempt(db, row, task, state="NOT_MERGED", settled_at=_now(now).isoformat(), reason="no call: " + late)
+                _set_attempt(db, row, task, state="NOT_MERGED", no_call=True, settled_at=_now(now).isoformat(),
+                             reason="no call: " + late)
             db.commit()
             return {"outcome": "REFUSED", "reason": late, "grant_spent": True}
         called = True
@@ -698,8 +738,8 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
 def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = None) -> list[dict]:
     """One pass of the merge host (app/stage_c_merge_host.py, the only process holding the App key). Nothing unless enabled.
     The heartbeat (host_state) is written every pass, saying whether it is paused, cooling down or unable to read GitHub.
-    1. Reconcile every open attempt (IN_FLIGHT or UNRESOLVED) from GitHub: record a merge GitHub shows, settle what GitHub
-       settles; a spent grant never authorizes a new call. Reconciliation survives restarts: it is all in the database.
+    1. Reconcile every open attempt (IN_FLIGHT or UNRESOLVED, retired ones too) from GitHub: record a merge GitHub shows;
+       nothing else settles one. A spent grant never authorizes a new call. Reconciliation survives restarts: it is all in the database.
     2. Merge: live grants for the task's ready head, in order, until one merge call was made (MAX_PER_TICK). Only a pass
        that reached the merge call uses the slot, so a refused or unreadable grant never holds up a valid one.
        An App auth failure stops minting for APP_COOLDOWN (it is App-wide, not one grant's).

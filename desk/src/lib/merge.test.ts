@@ -39,6 +39,7 @@ test("a revocation reports what happened to a merge already started, never assum
     assert.match(revokeOutcome({ revoked: true, attempt: a }), /not yet made will not be made/)
     assert.match(revokeOutcome({ revoked: true, attempt: a }), /settled from GitHub/)
   }
+  assert.match(revokeOutcome({ revoked: true, attempt: "RETIRED" }), /abandoned and accepts no new merge authorization/)
   assert.match(revokeOutcome({ revoked: true, attempt: "MERGED_UNRECORDED" }), /Handed to your merge review/)
   assert.match(revokeOutcome({ revoked: true, attempt: "MERGED" }), /already completed/)
   assert.match(revokeOutcome({ revoked: true, attempt: "NOT_MERGED" }), /was not made/)
