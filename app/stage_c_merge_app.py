@@ -103,6 +103,25 @@ def installation_token(client: httpx.Client | None = None, now: datetime | None 
     finally:
         if own:
             client.close()
+    # A token GitHub minted (201) is write-capable until it expires: if any check below refuses it, it is revoked first.
+    minted = None
+    if resp.status_code == 201:
+        try:
+            minted = resp.json().get("token")
+        except (ValueError, AttributeError):
+            minted = None
+    try:
+        return _checked(slug, resp, now)
+    except AppAuthError as exc:
+        if isinstance(minted, str) and minted:
+            failure = revoke_installation_token(minted, None if own else client)
+            raise AppAuthError(f"{exc}; the minted token was "
+                               + ("revoked" if failure is None else f"NOT revoked ({failure})")) from None
+        raise
+
+
+def _checked(slug, resp, now: datetime) -> tuple[str, datetime, str]:
+    """The App answer, accepted only as requested: one repository, exactly the merge permissions, a bounded expiry."""
     if slug.status_code != 200 or resp.status_code != 201:
         raise AppAuthError(f"GitHub refused the App request ({slug.status_code}/{resp.status_code})")
     try:

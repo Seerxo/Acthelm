@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from app import models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_gate as gate
+from app import enums, models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_gate as gate
 from tests.test_founder_authorization import ASSERT, CALLERS, FID, _c, _founder, env  # noqa: F401 (fixture)
 from tests.test_stage_c_merge_gate import MERGE, SHA, _ready, _same_repository_publishing  # noqa: F401 (autouse)
 
@@ -186,3 +186,85 @@ def test_only_the_founder_reaches_the_merge_route(env, label, headers, host):   
 def test_the_founder_is_refused_for_a_task_that_is_not_ready(env):   # noqa: F811
     r = _founder().post("/tasks/TASK-0045/merge", json={"head_sha": SHA, "typed_head": SHA}, headers=ASSERT)
     assert r.status_code == 422
+
+
+@pytest.fixture
+def host(ready, monkeypatch):
+    """The merge host's tick with the App calls replaced by the fake GitHub."""
+    db, task, gh = ready
+    monkeypatch.setattr(ex, "enabled", lambda: True)
+    monkeypatch.setattr(stage_c_merge_app, "installation_token", gh.mint)
+    monkeypatch.setattr(stage_c_merge_app, "revoke_installation_token", gh.revoke)
+    return db, task, gh
+
+
+def _tick(db, gh):
+    return ex.tick(db, facts_fn=gh.read, merge_fn=gh.merge)
+
+
+def test_a_revocation_after_the_grant_is_spent_still_stops_the_merge_call(ready):
+    db, task, gh = ready
+    _grant(db, task)
+    reads = []
+    def read(number):
+        reads.append(number)
+        if len(reads) == 2:                                   # the last re-check, after the spend: the founder revokes
+            ex.revoke_grant(db, task.key, actor=FID)
+        return gh.read(number)
+    out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert out["outcome"] == "REFUSED" and out["reason"] == "merge_grant_revoked" and out["grant_spent"] is True
+    assert gh.calls == [] and gh.revoked == ["ghs_one_merge_token"]
+
+
+def test_a_grant_that_expires_after_it_is_spent_never_reaches_the_merge_call(ready):
+    db, task, gh = ready
+    _grant(db, task)
+    reads = []
+    def read(number):
+        reads.append(number)
+        if len(reads) == 2:                                   # time passes past the expiry between spend and call
+            row = db.get(models.ControlState, ex.KEY_PREFIX + task.key)
+            row.value = {**row.value, "expires_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()}
+            db.commit()
+        return gh.read(number)
+    out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert out["outcome"] == "REFUSED" and out["reason"] == "merge_grant_expired" and gh.calls == []
+
+
+def test_an_unknown_merge_that_github_completes_later_is_recorded_by_the_host_without_a_second_call(host):
+    db, task, _ = host
+    gh = GitHub(_ready()[2], rc=124, completes=False)
+    _grant(db, task)
+    assert _run(db, task, gh)["outcome"] == "UNKNOWN" and len(gh.calls) == 1
+    gh.facts.update(state="closed", merged=True, merged_by=BOT, merge_commit=MERGE)   # GitHub finished it after all
+    out = _tick(db, gh)
+    assert [o["outcome"] for o in out] == ["MERGED"] and len(gh.calls) == 1             # recorded, never merged again
+    assert "improvement.merge_completed" in _actions(db)
+
+
+def test_an_unknown_merge_that_never_happened_is_never_retried_by_the_host(host):
+    db, task, _ = host
+    gh = GitHub(_ready()[2], rc=124, completes=False)
+    _grant(db, task)
+    assert _run(db, task, gh)["outcome"] == "UNKNOWN"
+    out = _tick(db, gh)
+    assert [o["outcome"] for o in out] == ["NO_AUTHORITY"] and len(gh.calls) == 1      # a spent grant authorizes nothing
+
+
+def test_a_grant_that_cannot_merge_never_holds_up_a_valid_one(host):
+    db, task, gh = host
+    other = models.Task(key="TASK-0069", title="old", success_criteria="s", status=enums.TaskStatus.REVIEW,
+                        priority=enums.Priority.P1)
+    db.add(other)
+    db.add(models.ControlState(key=ex.KEY_PREFIX + "TASK-0069", updated_by=FID,       # sorts first; not ready, no audit
+                               value={"task_key": "TASK-0069", "head_sha": SHA, "consumed_at": None}))
+    db.commit()
+    _grant(db, task)
+    out = _tick(db, gh)
+    assert [(o["task"], o["outcome"]) for o in out] == [("TASK-0070", "MERGED")] and len(gh.calls) == 1
+
+
+def test_an_expired_grant_is_skipped_without_a_call(host):
+    db, task, gh = host
+    _grant(db, task, now=datetime.now(timezone.utc) - timedelta(hours=1))
+    assert _tick(db, gh) == [] and gh.calls == []

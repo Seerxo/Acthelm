@@ -39,6 +39,7 @@ GRANT_MAX_TTL = timedelta(minutes=30)
 MERGE_CALL_TIMEOUT, KILL_GRACE = 30, 2        # the same bounds as scripts/merge-pr
 VERIFY_TRIES, VERIFY_INTERVAL = 6, 5
 MAX_PER_TICK = 1
+RECONCILE_WINDOW = timedelta(hours=24)   # an UNKNOWN merge outcome is re-read from GitHub this long, then left to the founder
 REVOKE_TRIES, REVOKE_BACKOFF = 3, (1, 3)      # bounded retries within the tick
 WARNING_PREFIX = "stage-c-merge-token-warning:"
 ACTOR = "stage-c-merge-executor"
@@ -141,6 +142,21 @@ def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None
     if v.get("consumed_at") is not None:
         return "merge_grant_consumed"
     if now >= expires:
+        return "merge_grant_expired"
+    return None
+
+
+def _spent_grant_denial(db: Session, task: models.Task, head: str, now: datetime | None) -> str | None:
+    """After the spend: None only while the grant is still for this head, not revoked and not expired (fresh read)."""
+    row = db.scalar(select(models.ControlState).where(models.ControlState.key == KEY_PREFIX + task.key)
+                    .execution_options(populate_existing=True))
+    v = row.value if row is not None and isinstance(row.value, dict) else {}
+    expires = _utc(v.get("expires_at"))
+    if v.get("head_sha") != head:
+        return "merge_grant_head_mismatch"
+    if v.get("revoked_at"):
+        return "merge_grant_revoked"
+    if expires is None or _now(now) >= expires:
         return "merge_grant_expired"
     return None
 
@@ -287,6 +303,10 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
                 return {"outcome": "REFUSED", "reason": str(exc)[:300], "grant_spent": True}
             if again["authorization_id"] != receipt["authorization_id"]:
                 return {"outcome": "REFUSED", "reason": "authorization changed", "grant_spent": True}
+            # Spending the grant does not end the founder's control: a revocation or the expiry after the spend still
+            # stops the call. Re-read from the database, not the session's copy.
+            if (late := _spent_grant_denial(db, task, head, now)) is not None:
+                return {"outcome": "REFUSED", "reason": late, "grant_spent": True}
             rc, _ = (merge_fn or gh_merge)(number, head, app_token)
         finally:
             _revoke(db, task, app_token, expires, revoke_fn, sleep, notes)
@@ -300,6 +320,8 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
                 audit.record(db, actor=ACTOR, action="improvement.merge_executor.unknown", entity_type="task",
                              entity_key=task.key, task_id=task.id, reason="merge call timed out; GitHub still shows it open",
                              after={"pr_number": number, "head_sha": head})
+                row = db.get(models.ControlState, KEY_PREFIX + task.key)
+                row.value = {**row.value, "unknown_at": _now(now).isoformat()}  # tick re-reads GitHub for it (record only)
                 db.commit()
                 return {"outcome": "UNKNOWN"}                               # nothing recorded as merged or not merged
             return {"outcome": "NOT_MERGED", "rc": rc}
@@ -319,28 +341,38 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             "authorization_id": receipt["authorization_id"], "recorded": recorded.get("outcome")}
 
 
-def tick(db: Session, *, facts_fn=None, merge_fn=None) -> list[dict]:
-    """One pass of the merge host (app/stage_c_merge_host.py, the only process holding the App key): at most
-    MAX_PER_TICK tasks with a live founder merge grant. Nothing unless enabled."""
+def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = None) -> list[dict]:
+    """One pass of the merge host (app/stage_c_merge_host.py, the only process holding the App key). Nothing unless enabled.
+    1. Reconcile: a spent grant whose merge outcome was UNKNOWN is re-read from GitHub (within RECONCILE_WINDOW) and recorded
+       if GitHub shows it merged. That path never merges: a spent grant authorizes nothing.
+    2. Merge: at most MAX_PER_TICK tasks whose grant is live for the task's ready head. An expired, revoked, invalid or
+       mismatched grant is skipped without counting, so it can never hold up a valid one."""
     if not enabled():
         return []
     from app import control
     if control.agents_paused(db):
         return []
-    out = []
-    for row in db.scalars(select(models.ControlState).where(models.ControlState.key.like(KEY_PREFIX + "%"))).all():
+    out, merged = [], 0
+    rows = db.scalars(select(models.ControlState).where(models.ControlState.key.like(KEY_PREFIX + "%"))
+                      .order_by(models.ControlState.key)).all()
+    for row in rows:
         v = row.value if isinstance(row.value, dict) else {}
-        if v.get("consumed_at") is not None or v.get("revoked_at"):
-            continue
         task = db.scalar(select(models.Task).where(models.Task.key == v.get("task_key")))
-        if task is None or task.status != enums.TaskStatus.REVIEW:
+        if task is None or task.status != enums.TaskStatus.REVIEW or v.get("revoked_at") and not v.get("unknown_at"):
             continue
+        unknown = _utc(v.get("unknown_at"))
+        if v.get("consumed_at") is not None:
+            if unknown is None or _now(now) - unknown > RECONCILE_WINDOW:
+                continue                                                  # spent and settled, or left to the founder
+        else:
+            head = ready_head(task)
+            if head is None or grant_denial(db, task, head, now) is not None or merged >= MAX_PER_TICK:
+                continue                                                  # not counted: never blocks a valid grant
+            merged += 1
         try:
-            out.append({"task": task.key, **execute(db, task, facts_fn=facts_fn, merge_fn=merge_fn)})
+            out.append({"task": task.key, **execute(db, task, facts_fn=facts_fn, merge_fn=merge_fn, now=now)})
         except Exception as exc:  # noqa: BLE001 - one task's failure never stops the worker tick; only the type is logged
             db.rollback()
             log.error("merge executor failed for %s (%s)", task.key, type(exc).__name__)
             out.append({"task": task.key, "outcome": "ERROR"})
-        if len(out) >= MAX_PER_TICK:
-            break
     return out

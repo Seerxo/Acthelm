@@ -45,6 +45,8 @@ class Fake:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if request.method == "DELETE":
+            return httpx.Response(self.over.get("delete_status", 204))
         if request.url.path == "/app":
             return httpx.Response(self.over.get("app_status", 200), json={"slug": self.over.get("slug", "acthelm-stagec-merge")})
         body = {"token": SECRET, "expires_at": (NOW + self.over.get("ttl", timedelta(hours=1))).isoformat(),
@@ -199,3 +201,28 @@ def test_only_dedicated_group_reads_0440_key(key_file, monkeypatch):
     key_file.chmod(0o444)                                                              # world-readable: never
     with pytest.raises(app.AppAuthError):
         app.read_key(str(key_file))
+
+
+@pytest.mark.parametrize("over", [
+    {"permissions": {"contents": "write", "pull_requests": "write", "workflows": "write"}},
+    {"repositories": [{"name": "Acthelm"}, {"name": "other"}]}, {"ttl": timedelta(hours=3)},
+    {"app_status": 401}, {"slug": "Bad Slug"}])
+def test_a_minted_token_that_fails_any_check_is_revoked_before_the_error(key_file, over):
+    fake = Fake(**over)
+    with pytest.raises(app.AppAuthError, match="the minted token was revoked") as e:
+        mint(fake)
+    deletes = [r for r in fake.requests if r.method == "DELETE"]
+    assert len(deletes) == 1 and deletes[0].url.path == "/installation/token"
+    assert deletes[0].headers["authorization"] == f"Bearer {SECRET}" and SECRET not in str(e.value)
+
+
+def test_a_failed_revocation_of_a_refused_token_is_reported_not_hidden(key_file):
+    with pytest.raises(app.AppAuthError, match=r"NOT revoked \(HTTP_500\)"):
+        mint(Fake(repositories=[], delete_status=500))
+
+
+def test_nothing_is_revoked_when_github_minted_nothing(key_file):
+    fake = Fake(status=403)
+    with pytest.raises(app.AppAuthError):
+        mint(fake)
+    assert not [r for r in fake.requests if r.method == "DELETE"]
