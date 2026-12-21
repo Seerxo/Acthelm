@@ -274,10 +274,7 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
                 "notification", n.attempted_at, f"event {n.event_id} · {n.delivery_status}",
                 "Inspect the event and retry with verified founder identity if needed", "activity")
     for m in merge_attention:   # stage_c_merge_executor.attention: an unrevoked token or an unsettled merge outcome
-        add("SECURITY", "critical", m["title"], m["why"], m["task"], m.get("since"), m["kind"],
-            "The merge host keeps reading the PR: a merge GitHub shows is recorded; closing the PR settles it as not merged"
-            if m["kind"] == "merge_outcome"
-            else "The token expires on its own by the time shown; revoke the App installation token if it must end sooner",
+        add("SECURITY", "critical", m["title"], m["why"], m["task"], m.get("since"), m["kind"], m["action"],
             "tasks", m["task"])
     for event in recovery_events:
         pending = event.notify_reason == "recovery delivery pending"

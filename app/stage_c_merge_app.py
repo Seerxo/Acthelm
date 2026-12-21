@@ -4,10 +4,14 @@ The App (`acthelm-stagec-merge`, owner Seerxo, installed on Seerxo/Acthelm only,
 set; this module never uses any other credential and never falls back to one (every failure is AppAuthError, the executor
 then refuses before spending the founder's grant).
 
-  repository permissions: Contents: write + Pull requests: write (+ the implicit Metadata: read), nothing else.
+  repository permissions: Contents: write + Pull requests: write, Actions: read + Commit statuses: read (+ the implicit
+  Metadata: read), nothing else.
   Why both: `gh pr merge` calls GraphQL mergePullRequest (Pull requests: write); GitHub's REST permissions table lists
   Contents: write for PUT /pulls/{n}/merge. If the founder's verification (c) shows Contents alone suffices, drop
   pull_requests from MERGE_PERMISSIONS (one line): the token request and its response check follow it.
+  Reads (the merge host has no other GitHub credential): a separate READ-ONLY token per read, READ_PERMISSIONS (Pull
+  requests, Actions and Commit statuses: read), for the PR, its exact-head workflow runs and its commit statuses; revoked
+  after the read. So the App also holds Actions: read and Commit statuses: read; neither can change anything.
 
 Config (all unset = executor disabled): STAGE_C_MERGE_APP_ID, STAGE_C_MERGE_APP_INSTALLATION_ID, STAGE_C_MERGE_APP_KEY_FILE
 (path of the PEM: a regular file root:<DEDICATED group> 0440; this process reads it only through that group, from group_add). The key
@@ -27,6 +31,7 @@ APP_ID_ENV, INSTALLATION_ENV, KEY_FILE_ENV = ("STAGE_C_MERGE_APP_ID", "STAGE_C_M
 API = "https://api.github.com"
 REPOSITORIES = ["Acthelm"]
 MERGE_PERMISSIONS = {"contents": "write", "pull_requests": "write"}
+READ_PERMISSIONS = {"pull_requests": "read", "actions": "read", "statuses": "read"}
 IMPLICIT = {"metadata": "read"}
 JWT_LIFETIME = timedelta(minutes=9)          # GitHub allows at most 10
 TOKEN_MAX_LIFETIME = timedelta(hours=1, seconds=60)
@@ -79,10 +84,14 @@ def app_jwt(app_id: str, pem: str, now: datetime) -> str:
         raise AppAuthError("the App key cannot sign") from None
 
 
-def installation_token(client: httpx.Client | None = None, now: datetime | None = None) -> tuple[str, datetime, str]:
+def installation_token(client: httpx.Client | None = None, now: datetime | None = None,
+                       permissions: dict | None = None) -> tuple[str, datetime, str]:
     """(token, expires_at, merger login). One token request limited to the repository and permissions above, and one /app
     read for the App's bot login (the identity GitHub records as the merger). The token is returned to the caller for a
-    single merge call and is never stored here."""
+    single merge call (or, with READ_PERMISSIONS, a single read) and is never stored here."""
+    permissions = MERGE_PERMISSIONS if permissions is None else permissions
+    if permissions not in (MERGE_PERMISSIONS, READ_PERMISSIONS):
+        raise AppAuthError("only the merge or the read permission set may be requested")
     if not configured():
         raise AppAuthError("the merge App is not configured")
     app_id, installation = os.environ[APP_ID_ENV], os.environ[INSTALLATION_ENV]
@@ -97,7 +106,7 @@ def installation_token(client: httpx.Client | None = None, now: datetime | None 
     try:
         slug = client.get(f"{API}/app", headers=headers)
         resp = client.post(f"{API}/app/installations/{installation}/access_tokens", headers=headers,
-                           json={"repositories": REPOSITORIES, "permissions": MERGE_PERMISSIONS})
+                           json={"repositories": REPOSITORIES, "permissions": permissions})
     except httpx.HTTPError as exc:
         raise AppAuthError(f"the GitHub App request failed ({type(exc).__name__})") from None
     finally:
@@ -111,7 +120,7 @@ def installation_token(client: httpx.Client | None = None, now: datetime | None 
         except (ValueError, AttributeError):
             minted = None
     try:
-        return _checked(slug, resp, now)
+        return _checked(slug, resp, now, permissions)
     except AppAuthError as exc:
         if isinstance(minted, str) and minted:
             failure = revoke_installation_token(minted, None if own else client)
@@ -123,8 +132,8 @@ def installation_token(client: httpx.Client | None = None, now: datetime | None 
         raise
 
 
-def _checked(slug, resp, now: datetime) -> tuple[str, datetime, str]:
-    """The App answer, accepted only as requested: one repository, exactly the merge permissions, a bounded expiry."""
+def _checked(slug, resp, now: datetime, permissions: dict = MERGE_PERMISSIONS) -> tuple[str, datetime, str]:
+    """The App answer, accepted only as requested: one repository, exactly the requested permissions, a bounded expiry."""
     if slug.status_code != 200 or resp.status_code != 201:
         raise AppAuthError(f"GitHub refused the App request ({slug.status_code}/{resp.status_code})")
     try:
@@ -136,7 +145,7 @@ def _checked(slug, resp, now: datetime) -> tuple[str, datetime, str]:
         raise AppAuthError("GitHub's App answer is malformed") from None
     if not isinstance(token, str) or len(token) < 8 or expires.tzinfo is None:
         raise AppAuthError("GitHub's App answer is malformed")
-    if granted != {**MERGE_PERMISSIONS, **IMPLICIT} and granted != MERGE_PERMISSIONS:
+    if granted != {**permissions, **IMPLICIT} and granted != permissions:
         raise AppAuthError("the installation token carries other permissions than requested")
     if not isinstance(repos, list) or [r.get("name") for r in repos if isinstance(r, dict)] != REPOSITORIES:
         raise AppAuthError("the installation token is not limited to the one repository")

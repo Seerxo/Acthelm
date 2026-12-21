@@ -25,13 +25,20 @@ export const canAuthorize = (head: string | null, typed: string): boolean => hea
 
 export const mergeBody = (head: string, typed: string, minutes = 15) => ({ head_sha: head, typed_head: typed.trim(), minutes })
 
-export interface MergeGrant { task: string; state: string; head_sha: string; expires_at: string; executor: "enabled" | "disabled" }
+export type MergeHostState = "enabled" | "disabled" | "paused" | "cooling" | "github_unreadable"
+export interface MergeGrant { task: string; state: string; head_sha: string; expires_at: string; executor: MergeHostState }
 
-/** What happens next, said after the grant: the executor only runs where a merge credential is configured. */
-export const nextStep = (g: Pick<MergeGrant, "executor" | "expires_at">): string =>
-  g.executor === "enabled"
-    ? `Merge authorized until ${g.expires_at}. The merge host merges it within a minute and records it.`
-    : `Merge authorized until ${g.expires_at}, but this host has no merge executor: merge the PR yourself (scripts/merge-pr).`
+/** What happens next, said after the grant, from the merge host's own reported state (never assumed). */
+export const nextStep = (g: Pick<MergeGrant, "executor" | "expires_at">): string => {
+  const until = `Merge authorized until ${g.expires_at}`
+  switch (g.executor) {
+    case "enabled": return `${until}. The merge host merges it within a minute and records it.`
+    case "paused": return `${until}, but agents are paused: nothing merges until they are resumed.`
+    case "cooling": return `${until}. The merge App failed to authenticate; the host retries in a few minutes.`
+    case "github_unreadable": return `${until}, but the merge host cannot read GitHub: nothing merges until it can.`
+    default: return `${until}, but no merge host is running: merge the PR yourself (scripts/merge-pr).`
+  }
+}
 
 /** What a revocation did (POST /tasks/{key}/merge/revoke). A call already in flight finished before the revocation
  *  landed (they serialize on the grant); its outcome is GitHub's, so it is reported, never assumed. */

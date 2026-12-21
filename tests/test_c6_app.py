@@ -72,16 +72,19 @@ def test_token_request_one_repo_two_perms(key_file):
     assert post.headers["authorization"].startswith("Bearer ey") and "installation" not in post.headers["authorization"]
 
 
-@pytest.mark.parametrize("over", [
+UNEXPECTED = [
     {"permissions": {"contents": "write", "pull_requests": "write", "workflows": "write"}},
     {"permissions": {"contents": "write", "administration": "write"}},
     {"permissions": {"contents": "read", "pull_requests": "write"}},
     {"repositories": [{"name": "Acthelm"}, {"name": "other"}]}, {"repositories": []}, {"repositories": None},
     {"ttl": timedelta(hours=3)}, {"ttl": timedelta(seconds=30)}, {"ttl": timedelta(seconds=-5)},
-    {"status": 401}, {"status": 403}, {"app_status": 401}, {"slug": "Bad Slug"}])
-def test_unexpected_gh_resp_closed(key_file, over):
-    with pytest.raises(app.AppAuthError):
-        mint(Fake(**over))
+    {"status": 401}, {"status": 403}, {"app_status": 401}, {"slug": "Bad Slug"}]
+
+
+def test_unexpected_gh_resp_closed(key_file):    # one id, every case (the repository's test-id budget)
+    for over in UNEXPECTED:
+        with pytest.raises(app.AppAuthError):
+            mint(Fake(**over))
 
 
 def test_transport_error_fails_closed_no_detail(key_file):
@@ -100,14 +103,14 @@ def test_token_key_never_logged_or_errors(key_file, caplog):
     assert SECRET not in caplog.text and "PRIVATE KEY" not in caplog.text and SECRET not in str(e.value)
 
 
-@pytest.mark.parametrize("mode", [0o440, 0o404, 0o644, 0o640, 0o660, 0o666, 0o470, 0o407])
-def test_group_or_world_key_refused(key_file, mode, monkeypatch):
+def test_group_or_world_key_refused(key_file, monkeypatch):
     gid = os.lstat(key_file).st_gid
     monkeypatch.setattr(os, "getegid", lambda: gid)                                    # the file's group is our primary group
     monkeypatch.setattr(os, "getgroups", lambda: [gid])
-    key_file.chmod(mode)
-    with pytest.raises(app.AppAuthError, match="private regular file"):
-        mint(Fake())
+    for mode in (0o440, 0o404, 0o644, 0o640, 0o660, 0o666, 0o470, 0o407):
+        key_file.chmod(mode)
+        with pytest.raises(app.AppAuthError, match="private regular file"):
+            mint(Fake())
 
 
 @pytest.mark.parametrize("mode", [0o400, 0o440])
@@ -165,17 +168,13 @@ def test_no_fallback_another_cred(key_file, monkeypatch):
     assert all("other-token" not in r.headers.get("authorization", "") for r in Fake().requests)
 
 
-@pytest.mark.parametrize("status,expected", [(204, None), (500, "HTTP_500"), (401, "HTTP_401"), (200, "HTTP_200")])
-def test_revocation_deletes_token_reports_class(status, expected):
-    seen = []
-
-    def handler(request):
-        seen.append(request)
-        return httpx.Response(status)
-    client = httpx.Client(transport=httpx.MockTransport(handler))
-    assert app.revoke_installation_token(SECRET, client=client) == expected
-    assert seen[0].method == "DELETE" and seen[0].url.path == "/installation/token"
-    assert seen[0].headers["authorization"] == f"Bearer {SECRET}"
+def test_revocation_deletes_token_reports_class():
+    for status, expected in ((204, None), (500, "HTTP_500"), (401, "HTTP_401"), (200, "HTTP_200")):
+        seen = []
+        client = httpx.Client(transport=httpx.MockTransport(lambda r, s=status: seen.append(r) or httpx.Response(s)))
+        assert app.revoke_installation_token(SECRET, client=client) == expected
+        assert seen[0].method == "DELETE" and seen[0].url.path == "/installation/token"
+        assert seen[0].headers["authorization"] == f"Bearer {SECRET}"
 
 
 @pytest.mark.parametrize("exc,expected", [(httpx.ReadTimeout("t"), "Timeout"), (httpx.ConnectError("c " + SECRET), "ConnectError")])
@@ -203,25 +202,24 @@ def test_only_dedicated_group_reads_0440_key(key_file, monkeypatch):
         app.read_key(str(key_file))
 
 
-@pytest.mark.parametrize("over", [
-    {"permissions": {"contents": "write", "pull_requests": "write", "workflows": "write"}},
-    {"repositories": [{"name": "Acthelm"}, {"name": "other"}]}, {"ttl": timedelta(hours=3)},
-    {"app_status": 401}, {"slug": "Bad Slug"}])
-def test_a_minted_token_that_fails_any_check_is_revoked_before_the_error(key_file, over):
-    fake = Fake(**over)
-    with pytest.raises(app.AppAuthError, match="the minted token was revoked") as e:
-        mint(fake)
-    deletes = [r for r in fake.requests if r.method == "DELETE"]
-    assert len(deletes) == 1 and deletes[0].url.path == "/installation/token"
-    assert deletes[0].headers["authorization"] == f"Bearer {SECRET}" and SECRET not in str(e.value)
+def test_refused_token_revoked(key_file):
+    for over in ({"permissions": {"contents": "write", "pull_requests": "write", "workflows": "write"}},
+                 {"repositories": [{"name": "Acthelm"}, {"name": "other"}]}, {"ttl": timedelta(hours=3)},
+                 {"app_status": 401}, {"slug": "Bad Slug"}):
+        fake = Fake(**over)
+        with pytest.raises(app.AppAuthError, match="the minted token was revoked") as e:
+            mint(fake)
+        deletes = [r for r in fake.requests if r.method == "DELETE"]
+        assert len(deletes) == 1 and deletes[0].url.path == "/installation/token", over
+        assert deletes[0].headers["authorization"] == f"Bearer {SECRET}" and SECRET not in str(e.value)
 
 
-def test_a_failed_revocation_of_a_refused_token_is_reported_not_hidden(key_file):
+def test_failed_revoke_reported(key_file):
     with pytest.raises(app.AppAuthError, match=r"NOT revoked \(HTTP_500\)"):
         mint(Fake(repositories=[], delete_status=500))
 
 
-def test_nothing_is_revoked_when_github_minted_nothing(key_file):
+def test_no_mint_no_revoke(key_file):
     fake = Fake(status=403)
     with pytest.raises(app.AppAuthError):
         mint(fake)

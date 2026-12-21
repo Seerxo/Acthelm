@@ -11,7 +11,25 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
 3. mint one installation token (below); spend the grant; authorize again (same authorization id);
 4. `gh pr merge --merge --match-head-commit <head>` with only that token in its environment, bounded by `timeout`;
 5. revoke the token; read the PR again; record `improvement.merge_completed` only if GitHub says merged at that head by
-   the App's own login. A timed-out call is UNKNOWN, never "not merged".
+   the App's own login (history `merge_path: stage_c_merge_app`, `merged_by` the App). A timed-out call is UNKNOWN,
+   never "not merged".
+
+## What is and is not guaranteed (no atomicity across GitHub and the database)
+
+- Before the call, the grant is spent and a merge ATTEMPT (head, App login, authorization id) is committed, under the
+  task row lock and then the grant row lock. The Stage C worker judges a PR only under the same task lock and leaves a
+  PR with an open attempt to the executor, so both never judge one merge.
+- Revocation: the final grant re-read takes the grant row lock and holds it through the call. A revocation before it
+  prevents the call; one during it waits for the bounded call, then lands. The call's outcome is GitHub's.
+- Settling: only from GitHub's PR state. MERGED when GitHub shows it merged (recorded once; if another path such as
+  scripts/merge-pr recorded it, only the attempt is settled). NOT_MERGED when the PR is closed, its head moved, GitHub
+  still shows it open well after the call returned, or a failure known locally happened before the call (GitHub
+  unreadable, the gate refusing). An exit code alone settles nothing. Otherwise IN_FLIGHT, then UNRESOLVED after 24 h;
+  both stay in the Desk's Needs you and block a new grant; the host keeps reading GitHub for both. A merge GitHub shows
+  that cannot be recorded stays open with the refusal shown, and is never merged again.
+- The Desk reports the merge host's own heartbeat: enabled, disabled (no fresh heartbeat), paused (agents paused:
+  nothing runs, reconciliation included), cooling (an App auth failure: no token is minted for 5 minutes) or
+  github_unreadable (its last reads failed).
 
 GitHub's own gate is unchanged: `main` stays protected, required checks still apply, the App is on no bypass list and
 cannot approve a PR. If `main` requires an approving or Code Owner review (`.github/CODEOWNERS` names the founder for
@@ -24,11 +42,16 @@ recorded as authorized: `stage_c_merge_gate.complete` accepts the App's login on
 
 | Permission | Level | Why |
 |---|---|---|
-| Contents | write | the merge endpoint |
-| Pull requests | write | `gh pr merge` uses the GraphQL `mergePullRequest` mutation |
+| Contents | write | the merge endpoint (merge token only) |
+| Pull requests | write | `gh pr merge` uses the GraphQL `mergePullRequest` mutation (merge token only) |
+| Actions | read | the exact-head workflow runs (read token only) |
+| Commit statuses | read | the exact-head required statuses (read token only) |
 | Metadata | read | implicit |
 
-Nothing else. The token request names `repositories: ["Acthelm"]` and exactly those permissions; a broader answer is refused.
+Nothing else. Two token shapes, each limited to `repositories: ["Acthelm"]` and exactly its permissions, a broader answer
+refused: the MERGE token (Contents write, Pull requests write) for one merge call, and a READ token (Pull requests,
+Actions, Commit statuses: read) minted for each GitHub read and revoked after it. The merge host has no other GitHub
+credential (no `GH_TOKEN`; `tests/test_c6_merge.py::test_merge_service_has_no_github_token`).
 
 ## Who can read the key
 
@@ -42,6 +65,8 @@ Nothing else. The token request names `repositories: ["Acthelm"]` and exactly th
 | Profile-gated, off by default | the service has `profiles: ["stage-c-merge"]`; `ENABLE_STAGE_C_MERGE_EXECUTOR` defaults to false and is ignored without App id, installation id and key |
 
 Residual: root on the host, and any host process in the dedicated group, can read the key. Keep that group empty.
+Residual: if the token request itself times out after GitHub minted a token, that token is unknown to the host and
+cannot be revoked; it was never held by any process and expires within the hour.
 
 ## Tokens and revocation
 
@@ -64,5 +89,8 @@ the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing on
    `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
    `ENABLE_STAGE_C_MERGE_EXECUTOR=false`; start the service with the `stage-c-merge` profile in the next release.
 4. Verify before enabling: a merge attempt without the grant does nothing; with the key absent the executor refuses
-   (`APP_AUTH_FAILED`, the grant stays unspent); a revoked token is rejected by GitHub. Then set
+   (`APP_AUTH_FAILED`, the grant stays unspent); a revoked token is rejected by GitHub; with the executor enabled and
+   no grant, the Desk shows the merge host `enabled` (a fresh heartbeat and a working read token), not
+   `github_unreadable`; if GitHub answers a token request with other permissions than the table, it is refused (fix
+   the App's permissions, never the check). Then set
    `ENABLE_STAGE_C_MERGE_EXECUTOR=true` and restart only `company-stage-c-merge`.

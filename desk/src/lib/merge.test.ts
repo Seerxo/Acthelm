@@ -24,6 +24,12 @@ test("the request names the head twice", () => assert.deepEqual(mergeBody(H, H),
 test("the next step says whether a merge executor exists", () => {
   assert.match(nextStep({ executor: "enabled", expires_at: "t" }), /merge host merges it/)
   assert.match(nextStep({ executor: "disabled", expires_at: "t" }), /merge the PR yourself/)
+  // Never promises a merge the host will not make.
+  assert.match(nextStep({ executor: "paused", expires_at: "t" }), /agents are paused: nothing merges/)
+  assert.match(nextStep({ executor: "github_unreadable", expires_at: "t" }), /cannot read GitHub: nothing merges/)
+  assert.match(nextStep({ executor: "cooling", expires_at: "t" }), /failed to authenticate/)
+  for (const s of ["paused", "github_unreadable", "cooling", "disabled"] as const)
+    assert.doesNotMatch(nextStep({ executor: s, expires_at: "t" }), /merges it within a minute/)
 })
 
 test("a revocation reports what happened to a merge already started, never assumes it", () => {

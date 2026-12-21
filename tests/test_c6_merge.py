@@ -8,6 +8,7 @@ from sqlalchemy import select
 from app import enums, models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_gate as gate
 from tests.test_founder_authorization import ASSERT, CALLERS, FID, _c, _founder, env  # noqa: F401 (fixture)
 from tests.test_stage_c_merge_gate import MERGE, SHA, _ready, _same_repository_publishing  # noqa: F401 (autouse)
+from tests.test_c6_app import key_file  # noqa: F401 (fixture)
 
 BOT = "acthelm-stagec-merge[bot]"
 FUTURE = datetime.now(timezone.utc) + timedelta(minutes=50)
@@ -58,7 +59,7 @@ def _actions(db):
     return [a.action for a in db.scalars(select(models.AuditLog).order_by(models.AuditLog.id))]
 
 
-def test_founder_grant_merges_exactly_that_head_once_and_revokes_the_token(ready):
+def test_grant_merges_head_once(ready):
     db, task, gh = ready
     _grant(db, task)
     out = _run(db, task, gh)
@@ -77,7 +78,7 @@ def test_no_grant_no_merge(ready):
 
 
 @pytest.mark.parametrize("case", ["other-head", "revoked", "expired", "forged-issuer"])
-def test_a_grant_that_does_not_stand_never_merges(ready, case):
+def test_invalid_grant_never_merges(ready, case):
     db, task, gh = ready
     if case == "expired":
         _grant(db, task, now=datetime.now(timezone.utc) - timedelta(hours=1))
@@ -95,7 +96,7 @@ def test_a_grant_that_does_not_stand_never_merges(ready, case):
     assert out["outcome"] == "NO_AUTHORITY" and gh.calls == []
 
 
-def test_only_the_verified_founder_issues_a_grant_for_the_ready_head_typed_twice(ready):
+def test_only_founder_issues_grant(ready):
     db, task, _ = ready
     with pytest.raises(PermissionError):
         ex.issue_grant(db, task, SHA, SHA, founder="operator:local")
@@ -105,7 +106,7 @@ def test_only_the_verified_founder_issues_a_grant_for_the_ready_head_typed_twice
     assert db.get(models.ControlState, ex.KEY_PREFIX + task.key) is None
 
 
-def test_the_gate_decides_before_the_grant_is_spent(ready, monkeypatch):
+def test_gate_before_spend(ready, monkeypatch):
     db, task, gh = ready
     _grant(db, task)
 
@@ -117,7 +118,7 @@ def test_the_gate_decides_before_the_grant_is_spent(ready, monkeypatch):
     assert ex.grant_denial(db, task, SHA) is None                       # still unspent
 
 
-def test_an_app_auth_failure_never_spends_the_grant(ready):
+def test_auth_failure_keeps_grant(ready):
     db, task, gh = ready
     _grant(db, task)
 
@@ -127,7 +128,7 @@ def test_an_app_auth_failure_never_spends_the_grant(ready):
     assert out["outcome"] == "APP_AUTH_FAILED" and gh.calls == [] and ex.grant_denial(db, task, SHA) is None
 
 
-def test_a_timed_out_call_is_unknown_never_recorded(ready):
+def test_timeout_is_unknown(ready):
     db, task, _ = ready
     gh = GitHub(_ready()[2], rc=124, completes=False)
     _grant(db, task)
@@ -136,7 +137,7 @@ def test_a_timed_out_call_is_unknown_never_recorded(ready):
     assert "improvement.merge_completed" not in _actions(db)
 
 
-def test_a_merge_by_anyone_else_is_never_recorded_as_authorized(ready):
+def test_other_merger_unrecorded(ready):
     db, task, _ = ready
     gh = GitHub(_ready()[2], merger="someone-else")
     _grant(db, task)
@@ -144,7 +145,7 @@ def test_a_merge_by_anyone_else_is_never_recorded_as_authorized(ready):
     assert "improvement.merge_completed" not in _actions(db)
 
 
-def test_the_app_login_counts_as_merger_only_on_the_executor_path(ready):
+def test_app_login_executor_only(ready):
     """scripts/merge-pr and every other caller of complete still require the founder's own merge."""
     db, task, gh = ready
     receipt = gate.authorize(db, task, 7, SHA, gh.facts)
@@ -163,7 +164,7 @@ def test_disabled_by_default(ready, monkeypatch):
     assert ex.enabled() is False                                         # the flag alone is not a credential
 
 
-def test_the_merge_call_gets_only_the_token_and_is_bounded(monkeypatch):
+def test_merge_call_bounded(monkeypatch):
     seen = {}
 
     def run(cmd, **kw):
@@ -177,26 +178,26 @@ def test_the_merge_call_gets_only_the_token_and_is_bounded(monkeypatch):
     assert not any("secret" in v or "pem" in v for k, v in seen["env"].items() if k != "GH_TOKEN")
 
 
-@pytest.mark.parametrize("label,headers,host", CALLERS)
-def test_only_the_founder_reaches_the_merge_route(env, label, headers, host):   # noqa: F811
-    r = _c(host=host).post("/tasks/TASK-0045/merge", json={"head_sha": SHA, "typed_head": SHA}, headers=headers)
-    assert r.status_code in (401, 403), label
+def test_merge_route_founder_only(env):   # noqa: F811
+    for label, headers, host in CALLERS:
+        r = _c(host=host).post("/tasks/TASK-0045/merge", json={"head_sha": SHA, "typed_head": SHA}, headers=headers)
+        assert r.status_code in (401, 403), label
 
 
-def test_the_founder_is_refused_for_a_task_that_is_not_ready(env):   # noqa: F811
+def test_founder_refused_not_ready(env):   # noqa: F811
     r = _founder().post("/tasks/TASK-0045/merge", json={"head_sha": SHA, "typed_head": SHA}, headers=ASSERT)
     assert r.status_code == 422
 
 
-def test_the_founder_revokes_through_the_api_and_is_told_the_attempt_state(env):   # noqa: F811
+def test_api_revoke_reports_attempt(env):   # noqa: F811
     r = _founder().post("/tasks/TASK-0045/merge/revoke", headers=ASSERT)
     assert r.status_code == 200 and r.json() == {"revoked": False, "attempt": None}
 
 
-@pytest.mark.parametrize("label,headers,host", [c for c in CALLERS if c[0] in ("anonymous", "desk token")])
-def test_an_anonymous_or_desk_token_caller_cannot_revoke(env, label, headers, host):   # noqa: F811
-    r = _c(host=host).post("/tasks/TASK-0045/merge/revoke", headers=headers)
-    assert r.status_code in (401, 403), label
+def test_others_cannot_revoke(env):   # noqa: F811
+    for label, headers, host in [c for c in CALLERS if c[0] in ("anonymous", "desk token")]:
+        r = _c(host=host).post("/tasks/TASK-0045/merge/revoke", headers=headers)
+        assert r.status_code in (401, 403), label
 
 
 @pytest.fixture
@@ -213,7 +214,7 @@ def _tick(db, gh):
     return ex.tick(db, facts_fn=gh.read, merge_fn=gh.merge)
 
 
-def test_a_revocation_after_the_grant_is_spent_still_stops_the_merge_call(ready):
+def test_revoke_after_spend_no_call(ready):
     db, task, gh = ready
     _grant(db, task)
     reads = []
@@ -227,7 +228,7 @@ def test_a_revocation_after_the_grant_is_spent_still_stops_the_merge_call(ready)
     assert gh.calls == [] and gh.revoked == ["ghs_one_merge_token"]
 
 
-def test_a_grant_that_expires_after_it_is_spent_never_reaches_the_merge_call(ready):
+def test_expiry_after_spend_no_call(ready):
     db, task, gh = ready
     _grant(db, task)
     reads = []
@@ -242,7 +243,7 @@ def test_a_grant_that_expires_after_it_is_spent_never_reaches_the_merge_call(rea
     assert out["outcome"] == "REFUSED" and out["reason"] == "merge_grant_expired" and gh.calls == []
 
 
-def test_an_unknown_merge_that_github_completes_later_is_recorded_by_the_host_without_a_second_call(host):
+def test_late_merge_recorded_no_recall(host):
     db, task, _ = host
     gh = GitHub(_ready()[2], rc=124, completes=False)
     _grant(db, task)
@@ -253,7 +254,7 @@ def test_an_unknown_merge_that_github_completes_later_is_recorded_by_the_host_wi
     assert "improvement.merge_completed" in _actions(db)
 
 
-def test_an_unknown_merge_that_never_happened_is_never_retried_by_the_host(host):
+def test_unknown_never_retried(host):
     db, task, _ = host
     gh = GitHub(_ready()[2], rc=124, completes=False)
     _grant(db, task)
@@ -263,7 +264,7 @@ def test_an_unknown_merge_that_never_happened_is_never_retried_by_the_host(host)
     assert ex.attempt_of(db, task.key)["state"] == "IN_FLIGHT"
 
 
-def test_a_grant_that_cannot_merge_never_holds_up_a_valid_one(host):
+def test_bad_grant_no_starvation(host):
     db, task, gh = host
     other = models.Task(key="TASK-0069", title="old", success_criteria="s", status=enums.TaskStatus.REVIEW,
                         priority=enums.Priority.P1)
@@ -276,14 +277,14 @@ def test_a_grant_that_cannot_merge_never_holds_up_a_valid_one(host):
     assert [(o["task"], o["outcome"]) for o in out] == [("TASK-0070", "MERGED")] and len(gh.calls) == 1
 
 
-def test_an_expired_grant_is_skipped_without_a_call(host):
+def test_expired_grant_skipped(host):
     db, task, gh = host
     _grant(db, task, now=datetime.now(timezone.utc) - timedelta(hours=1))
     assert _tick(db, gh) == [] and gh.calls == []
 
 
 # ---------------------------------------------------------------- durable attempts, fault injection, Desk visibility
-def test_a_crash_during_the_merge_call_leaves_a_durable_attempt_the_host_settles_from_github(host):
+def test_crash_mid_call_is_reconciled(host):
     db, task, _ = host
     gh = GitHub(_ready()[2])
     _grant(db, task)
@@ -299,7 +300,7 @@ def test_a_crash_during_the_merge_call_leaves_a_durable_attempt_the_host_settles
     assert ex.attempt_of(db, task.key)["state"] == "MERGED"
 
 
-def test_an_unreadable_pr_after_the_call_is_unknown_and_reconciled_later(host):
+def test_unreadable_pr_reconciled(host):
     db, task, _ = host
     gh = GitHub(_ready()[2])
     _grant(db, task)
@@ -315,7 +316,7 @@ def test_an_unreadable_pr_after_the_call_is_unknown_and_reconciled_later(host):
     assert [o["outcome"] for o in _tick(db, gh)] == ["MERGED"] and len(gh.calls) == 1
 
 
-def test_an_app_merge_without_a_spent_grant_is_never_recorded_as_authorized(ready):
+def test_app_merge_needs_spent_grant(ready):
     db, task, _ = ready
     gh = GitHub({**_ready()[2], "state": "closed", "merged": True, "merged_by": BOT, "merge_commit": MERGE})
     _grant(db, task)                                          # a live, UNSPENT grant is not evidence of this merge
@@ -324,7 +325,7 @@ def test_an_app_merge_without_a_spent_grant_is_never_recorded_as_authorized(read
     assert "improvement.merge_completed" not in _actions(db)
 
 
-def test_an_attempt_github_cannot_settle_becomes_unresolved_is_shown_blocks_a_new_grant_and_still_settles(host):
+def test_unsettled_attempt_goes_unresolved(host):
     """GitHub unreadable for the whole window after a timed-out call: UNRESOLVED (shown, never retried, no new grant);
     the host keeps reading, and a merge GitHub later shows (e.g. the founder's own) settles and records it."""
     db, task, _ = host
@@ -355,7 +356,7 @@ def test_an_attempt_github_cannot_settle_becomes_unresolved_is_shown_blocks_a_ne
     assert [o["outcome"] for o in out] == ["MERGED"] and len(gh.calls) == 1 and ex.attention(db) == []
 
 
-def test_a_timed_out_call_github_still_shows_open_long_after_settles_not_merged_and_frees_the_task(host):
+def test_stale_open_pr_settles_not_merged(host):
     db, task, _ = host
     gh = GitHub(_ready()[2], rc=124, completes=False)
     t0 = datetime.now(timezone.utc)
@@ -368,7 +369,7 @@ def test_a_timed_out_call_github_still_shows_open_long_after_settles_not_merged_
     _grant(db, task)                                                                   # a new grant is accepted again
 
 
-def test_an_exit_code_alone_never_settles_an_attempt(host):
+def test_exit_code_never_settles(host):
     db, task, _ = host
     gh = GitHub(_ready()[2], rc=1, completes=False)                                   # gh failed, e.g. a lost response
     _grant(db, task)
@@ -376,7 +377,7 @@ def test_an_exit_code_alone_never_settles_an_attempt(host):
     assert out["outcome"] == "UNKNOWN" and ex.attempt_of(db, task.key)["state"] == "IN_FLIGHT"
 
 
-def test_a_moved_head_settles_the_attempt_not_merged(host):
+def test_moved_head_not_merged(host):
     db, task, _ = host
     gh = GitHub(_ready()[2], rc=124, completes=False)
     _grant(db, task)
@@ -385,7 +386,7 @@ def test_a_moved_head_settles_the_attempt_not_merged(host):
     assert [o["outcome"] for o in _tick(db, gh)] == ["NOT_MERGED"]
 
 
-def test_a_failed_token_revocation_and_an_unsettled_merge_reach_the_desk_attention_queue(host):
+def test_failures_reach_desk_queue(host):
     from app import desk
     db, task, _ = host
     gh = GitHub(_ready()[2], rc=124, completes=False)
@@ -401,7 +402,7 @@ def test_a_failed_token_revocation_and_an_unsettled_merge_reach_the_desk_attenti
                for i in kinds.values())
 
 
-def test_a_refusal_after_the_spend_settles_the_attempt_as_not_merged_without_a_call(ready):
+def test_refusal_after_spend_no_call(ready):
     db, task, gh = ready
     _grant(db, task)
     reads = []
@@ -430,7 +431,7 @@ def _pg_engine():
     return engine
 
 
-def test_postgres_a_revocation_during_the_merge_call_waits_for_it_then_lands():
+def test_pg_revoke_waits_for_call():
     """Revocation and the merge call serialize on the grant row: a revoke issued during the call waits for it (the call
     is bounded), then lands. The call's outcome is GitHub's (here: merged) and is recorded from the durable attempt."""
     import threading
@@ -466,7 +467,7 @@ def test_postgres_a_revocation_during_the_merge_call_waits_for_it_then_lands():
         engine.dispose()
 
 
-def test_postgres_a_revocation_committed_after_the_spend_but_before_the_call_lock_prevents_the_call(monkeypatch):
+def test_pg_revoke_before_call_lock(monkeypatch):
     from sqlalchemy.orm import Session as _S
     engine = _pg_engine()
     try:
@@ -492,7 +493,7 @@ def test_postgres_a_revocation_committed_after_the_spend_but_before_the_call_loc
         engine.dispose()
 
 
-def test_a_founder_merge_without_any_attempt_is_recorded_against_the_founder_not_blocked(ready):
+def test_founder_merge_recorded(ready):
     db, task, gh = ready
     gate.authorize(db, task, 7, SHA, gh.facts)                            # scripts/merge-pr authorizes, then the founder merges
     db.commit()
@@ -503,7 +504,7 @@ def test_a_founder_merge_without_any_attempt_is_recorded_against_the_founder_not
     assert task.status != enums.TaskStatus.BLOCKED and "improvement.merge_completed" in _actions(db)
 
 
-def test_the_app_merge_is_recorded_against_the_app_with_the_attempt_and_the_task_is_not_blocked(ready):
+def test_app_merge_recorded_with_attempt(ready):
     db, task, gh = ready
     _grant(db, task)
     out = _run(db, task, gh)
@@ -511,7 +512,7 @@ def test_the_app_merge_is_recorded_against_the_app_with_the_attempt_and_the_task
     assert task.status != enums.TaskStatus.BLOCKED
 
 
-def test_the_worker_leaves_a_pr_with_an_open_merge_attempt_to_the_executor(ready):
+def test_worker_defers_open_attempt(ready):
     from app import stage_c_worker
     db, task, _ = ready
     gh = GitHub(_ready()[2], rc=124, completes=False)
@@ -522,7 +523,7 @@ def test_the_worker_leaves_a_pr_with_an_open_merge_attempt_to_the_executor(ready
     assert ex.attempt_of(db, task.key)["state"] == "IN_FLIGHT"           # nothing but the executor settles it
 
 
-def test_the_api_reports_the_merge_host_state_not_its_own(ready):
+def test_api_reports_host_state(ready):
     db, task, gh = ready
     now = datetime.now(timezone.utc)
     assert ex.host_state(db, now) == "disabled"                          # no heartbeat: no merge will happen
@@ -532,7 +533,7 @@ def test_the_api_reports_the_merge_host_state_not_its_own(ready):
     assert ex.host_state(db, now + ex.HEARTBEAT_FRESH + timedelta(seconds=1)) == "disabled"   # a stopped host
 
 
-def test_a_grant_refused_without_a_call_never_takes_the_slot_of_a_valid_one(host, monkeypatch):
+def test_refused_grant_keeps_slot(host, monkeypatch):
     db, task, gh = host
     other = models.Task(key="TASK-0069", title="refused", success_criteria="s", status=enums.TaskStatus.REVIEW,
                         priority=enums.Priority.P1)
@@ -551,7 +552,7 @@ def test_a_grant_refused_without_a_call_never_takes_the_slot_of_a_valid_one(host
     assert [(o["task"], o["outcome"]) for o in out] == [("TASK-0069", "REFUSED"), ("TASK-0070", "MERGED")]
 
 
-def test_a_refused_token_github_would_not_revoke_reaches_the_desk_and_minting_cools_down(host):
+def test_unrevoked_refused_token_shown(host):
     db, task, gh = host
     _grant(db, task)
     mints = []
@@ -572,3 +573,240 @@ def test_a_refused_token_github_would_not_revoke_reaches_the_desk_and_minting_co
     assert [a["kind"] for a in ex.attention(db)] == ["merge_token"]
     assert "improvement.merge_executor.token_revoke_failed" in _actions(db)
     assert ex.grant_denial(db, task, SHA) is None                          # the grant was never spent
+
+
+# ---- the merge host's own GitHub reads (it holds no credential but the App key)
+def test_reads_use_a_minted_read_token_only(monkeypatch):
+    """The default read path: a READ-ONLY App token minted for this read, revoked after it; nothing of the process
+    environment (an ambient GH_TOKEN, the database URL) reaches gh."""
+    monkeypatch.setenv("GH_TOKEN", "ambient-token")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://secret")
+    seen, revoked = [], []
+    def run(cmd, **kw):
+        seen.append((cmd, kw["env"], kw.get("stdin")))
+        raise RuntimeError("stop after the first call")          # the env is what is under test
+    def mint():
+        return "ghs_read_only", FUTURE, BOT
+    with pytest.raises(RuntimeError):
+        ex.read_facts(7, mint_fn=mint, revoke_fn=lambda t: revoked.append(t), run=run)
+    cmd, env, stdin = seen[0]
+    assert cmd[:2] == ["gh", "api"] and env["GH_TOKEN"] == "ghs_read_only" and stdin is not None
+    assert "ambient-token" not in env.values() and not any("secret" in v for v in env.values())
+    assert set(env) <= {"PATH", "HOME", "LANG", "GH_TOKEN", "GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "NO_COLOR"}
+    assert revoked == ["ghs_read_only"]                          # revoked on the failure path too
+
+
+def test_read_mint_failure_is_unreadable_not_settled():
+    def mint():
+        raise stage_c_merge_app.AppAuthError("GitHub refused the App request (401/401)")
+    with pytest.raises(RuntimeError, match="no GitHub read token"):
+        ex.read_facts(7, mint_fn=mint, revoke_fn=lambda t: None, run=lambda *a, **k: None)
+
+
+def test_read_token_requests_read_only(key_file):
+    from tests.test_c6_app import Fake, NOW
+    fake = Fake(permissions=dict(stage_c_merge_app.READ_PERMISSIONS))
+    stage_c_merge_app.installation_token(client=fake.client(), now=NOW, permissions=stage_c_merge_app.READ_PERMISSIONS)
+    post = [r for r in fake.requests if r.method == "POST"][0]
+    import json as _json
+    assert _json.loads(post.content)["permissions"] == {"pull_requests": "read", "actions": "read", "statuses": "read"}
+    with pytest.raises(stage_c_merge_app.AppAuthError, match="other permissions"):     # a write answer is refused
+        stage_c_merge_app.installation_token(client=Fake().client(), now=NOW,
+                                             permissions=stage_c_merge_app.READ_PERMISSIONS)
+    with pytest.raises(stage_c_merge_app.AppAuthError, match="only the merge or the read"):
+        stage_c_merge_app.installation_token(client=Fake().client(), now=NOW, permissions={"administration": "write"})
+
+
+def test_merge_service_has_no_github_token():
+    import yaml
+    svc = yaml.safe_load(open("docker-compose.yml"))["services"]["company-stage-c-merge"]
+    env = svc.get("environment") or {}
+    assert not {"GH_TOKEN", "GITHUB_TOKEN", "GH_PR_TOKEN", "GH_ENTERPRISE_TOKEN"} & set(env)
+    assert not svc.get("env_file") and all("gh" not in str(v).split(":")[0] for v in svc.get("volumes") or [])
+
+
+# ---- failures known locally settle at once; unknown ones never do
+def test_unreadable_before_spend_keeps_grant(ready):
+    db, task, gh = ready
+    _grant(db, task)
+    def read(number):
+        raise RuntimeError("GitHub read failed")
+    out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert out["outcome"] == "UNREADABLE" and not out.get("called") and gh.calls == []
+    assert ex.grant_denial(db, task, SHA) is None and ex.attempt_of(db, task.key) is None
+
+
+def test_unreadable_after_spend_settles_no_call(ready):
+    db, task, gh = ready
+    _grant(db, task)
+    reads = []
+    def read(number):
+        reads.append(1)
+        if len(reads) == 2:                                       # the re-check right before the call
+            raise RuntimeError("GitHub read failed")
+        return gh.read(number)
+    out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert out["outcome"] == "REFUSED" and "unreadable" in out["reason"] and gh.calls == []
+    assert ex.attempt_of(db, task.key)["state"] == "NOT_MERGED" and ex.attention(db) == []
+    assert gh.revoked == ["ghs_one_merge_token"]
+    _grant(db, task)                                              # settled: the founder may grant again
+
+
+def test_error_without_spend_keeps_slot(host, monkeypatch):
+    db, task, gh = host
+    other = models.Task(key="TASK-0069", title="broken", success_criteria="s", status=enums.TaskStatus.REVIEW,
+                        priority=enums.Priority.P1)
+    db.add(other)
+    db.add(models.ControlState(key=ex.KEY_PREFIX + "TASK-0069", updated_by=FID,
+                               value={"task_key": "TASK-0069", "head_sha": SHA, "consumed_at": None}))
+    db.commit()
+    _grant(db, task)
+    monkeypatch.setattr(ex, "ready_head", lambda t: SHA)
+    real_denial, real_execute = ex.grant_denial, ex.execute
+    monkeypatch.setattr(ex, "grant_denial", lambda d, t, h, now=None, **k: None if t.key == "TASK-0069"
+                        else real_denial(d, t, h, now, **k))
+    def boom(d, t, **kw):
+        if t.key == "TASK-0069":
+            raise KeyError("malformed history")                   # every pass, before any spend
+        return real_execute(d, t, **kw)
+    monkeypatch.setattr(ex, "execute", boom)
+    assert [(o["task"], o["outcome"]) for o in _tick(db, gh)] == [("TASK-0069", "ERROR"), ("TASK-0070", "MERGED")]
+
+
+# ---- what the Desk is told
+def test_host_state_says_why(host, monkeypatch):
+    from app import control
+    db, task, gh = host
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(control, "agents_paused", lambda d: True)
+    ex.tick(db, facts_fn=gh.read, merge_fn=gh.merge, now=now)
+    assert ex.host_state(db, now) == "paused"
+    monkeypatch.setattr(control, "agents_paused", lambda d: False)
+    _grant(db, task)
+    def read(number):
+        raise RuntimeError("GitHub read failed")
+    ex.tick(db, facts_fn=read, merge_fn=gh.merge, now=now)
+    assert ex.host_state(db, now) == "github_unreadable" and gh.calls == []
+    ex.tick(db, facts_fn=gh.read, merge_fn=gh.merge, now=now)
+    assert ex.host_state(db, now) == "enabled" and len(gh.calls) == 1
+
+
+def test_cooling_is_reported(host):
+    db, task, gh = host
+    _grant(db, task)
+    def mint():
+        raise stage_c_merge_app.AppAuthError("GitHub refused the App request (401/401)")
+    stage_c_merge_app.installation_token = mint                    # the host fixture's monkeypatch restores it
+    _tick(db, gh)
+    assert ex.host_state(db) == "cooling"
+
+
+def test_unrecorded_merge_says_so(ready, monkeypatch):
+    db, task, gh = ready
+    gh.completes, gh.rc = False, 124
+    _grant(db, task)
+    assert _run(db, task, gh)["outcome"] == "UNKNOWN"
+    gh.facts.update(state="closed", merged=True, merged_by=BOT, merge_commit=MERGE)
+    monkeypatch.setattr(gate, "complete", lambda *a, **k: (_ for _ in ()).throw(ValueError("eligibility refused")))
+    assert _run(db, task, gh)["outcome"] == "UNRECORDED"
+    item = ex.attention(db)[0]
+    assert item["title"].endswith("merged on GitHub, not recorded") and "eligibility refused" in item["why"]
+    assert len(gh.calls) == 1                                       # never merged again
+
+
+def test_desk_action_follows_host_state(ready):
+    db, task, gh = ready
+    gh.completes, gh.rc = False, 124
+    t0 = datetime.now(timezone.utc)
+    _grant(db, task, now=t0)
+    ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
+               sleep=lambda s: None, now=t0)
+    later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=1)
+    assert "merge host is disabled" in ex.attention(db, now=later)[0]["action"]       # no heartbeat
+    ex._heartbeat(db, later)
+    db.commit()
+    assert "keeps reading the PR" in ex.attention(db, now=later)[0]["action"]
+
+
+def test_attempt_settled_when_recorded_elsewhere(ready):
+    """The founder merges the attempt's PR with scripts/merge-pr, which records it: the attempt settles, nothing twice."""
+    db, task, gh = ready
+    gh.completes, gh.rc = False, 124
+    _grant(db, task)
+    assert _run(db, task, gh)["outcome"] == "UNKNOWN"
+    gh.facts.update(state="closed", merged=True, merged_by=gate.FOUNDER, merge_commit=MERGE)
+    receipt = gate.authorize(db, task, 7, SHA, gh.facts)
+    gate.complete(db, task, 7, SHA, receipt["authorization_id"], gh.facts)
+    from app import stage_c_ci, repo_guardian_github
+    policy = gate._policy()
+    stage_c_ci.ingest(db, task, gh.facts, repository=gate.REPOSITORY, founder_login=gate.FOUNDER,
+                      tracked_branch=repo_guardian_github.tracked_branch(policy, gate.REPOSITORY),
+                      required_statuses=repo_guardian_github.merge_statuses(policy)[1],
+                      head_repository=gate.head_repository(policy))
+    db.commit()
+    out = _run(db, task, gh)
+    assert out["outcome"] == "MERGED" and out["recorded"] == "ELSEWHERE"
+    assert ex.attempt_of(db, task.key)["state"] == "MERGED" and ex.attention(db) == []
+    assert _actions(db).count("improvement.merge_completed") == 1
+
+
+def test_app_merge_path_is_recorded(ready):
+    db, task, gh = ready
+    _grant(db, task)
+    _run(db, task, gh)
+    last = task.context["improvement"]["history"][-1]
+    assert last["stage"] == "MERGED" and last["evidence"]["merge_path"] == "stage_c_merge_app"
+    assert last["evidence"]["merged_by"] == BOT and last["actor"] == f"founder (github:{BOT}, via stage_c_merge_app)"
+
+
+def test_restart_reconciles_from_the_database(host):
+    """A new process (new session, nothing in memory) finds the open attempt and settles it from GitHub; no second call."""
+    from tests.test_stage_c_merge_gate import _ready as _r
+    db, task, gh = host
+    gh.completes, gh.rc = False, 124
+    _grant(db, task)
+    assert _run(db, task, gh)["outcome"] == "UNKNOWN"
+    bind = db.get_bind()
+    db.close()
+    from sqlalchemy.orm import Session as _S
+    with _S(bind) as fresh:
+        gh.facts.update(state="closed", merged=True, merged_by=BOT, merge_commit=MERGE)
+        out = ex.tick(fresh, facts_fn=gh.read, merge_fn=gh.merge)
+        assert [o["outcome"] for o in out] == ["MERGED"] and len(gh.calls) == 1
+
+
+def test_pg_worker_and_spend_serialize():
+    """The Stage C worker judges a PR only under the task row lock; the executor's spend takes that lock first. A worker
+    pass that holds it (here: blocks the task, as its ingest may) makes the spend wait, then refuse: no merge call."""
+    import threading
+    import time as _time
+    from sqlalchemy.orm import Session as _S
+    engine = _pg_engine()
+    try:
+        db, task, facts = _ready(engine)
+        db.commit()
+        gh = GitHub(facts)
+        _grant(db, task)
+        held, done = threading.Event(), []
+        def worker():
+            with _S(engine) as w:
+                t = w.scalar(select(models.Task).where(models.Task.id == task.id).with_for_update(skip_locked=True))
+                held.set()
+                _time.sleep(1.5)                                   # the worker's slow GitHub read
+                t.status, t.error = enums.TaskStatus.BLOCKED, "MERGE_NOT_RECORDED: test"
+                w.commit()
+                done.append("worker_committed")
+        th = threading.Thread(target=worker)
+        def mint():                                                # after the gate committed, before the spend
+            th.start()
+            held.wait(10)
+            return gh.mint()
+        out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=mint, revoke_fn=gh.revoke,
+                         sleep=lambda s: None)
+        th.join(20)
+        assert done == ["worker_committed"] and gh.calls == [], out
+        assert out["outcome"] in ("NO_AUTHORITY", "REFUSED") and ex.attempt_of(db, task.key) is None
+    finally:
+        db.close()
+        models.Base.metadata.drop_all(engine)
+        engine.dispose()
