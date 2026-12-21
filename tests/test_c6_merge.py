@@ -1428,3 +1428,41 @@ def test_pg_retire_waits_for_call():
         db.close()
         models.Base.metadata.drop_all(engine)
         engine.dispose()
+
+
+def test_token_guarantees_match(host, monkeypatch):
+    """Read and merge tokens, same rules: a token request GitHub did not answer, and a token refused by the checks and
+    not revoked, are both shown as of unverified permissions until their latest expiry, and an ordinary later warning
+    does not replace them. A definite refusal shows nothing."""
+    db, task, gh = host
+    def failing(**attrs):
+        def mint(**kw):
+            err = stage_c_merge_app.AppAuthError("x")
+            for k, v in attrs.items():
+                setattr(err, k, v)
+            raise err
+        return mint
+    late = datetime.now(timezone.utc) + timedelta(minutes=70)
+    refused = failing(unrevoked={"failure": "HTTP_500", "expires_by": late.isoformat()})
+    def titles():
+        db.commit()
+        return sorted(i["title"] for i in ex.attention(db, now=late - timedelta(minutes=2)))
+    monkeypatch.setattr(stage_c_merge_app, "installation_token", failing())
+    ex.tick(db)
+    assert titles() == []                                                              # definite refusal: nothing exists
+    monkeypatch.setattr(stage_c_merge_app, "installation_token", failing(maybe_minted=True))
+    ex._heartbeat(db, None, github_read_at=None)
+    ex.tick(db)                                                                        # the idle check's path
+    (item,) = ex.attention(db)
+    assert "unverified" in item["title"] and "not answered" in item["why"] and "may be able to write" in item["why"]
+    seen = []
+    with pytest.raises(RuntimeError):
+        ex.read_facts(7, on_unrevoked=lambda *a: seen.append(a))
+    assert len(seen) == 1 and seen[0][2] is False and "not answered" in seen[0][1]     # the per-read path
+    db.query(models.ControlState).filter(models.ControlState.key.like(ex.WARNING_PREFIX + "%")).delete()
+    _grant(db, task)
+    assert _run(db, task, gh, mint=refused)["outcome"] == "APP_AUTH_FAILED"
+    ex._warn_unrevoked(db, task, (late + timedelta(minutes=1)).isoformat(), "Timeout", {})
+    assert titles() == [f"{task.key}: merge token may be unrevoked",
+                        f"{task.key}: merge token of unverified permissions may be unrevoked"]
+    assert ex.attention(db, now=late + timedelta(minutes=2)) == []

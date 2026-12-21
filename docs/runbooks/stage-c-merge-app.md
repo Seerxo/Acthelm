@@ -82,6 +82,17 @@ token request that timed out after GitHub minted one. (Read tokens are revoked a
 revocation fails is shown the same way: as read-only only if GitHub's answer passed every check, otherwise as a token of
 unverified permissions, which may be able to write.)
 
+| What can go wrong | Merge token | Read token |
+|---|---|---|
+| Request not answered, or answered unusably (GitHub may have minted one) | shown (the kept INTENT) | shown, unverified permissions |
+| Refused by the checks, revocation failed | shown, unverified permissions, own row | the same |
+| Accepted, revocation failed | shown | shown, read-only |
+| GitHub definitely refused, or confirmed the revocation | nothing to show | the same |
+| Host stops while it holds one | shown (the kept INTENT) | not shown: it was requested read-only and expires within the hour |
+
+Every row is shown until the latest expiry the token can have (GitHub's, plus a clock margin), and a later warning never
+shortens it. Only a token whose permissions, repository and expiry GitHub confirmed as requested is ever used.
+
 ## Tokens and revocation
 
 Each merge mints a fresh token (never cached) and revokes it right after (`DELETE /installation/token`, also on error or

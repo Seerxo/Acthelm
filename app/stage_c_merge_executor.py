@@ -346,11 +346,12 @@ def read_facts(number: int, *, mint_fn=None, revoke_fn=None, run=subprocess.run,
     (RuntimeError): an unreadable PR is never a settled fact."""
     mint_fn = mint_fn or (lambda: stage_c_merge_app.installation_token(permissions=stage_c_merge_app.READ_PERMISSIONS))
     revoke_fn = revoke_fn or stage_c_merge_app.revoke_installation_token
+    started = _now(None)
     try:
         token, expires, _ = mint_fn()
     except stage_c_merge_app.AppAuthError as exc:
-        if getattr(exc, "unrevoked", None) and on_unrevoked:         # refused by the checks: its authority is not known
-            on_unrevoked(exc.unrevoked["expires_by"], exc.unrevoked["failure"], False)
+        if on_unrevoked and (left := _left_behind(exc, started)):
+            on_unrevoked(*left)
         raise RuntimeError(f"no GitHub read token ({str(exc)[:120]})") from None
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C", "GH_TOKEN": token,
            "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
@@ -384,13 +385,27 @@ def _keep_latest(db: Session, key: str, value: dict) -> None:
         row.value, row.updated_by = value, ACTOR
 
 
+UNANSWERED = "token request not answered"
+UNVERIFIED = "GitHub's answer was not verified as what was requested: it may be able to write, up to everything the App may do"
+
+
+def _left_behind(exc, started: datetime) -> tuple | None:
+    """(latest expiry, why, verified=False) of a token a failed READ mint may have left valid at GitHub, or None: one the
+    checks refused and that was not revoked, or one GitHub may have minted without our getting a usable answer. (For a
+    merge mint the same two cases are the _warn_unrevoked call and the kept intent in _execute.)"""
+    if getattr(exc, "unrevoked", None):
+        return exc.unrevoked["expires_by"], exc.unrevoked["failure"], False
+    if exc.maybe_minted:
+        return stage_c_merge_app.latest_expiry(started).isoformat(), UNANSWERED, False
+    return None
+
+
 def _warn_read_token(db: Session, expires_by: str, failure, read_only: bool) -> None:
     """A token minted for reading that we could not revoke: audited and shown in the Desk until it expires. `read_only`
     only when GitHub's answer passed every check; a token refused by them may carry any authority the App has, so it is
     never called read-only, and it has its own row: a read-only warning cannot replace it."""
     kind = "read-only token" if read_only else "token of unverified permissions"
-    authority = ("It is read-only: it can change nothing" if read_only else
-                 "GitHub's answer was not what was requested: it may be able to write, up to everything the App may do")
+    authority = "It is read-only: it can change nothing" if read_only else UNVERIFIED
     value = {"task_key": "merge host", "token": kind, "authority": authority, "expires_at": expires_by,
              "failure": str(failure)[:60]}
     key = READ_WARNING if read_only else READ_WARNING + "-unverified"
@@ -447,13 +462,17 @@ def _token_done(db: Session, key: str) -> None:
         db.delete(row)
 
 
-def _warn_unrevoked(db: Session, task: models.Task, expires_by: str, failure, notes: dict) -> None:
-    """A write-capable installation token we could not revoke: audited, and shown in the Desk until it expires."""
+def _warn_unrevoked(db: Session, task: models.Task, expires_by: str, failure, notes: dict, *, verified: bool = True) -> None:
+    """A write-capable installation token we could not revoke: audited, and shown in the Desk until it expires. One the
+    checks refused (`verified` False) may carry more than a merge token does: it says so, in its own row."""
     warning = f"installation token revocation failed; token expires by {expires_by}"
     audit.record(db, actor=ACTOR, action="improvement.merge_executor.token_revoke_failed", entity_type="task",
                  entity_key=task.key, task_id=task.id, reason=warning,
                  after={"failure": str(failure)[:60], "attempts": REVOKE_TRIES, "expires_at": expires_by})
-    _keep_latest(db, WARNING_PREFIX + task.key, {"task_key": task.key, "expires_at": expires_by, "failure": str(failure)[:60]})
+    value = {"task_key": task.key, "expires_at": expires_by, "failure": str(failure)[:60]}
+    if not verified:
+        value.update(token="merge token of unverified permissions", authority=UNVERIFIED)
+    _keep_latest(db, WARNING_PREFIX + task.key + ("" if verified else "-unverified"), value)
     notes.update(token_revoked=False, warning=warning)
 
 
@@ -465,7 +484,9 @@ def active_warnings(db: Session, now: datetime | None = None) -> list[dict]:
         at = _utc(v.get("expires_at"))
         if at is not None and at > now:
             out.append({"task": v.get("task_key"), "kind": v.get("token") or "merge token",
-                        "warning": f"installation token revocation failed; token expires by {v['expires_at']}"
+                        "warning": (f"{UNANSWERED}, so GitHub may hold one that was never received; it expires by "
+                                    if v.get("failure") == UNANSWERED else
+                                    "installation token revocation failed; token expires by ") + v["expires_at"]
                                    + (f". {v['authority']}" if v.get("authority") else "")})
     for row in db.scalars(select(models.ControlState).where(models.ControlState.key.like(INTENT_PREFIX + "%"))):
         v = row.value if isinstance(row.value, dict) else {}
@@ -670,7 +691,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
     except stage_c_merge_app.AppAuthError as exc:
         db.rollback()
         if getattr(exc, "unrevoked", None):                       # GitHub minted a token we refused and could not revoke
-            _warn_unrevoked(db, task, exc.unrevoked["expires_by"], exc.unrevoked["failure"], notes)
+            _warn_unrevoked(db, task, exc.unrevoked["expires_by"], exc.unrevoked["failure"], notes, verified=False)
         if not exc.maybe_minted:                                  # a token we never received stays shown until expiry
             _token_done(db, intent)
         _heartbeat(db, now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
@@ -818,6 +839,7 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
             cooling = True
     if not (reads["ok"] or reads["failed"]) and facts_fn is None and (
             _now(now) - (_utc(hb.get("github_read_at")) or datetime.min.replace(tzinfo=timezone.utc)) > READ_CHECK):
+        started = _now(None)
         try:                                                      # idle: prove the read path still works
             token, expires = read_token_check()
             reads["ok"] += 1
@@ -825,8 +847,8 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
                 unrevoked.append(((expires + stage_c_merge_app.VISIBILITY_MARGIN).isoformat(), failure, True))
         except stage_c_merge_app.AppAuthError as exc:
             reads["failed"] += 1
-            if getattr(exc, "unrevoked", None):
-                unrevoked.append((exc.unrevoked["expires_by"], exc.unrevoked["failure"], False))
+            if left := _left_behind(exc, started):
+                unrevoked.append(left)
         except Exception:  # noqa: BLE001 - only the outcome is kept
             reads["failed"] += 1
     for warning in unrevoked:
