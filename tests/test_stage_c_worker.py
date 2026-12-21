@@ -2312,3 +2312,22 @@ def test_a_scope_edit_committed_during_coding_or_review_stops_publication(monkey
     out = worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
     assert out["verdict"] == "WAITING_BEFORE_PUBLISH", out
     assert subprocess.run(["git", "--git-dir", str(remote), "show-ref"], capture_output=True).returncode != 0
+
+
+def test_the_granted_files_are_a_snapshot_the_job_cannot_change(monkeypatch, tmp_path):
+    """The job gets a copy: widening job.paths in place during the attempt is caught by the pre-publish check."""
+    remote = pipeline(monkeypatch, tmp_path)
+    db = _db()
+    write_task(db)
+    jobs = []
+    real_job = stage_c_runner.Job
+    monkeypatch.setattr(stage_c_runner, "Job", lambda *a, **kw: jobs.append(real_job(*a, **kw)) or jobs[-1])
+    original = stage_c_runner.review
+    def widen_job(*args, **kwargs):
+        out = original(*args, **kwargs)
+        jobs[-1].paths.append("app/goals.py")                           # in place, as a buggy caller would
+        return out
+    monkeypatch.setattr(stage_c_runner, "review", widen_job)
+    out = worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
+    assert out["verdict"] == "WAITING_BEFORE_PUBLISH", out
+    assert subprocess.run(["git", "--git-dir", str(remote), "show-ref"], capture_output=True).returncode != 0
