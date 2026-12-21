@@ -67,6 +67,18 @@ credential (no `GH_TOKEN`; `tests/test_c6_merge.py::test_merge_service_has_no_gi
 | Profile-gated, off by default | the service has `profiles: ["stage-c-merge"]`; `ENABLE_STAGE_C_MERGE_EXECUTOR` defaults to false and is ignored without App id, installation id and key |
 
 Residual: root on the host, and any host process in the dedicated group, can read the key. Keep that group empty.
+
+The database is NOT a boundary: the API, the worker and the merge host share one database credential. What a compromised
+worker could therefore do, and what stops it:
+
+| With the database credential alone | Result |
+|---|---|
+| Write a founder merge grant, with or without its audit row | refused: the API signs each grant (HMAC-SHA256 over task, repository, PR, head, issue and expiry time, founder) with `STAGE_C_MERGE_GRANT_KEY`, which only the API and the merge host hold |
+| Change the PR, head, expiry or issuer of a real grant | refused, at the spend and again under the lock held through the call |
+| Undo the spend or the revocation of a real grant | NOT prevented until that grant expires (at most 30 minutes): it can only repeat the merge of the exact PR and head the founder authorized |
+| Forge the recorded review or delivery evidence | NOT prevented by the signature; no merge follows without a signed grant for that head, CI is read from GitHub, and GitHub's own protection of `main` still applies |
+
+A separate database role for the merge host would close the last two; it is not done here.
 The merge host runs as its own uid 10004 (no other service, the coder included, uses it) in its own container and
 PID namespace; while `gh` runs, its environment holds the short-lived token, readable only to that uid or root.
 The key file is protected by its group.
@@ -112,7 +124,9 @@ the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing on
    from it with `ssh -t`, then `shred -u` the copy).
 3. Host `.env`: `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
    `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
-   `ENABLE_STAGE_C_MERGE_EXECUTOR=false`; start the service with the `stage-c-merge` profile in the next release.
+   `STAGE_C_MERGE_GRANT_KEY` (random, at least 32 characters, never shown to an agent; create it on the host in one step:
+   `sudo sh -c 'umask 077; grep -q "^STAGE_C_MERGE_GRANT_KEY=" <env file> || echo "STAGE_C_MERGE_GRANT_KEY=$(openssl rand -hex 32)" >> <env file>'`;
+   changing it invalidates unspent grants), `ENABLE_STAGE_C_MERGE_EXECUTOR=false`; start the service with the `stage-c-merge` profile in the next release.
 4. Verify before enabling: a merge attempt without the grant does nothing; with the key absent the executor refuses
    (the read token cannot be minted first: the grant stays unspent and the Desk shows the merge host
    `github_unreadable`); a revoked token is rejected by GitHub; with the executor enabled and no grant, the Desk shows

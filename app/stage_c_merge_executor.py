@@ -4,7 +4,9 @@ that exact head, through the existing merge gate, and records the result the sam
 Authority, in the order the executor checks it (any miss refuses; nothing here widens the founder's merge default):
   1. a per-task FOUNDER MERGE GRANT: issued through the Desk (POST /tasks/{key}/merge) by the verified founder, naming the
      exact head the founder typed, short-lived (<= 30 min), audited, spent once. It is its own row (a merge scope
-     of the per-task founder grant), never the singleton coding/publication grant, so it can never start a coder;
+     of the per-task founder grant), never the singleton coding/publication grant, so it can never start a coder. The API
+     signs it (GRANT_KEY_ENV, held by the API and the merge host only): the database credential is shared by every
+     service, so a row alone, or its audit row, is never the founder's authority;
   2. stage_c_merge_gate.authorize on live GitHub facts: independent reviewer APPROVE for exactly that head, reviewer is not
      the coder (Codex vs Claude), CI success on the exact head, delivery-evidence commit == PR head (stage_c_ci._eligibility);
   3. authorize again right before the merge call (the re-check merge-pr makes; it must return the same authorization id).
@@ -20,6 +22,9 @@ merge the executor mints a short-lived installation token limited to that reposi
 write, uses it only for the merge call, and never logs or keeps it. No App configuration, or any App-auth error, means no
 merge: never a fallback to another token. ENABLE_STAGE_C_MERGE_EXECUTOR defaults off.
 """
+import hashlib
+import hmac
+import json
 import logging
 import os
 import re
@@ -36,6 +41,8 @@ from app import approval_identity, audit, enums, models, repo_guardian_github, s
 log = logging.getLogger("company.stage_c_merge_executor")
 
 FLAG = "ENABLE_STAGE_C_MERGE_EXECUTOR"
+GRANT_KEY_ENV, GRANT_KEY_MIN = "STAGE_C_MERGE_GRANT_KEY", 32
+SIGNED = ("task_key", "action", "pr_number", "head_sha", "issued_at", "expires_at", "issued_by")
 KEY_PREFIX = "stage-c-merge-grant:"
 ACTION = "stage_c.merge"
 GRANT_MAX_TTL = timedelta(minutes=30)
@@ -109,6 +116,22 @@ def ready_head(task: models.Task) -> str | None:
     return head if imp.get("stage") == "READY_TO_MERGE" and isinstance(head, str) and _SHA.fullmatch(head) else None
 
 
+def _signature(v: dict) -> str | None:
+    """HMAC-SHA256 over everything the founder authorized (SIGNED), or None without a usable key. Never logged."""
+    key = os.environ.get(GRANT_KEY_ENV, "")
+    if len(key) < GRANT_KEY_MIN:
+        return None
+    text = json.dumps(["acthelm-stage-c-merge-grant-v1", stage_c_merge_gate.REPOSITORY, *(v.get(k) for k in SIGNED)])
+    return hmac.new(key.encode(), text.encode(), hashlib.sha256).hexdigest()
+
+
+def _signed(v: dict, number: int | None) -> bool:
+    """The grant is exactly what the API signed, for this PR."""
+    want, got = _signature(v), v.get("signature")
+    return (want is not None and isinstance(got, str) and hmac.compare_digest(want.encode(), got.encode())
+            and number is not None and v.get("pr_number") == number)
+
+
 def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founder: str, ttl: timedelta = timedelta(minutes=15),
                 now: datetime | None = None) -> dict:
     """The verified founder's merge authority for exactly `head`. `typed` is the head the founder typed (merge-pr's
@@ -132,7 +155,12 @@ def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founde
         raise ValueError("an earlier merge of this task has no settled outcome that proves no merge call was made; no new "
                          "grant is accepted (merge the PR yourself, or close it and continue in a new task)")
     value = {"task_key": task.key, "action": ACTION, "head_sha": head, "issued_at": now.isoformat(),
-             "expires_at": (now + ttl).isoformat(), "issued_by": founder, "consumed_at": None, "revoked_at": None}
+             "expires_at": (now + ttl).isoformat(), "issued_by": founder, "consumed_at": None, "revoked_at": None,
+             "pr_number": _number(task)}
+    value["signature"] = _signature(value)
+    if value["signature"] is None or value["pr_number"] is None:
+        raise ValueError(f"the merge authorization cannot be signed: {GRANT_KEY_ENV} is not set on the API, or the task "
+                         "has no PR of this repository")
     if row is None:
         db.add(models.ControlState(key=key, value=value, updated_by=founder))
     else:
@@ -204,6 +232,9 @@ def revoke_grant(db: Session, task_key: str, *, actor: str, reason: str = "revok
     return True
 
 
+SIGNATURE_INVALID = "merge_grant_signature_invalid"
+
+
 def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None = None, *, lock: bool = False) -> str | None:
     """None when a live founder merge grant names this task and exactly this head."""
     key = KEY_PREFIX + task.key
@@ -222,6 +253,8 @@ def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None
             or not timedelta(0) < expires - issued <= GRANT_MAX_TTL or issued > now + timedelta(minutes=1)
             or any(after.get(k) != v.get(k) for k in ("task_key", "head_sha", "issued_at", "expires_at", "issued_by"))):
         return "merge_grant_invalid"
+    if not _signed(v, _number(task)):
+        return SIGNATURE_INVALID
     if v.get("head_sha") != head:
         return "merge_grant_head_mismatch"
     if v.get("revoked_at"):
@@ -286,13 +319,15 @@ def _set_attempt(db: Session, row, task: models.Task, **changes) -> None:
                  reason=str(changes.get("reason", ""))[:300] or None)
 
 
-def _late_denial(v: dict, head: str, now: datetime | None, spend_id: str) -> str | None:
+def _late_denial(v: dict, number: int, head: str, now: datetime | None, spend_id: str) -> str | None:
     """Under the row lock, after the spend: None only while the grant is still THE one this pass spent (same spend, its
-    attempt still IN_FLIGHT: not settled, not replaced by a new grant), for this head, unrevoked and unexpired."""
+    attempt still IN_FLIGHT: not settled, not replaced by a new grant), as signed, for this head, unrevoked, unexpired."""
     expires = _utc(v.get("expires_at"))
     a = v.get("attempt") if isinstance(v.get("attempt"), dict) else {}
     if v.get("spend_id") != spend_id or a.get("spend_id") != spend_id or a.get("state") != "IN_FLIGHT":
         return "merge_grant_replaced"
+    if not _signed(v, number):
+        return SIGNATURE_INVALID
     if v.get("head_sha") != head:
         return "merge_grant_head_mismatch"
     if v.get("revoked_at"):
@@ -532,7 +567,7 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
                         "why": f"GitHub shows {head} merged, but recording it was refused: {a.get('last_error')}",
                         "since": a.get("started_at"),
                         "action": "Review the merge on GitHub (revert it there if unwanted). The task was abandoned, so it "
-                                  f"cannot be recorded on it; POST /tasks/{key}/merge/revoke acknowledges this item"
+                                  "cannot be recorded on it; revoking the merge authorization on the task acknowledges this item"
                                   if a.get("retired_at") else
                                   "Review the refusal. It is retried for recording each pass and never merged again; "
                                   "revoking the merge authorization hands it to your merge review (MERGE_NOT_RECORDED)"})
@@ -733,7 +768,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
                 except ValueError as exc:
                     late = str(exc)[:300]
         # Last: the grant itself, under its row lock; both locks are then held through the call (revocation waits).
-        late = late or _late_denial(_grant_row(db, task.key, lock=True).value, head, now, spend_id)
+        late = late or _late_denial(_grant_row(db, task.key, lock=True).value, number, head, now, spend_id)
         if late is not None:                                     # no call was made: settled, not merged
             row = _grant_row(db, task.key, lock=True)
             mine = ((row.value or {}).get("attempt") or {}).get("spend_id") == spend_id
@@ -814,7 +849,14 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
             continue
         else:
             head = ready_head(task)
-            if cooling or calls >= MAX_PER_TICK or head is None or grant_denial(db, task, head, now) is not None:
+            denial = grant_denial(db, task, head, now) if head is not None else "merge_grant_head_mismatch"
+            if denial == SIGNATURE_INVALID and (v.get("last_refusal") or {}).get("outcome") != denial:
+                g = _grant_row(db, task.key, lock=True)           # never merged under, and never skipped silently
+                g.value = {**g.value, "last_refusal": {"at": _now(now).isoformat(), "outcome": denial, "reason":
+                           "this authorization's signature does not verify: it was not written by the API, or the API and "
+                           f"the merge host have different {GRANT_KEY_ENV} values"}}
+                db.commit()
+            if cooling or calls >= MAX_PER_TICK or denial is not None:
                 continue
         try:
             result = execute(db, task, facts_fn=counted, merge_fn=merge_fn, now=now)

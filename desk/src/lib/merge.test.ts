@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { canAuthorize, mergeBody, nextStep, readyHead, revokeOutcome } from "./merge.ts"
+import { canAuthorize, mergeBody, mergeNeedsYou, nextStep, readyHead, revokeOutcome } from "./merge.ts"
 
 const H = "a".repeat(40)
 const ctx = (stage: string, commit: unknown = H) => ({ improvement: { stage, history: [
@@ -17,6 +17,13 @@ test("authorize needs the exact head typed", () => {
   assert.equal(canAuthorize(H, ` ${H} `), true)
   assert.equal(canAuthorize(H, H.slice(0, 39)), false)
   assert.equal(canAuthorize(null, H), false)
+})
+
+test("the revoke stays reachable for an unsettled merge of an abandoned task", () => {
+  const need = (key: string, evidence: string) => ({ evidence, target: { page: "tasks", key } })
+  assert.equal(mergeNeedsYou([need("TASK-1", "merge_token"), need("TASK-1", "merge_outcome")], "TASK-1"), true)
+  for (const n of [undefined, [], [null], [need("TASK-2", "merge_outcome")], [need("TASK-1", "merge_token")]])
+    assert.equal(mergeNeedsYou(n, "TASK-1"), false)
 })
 
 test("the request names the head twice", () => assert.deepEqual(mergeBody(H, H), { head_sha: H, typed_head: H, minutes: 15 }))

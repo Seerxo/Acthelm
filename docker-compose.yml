@@ -64,6 +64,9 @@ services:
       CF_ACCESS_DESK_AUD: ${CF_ACCESS_DESK_AUD:-}
       CF_ACCESS_DESK_EMAILS: ${CF_ACCESS_DESK_EMAILS:-}
       CF_ACCESS_DESK_HOST: ${CF_ACCESS_DESK_HOST:-}
+      # Signs the founder's Stage C merge grants. API and company-stage-c-merge only, NEVER the worker: they share the
+      # database credential, so the signature is what makes a grant the founder's. Empty = no merge grant is issued.
+      STAGE_C_MERGE_GRANT_KEY: ${STAGE_C_MERGE_GRANT_KEY:-}
       # Founder switch, turned ON by the founder 2026-10-06: goal planning tasks
       # (GOAL_NO_WORK/GOAL_BEHIND) are opted in to the unattended worker; proposals land as
       # BACKLOG. Set false in the host .env to pause it. app/business_reconciler.py.
@@ -187,6 +190,8 @@ services:
       STAGE_C_MERGE_APP_ID: ${STAGE_C_MERGE_APP_ID:-}
       STAGE_C_MERGE_APP_INSTALLATION_ID: ${STAGE_C_MERGE_APP_INSTALLATION_ID:-}
       STAGE_C_MERGE_APP_KEY_FILE: /run/secrets/stage-c-merge-app.pem
+      # Verifies the founder's merge grants (the API signs them). Empty = every grant is refused.
+      STAGE_C_MERGE_GRANT_KEY: ${STAGE_C_MERGE_GRANT_KEY:-}
       HOME: /tmp
       TZ: UTC
     volumes:

@@ -20,6 +20,11 @@ export function readyHead(context: unknown): string | null {
   return null
 }
 
+/** Whether Needs you shows an unsettled merge of this task (app/stage_c_merge_executor.py attention, kind merge_outcome).
+ *  A retired attempt leaves its task ABANDONED, so the revoke that acknowledges a late merge cannot depend on the stage. */
+export const mergeNeedsYou = (needs: unknown, taskKey: string): boolean => Array.isArray(needs) && needs.some(n =>
+  n && n.evidence === "merge_outcome" && n.target?.key === taskKey)
+
 /** Authorize is offered only when the typed text is exactly the head shown. */
 export const canAuthorize = (head: string | null, typed: string): boolean => head !== null && typed.trim() === head
 

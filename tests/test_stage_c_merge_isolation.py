@@ -42,6 +42,13 @@ def test_no_other_service_gets_key():
         assert (name == "company-stage-c-merge") == bool(has), (name, has)
 
 
+def test_grant_key_only_api_and_merge_host():
+    """The worker (and every other service) must not hold the key that makes a merge grant the founder's."""
+    holders = {n for n, svc in COMPOSE["services"].items() if "STAGE_C_MERGE_GRANT_KEY" in repr(svc)}
+    assert holders == {"company-api", "company-stage-c-merge"} and "GRANT_KEY" not in DOCKERFILE
+    assert all(not s.get("env_file") for s in COMPOSE["services"].values())             # nothing gets the whole .env
+
+
 def test_key_never_in_image_or_jobs():
     assert not re.search(r"(?i)\.pem|stage-c-merge-app|APP_KEY", DOCKERFILE)
     jobs = "/srv/company-coder/jobs"

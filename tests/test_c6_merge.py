@@ -14,6 +14,11 @@ BOT = "acthelm-stagec-merge[bot]"
 FUTURE = datetime.now(timezone.utc) + timedelta(minutes=50)
 
 
+@pytest.fixture(autouse=True)
+def _grant_key(monkeypatch):
+    monkeypatch.setenv("STAGE_C_MERGE_GRANT_KEY", "k" * 48)
+
+
 class GitHub:
     """Live PR facts as the gate reads them; a merge call flips them to merged by `merger`."""
 
@@ -237,6 +242,7 @@ def test_expiry_after_spend_no_call(ready):
         if len(reads) == 2:                                   # time passes past the expiry between spend and call
             row = db.get(models.ControlState, ex.KEY_PREFIX + task.key)
             row.value = {**row.value, "expires_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()}
+            row.value = {**row.value, "signature": ex._signature(row.value)}       # a real one that ran out
             db.commit()
         return gh.read(number)
     out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
@@ -1468,3 +1474,58 @@ def test_token_guarantees_match(host, monkeypatch):
     assert titles() == [f"{task.key}: merge token may be unrevoked",
                         f"{task.key}: merge token of unverified permissions may be unrevoked"]
     assert ex.attention(db, now=late + timedelta(minutes=2)) == []
+
+
+def test_forged_grant_never_merges(host):
+    """Preflight of 9cf224b: every service shares the database credential, so a grant and its audit row can be written
+    without the founder. Without the key only the API and the merge host hold, nothing about a grant can be made up or
+    changed: not a whole grant, not any field the founder authorized."""
+    db, task, gh = host
+    real = _grant(db, task)
+    assert ex._signed(real, 7) and not ex._signed(real, 8) and not ex._signed(real, None)   # the task now names another PR
+    late = (datetime.now(timezone.utc) + timedelta(minutes=29)).isoformat()
+    forged = [{k: v for k, v in real.items() if k != "signature"}, {**real, "signature": ""}, {**real, "signature": None},
+              {**real, "signature": "0" * 64}, {**real, "expires_at": late}, {**real, "pr_number": 8},
+              {**real, "issued_at": (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()}]
+    for value in forged:
+        row = ex._grant_row(db, task.key)
+        row.value = value
+        db.add(models.AuditLog(actor=FID, action="stage-c.merge-grant.issue", entity_type="control_state",
+                               entity_key=row.key, after=value))                       # the audit row is forged too
+        db.commit()
+        assert ex.grant_denial(db, task, SHA) == "merge_grant_signature_invalid", value
+        assert _run(db, task, gh)["outcome"] == "NO_AUTHORITY"
+    _tick(db, gh)
+    assert gh.calls == [] and "signature" in ex.attention(db)[0]["why"]                # shown, not silently skipped
+    db.query(models.AuditLog).filter(models.AuditLog.action == "stage-c.merge-grant.issue").delete()
+    _grant(db, task)
+    assert _run(db, task, gh)["outcome"] == "MERGED"
+
+
+def test_grant_changed_after_spend_no_call(ready):
+    """The signature is checked again under the lock held through the call: a grant extended after the spend is refused."""
+    db, task, gh = ready
+    _grant(db, task)
+    reads = []
+    def read(number):
+        reads.append(number)
+        if len(reads) == 2:
+            row = ex._grant_row(db, task.key)
+            row.value = {**row.value, "expires_at": (datetime.now(timezone.utc) + timedelta(hours=9)).isoformat()}
+            db.commit()
+        return gh.read(number)
+    out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert out["outcome"] == "REFUSED" and out["reason"] == "merge_grant_signature_invalid" and gh.calls == []
+
+
+def test_no_grant_key_no_merge(ready, monkeypatch):
+    """No key (or a short one): the API issues nothing and a merge host accepts nothing. Another key verifies nothing."""
+    db, task, gh = ready
+    _grant(db, task)
+    for key in ("", "short", "x" * 48):
+        monkeypatch.setenv("STAGE_C_MERGE_GRANT_KEY", key)
+        assert ex.grant_denial(db, task, SHA) == "merge_grant_signature_invalid"
+        assert _run(db, task, gh)["outcome"] == "NO_AUTHORITY" and gh.calls == []
+        if len(key) < 32:
+            with pytest.raises(ValueError, match="cannot be signed"):
+                _grant(db, task)
