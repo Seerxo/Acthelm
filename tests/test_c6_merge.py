@@ -825,9 +825,7 @@ def test_crash_left_token_is_shown(ready):
     db.rollback()
     later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=1)
     assert "merge_token" in [i["kind"] for i in ex.attention(db, now=later)]
-    gh2 = GitHub(_ready()[2])
-    _run(db, task, gh2)                                                   # nothing revoked it: still shown until expiry
-    assert ex.attempt_of(db, task.key).get("token_revoked") is not True
+    assert len(_intents(db)) == 1                                         # nothing revoked it: shown until expiry
 
 
 def test_revoked_token_not_shown(ready):
@@ -837,9 +835,8 @@ def test_revoked_token_not_shown(ready):
     _grant(db, task, now=t0)
     ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
                sleep=lambda s: None, now=t0)
-    assert ex.attempt_of(db, task.key)["token_revoked"] is True
     later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=1)
-    assert "merge_token" not in [i["kind"] for i in ex.attention(db, now=later)]
+    assert "merge_token" not in [i["kind"] for i in ex.attention(db, now=later)] and _intents(db) == []
 
 
 def test_crash_mid_call_settles_after_bound(ready):
@@ -971,8 +968,60 @@ def test_pg_grant_during_call_no_deadlock():
         th.join(30)
         assert out["outcome"] == "MERGED" and len(gh.calls) == 1
         assert len(errors) == 1 and "Deadlock" not in errors[0] and errors[0].startswith("ValueError"), errors
-        assert ex.attempt_of(db, task.key)["token_revoked"] is True
+        assert _intents(db) == []                                          # revoked: no intent left
     finally:
         db.close()
         models.Base.metadata.drop_all(engine)
         engine.dispose()
+
+
+def _intents(db):
+    return [r.key for r in db.scalars(select(models.ControlState).where(models.ControlState.key.like(ex.INTENT_PREFIX + "%")))]
+
+
+def test_crash_token_survives_settlement(ready):
+    """The binding review's case: the host dies after minting; reconciliation later settles the attempt NOT_MERGED.
+    The token may still be valid, so the Desk keeps showing it until its latest expiry, then never again."""
+    db, task, gh = ready
+    t0 = datetime.now(timezone.utc)
+    _grant(db, task, now=t0)
+    def die(number, head, token):
+        raise SystemExit("killed")
+    with pytest.raises(SystemExit):
+        ex._execute(db, task, notes={}, facts_fn=gh.read, merge_fn=die, mint_fn=gh.mint,
+                    revoke_fn=lambda t: (_ for _ in ()).throw(SystemExit("killed again")), sleep=lambda s: None, now=t0)
+    db.rollback()
+    later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=5)
+    out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
+                     sleep=lambda s: None, now=later)
+    assert out["outcome"] == "NOT_MERGED" and ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
+    assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]          # still shown after settling
+    _grant(db, task, now=later)                                                          # a new grant replaces the attempt
+    assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]          # ... and it is still shown
+    gone = t0 + stage_c_merge_app.TOKEN_MAX_LIFETIME + timedelta(seconds=1)
+    assert "merge_token" not in [i["kind"] for i in ex.attention(db, now=gone)]
+
+
+def test_crash_between_mint_and_spend_shown(ready):
+    db, task, gh = ready
+    t0 = datetime.now(timezone.utc)
+    _grant(db, task, now=t0)
+    def mint_then_die():
+        gh.mint()
+        raise SystemExit("killed after GitHub minted")
+    with pytest.raises(SystemExit):
+        ex._execute(db, task, notes={}, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=mint_then_die,
+                    revoke_fn=gh.revoke, sleep=lambda s: None, now=t0)
+    db.rollback()
+    assert ex.attempt_of(db, task.key) is None and len(_intents(db)) == 1                # nothing spent, intent kept
+    later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=1)
+    assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]
+    assert ex.attention(db, now=t0) == []                                                # not during a normal call
+
+
+def test_no_token_no_intent_left(ready):
+    db, task, gh = ready
+    _grant(db, task)
+    def refuse():
+        raise stage_c_merge_app.AppAuthError("GitHub refused the App request (401/401)")
+    assert _run(db, task, gh, mint=refuse)["outcome"] == "APP_AUTH_FAILED" and _intents(db) == []

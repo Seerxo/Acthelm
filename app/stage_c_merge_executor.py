@@ -23,6 +23,7 @@ merge: never a fallback to another token. ENABLE_STAGE_C_MERGE_EXECUTOR defaults
 import logging
 import os
 import re
+import secrets
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
@@ -44,6 +45,7 @@ MAX_PER_TICK = 1
 RECONCILE_WINDOW = timedelta(hours=24)   # an UNKNOWN merge outcome is re-read from GitHub this long, then left to the founder
 REVOKE_TRIES, REVOKE_BACKOFF = 3, (1, 3)      # bounded retries within the tick
 WARNING_PREFIX = "stage-c-merge-token-warning:"
+INTENT_PREFIX = "stage-c-merge-token-intent:"         # one per merge-token mint: written BEFORE it, removed on revocation
 HOST_HEARTBEAT = "stage-c-merge-host"                 # written by the merge host each pass; read by the API
 APP_COOLDOWN = timedelta(minutes=5)                   # after an App auth failure no token is minted for this long
 HEARTBEAT_FRESH = timedelta(minutes=3)
@@ -261,8 +263,7 @@ def _late_denial(v: dict, head: str, now: datetime | None) -> str | None:
     return None
 
 
-def _spend(db: Session, task: models.Task, head: str, now: datetime | None, login: str, authorization_id,
-           token_expires_at: str | None = None) -> str | None:
+def _spend(db: Session, task: models.Task, head: str, now: datetime | None, login: str, authorization_id) -> str | None:
     """Spend the grant once and record the attempt, in the caller's transaction, under the TASK row lock and then the
     grant row lock (the one order used everywhere). The task lock serializes with the Stage C worker, which judges a PR
     only under that lock and skips it once an attempt exists: so the worker never sees this merge without the attempt."""
@@ -280,8 +281,7 @@ def _spend(db: Session, task: models.Task, head: str, now: datetime | None, logi
     audit.record(db, actor=ACTOR, action="stage-c.merge-grant.consume", entity_type="control_state",
                  entity_key=row.key, reason=f"{task.key} @ {head[:7]}", before=before, after=row.value, task_id=task.id)
     _set_attempt(db, row, task, state="IN_FLIGHT", head=head, started_at=_now(now).isoformat(), merger_login=login,
-                 authorization_id=authorization_id, token_expires_at=token_expires_at,
-                 reason="grant spent; the merge call comes next")
+                 authorization_id=authorization_id, reason="grant spent; the merge call comes next")
     return None
 
 
@@ -374,6 +374,24 @@ def _revoke(db: Session, task: models.Task, token: str, expires: datetime, revok
         _warn_unrevoked(db, task, expires.isoformat(), failure, notes)
 
 
+def _token_intent(db: Session, task: models.Task, now: datetime | None) -> str:
+    """Committed before a merge token is minted: a host that stops anywhere from the mint to the revocation leaves it,
+    so the Desk shows that a write-capable token may exist until the latest expiry GitHub can give one."""
+    key = f"{INTENT_PREFIX}{task.key}:{secrets.token_hex(8)}"
+    db.add(models.ControlState(key=key, updated_by=ACTOR, value={
+        "task_key": task.key, "minted_at": _now(now).isoformat(),
+        "expires_at": (_now(now) + stage_c_merge_app.TOKEN_MAX_LIFETIME).isoformat()}))
+    db.commit()
+    return key
+
+
+def _token_done(db: Session, key: str) -> None:
+    """The token was revoked (GitHub confirmed), never minted, or is now covered by a revocation-failure warning."""
+    row = db.get(models.ControlState, key)
+    if row is not None:
+        db.delete(row)
+
+
 def _warn_unrevoked(db: Session, task: models.Task, expires_by: str, failure, notes: dict) -> None:
     """A write-capable installation token we could not revoke: audited, and shown in the Desk until it expires."""
     warning = f"installation token revocation failed; token expires by {expires_by}"
@@ -397,6 +415,12 @@ def active_warnings(db: Session, now: datetime | None = None) -> list[dict]:
         at = _utc(v.get("expires_at"))
         if at is not None and at > now:
             out.append({"task": v.get("task_key"), "warning": f"installation token revocation failed; token expires by {v['expires_at']}"})
+    for row in db.scalars(select(models.ControlState).where(models.ControlState.key.like(INTENT_PREFIX + "%"))):
+        v = row.value if isinstance(row.value, dict) else {}
+        at, minted = _utc(v.get("expires_at")), _utc(v.get("minted_at"))
+        if at is not None and at > now and (minted is None or now - minted > STALE_IN_FLIGHT):
+            out.append({"task": v.get("task_key"), "warning": "the merge host stopped between minting a merge token and "
+                        f"revoking it; the token may be valid until {v['expires_at']}"})
     return out
 
 
@@ -407,7 +431,7 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
     now = _now(now)
     state = host_state(db, now)
     token_action = "The token expires on its own by the time shown; revoke the App installation token if it must end sooner"
-    out = [{"task": w["task"], "kind": "merge_token", "title": f"{w['task']}: merge token not revoked",
+    out = [{"task": w["task"], "kind": "merge_token", "title": f"{w['task']}: merge token may be unrevoked",
             "why": w["warning"], "since": None, "action": token_action} for w in active_warnings(db, now)]
     host = ("The merge host keeps reading the PR: a merge GitHub shows is recorded; closing the PR settles it as not merged"
             if state in ("enabled", "cooling") else
@@ -428,13 +452,6 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
         if not a or a.get("state") not in ATTEMPT_OPEN:
             continue
         started, key, head = _utc(a.get("started_at")), v.get("task_key"), str(a.get("head"))[:12]
-        expires = _utc(a.get("token_expires_at"))
-        if (expires is not None and expires > now and a.get("token_revoked") is not True
-                and (started is None or now - started > STALE_IN_FLIGHT)):
-            out.append({"task": key, "kind": "merge_token", "title": f"{key}: merge token may be unrevoked",
-                        "why": f"the merge host stopped between minting the merge token and revoking it; the token "
-                               f"expires by {a.get('token_expires_at')}", "since": a.get("started_at"),
-                        "action": token_action})
         if a.get("merged_on_github"):
             out.append({"task": key, "kind": "merge_outcome", "title": f"{key}: merged on GitHub, not recorded",
                         "why": f"GitHub shows {head} merged, but recording it was refused: {a.get('last_error')}",
@@ -583,12 +600,14 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
     except ValueError as exc:
         db.rollback()
         return {"outcome": "REFUSED", "reason": str(exc)[:300]}
+    intent = _token_intent(db, task, now)                        # durable before any token can exist
     try:                                                         # the App token first: an auth failure never spends the grant
         app_token, expires, login = mint_fn()
     except stage_c_merge_app.AppAuthError as exc:
         db.rollback()
         if getattr(exc, "unrevoked", None):                       # GitHub minted a token we refused and could not revoke
             _warn_unrevoked(db, task, exc.unrevoked["expires_by"], exc.unrevoked["failure"], notes)
+        _token_done(db, intent)
         _heartbeat(db, now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
         db.commit()
         return {"outcome": "APP_AUTH_FAILED", "reason": str(exc)[:200]}
@@ -599,7 +618,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             _heartbeat(db, now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
             db.commit()
             return {"outcome": "APP_AUTH_FAILED", "reason": "the installation token is about to expire"}
-        if (denial := _spend(db, task, head, now, login, receipt["authorization_id"], expires.isoformat())) is not None:
+        if (denial := _spend(db, task, head, now, login, receipt["authorization_id"])) is not None:
             db.rollback()
             return {"outcome": "NO_AUTHORITY", "reason": denial}
         db.commit()                                              # durable: spent grant + IN_FLIGHT attempt, before any call
@@ -623,11 +642,8 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         _set_attempt(db, _grant_row(db, task.key), task, call_returned_at=_now(now).isoformat(), rc=rc)
         db.commit()                                              # releases the row lock
     finally:
-        _revoke(db, task, app_token, expires, revoke_fn, sleep, notes)
-        if (attempt_of(db, task.key) or {}).get("token_expires_at") == expires.isoformat():
-            # The attempt carries this token: say whether it is revoked (attention() reports one left unrevoked by a
-            # host that stopped between the mint and this line).
-            _set_attempt(db, _grant_row(db, task.key, lock=True), task, token_revoked=bool(notes.get("token_revoked")))
+        _revoke(db, task, app_token, expires, revoke_fn, sleep, notes)   # a failure writes its own warning (to expiry)
+        _token_done(db, intent)                                          # same transaction as that outcome
         db.commit()
     if not called:
         return {"outcome": "REFUSED"}

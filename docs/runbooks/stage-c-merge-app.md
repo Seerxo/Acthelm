@@ -70,8 +70,11 @@ environment holds the short-lived token, readable to a host process of that uid.
 Assumption: `main` has no merge queue and no auto-merge (the planned rulesets add neither): GitHub's merge is then
 synchronous, which settling NOT_MERGED from a still-open PR after the bounded call relies on. Adding a merge queue
 needs this executor changed first.
-Residual: if the token request itself times out after GitHub minted a token, that token is unknown to the host and
-cannot be revoked; it was never held by any process and expires within the hour.
+A merge-token INTENT record is committed before each mint and removed only when GitHub confirms the revocation (or
+nothing was minted). A host that stops anywhere in between leaves it, and the Desk shows "merge token may be unrevoked"
+until the latest expiry such a token can have, whatever happens to the attempt or the grant afterwards; this covers a
+token request that timed out after GitHub minted one. (Read-only tokens are revoked after each read; one whose
+revocation fails is shown the same way.)
 
 ## Tokens and revocation
 
