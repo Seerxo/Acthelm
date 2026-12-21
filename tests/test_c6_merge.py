@@ -954,14 +954,16 @@ def test_broader_read_token_not_called_read_only(host, monkeypatch):
     assert seen == [(late.isoformat(), "HTTP_500", False)]
     monkeypatch.setattr(stage_c_merge_app, "installation_token", refused)
     ex.tick(db)                                                                        # the idle check's path
-    ex._warn_read_token(db, (late - timedelta(minutes=30)).isoformat(), "Timeout", True)
+    ex._warn_read_token(db, (late + timedelta(minutes=5)).isoformat(), "Timeout", True)     # read-only, and later
     ex._warn_read_token(db, (late - timedelta(minutes=20)).isoformat(), "Timeout", False)
     db.commit()
     for now in (None, late - timedelta(minutes=1)):
         (item,) = [i for i in ex.attention(db, now=now) if "read-only" not in i["title"]]
         assert "unverified" in item["title"] and "may be able to write" in item["why"] and late.isoformat() in item["why"]
         assert "can change nothing" not in item["why"]
-    assert ex.attention(db, now=late + timedelta(seconds=1)) == []
+    (item,) = ex.attention(db, now=late + timedelta(seconds=1))                        # each until its own expiry
+    assert "read-only" in item["title"]
+    assert ex.attention(db, now=late + timedelta(minutes=6)) == []
 
 
 def test_ingest_refusal_keeps_attempt_open(ready, monkeypatch):
