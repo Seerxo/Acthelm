@@ -894,7 +894,7 @@ def test_read_state_recovers_when_idle(host, monkeypatch):
     ex.tick(db, facts_fn=lambda n: (_ for _ in ()).throw(RuntimeError("down")), merge_fn=gh.merge, now=now)
     assert ex.host_state(db, now) == "github_unreadable"
     ex.revoke_grant(db, task.key, actor=FID)                                # no work left: no reads
-    monkeypatch.setattr(ex, "read_token_check", lambda: "ghs_read_only")
+    monkeypatch.setattr(ex, "read_token_check", lambda: ("ghs_read_only", FUTURE))
     later = now + ex.READ_CHECK + timedelta(seconds=1)
     ex.tick(db, merge_fn=gh.merge, now=later)
     assert ex.host_state(db, later) == "enabled" and gh.revoked == ["ghs_read_only"]
@@ -916,3 +916,63 @@ def test_unrevoked_read_token_is_shown(ready):
     ex._warn_read_token(db, *seen[0])
     db.commit()
     assert [i["kind"] for i in ex.attention(db)] == ["merge_token"]
+
+
+def test_ingest_refusal_keeps_attempt_open(ready, monkeypatch):
+    """GitHub shows the App's merge and the gate completes it, but the task record refuses it: never marked MERGED."""
+    from app import stage_c_ci
+    db, task, gh = ready
+    _grant(db, task)
+    monkeypatch.setattr(stage_c_ci, "ingest", lambda *a, **k: {"outcome": "MERGE_UNVERIFIED", "problems": ["x"]})
+    out = _run(db, task, gh)
+    a = ex.attempt_of(db, task.key)
+    assert out["outcome"] == "UNRECORDED" and a["state"] == "IN_FLIGHT" and a["merged_on_github"] is True
+    assert ex.attention(db)[0]["title"].endswith("merged on GitHub, not recorded") and len(gh.calls) == 1
+
+
+def test_idle_check_unrevoked_read_token_shown(host, monkeypatch):
+    db, task, gh = host
+    monkeypatch.setattr(ex, "read_token_check", lambda: ("ghs_read_only", FUTURE))
+    monkeypatch.setattr(stage_c_merge_app, "revoke_installation_token", lambda t: "HTTP_500")
+    ex.tick(db, merge_fn=gh.merge)
+    assert [i["kind"] for i in ex.attention(db)] == ["merge_token"]
+
+
+def test_pg_grant_during_call_no_deadlock():
+    """The founder authorizes again while a merge call holds the locks: one lock order (task, then grant) everywhere,
+    so the request waits for the call and is then refused (an attempt is open); the executor's records all land."""
+    import threading
+    import time as _time
+    from sqlalchemy.orm import Session as _S
+    engine = _pg_engine()
+    try:
+        db, task, facts = _ready(engine)
+        db.commit()
+        gh = GitHub(facts)
+        _grant(db, task)
+        in_call, errors = threading.Event(), []
+        def slow_merge(number, head, token):
+            in_call.set()
+            _time.sleep(1.5)
+            return gh.merge(number, head, token)
+        def founder_again():
+            in_call.wait(10)
+            with _S(engine) as other:
+                other.execute(__import__("sqlalchemy").text("SET lock_timeout = '20s'"))
+                t = other.scalar(select(models.Task).where(models.Task.id == task.id))
+                try:
+                    ex.issue_grant(other, t, SHA, SHA, founder=FID)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(type(exc).__name__ + ": " + str(exc)[:80])
+        th = threading.Thread(target=founder_again)
+        th.start()
+        out = ex.execute(db, task, facts_fn=gh.read, merge_fn=slow_merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
+                         sleep=lambda s: None)
+        th.join(30)
+        assert out["outcome"] == "MERGED" and len(gh.calls) == 1
+        assert len(errors) == 1 and "Deadlock" not in errors[0] and errors[0].startswith("ValueError"), errors
+        assert ex.attempt_of(db, task.key)["token_revoked"] is True
+    finally:
+        db.close()
+        models.Base.metadata.drop_all(engine)
+        engine.dispose()

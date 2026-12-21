@@ -223,8 +223,14 @@ STALE_IN_FLIGHT = timedelta(seconds=MERGE_CALL_TIMEOUT + KILL_GRACE + VERIFY_TRI
 
 
 def _grant_row(db: Session, task_key: str, *, lock: bool = False):
+    """With lock: the task row first, then the grant row: the one order every path uses (issue_grant, the spend, the
+    call, settling, recording). An audit row naming the task needs a key-share lock on it, so the grant lock is never
+    held without the task lock while one is written."""
     q = select(models.ControlState).where(models.ControlState.key == KEY_PREFIX + task_key)
-    return db.scalar((q.with_for_update() if lock else q).execution_options(populate_existing=True))
+    if lock:
+        db.execute(select(models.Task.id).where(models.Task.key == task_key).with_for_update())
+        q = q.with_for_update()
+    return db.scalar(q.execution_options(populate_existing=True))
 
 
 def attempt_of(db: Session, task_key: str) -> dict | None:
@@ -490,9 +496,17 @@ def _record(db: Session, task: models.Task, number: int, head: str, facts: dict)
                                  founder_login=merger, required_statuses=contexts,
                                  head_repository=gate.head_repository(policy),
                                  merge_path="stage_c_merge_app" if login and merger == login else "founder_github")
+    if recorded.get("outcome") != "MERGED":
+        # GitHub shows the merge and the gate completed it, but the task record refused it: kept open and shown.
+        why = f"the task record refused it ({recorded.get('outcome')}: {recorded.get('problems') or recorded.get('reason')})"
+        if evidence:
+            _set_attempt(db, _grant_row(db, task.key, lock=True), task, merged_on_github=True,
+                         merge_commit=done["merge_commit"], last_error=str(why)[:200])
+        db.commit()
+        return {"outcome": "UNRECORDED", "reason": str(why)[:300], "merge_commit": done["merge_commit"]}
     if evidence:
         _set_attempt(db, _grant_row(db, task.key, lock=True), task, state="MERGED", settled_at=_now(None).isoformat(),
-                     merge_commit=done["merge_commit"], reason="GitHub shows the PR merged")
+                     merge_commit=done["merge_commit"], reason="GitHub shows the PR merged; recorded")
     db.commit()
     return {"outcome": "MERGED", "authorized_by_grant": evidence, "merge_commit": done["merge_commit"],
             "authorization_id": receipt["authorization_id"], "recorded": recorded.get("outcome")}
@@ -581,6 +595,9 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
     called, rc = False, None
     try:                                                         # the token lives only until the merge call returns
         if _now(now) + stage_c_merge_app.TOKEN_MIN_LEFT >= expires:
+            db.rollback()
+            _heartbeat(db, now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
+            db.commit()
             return {"outcome": "APP_AUTH_FAILED", "reason": "the installation token is about to expire"}
         if (denial := _spend(db, task, head, now, login, receipt["authorization_id"], expires.isoformat())) is not None:
             db.rollback()
@@ -702,8 +719,14 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
     if not (reads["ok"] or reads["failed"]) and facts_fn is None and (
             _now(now) - (_utc(hb.get("github_read_at")) or datetime.min.replace(tzinfo=timezone.utc)) > READ_CHECK):
         try:                                                      # idle: prove the read path still works
-            stage_c_merge_app.revoke_installation_token(read_token_check())
+            token, expires = read_token_check()
             reads["ok"] += 1
+            if (failure := stage_c_merge_app.revoke_installation_token(token)) is not None:
+                unrevoked.append((expires.isoformat(), failure))
+        except stage_c_merge_app.AppAuthError as exc:
+            reads["failed"] += 1
+            if getattr(exc, "unrevoked", None):
+                unrevoked.append((exc.unrevoked["expires_by"], exc.unrevoked["failure"]))
         except Exception:  # noqa: BLE001 - only the outcome is kept
             reads["failed"] += 1
     for expires_by, failure in unrevoked:
@@ -715,7 +738,7 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
     return out
 
 
-def read_token_check() -> str:
+def read_token_check() -> tuple[str, datetime]:
     """Mint a read-only token (the read path's credential); the caller revokes it."""
-    token, _, _ = stage_c_merge_app.installation_token(permissions=stage_c_merge_app.READ_PERMISSIONS)
-    return token
+    token, expires, _ = stage_c_merge_app.installation_token(permissions=stage_c_merge_app.READ_PERMISSIONS)
+    return token, expires

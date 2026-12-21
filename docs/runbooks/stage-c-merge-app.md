@@ -28,7 +28,7 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
   both stay in the Desk's Needs you and block a new grant; the host keeps reading GitHub for both. A merge GitHub shows
   that cannot be recorded stays open with the refusal shown, and is never merged again.
 - The Desk reports the merge host's own heartbeat: enabled, disabled (no fresh heartbeat), paused (agents paused:
-  nothing runs, reconciliation included), cooling (an App auth failure: no token is minted for 5 minutes) or
+  nothing runs, reconciliation included), cooling (an App auth failure: no MERGE token is minted for 5 minutes; reads of open attempts go on) or
   github_unreadable (its last reads failed).
 
 GitHub's own gate is unchanged: `main` stays protected, required checks still apply, the App is on no bypass list and
