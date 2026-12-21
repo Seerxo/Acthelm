@@ -930,11 +930,38 @@ def test_unrevoked_read_token_is_shown(ready):
         raise RuntimeError("stop")
     with pytest.raises(RuntimeError):
         ex.read_facts(7, mint_fn=lambda: ("ghs_read_only", FUTURE, BOT), revoke_fn=lambda t: "HTTP_500", run=run,
-                      on_unrevoked=lambda e, f: seen.append((e, f)))
-    assert seen == [(FUTURE.isoformat(), "HTTP_500")]
+                      on_unrevoked=lambda *a: seen.append(a))
+    # GitHub's expiry is on GitHub's clock: the same margin as for a merge token
+    assert seen == [((FUTURE + stage_c_merge_app.VISIBILITY_MARGIN).isoformat(), "HTTP_500", True)]
     ex._warn_read_token(db, *seen[0])
     db.commit()
-    assert [i["kind"] for i in ex.attention(db)] == ["merge_token"]
+    (item,) = ex.attention(db)
+    assert item["kind"] == "merge_token" and "read-only" in item["title"] and "can change nothing" in item["why"]
+
+
+def test_broader_read_token_not_called_read_only(host, monkeypatch):
+    """Preflight of 0ea0aad: a read token refused for OTHER permissions and not revoked may be write-capable. Both read
+    paths say so, and a later or shorter read-only warning never replaces or hides it before it expires."""
+    db, task, gh = host
+    late = datetime.now(timezone.utc) + timedelta(minutes=60)
+    def refused(**kw):
+        err = stage_c_merge_app.AppAuthError("other permissions than requested; NOT revoked")
+        err.unrevoked = {"failure": "HTTP_500", "expires_by": late.isoformat()}
+        raise err
+    seen = []
+    with pytest.raises(RuntimeError):
+        ex.read_facts(7, mint_fn=refused, on_unrevoked=lambda *a: seen.append(a))
+    assert seen == [(late.isoformat(), "HTTP_500", False)]
+    monkeypatch.setattr(stage_c_merge_app, "installation_token", refused)
+    ex.tick(db)                                                                        # the idle check's path
+    ex._warn_read_token(db, (late - timedelta(minutes=30)).isoformat(), "Timeout", True)
+    ex._warn_read_token(db, (late - timedelta(minutes=20)).isoformat(), "Timeout", False)
+    db.commit()
+    for now in (None, late - timedelta(minutes=1)):
+        (item,) = [i for i in ex.attention(db, now=now) if "read-only" not in i["title"]]
+        assert "unverified" in item["title"] and "may be able to write" in item["why"] and late.isoformat() in item["why"]
+        assert "can change nothing" not in item["why"]
+    assert ex.attention(db, now=late + timedelta(seconds=1)) == []
 
 
 def test_ingest_refusal_keeps_attempt_open(ready, monkeypatch):

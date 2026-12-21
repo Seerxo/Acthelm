@@ -78,8 +78,9 @@ Recovery for an unsettled attempt (no new grant is ever accepted for that task);
 A merge-token INTENT record is committed before each mint and removed only when GitHub confirms the revocation (or
 nothing was minted). A host that stops anywhere in between leaves it, and the Desk shows "merge token may be unrevoked"
 until the latest expiry such a token can have, whatever happens to the attempt or the grant afterwards; this covers a
-token request that timed out after GitHub minted one. (Read-only tokens are revoked after each read; one whose
-revocation fails is shown the same way.)
+token request that timed out after GitHub minted one. (Read tokens are revoked after each read. One whose
+revocation fails is shown the same way: as read-only only if GitHub's answer passed every check, otherwise as a token of
+unverified permissions, which may be able to write.)
 
 ## Tokens and revocation
 

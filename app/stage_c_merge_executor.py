@@ -349,8 +349,8 @@ def read_facts(number: int, *, mint_fn=None, revoke_fn=None, run=subprocess.run,
     try:
         token, expires, _ = mint_fn()
     except stage_c_merge_app.AppAuthError as exc:
-        if getattr(exc, "unrevoked", None) and on_unrevoked:
-            on_unrevoked(exc.unrevoked["expires_by"], exc.unrevoked["failure"])
+        if getattr(exc, "unrevoked", None) and on_unrevoked:         # refused by the checks: its authority is not known
+            on_unrevoked(exc.unrevoked["expires_by"], exc.unrevoked["failure"], False)
         raise RuntimeError(f"no GitHub read token ({str(exc)[:120]})") from None
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C", "GH_TOKEN": token,
            "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
@@ -364,25 +364,39 @@ def read_facts(number: int, *, mint_fn=None, revoke_fn=None, run=subprocess.run,
                                    publisher=publisher, status_contexts=contexts, run=bound)
     finally:
         if (failure := revoke_fn(token)) is not None:
-            log.warning("read-only installation token not revoked (%s); it expires within the hour", failure)
+            log.warning("read installation token not revoked (%s); it expires within the hour", failure)
             if on_unrevoked:
-                on_unrevoked(expires.isoformat(), failure)
+                on_unrevoked((expires + stage_c_merge_app.VISIBILITY_MARGIN).isoformat(), failure, True)
 
 
 READ_WARNING = WARNING_PREFIX + "read-token"
 
 
-def _warn_read_token(db: Session, expires_by: str, failure) -> None:
-    """A read-only token we could not revoke: audited and shown in the Desk until it expires (it can change nothing)."""
-    value = {"task_key": "merge host (read-only token)", "expires_at": expires_by, "failure": str(failure)[:60]}
-    audit.record(db, actor=ACTOR, action="improvement.merge_executor.token_revoke_failed", entity_type="control_state",
-                 entity_key=READ_WARNING, reason=f"read-only installation token not revoked; expires by {expires_by}",
-                 after=value)
-    row = db.get(models.ControlState, READ_WARNING)
+def _keep_latest(db: Session, key: str, value: dict) -> None:
+    """One warning row per key: it keeps the LATEST expiry of every unrevoked token it stands for."""
+    row = db.get(models.ControlState, key)
     if row is None:
-        db.add(models.ControlState(key=READ_WARNING, value=value, updated_by=ACTOR))
-    else:
+        db.add(models.ControlState(key=key, value=value, updated_by=ACTOR))
+        db.flush()                          # a second warning in this transaction finds the row
+        return
+    prior = _utc((row.value or {}).get("expires_at")) if isinstance(row.value, dict) else None
+    if prior is None or (_utc(value["expires_at"]) or prior) >= prior:
         row.value, row.updated_by = value, ACTOR
+
+
+def _warn_read_token(db: Session, expires_by: str, failure, read_only: bool) -> None:
+    """A token minted for reading that we could not revoke: audited and shown in the Desk until it expires. `read_only`
+    only when GitHub's answer passed every check; a token refused by them may carry any authority the App has, so it is
+    never called read-only, and it has its own row: a read-only warning cannot replace it."""
+    kind = "read-only token" if read_only else "token of unverified permissions"
+    authority = ("It is read-only: it can change nothing" if read_only else
+                 "GitHub's answer was not what was requested: it may be able to write, up to everything the App may do")
+    value = {"task_key": "merge host", "token": kind, "authority": authority, "expires_at": expires_by,
+             "failure": str(failure)[:60]}
+    key = READ_WARNING if read_only else READ_WARNING + "-unverified"
+    audit.record(db, actor=ACTOR, action="improvement.merge_executor.token_revoke_failed", entity_type="control_state",
+                 entity_key=key, reason=f"{kind} not revoked; expires by {expires_by}", after=value)
+    _keep_latest(db, key, value)
 
 
 def _number(task: models.Task) -> int | None:
@@ -439,14 +453,7 @@ def _warn_unrevoked(db: Session, task: models.Task, expires_by: str, failure, no
     audit.record(db, actor=ACTOR, action="improvement.merge_executor.token_revoke_failed", entity_type="task",
                  entity_key=task.key, task_id=task.id, reason=warning,
                  after={"failure": str(failure)[:60], "attempts": REVOKE_TRIES, "expires_at": expires_by})
-    row = db.get(models.ControlState, WARNING_PREFIX + task.key)
-    value = {"task_key": task.key, "expires_at": expires_by, "failure": str(failure)[:60]}
-    if row is None:
-        db.add(models.ControlState(key=WARNING_PREFIX + task.key, value=value, updated_by=ACTOR))
-    else:                                   # one row per task: it keeps the LATEST expiry of every unrevoked token
-        prior = _utc((row.value or {}).get("expires_at")) if isinstance(row.value, dict) else None
-        if prior is None or (_utc(expires_by) or prior) >= prior:
-            row.value, row.updated_by = value, ACTOR
+    _keep_latest(db, WARNING_PREFIX + task.key, {"task_key": task.key, "expires_at": expires_by, "failure": str(failure)[:60]})
     notes.update(token_revoked=False, warning=warning)
 
 
@@ -457,7 +464,9 @@ def active_warnings(db: Session, now: datetime | None = None) -> list[dict]:
         v = row.value if isinstance(row.value, dict) else {}
         at = _utc(v.get("expires_at"))
         if at is not None and at > now:
-            out.append({"task": v.get("task_key"), "warning": f"installation token revocation failed; token expires by {v['expires_at']}"})
+            out.append({"task": v.get("task_key"), "kind": v.get("token") or "merge token",
+                        "warning": f"installation token revocation failed; token expires by {v['expires_at']}"
+                                   + (f". {v['authority']}" if v.get("authority") else "")})
     for row in db.scalars(select(models.ControlState).where(models.ControlState.key.like(INTENT_PREFIX + "%"))):
         v = row.value if isinstance(row.value, dict) else {}
         at, minted = _utc(v.get("expires_at")), _utc(v.get("minted_at"))
@@ -474,7 +483,7 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
     now = _now(now)
     state = host_state(db, now)
     token_action = "The token expires on its own by the time shown; revoke the App installation token if it must end sooner"
-    out = [{"task": w["task"], "kind": "merge_token", "title": f"{w['task']}: merge token may be unrevoked",
+    out = [{"task": w["task"], "kind": "merge_token", "title": f"{w['task']}: {w.get('kind') or 'merge token'} may be unrevoked",
             "why": w["warning"], "since": None, "action": token_action} for w in active_warnings(db, now)]
     host = ("" if state in ("enabled", "cooling") else
             f"The merge host is {state.replace('_', ' ')}: nothing reads this PR until it runs again. ")
@@ -754,7 +763,7 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
         return []
     reads = {"ok": 0, "failed": 0}
     unrevoked = []
-    base = facts_fn or (lambda number: read_facts(number, on_unrevoked=lambda e, f: unrevoked.append((e, f))))
+    base = facts_fn or (lambda number: read_facts(number, on_unrevoked=lambda *a: unrevoked.append(a)))
 
     def counted(number):
         try:
@@ -813,15 +822,15 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
             token, expires = read_token_check()
             reads["ok"] += 1
             if (failure := stage_c_merge_app.revoke_installation_token(token)) is not None:
-                unrevoked.append((expires.isoformat(), failure))
+                unrevoked.append(((expires + stage_c_merge_app.VISIBILITY_MARGIN).isoformat(), failure, True))
         except stage_c_merge_app.AppAuthError as exc:
             reads["failed"] += 1
             if getattr(exc, "unrevoked", None):
-                unrevoked.append((exc.unrevoked["expires_by"], exc.unrevoked["failure"]))
+                unrevoked.append((exc.unrevoked["expires_by"], exc.unrevoked["failure"], False))
         except Exception:  # noqa: BLE001 - only the outcome is kept
             reads["failed"] += 1
-    for expires_by, failure in unrevoked:
-        _warn_read_token(db, expires_by, failure)
+    for warning in unrevoked:
+        _warn_read_token(db, *warning)
     if reads["ok"] or reads["failed"]:
         _heartbeat(db, now, github_read="failed" if reads["failed"] and not reads["ok"] else "ok",
                    github_read_at=_now(now).isoformat())
