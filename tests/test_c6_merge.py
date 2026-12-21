@@ -1125,3 +1125,26 @@ def test_stale_settle_never_judges_newer_attempt(ready):
     assert a["spend_id"] == "spend-b" and a["state"] == "IN_FLIGHT"
     out = ex._settle(db, task, 7, SHA, moved, now=None, ident=ex._ident(a))    # its own facts do settle it
     assert out["outcome"] == "NOT_MERGED"
+
+
+def test_stale_merged_facts_never_settle_newer(ready):
+    """Facts saying 'merged', read for attempt A, are not applied to attempt B that replaced it; for B they would be."""
+    db, task, gh = ready
+    _grant(db, task)
+    assert ex._spend(db, task, SHA, None, "acthelm-stagec-merge[bot]", "auth-a", "spend-a") is None
+    db.commit()
+    old = ex._ident(ex.attempt_of(db, task.key))
+    row = ex._grant_row(db, task.key, lock=True)
+    ex._set_attempt(db, row, task, state="NOT_MERGED", settled_at=datetime.now(timezone.utc).isoformat(), reason="x")
+    db.commit()
+    _grant(db, task)
+    assert ex._spend(db, task, SHA, None, "acthelm-stagec-merge[bot]", "auth-b", "spend-b") is None
+    db.commit()
+    merged = {**gh.facts, "merged": True, "state": "closed", "merge_commit": "c" * 40,
+              "merged_by": "acthelm-stagec-merge[bot]"}
+    assert ex._settle(db, task, 7, SHA, merged, now=None, ident=old)["outcome"] == "SUPERSEDED"
+    a = ex.attempt_of(db, task.key)
+    assert a["spend_id"] == "spend-b" and a["state"] == "IN_FLIGHT" and not a.get("merged_on_github")
+    out = ex._record(db, task, 7, SHA, merged, old)                          # evidence bound to the attempt
+    b_after = ex.attempt_of(db, task.key)
+    assert not out.get("authorized_by_grant") and b_after["state"] == "IN_FLIGHT" and not b_after.get("merged_on_github")

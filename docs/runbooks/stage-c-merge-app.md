@@ -59,14 +59,15 @@ credential (no `GH_TOKEN`; `tests/test_c6_merge.py::test_merge_service_has_no_gi
 |---|---|
 | Only the merge host gets the key | the `/run/secrets/stage-c-merge-app.pem:ro` mount, `group_add` and every `STAGE_C_MERGE_APP_*` setting exist on `company-stage-c-merge` only (`tests/test_stage_c_merge_isolation.py`) |
 | The worker, coder and reasoner never see it | none of them mounts it or gets the group; the coder is a separate `docker run` with only its job copy and ack dir; the reasoner has no mount; no service mounts `docker.sock` |
-| Not readable through the shared uid 10001 | the key is `root:<dedicated gid> 0440`; `read_key` refuses a key owned by its own uid, group- or world-writable modes, symlinks and the process's primary group |
+| Not readable through another service's uid | the key is `root:<dedicated gid> 0440`; `read_key` refuses a key owned by its own uid, group- or world-writable modes, symlinks and the process's primary group |
 | The merge host runs no repository or model content | it runs only the tick; `gh` children get PATH/HOME/LANG and the short-lived token, not the database URL or key path |
 | The key is in no image and no shared path | Dockerfile has no key; host path `/etc/acthelm/`, outside `/srv/company-coder` |
 | Profile-gated, off by default | the service has `profiles: ["stage-c-merge"]`; `ENABLE_STAGE_C_MERGE_EXECUTOR` defaults to false and is ignored without App id, installation id and key |
 
 Residual: root on the host, and any host process in the dedicated group, can read the key. Keep that group empty.
-Residual: the merge host runs as the worker image's uid 10001, like the worker and the coder; while `gh` runs, its
-environment holds the short-lived token, readable to a host process of that uid. The key file is protected by its group.
+The merge host runs as its own uid 10004 (no other service, the coder included, uses it) in its own container and
+PID namespace; while `gh` runs, its environment holds the short-lived token, readable only to that uid or root.
+The key file is protected by its group.
 Assumption: `main` has no merge queue and no auto-merge (the planned rulesets add neither): GitHub's merge is then
 synchronous, which settling NOT_MERGED from a still-open PR after the bounded call relies on. Adding a merge queue
 needs this executor changed first.

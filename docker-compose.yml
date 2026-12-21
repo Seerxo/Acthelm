@@ -173,6 +173,9 @@ services:
     image: ${COMPANY_OS_IMAGE_WORKER:?bound image ID required}
     container_name: company-stage-c-merge
     profiles: ["stage-c-merge"]
+    # Its own uid, not the worker's/coder's 10001: no process of another service shares its uid, so nothing else can
+    # read the short-lived merge token in the gh call's environment or this process's memory.
+    user: "10004:10004"
     restart: unless-stopped
     command: ["python", "-m", "app.stage_c_merge_host"]
     depends_on:
@@ -184,6 +187,7 @@ services:
       STAGE_C_MERGE_APP_ID: ${STAGE_C_MERGE_APP_ID:-}
       STAGE_C_MERGE_APP_INSTALLATION_ID: ${STAGE_C_MERGE_APP_INSTALLATION_ID:-}
       STAGE_C_MERGE_APP_KEY_FILE: /run/secrets/stage-c-merge-app.pem
+      HOME: /tmp
       TZ: UTC
     volumes:
       # A host file root:<STAGE_C_MERGE_APP_KEY_GID> 0440 outside /srv/company-coder (one owned by uid 10001 is

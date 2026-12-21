@@ -100,3 +100,14 @@ def test_key_bytes_not_in_exceptions_or_logs(tmp_path, caplog, monkeypatch):
         app.app_jwt("1", app.read_key(str(pem)), __import__("datetime").datetime.now(__import__("datetime").timezone.utc))
     assert "TOPSECRETKEYMATERIAL" not in str(e.value) and "TOPSECRETKEYMATERIAL" not in caplog.text
     assert e.value.__cause__ is None                                                         # raised `from None`
+
+
+def test_merge_host_own_uid_and_pid_ns():
+    """The token in the gh call's environment is readable only to the merge host's own uid: no other service (or the
+    coder, uid 10001) runs as it, and no service shares a PID namespace with it."""
+    svcs = COMPOSE["services"]
+    merge = svcs["company-stage-c-merge"]
+    assert merge["user"] == "10004:10004" and merge["environment"]["HOME"] == "/tmp" and merge.get("pid") is None
+    assert all(str(s.get("user", "")).split(":")[0] != "10004" for n, s in svcs.items() if n != "company-stage-c-merge")
+    assert all(not s.get("pid") for s in svcs.values())
+    assert "10004" not in DOCKERFILE and "WORKER_UID = 10001" in (ROOT / "scripts/company-coder-launch").read_text()

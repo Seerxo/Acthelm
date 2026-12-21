@@ -481,12 +481,12 @@ def execute(db: Session, task: models.Task, **kw) -> dict:
     return {**_execute(db, task, notes=notes, **kw), **notes}
 
 
-def _record(db: Session, task: models.Task, number: int, head: str, facts: dict) -> dict:
+def _record(db: Session, task: models.Task, number: int, head: str, facts: dict, ident: tuple) -> dict:
     """Record a merge GitHub shows. The App counts as the merger ONLY with durable evidence: this task's spent grant has an
     open attempt for exactly this head (written before the call). Otherwise the gate's founder-only rule applies."""
     gate = stage_c_merge_gate
     a = attempt_of(db, task.key)
-    evidence = a is not None and a.get("state") in ATTEMPT_OPEN and a.get("head") == head
+    evidence = a is not None and a.get("state") in ATTEMPT_OPEN and a.get("head") == head and _ident(a) == ident
     login = a.get("merger_login") if evidence and isinstance(a.get("merger_login"), str) else None
     accepted = (gate.FOUNDER, login) if login else (gate.FOUNDER,)
     # The merger the CI record expects is whoever GitHub shows, when accepted here; anything else is refused by
@@ -553,13 +553,14 @@ def _settle(db: Session, task: models.Task, number: int, head: str, facts, *, no
     """Settle an open attempt from GitHub's PR state only (never from an exit code), conservatively. The facts were read
     for the attempt `ident`; under the row lock nothing is settled unless it is still that attempt, still open (a newer
     attempt is never judged on facts read for an older one). A merge GitHub shows is final and is recorded as such."""
-    if facts is not None and facts.get("merged"):
-        return _record(db, task, number, head, facts)
     row = _grant_row(db, task.key, lock=True)
     a = (row.value or {}).get("attempt") or {}
     if (row.value or {}).get("consumed_at") is None or _ident(a) != ident or a.get("state") not in ATTEMPT_OPEN:
         db.commit()
         return {"outcome": "SUPERSEDED", "reason": "the attempt these facts were read for is no longer the open one"}
+    if facts is not None and facts.get("merged"):
+        db.commit()                                     # _record re-reads the attempt and binds its evidence to `ident`
+        return _record(db, task, number, head, facts, ident)
     # A host that stopped during the call never wrote call_returned_at; its call (bounded by timeout -k and killed with
     # the process) is over STALE_IN_FLIGHT after the spend either way, and GitHub merges synchronously (no merge queue
     # on main: docs/runbooks/stage-c-merge-app.md).
