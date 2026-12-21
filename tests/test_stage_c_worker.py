@@ -2289,3 +2289,26 @@ def test_an_attempt_codes_only_the_files_its_grant_verified_even_if_the_task_cha
     out = worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
     assert jobs and all(p == granted for p in jobs), jobs
     assert out["verdict"] != "PR_OPEN" and "pr" not in (task.artifacts or {}), out
+
+
+def test_a_scope_edit_committed_during_coding_or_review_stops_publication(monkeypatch, tmp_path):
+    """Another session widens the task's files while the attempt runs: the pre-publish check compares the task with
+    the files the grant verified (granted_paths), so nothing is published."""
+    from sqlalchemy.orm import Session as _Session
+    remote = pipeline(monkeypatch, tmp_path)
+    db = _db()
+    task = write_task(db)
+    original = stage_c_runner.review
+    def widen_then_review(*args, **kwargs):
+        out = original(*args, **kwargs)
+        with _Session(db.get_bind()) as other:                          # a separate session, committed
+            t = other.get(models.Task, task.id)
+            # still an allowed, admissible scope, so only the granted-files check can stop it
+            t.context = {**t.context, "stage_c": {**t.context["stage_c"],
+                                                  "paths": ["tests/test_metrics.py", "app/goals.py"]}}
+            other.commit()
+        return out
+    monkeypatch.setattr(stage_c_runner, "review", widen_then_review)
+    out = worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
+    assert out["verdict"] == "WAITING_BEFORE_PUBLISH", out
+    assert subprocess.run(["git", "--git-dir", str(remote), "show-ref"], capture_output=True).returncode != 0

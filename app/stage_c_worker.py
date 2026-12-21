@@ -385,8 +385,10 @@ def execute(db, task, spec, usable):
                     db.expire_all()
                     reason, _ = worker._admission_gate(db, task, {spec.key: spec},
                                                 allowed_statuses=(enums.TaskStatus.IN_PROGRESS,))
+                    # The files the grant verified under the claim lock (granted_paths): any edit to the task's
+                    # files since, by any session, stops publication here.
                     if (reason or ready(db) or control.agents_paused(db)
-                            or task.context["stage_c"]["paths"] != job.paths
+                            or task.context["stage_c"]["paths"] != granted_paths or job.paths != granted_paths
                             or task_context_files(task) != job.context
                             or task.objective != original_objective or task.success_criteria != job.success_criteria):
                         out = {"outcome": "WAITING_BEFORE_PUBLISH"}
