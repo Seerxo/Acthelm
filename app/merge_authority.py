@@ -13,7 +13,9 @@ are not changed or removed by this code; that one exists is the statement:
 These are JSON written by the merge host, and their content counts:
   <task>.<head>.<provider>.review   the verdict the merge host itself obtained for that head (app/merge_review.py); not replaced
   <task>.<head>.review-try          replaced each try: why that head has no verdict yet
-  token.<id>                        a GitHub token that may still be valid (no token material); replaced, removed on revocation
+  token.<id>                        a GitHub token that may still be valid (no token material); replaced, removed on revocation.
+                                    Written before a merge token is minted, but for a read token only when its revocation
+                                    fails: a host killed between the two leaves no record of it (read-only, up to one hour)
   main.state                        replaced each check: main as the merge host saw it (app/main_watch.py)
   host.state, reviews.state         replaced each pass: the merge loop's heartbeat, and the rows each loop could not handle
 The directory is 10004:10004 0700 (the merge host's own uid); the API writes it as root. Only the merge host writes the JSON
@@ -246,16 +248,30 @@ def read_review(task_key: str, head: str, provider: str) -> dict | None:
     return _read(_review(task_key, head, provider))
 
 
-def head_reviews(head: str) -> list[tuple[str, str, dict]]:
-    """(task, provider, record) of every verdict on this head, under whichever task it was asked for."""
+def _review_names() -> list[list[str]]:
+    """[task, head, provider, "review"] of every verdict."""
     fd = _open()
     try:
-        names = sorted(n for n in os.listdir(fd) if _REVIEW.fullmatch(n) and n.split(".")[1] == head)
+        return sorted(n.split(".") for n in os.listdir(fd) if _REVIEW.fullmatch(n))
     except OSError as exc:
         raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
     finally:
         os.close(fd)
-    return [(n.split(".")[0], n.split(".")[2], _read(n) or {}) for n in names]
+
+
+def head_reviews(head: str) -> list[tuple[str, str, dict]]:
+    """(task, provider, record) of every verdict on this head, under whichever task it was asked for."""
+    return [(n[0], n[2], _read(".".join(n)) or {}) for n in _review_names() if n[1] == head]
+
+
+def other_reviews(head: str | None) -> list[tuple[str, str, str, dict]]:
+    """(task, provider, head, record) of every readable verdict on any other head. For display: no denial rests on it."""
+    out = []
+    for n in _review_names():
+        if n[1] != head:
+            with contextlib.suppress(Unavailable):
+                out.append((n[0], n[2], n[1], _read(".".join(n)) or {}))
+    return out
 
 
 def write_token(token_id: str, body: dict) -> None:

@@ -43,6 +43,12 @@ def rejections(head: str) -> list[tuple[str, str, dict]]:
     return [r for r in merge_authority.head_reviews(head) if r[2].get("verdict") != "APPROVE"]
 
 
+def rejected_heads(number: int, head: str | None) -> list[tuple[str, str, str, dict]]:
+    """(task, provider, head, record) of the verdicts on this PR's other heads that are not approvals. For display only: an
+    amended commit is a new head and is reviewed anew."""
+    return [r for r in merge_authority.other_reviews(head) if r[3].get("pr") == number and r[3].get("verdict") != "APPROVE"]
+
+
 def denial(task, number: int | None, head: str) -> str | None:
     """None only when every provider approved exactly this PR, head, objective and criteria, and no provider rejected this
     head under any task."""
@@ -111,8 +117,10 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
         except Exception as exc:  # noqa: BLE001 - no verdict; asked again on a later pass
             out[provider] = f"NO_VERDICT ({type(exc).__name__})"
             continue
+        # An approval must name the change it was asked about. A rejection counts whatever fingerprint it repeats: asking
+        # again would let a later approval replace it.
         if (not isinstance(answer, dict) or answer.get("verdict") not in ("APPROVE", "REJECT")
-                or answer.get("fingerprint") != fp):
+                or (answer["verdict"] == "APPROVE" and answer.get("fingerprint") != fp)):
             out[provider] = "NO_VERDICT (invalid)"
             continue
         said = answer.get("findings") or []

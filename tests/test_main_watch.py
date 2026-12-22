@@ -215,3 +215,18 @@ def test_a_database_error_never_ends_a_loop(ledger, monkeypatch):
         with pytest.raises(KeyboardInterrupt):
             loop()
     assert len(passes) == 6 and "merge host: read-only token may be unrevoked" in _titles()
+
+
+def test_reviews_stopped(ledger):
+    from datetime import timedelta
+    main_watch.run(GitHub([sha(1)], {}), BOT, NOW)
+
+    def shown(host, minutes):
+        merge_authority.write_state({"at": NOW.isoformat(), **host}, merge_authority.HOST_STATE)
+        if minutes is not None:
+            merge_authority.write_state({"at": (NOW - timedelta(minutes=minutes)).isoformat()}, merge_authority.REVIEWS_STATE)
+        return _titles()
+    stopped = ["The merge host's reviews have stopped"]
+    assert shown({"enabled": True}, None) == stopped and shown({"enabled": True}, 31) == stopped
+    assert shown({"enabled": True}, 25) == []                                       # a pass of two slow reviewers
+    assert shown({"enabled": False}, 31) == shown({"enabled": True, "paused": True}, 31) == []

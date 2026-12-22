@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from app import main_guard, merge_authority, merge_review
 
 STALE = timedelta(minutes=45)
+REVIEWS_STALE = timedelta(minutes=30)             # for one head: two reviewers of up to 6 minutes, 5 after the last pass
 KEEP = 500                                      # unacknowledged changes; more stop the check instead of dropping one
 
 
@@ -146,6 +147,15 @@ def _merge_loop(now: datetime) -> list[dict]:
 
 
 def _review_loop(now: datetime) -> list[dict]:
+    """And a loop that stopped, or never finished a pass, while the merge host is enabled and not paused."""
+    host = merge_authority.read_state(merge_authority.HOST_STATE) or {}
+    if host.get("enabled") is True and not host.get("paused"):
+        at = _at((merge_authority.read_state(merge_authority.REVIEWS_STATE) or {}).get("at"))
+        if at is None or now - at > REVIEWS_STALE:
+            return [_item("The merge host's reviews have stopped", f"no review pass finished in {int(REVIEWS_STALE.total_seconds() // 60)} "
+                          "minutes: a head without both verdicts stays unreviewed and cannot be merged", at and at.isoformat(),
+                          "Check the merge host (company-stage-c-merge) and company-reasoner"),
+                    *_unhandled(merge_authority.REVIEWS_STATE)]
     return _unhandled(merge_authority.REVIEWS_STATE)
 
 
@@ -185,8 +195,8 @@ def _main(now: datetime) -> list[dict]:
 
 def merge_view(task, number: int | None, head: str | None) -> dict:
     """What the founder sees beside the merge button, from the ledger: the host's reviews of this head, the text they
-    judged, rejections of this head recorded under other tasks, and GitHub's answer for the merge calls of this PR. Raises
-    merge_authority.Unavailable."""
+    judged, rejections recorded elsewhere (of this head under other tasks, which count, and of this PR's other heads, which
+    do not), and GitHub's answer for the merge calls of this PR. Raises merge_authority.Unavailable."""
     reviews = []
     tried = ((merge_authority.read_try(task.key, head) or {}) if head else {}).get("out") or {}
     for provider in merge_review.PROVIDERS if head else ():
@@ -194,8 +204,9 @@ def merge_view(task, number: int | None, head: str | None) -> dict:
         reviews.append({"provider": provider, **({k: r.get(k) for k in ("verdict", "findings", "base", "at", "contract")}
                                                  if r else {"verdict": None, "why": tried.get(provider)})})
     merges = (merge_authority.read_state() or {}).get("merges") or {}
-    other = [{"task": t, "provider": p, **{k: r.get(k) for k in ("verdict", "findings", "at")}}
-             for t, p, r in (merge_review.rejections(head) if head else ()) if t != task.key]
+    found = [(t, p, head, r) for t, p, r in (merge_review.rejections(head) if head else ()) if t != task.key]
+    other = [{"task": t, "provider": p, "head": sha, **{k: r.get(k) for k in ("verdict", "findings", "at")}}
+             for t, p, sha, r in found + (merge_review.rejected_heads(number, head) if number else [])]
     return {"pr": number, "head": head, "reviews": reviews, "rejected_elsewhere": other,
             "denial": merge_review.denial(task, number, head) if head else None,
             "calls": [{"head": sha, **(merges.get(f"{n}.{sha}") or {"state": "NOT_READ_YET"})}

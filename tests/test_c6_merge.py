@@ -167,6 +167,19 @@ def test_timeout_is_unknown(ready):
     out = _run(db, task, gh)
     assert out["outcome"] == "UNKNOWN" and gh.revoked == ["ghs_one_merge_token"]
     assert "improvement.merge_completed" not in _actions(db)
+    db, task, facts = _ready()                                          # the call itself raises
+    db.commit()
+    gh = GitHub(facts)
+
+    def broken(*a):
+        raise RuntimeError("no answer")
+    gh.merge = broken
+    for path in merge_authority.os.scandir(merge_authority.os.environ[merge_authority.DIR_ENV]):
+        if path.name.endswith(".called"):
+            merge_authority.os.unlink(path)
+    _grant(db, task)
+    out = _run(db, task, gh)
+    assert out["outcome"] == "UNKNOWN" and out["called"] and out["token_revoked"]
 
 
 def test_other_merger_unrecorded(ready):
@@ -1385,7 +1398,7 @@ def test_crash_points(monkeypatch, tmp_path):
     a second use of the grant. Without a call record the founder may authorize again; with one, only GitHub settles it."""
     record, record_call = merge_authority.record, merge_authority.record_call
     monkeypatch.setattr(ex, "enabled", lambda: True)
-    for step in ("spent", "read", "pr", "called", "half"):
+    for step in ("spent", "read", "pr", "called", "half", "task"):
         monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / step))
         (tmp_path / step).mkdir()
         _reviewed()
@@ -1416,6 +1429,7 @@ def test_crash_points(monkeypatch, tmp_path):
             reads.append(1)
             if len(reads) == 2:
                 stop_after("read")
+                stop_after("task")
             return gh.read(number)
         monkeypatch.setattr(merge_authority, "record", rec)
         monkeypatch.setattr(merge_authority, "record_call", rec_call)
@@ -1427,6 +1441,8 @@ def test_crash_points(monkeypatch, tmp_path):
         armed.clear()
         row = ex._grant_row(db, task.key)
         kept = dict(row.value)
+        if step == "task":                                  # the task's own call record is enough to keep it open
+            record(task.key, live["signature"], "called")
         assert (kept["consumed_at"] is None) is (step == "spent")
         row.value = live                                                               # the worker undoes the spend
         db.commit()
@@ -1476,6 +1492,19 @@ def test_vanished_row(ready):
     gh.merge = erased
     out = _run(db, task, gh)
     assert out["called"] is True and out["token_revoked"] is True and merge_authority.calls() == {(7, SHA)}
+
+
+def test_gone_at_settlement(ready, monkeypatch):
+    """The row disappears while GitHub's merge is being recorded: the merge is still recorded."""
+    db, task, gh = ready
+    _grant(db, task)
+    complete = gate.complete
+
+    def erased(*a, **kw):
+        db.query(models.ControlState).filter_by(key=ex.KEY_PREFIX + task.key).delete()
+        return complete(*a, **kw)
+    monkeypatch.setattr(gate, "complete", erased)
+    assert _run(db, task, gh)["outcome"] == "MERGED"
 
 
 def test_malformed_rows(host, monkeypatch, tmp_path):
@@ -1801,6 +1830,36 @@ def test_issue_and_revoke_hold_ledger_lock(ready, monkeypatch):
     assert ex.revoke_grant(db, task.key, actor=FID) and held == [True, True]
 
 
+def test_issue_taken_back(host, monkeypatch):
+    """The commit of a new grant reaches the database and then fails, or fails at once: the ledger takes it back. If that
+    fails too, the founder is told that it may be live."""
+    from sqlalchemy.exc import OperationalError
+    db, task, gh = host
+    commit, withdraw = db.commit, merge_authority.withdraw
+    for landed in (True, False):
+        def lost():
+            if landed:
+                commit()
+            raise OperationalError("commit", {}, Exception("connection lost"))
+        monkeypatch.setattr(db, "commit", lost)
+        with pytest.raises(ValueError, match="was withdrawn; nothing is authorized"):
+            _grant(db, task)
+        monkeypatch.setattr(db, "commit", commit)
+        assert ex._grant_row(db, task.key) is not None                                  # the first one landed
+        assert _tick(db, gh) == [] and gh.calls == []
+    monkeypatch.setattr(db, "commit", lost)
+    tries = []
+
+    def broken(key):
+        tries.append(key)
+        if len(tries) == 2:
+            raise merge_authority.Unavailable("disk full")
+        return withdraw(key)
+    monkeypatch.setattr(merge_authority, "withdraw", broken)
+    with pytest.raises(ValueError, match="unknown whether this merge is authorized.*Revoke"):
+        _grant(db, task)
+
+
 def test_app_merge_needs_recorded_call(host, tmp_path):
     """Preflight of 70507bb: a spent grant and an open attempt in the database are no evidence that the merge host made
     the call. Everything the database holds is real here; only the ledger's record of the call is missing."""
@@ -2063,6 +2122,7 @@ def test_a_locked_grant_row_never_ends_the_pass(host, monkeypatch):
         raise _locked_error()
     monkeypatch.setattr(ex, "_grant_row", locked)
     assert _tick(db, gh) == [] and gh.calls == []
+    assert "merge_host" not in [i["kind"] for i in _shown_ledger(None)]        # a held note is no unusable row
 
 
 def test_pg_a_held_row_cannot_hold_up_a_revocation(monkeypatch):
@@ -2121,6 +2181,7 @@ def test_pg_held_row_never_stops_the_host(monkeypatch):
             worker.scalar(hold)
             started = _time.monotonic()
             assert [o["outcome"] for o in _tick(host_db, gh)] == ["LOCKED"] and gh.calls == []
+            ex._audit(host_db, action="x", entity_type="task", entity_key="TASK-0070", task_id=1)     # waits, never raises
             worker.rollback()
 
             def revoke(token):                                             # the call's transaction has just ended

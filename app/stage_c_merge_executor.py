@@ -219,15 +219,27 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
     if (value["pr_number"], head) in merge_authority.calls():
         raise ValueError("a merge call may already have been made for this PR at this head (the ledger holds its record); no "
                          "new grant is accepted for this head: push a new head and have it reviewed, or continue in a new task")
-    merge_authority.withdraw(task.key)                # a newer grant replaces every older one, in the ledger too
-    merge_authority.record(task.key, value["signature"], "issued")
-    if row is None:
-        db.add(models.ControlState(key=key, value=value, updated_by=founder))
-    else:
-        row.value, row.updated_by = value, founder
-    audit.record(db, actor=founder, action="stage-c.merge-grant.issue", entity_type="control_state", entity_key=key,
-                 reason=f"{task.key} @ {head[:7]}", before=before, after=value, task_id=task.id)
-    db.commit()
+    task_key = task.key
+    merge_authority.withdraw(task_key)                # a newer grant replaces every older one, in the ledger too
+    try:
+        merge_authority.record(task_key, value["signature"], "issued")
+        if row is None:
+            db.add(models.ControlState(key=key, value=value, updated_by=founder))
+        else:
+            row.value, row.updated_by = value, founder
+        audit.record(db, actor=founder, action="stage-c.merge-grant.issue", entity_type="control_state", entity_key=key,
+                     reason=f"{task_key} @ {head[:7]}", before=before, after=value, task_id=task.id)
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 - the commit may have reached the database: only the ledger can take it back
+        log.error("merge grant of %s not completed (%s)", task_key, type(exc).__name__)
+        try:
+            merge_authority.withdraw(task_key)
+        except merge_authority.Unavailable:
+            raise ValueError("it is unknown whether this merge is authorized: recording it failed, and so did taking it back. "
+                             "Revoke the merge authorization now, until the Desk confirms it") from None
+        finally:
+            _rollback(db)
+        raise ValueError("the merge authorization could not be completed and was withdrawn; nothing is authorized, try again") from None
     return value
 
 

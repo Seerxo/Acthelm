@@ -78,6 +78,21 @@ def test_no_verdict_records_nothing_and_is_asked_again(task):
     assert merge_review.denial(task, 7, HEAD) is None
 
 
+def test_any_rejection_counts(task):
+    """A rejection that repeats the fingerprint wrongly is kept, under our fingerprint; an approval does not replace it."""
+    from app import main_watch
+    cut = lambda p: {"verdict": "REJECT", "fingerprint": p["fingerprint"][:9], "findings": ["unsafe"]}      # noqa: E731
+    assert _obtain(task, cut, _says("APPROVE"))["claude"] == "REJECT"
+    assert _obtain(task, _says("APPROVE"), _says("APPROVE"))["claude"] == "REJECT"
+    r = merge_authority.read_review(task.key, HEAD, "claude")
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_rejected" and len(r["fingerprint"]) == 64 and r["findings"] == ["unsafe"]
+    # The commit is amended: the new head is judged anew, and the panel still shows what the earlier one was rejected for.
+    view = main_watch.merge_view(task, 7, "b" * 40)
+    assert view["denial"] == "merge_review_missing"
+    assert [(x["head"], x["verdict"], x["findings"]) for x in view["rejected_elsewhere"]] == [(HEAD, "REJECT", ["unsafe"])]
+    assert main_watch.merge_view(task, 8, "b" * 40)["rejected_elsewhere"] == []
+
+
 @pytest.mark.parametrize("diff", ["", "Binary files a/x and b/x differ\n", "x" * (merge_review.MAX_DIFF + 1),
                                   "+    a = 2\r    print('x')\n", "\u20ac" * (merge_review.MAX_REQUEST // 7)],
                          ids=["empty", "binary", "large", "bare-cr", "encoded"])
