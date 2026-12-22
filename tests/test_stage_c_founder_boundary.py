@@ -20,10 +20,8 @@ MERGE_CAPABLE = re.compile(
     r'''["']pr["']\s*,\s*["'](merge|ready|review)["']|gh pr (merge|ready|review)|/pulls/[^"\s]*/(merge|reviews)\b|'''
     r'mergePullRequest|markPullRequestReadyForReview|enablePullRequestAutoMerge|addPullRequestReview|'
     r'--admin\b|--auto\b.*merge|push[^\n]*\b(origin|--force)[^\n]*\bmain\b')
-# The files that may merge: the founder-run gate, and the C6 merge executor, which merges only a head the verified founder
-# granted (POST /tasks/{key}/merge), through the same merge gate, with an App token minted per merge by the merge host
-# (app/stage_c_merge_host.py, the only process given the App key). Tests and docs describe forbidden calls.
-ALLOWED = {"scripts/merge-pr", "app/stage_c_merge_app.py", "app/stage_c_merge_executor.py"}
+# The only file that may merge: the founder-run gate. Tests and docs describe forbidden calls.
+ALLOWED = {"scripts/merge-pr"}
 
 
 def _tracked(*roots):

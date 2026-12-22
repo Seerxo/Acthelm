@@ -246,7 +246,7 @@ def provider_health(w: dict, now: datetime) -> dict[str, str]:
 def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
               now: datetime | None = None, affected: dict | None = None,
               reconciler: dict | None = None, notifications=(),
-              recovery_events=(), backup_verified: bool = False, merge_attention=()) -> list[dict]:
+              recovery_events=(), backup_verified: bool = False) -> list[dict]:
     now = now or datetime.now(timezone.utc)
     items = []
 
@@ -273,9 +273,6 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
                 "Telegram may have accepted this alert; automatic retries are stopped to avoid duplicates.",
                 "notification", n.attempted_at, f"event {n.event_id} · {n.delivery_status}",
                 "Inspect the event and retry with verified founder identity if needed", "activity")
-    for m in merge_attention:   # stage_c_merge_executor.attention: an unrevoked token or an unsettled merge outcome
-        add("SECURITY", "critical", m["title"], m["why"], m["task"], m.get("since"), m["kind"], m["action"],
-            "tasks", m["task"])
     for event in recovery_events:
         pending = event.notify_reason == "recovery delivery pending"
         add("SECURITY", "critical", "Recovery alert delivery needs review",
@@ -454,11 +451,6 @@ def runtime_view(db: Session, worker_view: dict) -> dict:
             "guardian_enabled": _guardian_enabled(), "drift": drift}
 
 
-def _merge_attention(db: Session) -> list[dict]:
-    from app import stage_c_merge_executor   # imported here: the executor imports the Stage C modules
-    return stage_c_merge_executor.attention(db)
-
-
 def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
     agents = list(db.execute(select(models.Agent).where(
         models.Agent.key.in_(specs)
@@ -621,7 +613,6 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
                                notifications=notification_attention,
                                recovery_events=recovery_attention,
                                backup_verified=company_backup_verified,
-                               merge_attention=_merge_attention(db),
                                affected={i.key: " · ".join(x for x in (
                                    (unit_by_id.get(service_by_id[i.service_id].business_unit_id).name
                                     if i.service_id in service_by_id
