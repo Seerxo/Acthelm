@@ -7,6 +7,7 @@ and never changed or removed by this code; its existence is the whole statement:
   <task>.<grant signature>.void     withdrawn (API), or refused after the spend without a call (merge host)
   <task>.<grant signature>.called   written before the merge call: a merge of this task may have been requested
   pr-<number>.<head>.called         written with it: the PR and head that call names
+  main.<commit>.acknowledged        the founder reviewed that commit on main (API)
   main.state                        JSON, replaced each check: main as the merge host saw it (app/main_watch.py)
   <task>.<head>.<provider>.review   JSON: the verdict the merge host itself obtained for that head (app/merge_review.py)
 The directory is 10004:10004 0700 (the merge host's own uid); the API writes it as root. Only the merge host writes
@@ -30,6 +31,7 @@ _REVIEW = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.(claude|codex)\.review$")
 MAX_REVIEW = 256 * 1024
 _CALL = re.compile(r"^pr-(\d{1,9})\.([0-9a-f]{40})\.called$")
 STATE = "main.state"
+_ACK = re.compile(r"^main\.([0-9a-f]{12})\.acknowledged$")
 
 
 class Unavailable(RuntimeError):
@@ -80,6 +82,20 @@ def calls() -> set[tuple[int, str]]:
     try:
         found = (_CALL.fullmatch(name) for name in os.listdir(fd))
         return {(int(m[1]), m[2]) for m in found if m}
+    except OSError as exc:
+        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+
+
+def acknowledge(commit: str) -> None:
+    _create(f"main.{commit}.acknowledged", _ACK)
+
+
+def acknowledged() -> set[str]:
+    fd = _open()
+    try:
+        return {m[1] for m in map(_ACK.fullmatch, os.listdir(fd)) if m}
     except OSError as exc:
         raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
     finally:

@@ -1731,3 +1731,15 @@ def test_diff_is_read_by_commit_and_the_token_revoked():
         ex.read_diff(7, SHA, **kw)
     with pytest.raises(ValueError):
         ex.read_diff(7, "main", **kw)
+
+
+def test_merge_evidence_and_acknowledge_are_the_founders(env, tmp_path):   # noqa: F811
+    for label, headers, host in CALLERS:
+        assert _c(host=host).get("/tasks/TASK-0045/merge", headers=headers).status_code in (401, 403), label
+        r = _c(host=host).post("/main-watch/acknowledge", json={"commit": "a" * 12}, headers=headers)
+        assert r.status_code in (401, 403), label
+    assert not list((tmp_path / "authority").glob("main.*"))
+    r = _founder().get("/tasks/TASK-0045/merge", headers=ASSERT)
+    assert r.status_code == 200 and r.json()["reviews"] == [] and r.json()["calls"] == []
+    assert _founder().post("/main-watch/acknowledge", json={"commit": "a" * 12}, headers=ASSERT).status_code == 200
+    assert merge_authority.acknowledged() == {"a" * 12}

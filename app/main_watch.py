@@ -8,7 +8,7 @@ The merge App's login is accepted only for a PR and head the ledger holds a call
 answer for each of those calls; the database's own merge rows are never evidence here."""
 from datetime import datetime, timedelta, timezone
 
-from app import main_guard, merge_authority
+from app import main_guard, merge_authority, merge_review
 
 STALE = timedelta(minutes=45)
 KEEP = 50
@@ -29,7 +29,7 @@ def run(fetch, app_login: str, now: datetime) -> dict:
     except Exception as exc:  # noqa: BLE001 - any failure is recorded, never a silent pass
         return failed(exc, now)
     state = {"head": head, "checked_at": now.isoformat(), "error": None, "merges": merges,
-             "problems": (list(old.get("problems") or []) + [{"at": now.isoformat(), "what": p} for p in problems])[-KEEP:]}
+             "problems": (list(old.get("problems") or []) + [{"at": now.isoformat(), "commit": p[:12], "what": p} for p in problems])[-KEEP:]}
     merge_authority.write_state(state)
     return {"head": head, "problems": len(problems)}
 
@@ -56,15 +56,17 @@ def attention(now: datetime | None = None) -> list[dict]:
         return []
     now = now or datetime.now(timezone.utc)
 
-    def item(title, why, since, action):
-        return {"task": None, "kind": "main_watch", "title": title, "why": why, "since": since, "action": action}
+    def item(title, why, since, action, kind="main_watch"):
+        return {"task": None, "kind": kind, "title": title, "why": why, "since": since, "action": action}
     look = "Check main on GitHub and the merge host (company-stage-c-merge)"
     try:
         state, made = merge_authority.read_state() or {}, merge_authority.calls()
+        seen = merge_authority.acknowledged()
     except merge_authority.Unavailable as exc:
         return [item("The merge authority records cannot be read", str(exc), None, look)]
     out = [item("main changed outside an authorized merge", p.get("what"), p.get("at"),
-                "Review that commit on GitHub; revert it there if it is not yours") for p in state.get("problems") or []]
+                "Review that commit on GitHub; revert it there if it is not yours, then acknowledge it here",
+                f"main_change {p['commit']}") for p in state.get("problems") or [] if p.get("commit") not in seen]
     try:
         fresh = now - datetime.fromisoformat(state["checked_at"]) <= STALE
     except (KeyError, TypeError, ValueError):
@@ -78,3 +80,17 @@ def attention(now: datetime | None = None) -> list[dict]:
             out.append(item(f"PR #{number}: a merge was requested and GitHub does not show it",
                             f"head {sha[:12]}: {outcome or 'not read yet'}", None, "Check the PR on GitHub"))
     return out
+
+
+def merge_view(task, number: int | None, head: str | None) -> dict:
+    """What the founder sees beside the merge button, from the ledger: the host's reviews of this head, the text they
+    judged, and GitHub's answer for the merge calls of this PR. Raises merge_authority.Unavailable."""
+    reviews = []
+    for provider in merge_review.PROVIDERS if head else ():
+        r = merge_authority.read_review(task.key, head, provider)
+        reviews.append({"provider": provider, **({k: r.get(k) for k in ("verdict", "findings", "base", "at", "contract")}
+                                                 if r else {"verdict": None})})
+    merges = (merge_authority.read_state() or {}).get("merges") or {}
+    return {"pr": number, "head": head, "reviews": reviews, "denial": merge_review.denial(task, number, head) if head else None,
+            "calls": [{"head": sha, **(merges.get(f"{n}.{sha}") or {"state": "NOT_READ_YET"})}
+                      for n, sha in sorted(merge_authority.calls()) if n == number]}

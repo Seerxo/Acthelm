@@ -1,6 +1,7 @@
 // The founder's one decision inbox. First the approvals the Desk can decide here (POST /approvals/{key}); then every
 // other thing that needs the founder (needs_you), each with the place it is resolved. Opening never approves; HIGH and
 // CRITICAL grants need the verified founder session (the API refuses others) and a typed confirmation.
+import { mainChange } from "@/lib/merge"
 import { CircleCheck, ShieldAlert } from "lucide-react"
 import type { Approval, Need, Tone } from "@/lib/api"
 import { ago, humanize, humanizeTokens, when } from "@/lib/format"
@@ -45,6 +46,7 @@ function ApprovalCard({ a }: { a: Approval }) {
 function NeedRow({ n }: { n: Need }) {
   const openNeed = useOpenNeed()
   const retry = retryEventId(n)
+  const { act } = useDesk()
   const row = (
     <PanelRow onClick={() => openNeed(n)} lead={<Dot tone={LEVEL[n.level] ?? "info"} />}
       title={n.title}
@@ -56,6 +58,9 @@ function NeedRow({ n }: { n: Need }) {
       </span>}
       trail={<span className="hidden h-8 items-center rounded-md border px-2.5 text-xs font-medium text-foreground sm:inline-flex">{needAction(n)}</span>} />
   )
+  const commit = mainChange(n.evidence)
+  if (commit !== null) return <div className="flex items-center gap-2 pr-3"><div className="min-w-0 flex-1">{row}</div>
+    <Button size="sm" variant="outline" onClick={() => void act("/main-watch/acknowledge", { commit }, `Commit ${commit} acknowledged`)}>Acknowledge</Button></div>
   if (retry === null) return row
   // The retry sits beside the row (a button inside the row's button would be invalid and unreachable).
   return <div className="flex items-center gap-2 pr-3 max-sm:flex-wrap max-sm:pb-3 max-sm:pl-11"><div className="min-w-0 flex-1 max-sm:-ml-11 max-sm:basis-[calc(100%+2.75rem)]">{row}</div><RetryDelivery eventId={retry} compact /></div>

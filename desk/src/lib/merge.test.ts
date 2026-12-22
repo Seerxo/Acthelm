@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { canAuthorize, mergeBody, mergeNeedsYou, nextStep, readyHead, revokeOutcome } from "./merge.ts"
+import { canAuthorize, mainChange, reviewProblem, mergeBody, mergeNeedsYou, nextStep, readyHead, revokeOutcome } from "./merge.ts"
 
 const H = "a".repeat(40)
 const ctx = (stage: string, commit: unknown = H) => ({ improvement: { stage, history: [
@@ -51,4 +51,18 @@ test("a revocation reports what happened to a merge already started, never assum
   assert.match(revokeOutcome({ revoked: true, attempt: "MERGED" }), /already completed/)
   assert.match(revokeOutcome({ revoked: true, attempt: "NOT_MERGED" }), /was not made/)
   assert.match(revokeOutcome({ revoked: false, attempt: null }), /Nothing to revoke/)
+})
+
+test("a merge is offered only with the merge host's reviews of this very head", () => {
+  const e = { pr: 7, head: H, reviews: [], denial: null, calls: [] }
+  assert.equal(reviewProblem(e, H), null)
+  assert.match(reviewProblem(null, H) ?? "", /could not be read/)
+  assert.match(reviewProblem({ ...e, head: "b".repeat(40) }, H) ?? "", /could not be read/)
+  for (const d of ["merge_review_missing", "merge_review_rejected", "merge_review_changed", "anything_else"])
+    assert.notEqual(reviewProblem({ ...e, denial: d }, H), null)
+})
+
+test("only a main change can be acknowledged", () => {
+  assert.equal(mainChange("main_change 0123456789ab"), "0123456789ab")
+  for (const x of ["main_watch", "main_change 01", null, 5]) assert.equal(mainChange(x), null)
 })

@@ -319,6 +319,10 @@ class StageCRevoke(BaseModel):
     reason: str = Field(default="revoked", max_length=300)
 
 
+class MainAcknowledge(BaseModel):
+    commit: str = Field(pattern=r"^[0-9a-f]{12}$")
+
+
 class MergeRequest(BaseModel):
     """The founder's merge authority for exactly one head: the head, and the same head typed again (merge-pr's prompt)."""
     head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")

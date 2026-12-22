@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
                  event_router, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, registry,
-                 runreport, schemas, stage_c_ci, stage_c_merge_executor, stage_c_worker, worker)
+                 runreport, schemas, main_watch, merge_authority, stage_c_ci, stage_c_merge_executor, stage_c_worker, worker)
 from app.config import settings
 from app.db import get_db
 from app.notify import NotificationService, fingerprint, notifier
@@ -854,6 +854,30 @@ def _may_requeue(who) -> bool:
     """Re-queueing (READY) hands work to the worker: the verified founder, a host operator (local/host) or the admin
     credential may; a service token (desk, youtube) or an anonymous caller may not, in any auth mode."""
     return who.is_founder or who.kind == "operator" or who.id == "service:admin"
+
+
+@app.get("/tasks/{key}/merge")
+def merge_evidence(key: str, request: Request, db: Session = Depends(get_db)) -> dict:
+    """The merge host's own reviews of this task's head and the outcome of its merge calls, from the authority ledger."""
+    approval_identity.require_founder(request)
+    task = _by_key(db, models.Task, key)
+    try:
+        return main_watch.merge_view(task, stage_c_merge_executor._number(task), stage_c_merge_executor.ready_head(task))
+    except merge_authority.Unavailable as e:
+        raise HTTPException(503, str(e))
+
+
+@app.post("/main-watch/acknowledge")
+def acknowledge_main(body: schemas.MainAcknowledge, request: Request, db: Session = Depends(get_db)) -> dict:
+    """The founder reviewed a commit the merge host reported on main. Kept in the ledger, so only the API can do it."""
+    who = approval_identity.require_founder(request)
+    try:
+        merge_authority.acknowledge(body.commit)
+    except merge_authority.Unavailable as e:
+        raise HTTPException(503, str(e))
+    audit.record(db, actor=who.id, action="main-watch.acknowledge", entity_type="commit", entity_key=body.commit)
+    db.commit()
+    return {"acknowledged": body.commit}
 
 
 @app.post("/tasks/{key}/merge", status_code=202)

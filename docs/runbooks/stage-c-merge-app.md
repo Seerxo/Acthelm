@@ -5,6 +5,9 @@ again). That records a merge grant for exactly that head (`POST /tasks/{key}/mer
 minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/stage_c_merge_host.py`) then runs
 `stage_c_merge_executor.tick` every 30 s:
 
+0. beforehand, the merge host's OWN review (`app/merge_review.py`): it reads the complete change from GitHub by base and
+   head commit, asks Claude and Codex over a network the worker is not on, and records each verdict in the ledger. Both
+   must approve; a rejection is final for that head. Without it no grant is issued and no merge is made;
 1. grant: present, for this head, not expired, not revoked, not spent, and its issuer matches the audited founder grant;
 2. `stage_c_merge_gate.authorize` on live GitHub facts: independent review APPROVE for that head, reviewer not the coder,
    CI success on the exact head, delivery evidence for that commit;
@@ -44,15 +47,15 @@ recorded as authorized: `stage_c_merge_gate.complete` accepts the App's login on
 
 | Permission | Level | Why |
 |---|---|---|
-| Contents | write | the merge endpoint (merge token only) |
+| Contents | write | the merge endpoint (merge token); read only for an exact commit's diff and main's history (diff token) |
 | Pull requests | write | `gh pr merge` uses the GraphQL `mergePullRequest` mutation (merge token only) |
 | Actions | read | the exact-head workflow runs (read token only) |
 | Commit statuses | read | the exact-head required statuses (read token only) |
 | Metadata | read | implicit |
 
-Nothing else. Two token shapes, each limited to `repositories: ["Acthelm"]` and exactly its permissions, a broader answer
+Nothing else. Three token shapes, each limited to `repositories: ["Acthelm"]` and exactly its permissions, a broader answer
 refused: the MERGE token (Contents write, Pull requests write) for one merge call, and a READ token (Pull requests,
-Actions, Commit statuses: read) minted for each GitHub read and revoked after it. The merge host has no other GitHub
+Actions, Commit statuses: read) and a DIFF token (Contents, Pull requests: read), each minted for one GitHub read and revoked after it. The merge host has no other GitHub
 credential (no `GH_TOKEN`; `tests/test_c6_merge.py::test_merge_service_has_no_github_token`).
 
 ## Who can read the key
@@ -81,7 +84,11 @@ worker holding the database credential:
 | Erase an unresolved attempt to obtain a second grant | refused: a task with a recorded merge call never gets another grant or call |
 | Write a spent grant and an open attempt, so that a merge by the App is recorded as authorized | refused by the merge host: the App counts as the merger only if the ledger recorded the call for that signed grant, under the login the merge host itself signed; shown in Needs you |
 | Break the database lock held through the merge call | a revocation still waits: it takes the ledger's own lock |
-| Forge the recorded review or delivery evidence, write a task's merge history directly, or hide an attempt or a warning from the Desk | NOT prevented: the worker is the service that writes that evidence, so neither the ledger nor a separate database role changes it. No merge follows without the founder's grant for that exact head and CI read from GitHub, and production needs the binding release review |
+| Forge the recorded review or delivery evidence | no merge follows: the merge host relies on its own two reviews of that head, kept in the ledger (`tests/test_merge_review.py`) |
+| Change the objective or criteria after the review | refused: the record keeps the reviewed text, checked again under the task lock before the call; the Desk shows the founder that text |
+| Hide a merge call or a change of main from the Desk | shown anyway: the merge host checks main and every call on GitHub, keeps the result in the ledger, and the API reads it from there (`app/main_watch.py`); a check that stops is shown after 45 minutes |
+| Write a task's merge history directly | possible, and not evidence: the authoritative history is GitHub's answer for each call in the ledger, shown in the task's Merge panel |
+| Edit the objective or criteria BEFORE the review | not prevented: the founder reads the reviewed text in the Merge panel before typing the head |
 
 The directory is 10004:10004 0700. The merge host is uid 10004; the API container runs as root with default capabilities, so
 it can write there (`tests/test_stage_c_merge_isolation.py` holds it to that). Issuing, revoking and the merge call each hold
@@ -145,6 +152,8 @@ the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing on
    `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
    `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
    `ENABLE_STAGE_C_MERGE_EXECUTOR=false` and start `company-stage-c-merge` with the `stage-c-merge` profile.
+   When the merge host runs, remove the `app.main_guard` line from the host's cron: that check runs in the worker, accepts
+   only the founder as merger and would report every App merge. The merge host's own check replaces it, enabled or not.
 4. Verify before enabling: a merge attempt without the grant does nothing; with the key absent the executor refuses
    (the read token cannot be minted first: the grant stays unspent and the Desk shows the merge host
    `github_unreadable`); a revoked token is rejected by GitHub; with the executor enabled and no grant, the Desk shows

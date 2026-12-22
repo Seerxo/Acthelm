@@ -28,6 +28,27 @@ export const mergeNeedsYou = (needs: unknown, taskKey: string): boolean => Array
 /** Authorize is offered only when the typed text is exactly the head shown. */
 export const canAuthorize = (head: string | null, typed: string): boolean => head !== null && typed.trim() === head
 
+export interface MergeReview { provider: string; verdict: "APPROVE" | "REJECT" | null; findings?: string[] | null; base?: string; at?: string
+  contract?: { objective: string | null; success_criteria: string | null } }
+export interface MergeEvidence { pr: number | null; head: string | null; reviews: MergeReview[]; denial: string | null
+  calls: { head: string; state: string; by?: string | null; commit?: string | null }[] }
+
+/** Why the merge host's own reviews (kept where the worker cannot write) do not yet allow a merge; null when they do. */
+export const reviewProblem = (e: MergeEvidence | null, head: string | null): string | null => {
+  if (e === null || e.head !== head) return "The merge host's reviews could not be read."
+  switch (e.denial) {
+    case null: return null
+    case "merge_review_missing": return "Waiting for the merge host's own reviews of this head."
+    case "merge_review_rejected": return "A reviewer rejected this head: it needs a new commit."
+    case "merge_review_changed": return "The task's objective, criteria or PR changed after the review."
+    default: return "The merge authority records cannot be read."
+  }
+}
+
+/** The commit a "main changed" warning is about (app/main_watch.py), so it can be acknowledged; null for any other item. */
+export const mainChange = (evidence: unknown): string | null =>
+  typeof evidence === "string" ? /^main_change ([0-9a-f]{12})$/.exec(evidence)?.[1] ?? null : null
+
 export const mergeBody = (head: string, typed: string, minutes = 15) => ({ head_sha: head, typed_head: typed.trim(), minutes })
 
 export type MergeHostState = "enabled" | "disabled" | "paused" | "cooling" | "github_unreadable"

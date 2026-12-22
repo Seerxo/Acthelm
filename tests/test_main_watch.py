@@ -113,3 +113,12 @@ def test_watch_pass_reads_with_a_revoked_read_token(ledger):
     def refuse():
         raise no_token
     assert ex.watch_pass(now=NOW, mint_fn=refuse)["error"] == "RuntimeError" and merge_authority.read_state()["error"]
+
+
+def test_the_founder_acknowledges_one_commit(ledger):
+    gh = GitHub([sha(3 << 120), sha(2 << 120), sha(1)], {})
+    main_watch.run(gh, BOT, NOW)
+    kinds = [i["kind"] for i in main_watch.attention(NOW)]
+    assert kinds == [f"main_change {sha(2 << 120)[:12]}", f"main_change {sha(3 << 120)[:12]}"]
+    merge_authority.acknowledge(sha(2 << 120)[:12])
+    assert [i["kind"] for i in main_watch.attention(NOW)] == kinds[1:]
