@@ -2314,6 +2314,25 @@ def test_a_scope_edit_committed_during_coding_or_review_stops_publication(monkey
     assert subprocess.run(["git", "--git-dir", str(remote), "show-ref"], capture_output=True).returncode != 0
 
 
+def test_a_scope_edit_after_the_check_and_before_the_push_stops_publication(monkeypatch, tmp_path):
+    """Preflight of 3352acc: the edit commits after the scope check and before the push takes the task's row lock."""
+    from sqlalchemy.orm import Session as _Session
+    remote = pipeline(monkeypatch, tmp_path)
+    db = _db()
+    task = write_task(db)
+    original = stage_c_runner.publish
+    def widen_then_publish(*args, **kwargs):                            # publish locks the task only in its own hook
+        with _Session(db.get_bind()) as other:
+            t = other.get(models.Task, task.id)
+            t.context = {**t.context, "stage_c": {**t.context["stage_c"], "paths": ["tests/test_metrics.py", "app/goals.py"]}}
+            other.commit()
+        return original(*args, **kwargs)
+    monkeypatch.setattr(stage_c_runner, "publish", widen_then_publish)
+    out = worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
+    assert out["verdict"] == "WAITING_BEFORE_PUBLISH", out
+    assert subprocess.run(["git", "--git-dir", str(remote), "show-ref"], capture_output=True).returncode != 0
+
+
 def test_the_granted_files_are_a_snapshot_the_job_cannot_change(monkeypatch, tmp_path):
     """The job gets a copy: widening job.paths in place during the attempt is caught by the pre-publish check."""
     remote = pipeline(monkeypatch, tmp_path)

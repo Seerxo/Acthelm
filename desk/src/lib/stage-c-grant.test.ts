@@ -41,4 +41,8 @@ test("a confirmation covers only the scope shown when the dialog opened", () => 
   assert.equal(confirmedGrantRequest(shown, widened, 30), null)           // files changed while open: nothing sent
   assert.equal(confirmedGrantRequest(shown, redeployed, 30), null)        // commit changed while open: nothing sent
   assert.equal(confirmedGrantRequest(null, shown, 30), null)              // never shown: nothing sent
+  const mine = task(["app/goals.py"]), frozen = grantPreview(mine, rt(S, S), 30)
+  ;(mine.context.stage_c.paths as string[]).push("app/main.py")
+  assert.deepEqual(frozen.paths, ["app/goals.py"])                        // edited in place: what was shown stays as shown
+  assert.equal(confirmedGrantRequest(frozen, grantPreview(mine, rt(S, S), 30), 30), null)
 })

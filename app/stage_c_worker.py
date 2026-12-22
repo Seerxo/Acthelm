@@ -386,12 +386,14 @@ def execute(db, task, spec, usable):
                     reason, _ = worker._admission_gate(db, task, {spec.key: spec},
                                                 allowed_statuses=(enums.TaskStatus.IN_PROGRESS,))
                     # The files the grant verified under the claim lock (granted_paths): any edit to the task's
-                    # files since, by any session, stops publication here.
-                    if (reason or ready(db) or control.agents_paused(db)
-                            or tuple(control._task_paths(task) or ()) != granted_paths   # None if malformed
-                            or tuple(job.paths) != granted_paths
-                            or task_context_files(task) != job.context
-                            or task.objective != original_objective or task.success_criteria != job.success_criteria):
+                    # files since, by any session, stops publication: here, and again in before_publish under the
+                    # task row lock that is held through the push, so an edit cannot land in between.
+                    def scope_moved():
+                        return (tuple(control._task_paths(task) or ()) != granted_paths      # None if malformed
+                                or tuple(job.paths) != granted_paths
+                                or task_context_files(task) != job.context
+                                or task.objective != original_objective or task.success_criteria != job.success_criteria)
+                    if reason or ready(db) or control.agents_paused(db) or scope_moved():
                         out = {"outcome": "WAITING_BEFORE_PUBLISH"}
                     else:
                         # Authoritative PR state is re-read before any push or PR update: a merge or
@@ -403,6 +405,11 @@ def execute(db, task, spec, usable):
                             if not owns():
                                 db.commit()  # no push or PR update; the founder's change wins
                                 raise PublishedPRRefused("task_changed")
+                            # owns() took the row lock and re-read the task. publish() then also re-verifies the
+                            # approval (approved_review), whose contract hash covers the same scope, under this lock.
+                            if scope_moved():
+                                db.commit()
+                                raise ScopeMoved
                             # Admission trusts a preflight up to RUNTIME_READINESS_MAX_AGE old; the token's
                             # upstream role is re-read at the moment it is used, so Write granted since then
                             # stops the push (#192).
@@ -416,6 +423,8 @@ def execute(db, task, spec, usable):
                                 before_publish=before_publish,
                                 find_pr=stage_c_runner.gh_pr_lookup(REPOSITORY, "main", head_repository),
                                 pr_absent=stage_c_runner.gh_pr_absent(REPOSITORY, "main", head_repository))
+    except ScopeMoved:
+        out = {"outcome": "WAITING_BEFORE_PUBLISH"}
     except PublishedPRRefused as refused:
         out = {"outcome": "PUBLISHED_PR_REFUSED", "reason": refused.reason}
     except Exception as error:
@@ -649,6 +658,10 @@ def blocked_repair(db, task) -> bool:
     return (task.status == enums.TaskStatus.BLOCKED and stage in REPAIR_STAGES and published_pr(task) is not None
             and not error.startswith((stage_c_ci.MERGE_NOT_RECORDED, PR_CLOSED))
             and (error != "PR_FAILED" or _publication_run(db, task) is None))
+
+
+class ScopeMoved(Exception):
+    """The task's files, context or objective changed after the pre-publish check: nothing is pushed."""
 
 
 class PublishedPRRefused(Exception):
