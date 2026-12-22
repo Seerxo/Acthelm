@@ -109,41 +109,15 @@ def test_the_schedule_is_unconditional():
     assert line.split("root", 1)[1].split(">>")[0].strip() == "docker exec company-worker python -m app.main_guard"
 
 
-def test_desk_merge_needs_its_attempt(db):
-    """The App's merge is accepted on the attempt for that PR, head and login only; anything else alerts as before."""
-    bot, head = "acthelm-stagec-merge[bot]", sha(77)
-    attempt = {"state": "IN_FLIGHT", "head": head, "merger_login": bot}
-    good = {"consumed_at": "2026-12-23T00:00:00Z", "pr_number": 10, "attempt": attempt}
-    history = GitHub([sha(2), sha(1)], {10: (sha(2), bot)})
-
-    def github(path):
-        out = history(path)
-        return {**out, "head": {"sha": head}} if path.endswith("/pulls/10") else out
-    for value, status in ((None, "ALERT"), (good, "OK"), ({**good, "pr_number": 11}, "ALERT"), ({**good, "consumed_at": None}, "ALERT"),
-                          ({**good, "attempt": "x"}, "ALERT"), (["x"], "ALERT"), ({}, "ALERT"),
-                          *(({**good, "attempt": {**attempt, **bad}}, "ALERT") for bad in (
-                              {"head": sha(78)}, {"merger_login": "someone"}, {"merger_login": None}, {"no_call": True}))):
-        for old in db.scalars(select(models.ControlState)):
-            db.delete(old)
-        db.flush()
-        db.add(models.ControlState(key=main_guard.CHECKPOINT, value={"head": sha(1)}, updated_by="t"))
-        if value is not None:
-            db.add(models.ControlState(key="stage-c-merge-grant:TASK-1", value=value, updated_by="t"))
-        db.commit()
-        assert main_guard.run(db, github)["status"] == status, value
-
-
-def test_a_forged_attempt_excuses_no_other_account(db):
-    """A worker can write any attempt row. GitHub's merged_by, which it cannot write, must still be the App's login."""
-    for login in ("seerxo-agent", "someone", "other-app[bot]"):
-        for old in db.scalars(select(models.ControlState)):
-            db.delete(old)
-        db.flush()
-        db.add(models.ControlState(key=main_guard.CHECKPOINT, value={"head": sha(1)}, updated_by="t"))
-        db.add(models.ControlState(key="stage-c-merge-grant:TASK-1", updated_by="t", value={
-            "consumed_at": "2026-12-23T00:00:00Z", "pr_number": 10,
-            "attempt": {"state": "MERGED", "head": sha(77), "merger_login": login}}))
-        db.commit()
-        history = GitHub([sha(2), sha(1)], {10: (sha(2), login)})
-        assert main_guard.run(db, lambda path: {**history(path), "head": {"sha": sha(77)}} if path.endswith("/pulls/10")
-                              else history(path))["status"] == "ALERT", login
+def test_a_merge_by_the_app_always_alerts(db):
+    """Whatever the database says: a worker can write any row, so none excuses a merge the founder did not make."""
+    head = sha(77)
+    db.add(models.ControlState(key="stage-c-merge-grant:TASK-1", updated_by="t", value={
+        "consumed_at": "2026-12-23T00:00:00Z", "pr_number": 10,
+        "attempt": {"state": "MERGED", "head": head, "merger_login": "acthelm-stagec-merge[bot]"}}))
+    db.commit()
+    main_guard.run(db, GitHub([sha(1)], {}))
+    assert main_guard.run(db, GitHub([sha(2), sha(1)], {10: (sha(2), "acthelm-stagec-merge[bot]")}))["status"] == "ALERT"
+    (_, message), = events(db)
+    assert "merged by acthelm-stagec-merge[bot]" in message and "expected only if you just authorized it" in message
+    assert db.sent == ["MAIN_UNEXPECTED_CHANGE"]

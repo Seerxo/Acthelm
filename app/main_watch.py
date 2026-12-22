@@ -1,7 +1,7 @@
 """main as the merge host sees it (activation blockers B, C and D).
 
-app/main_guard.py always runs in the worker, on its own schedule, and alerts by Telegram; but its checkpoint and the merge
-attempts it accepts are in the shared database, so a compromised worker can silence it. Here the same check runs a second
+app/main_guard.py runs in the worker, on its own schedule, and alerts by Telegram on every merge the founder did not make
+himself, the App's included; its checkpoint is in the shared database. Here the same check runs a second
 time, in the merge host, and reports in the Desk. Its checkpoint, its findings and the outcome
 of every merge call are kept in the merge authority ledger, which the worker cannot write, and the API reads them from there.
 So are the GitHub tokens that may still be valid and the rows the merge host could not handle (attention()).

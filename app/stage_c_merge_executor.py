@@ -63,7 +63,7 @@ READ_CHECK = timedelta(minutes=10)                    # an idle host, enabled or
 ACTOR = "stage-c-merge-executor"
 MAX_PROBLEMS = 20                                     # unusable rows named in the Desk per loop; the rest are counted
 ROW_LOCK_WAIT = "5s"
-BASE_READ_TIMEOUT = 15                       # three such reads are made while the ledger lock is held (merge_authority.LOCK_WAIT)
+BASE_READ_TIMEOUT = 10                       # four such reads are made while the ledger lock is held (merge_authority.LOCK_WAIT)
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 MAIN_MOVED = "main moved past the commit this change was reviewed against: close this PR and continue in a new task, which starts from main"
 _KEY = re.compile(r"^TASK-\d{1,6}$")
@@ -500,18 +500,17 @@ def gh_merge(number: int, head: str, token: str, run=subprocess.run) -> tuple[in
         return 124, "merge call did not finish"
 
 
-def _enforced(rules) -> bool:
-    """One of the active rules GitHub lists for main requires at least one status check on a branch that is up to date
+def _strict_ruleset(rules) -> int | None:
+    """The id of the ruleset behind the first strict rule: one of the active rules GitHub lists for main requires at least one status check on a branch that is up to date
     (strict). Without a check GitHub ignores strict. The rule that lets only the App update main is another ruleset: neither
-    needed here nor enough. A rule shown as one this token may bypass does not count (GitHub documents no such field here)."""
+    needed here nor enough. None: there is no such rule."""
     for rule in rules if isinstance(rules, list) else ():
         p = rule.get("parameters") if isinstance(rule, dict) and rule.get("type") == "required_status_checks" else None
-        if (isinstance(p, dict) and p.get("strict_required_status_checks_policy") is True
-                and rule.get("current_user_can_bypass", "never") == "never"):
+        if (isinstance(p, dict) and p.get("strict_required_status_checks_policy") is True and type(rule.get("ruleset_id")) is int):
             checks = p.get("required_status_checks")
             if isinstance(checks, list) and any(isinstance(c, dict) and c.get("context") for c in checks):
-                return True
-    return False
+                return rule["ruleset_id"]
+    return None
 
 
 def read_base(number: int, head: str, token: str, run=subprocess.run) -> str:
@@ -520,8 +519,8 @@ def read_base(number: int, head: str, token: str, run=subprocess.run) -> str:
     main moved past the branch; RuntimeError when GitHub cannot be read.
 
     GitHub's merge call names the head but no base, so a move of main after this read is GitHub's to refuse: main's strict
-    required checks rule does (GET /rules/branches/main, Metadata: read). That answer does not show who may bypass a ruleset,
-    and the App has no permission to read it: the runbook has the founder check that nobody may."""
+    required checks rule does (GET /rules/branches/main), unless the App may bypass it. GitHub says that for the token that asks
+    (GET /rulesets/{id}, current_user_can_bypass): any answer but "never", or none, means no merge."""
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C", "GH_TOKEN": token,
            "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
 
@@ -534,9 +533,13 @@ def read_base(number: int, head: str, token: str, run=subprocess.run) -> str:
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         raise RuntimeError(f"GitHub did not answer {path.split('/')[0]}")
-    if not _enforced(get(f"rules/branches/{main_watch.main_guard.BRANCH}?per_page=100", ".")):
+    ruleset = _strict_ruleset(get(f"rules/branches/{main_watch.main_guard.BRANCH}?per_page=100", "."))
+    if ruleset is None:
         raise ValueError("main has no active ruleset that requires status checks on an up-to-date branch: GitHub would not "
                          "refuse a merge after main moved. Enable the main ruleset (runbook stage-c-merge-app)")
+    if get(f"rulesets/{ruleset}", "[.enforcement, .current_user_can_bypass]") != ["active", "never"]:
+        raise ValueError("GitHub does not confirm that main's required checks bind the merge App: remove it from that ruleset's "
+                         "bypass list (runbook stage-c-merge-app)")
     if get(f"pulls/{int(number)}", "[.state, .base.ref, .head.sha]") != ["open", main_watch.main_guard.BRANCH, head]:
         raise ValueError("the PR is no longer open at this head against main")
     tip, base, behind = get(f"compare/main...{head}", "[.base_commit.sha, .merge_base_commit.sha, .behind_by]")

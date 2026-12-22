@@ -99,8 +99,6 @@ def test_grant_merges_head_once(ready):
     assert gh.calls == [(7, SHA, "ghs_one_merge_token")] and gh.revoked == ["ghs_one_merge_token"]
     done = [a for a in db.scalars(select(models.AuditLog)) if a.action == "improvement.merge_completed"]
     assert len(done) == 1 and done[0].after["merged_by"] == BOT
-    from app import main_guard                        # the worker's check of main reads the same attempt
-    assert main_guard.desk_merge(db, BOT, 7, SHA) is True
     assert "stage-c.merge-grant.consume" in _actions(db)
     assert ex.grant_denial(db, task, SHA) == "merge_grant_consumed"       # spent once: never a second merge call
 
@@ -1997,6 +1995,7 @@ RULES = [{"type": kind, "ruleset_source_type": "Repository", "ruleset_source": "
                      {"context": c, "integration_id": 15368} for c in ("python-tests", "frontend-tests", "trufflehog")]}}))]
 APP_ONLY = [{**RULES[0], "type": kind, "ruleset_id": 2} for kind in ("update", "deletion", "non_fast_forward")]   # its own ruleset
 UP_TO_DATE = {"base_commit": {"sha": TIP}, "merge_base_commit": {"sha": TIP}, "behind_by": 0, "status": "ahead"}
+BINDING = {"id": 1, "enforcement": "active", "current_user_can_bypass": "never"}   # the strict ruleset, as GitHub shows it to the App
 OPEN = {"state": "open", "base": {"ref": "main"}, "head": {"sha": SHA}}
 
 
@@ -2004,10 +2003,13 @@ def _strict(**changes):
     return [*RULES[:3], {**RULES[3], "parameters": {**RULES[3]["parameters"], **changes}}]
 
 
-# What GitHub may answer to one of the three reads (None: no answer), and the refusal it must give.
+# What GitHub may answer to one of the four reads (None: no answer), and the refusal it must give.
 REFUSED = [({"rules": []}, "no active ruleset"), ({"rules": RULES[:3]}, "no active ruleset"), ({"rules": {}}, "no active ruleset"),
            ({"rules": APP_ONLY}, "no active ruleset"),
-           ({"rules": [{**r, "current_user_can_bypass": "always"} for r in RULES]}, "no active ruleset"),
+           ({"rules": [{**r, "ruleset_id": None} for r in RULES]}, "no active ruleset"),
+           *(({"rulesets": {**BINDING, "current_user_can_bypass": may}}, "bind the merge App")
+             for may in ("always", "pull_requests_only", "exempt", None, True, "")),
+           ({"rulesets": {**BINDING, "enforcement": "evaluate"}}, "bind the merge App"), ({"rulesets": None}, "did not answer rulesets"),
            ({"rules": _strict(strict_required_status_checks_policy=False)}, "no active ruleset"),
            ({"rules": _strict(required_status_checks=[])}, "no active ruleset"), ({"rules": None}, "did not answer rules"),
            ({"pulls": {**OPEN, "base": {"ref": "other"}}}, "no longer open"), ({"pulls": {**OPEN, "state": "closed"}}, "no longer open"),
@@ -2019,7 +2021,7 @@ REFUSED = [({"rules": []}, "no active ruleset"), ({"rules": RULES[:3]}, "no acti
 
 
 def _github(answers, seen=None):
-    """The real read_base over GitHub's own answers: rules/branches/main, the PR, main...head."""
+    """The real read_base over GitHub's own answers: rules/branches/main, that ruleset, the PR, main...head."""
     import importlib
     import json
     from types import SimpleNamespace
@@ -2038,7 +2040,7 @@ def _github(answers, seen=None):
         path, jq = cmd[4].split("/", 3)[3], cmd[6]
         if seen is not None:
             seen.append((path, kw["env"]["GH_TOKEN"], kw["timeout"]))
-        body = {"rules": RULES, "pulls": OPEN, "compare": UP_TO_DATE, **answers}[path.split("/")[0]]
+        body = {"rules": RULES, "rulesets": BINDING, "pulls": OPEN, "compare": UP_TO_DATE, **answers}[path.split("/")[0]]
         return SimpleNamespace(returncode=int(body is None), stdout="" if body is None else json.dumps(pick(body, jq)))
     return lambda number, head, token: fresh.read_base(number, head, token, run=run)
 
@@ -2067,7 +2069,7 @@ def test_no_call_unless_the_reviewed_change_is_merged(ready):
 def test_read_base_checks_the_pr_and_asks_by_commit():
     seen = []
     assert _github({}, seen)(7, SHA, "ghs_t") == TIP and {t for _, t, _ in seen} == {"ghs_t"}
-    assert [p for p, _, _ in seen] == ["rules/branches/main?per_page=100", "pulls/7", f"compare/main...{SHA}"]
+    assert [p for p, _, _ in seen] == ["rules/branches/main?per_page=100", "rulesets/1", "pulls/7", f"compare/main...{SHA}"]
     assert sum(t for _, _, t in seen) + ex.MERGE_CALL_TIMEOUT + 20 < merge_authority.LOCK_WAIT
 
 

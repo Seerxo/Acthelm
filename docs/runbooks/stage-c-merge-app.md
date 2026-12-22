@@ -16,11 +16,12 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
    CI success on the exact head, delivery evidence for that commit;
 3. mint one installation token (below) and read from GitHub that
    - `main` has an active ruleset that requires at least one status check on an up-to-date branch (strict),
+   - GitHub says that the App may not bypass that ruleset (`current_user_can_bypass` is `never`),
    - the PR is still open at that head against `main`, and
    - `main`'s tip is the reviewed base and the branch contains it.
    Otherwise nothing is spent and the Desk says why. If `main` moved, close the PR and continue in a new task, which starts
    from the current `main`: a new head pushed to the PR blocks this task (`stage_c_ci.ingest`). Then spend the grant (in the ledger, then in the
-   database), authorize again (same authorization id) and, holding the ledger lock and the task's row lock, make the same three
+   database), authorize again (same authorization id) and, holding the ledger lock and the task's row lock, make the same four
    reads again: a refusal here is settled as "no call". The merge call can name the head but not the base; if `main` moves
    between the last read and the call, GitHub itself refuses the merge, because the branch is no longer up to date;
 4. `gh pr merge --merge --match-head-commit <head>` with only that token in its environment, bounded by `timeout`;
@@ -71,7 +72,7 @@ recorded as authorized: `stage_c_merge_gate.complete` accepts the App's login on
 | Metadata | read | implicit; the active rules of `main` |
 
 Three token shapes, each limited to `repositories: ["Acthelm"]` and exactly its permissions, a broader answer
-refused: the MERGE token (Contents write, Pull requests write) for one merge (three reads before the spend, the same three before the call, and the
+refused: the MERGE token (Contents write, Pull requests write) for one merge (four reads before the spend, the same four before the call, and the
 call), a READ token (Pull requests, Actions, Commit statuses: read) for one PR's state, and a DIFF token (Contents, Pull
 requests: read) for one diff or one check of main. Each is revoked after that use. The merge host has no other GitHub
 credential (no `GH_TOKEN`; `tests/test_c6_merge.py::test_merge_service_has_no_github_token`).
@@ -177,17 +178,17 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
    `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
    `ENABLE_STAGE_C_MERGE_EXECUTOR=false` and start `company-stage-c-merge` with the command in step 5.
-   The scheduled `app.main_guard` check (scripts/company-os.cron) goes on beside it, with its Telegram alert. It accepts an App
-   merge only if the database holds the merge attempt for that PR and head under that login. The merge host's own check
-   reports in the Desk, from the ledger.
+   The scheduled `app.main_guard` check (scripts/company-os.cron) goes on beside it. It alerts by Telegram on every merge you
+   did not make yourself, so also once for each Desk merge: expect that message right after you authorized one, and treat
+   any other as an incident. The merge host's own check reports in the Desk, from the ledger.
 4. MANDATORY before the merge host is enabled: a ruleset on `main` that requires status checks with "Require branches to be
    up to date before merging" and has an EMPTY bypass list. GitHub, not this code, refuses a merge once `main` has moved;
    without the rule the merge host merges nothing. Check it:
    `gh api repos/Seerxo/Acthelm/rules/branches/main --jq '.[] | select(.type == "required_status_checks")'` must show
    `strict_required_status_checks_policy: true` and at least one check, and for its `ruleset_id`
    `gh api repos/Seerxo/Acthelm/rulesets/<id> --jq '[.enforcement, .bypass_actors, .current_user_can_bypass]'` must show
-   `active`, `[]` and `never`. The App must never be a bypass actor of THAT ruleset: the merge host cannot see the list
-   (GitHub shows it only to an administrator). A separate ruleset may let only the App update `main`.
+   `active`, `[]` and `never`. The App must never be a bypass actor of THAT ruleset: the merge host then merges nothing.
+   GitHub shows the list itself only to an administrator. A separate ruleset may let only the App update `main`.
 5. Verify before enabling, with the merge host running and `ENABLE_STAGE_C_MERGE_EXECUTOR=false`: the Desk's Stage C page
    shows "Merge host: Running, disabled; reads GitHub" with a fresh heartbeat within a minute or two, and Needs you does not
    say "main is not being checked". Both need the App id, installation, key and read permissions to be right; "cannot read
@@ -203,7 +204,7 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
 
 - A merge GitHub refuses at the call (`main` moved after the last read, or its rules changed) uses up the task's merge call:
   no new grant follows for that task.
-- An administrator can change or disable the ruleset, or add a bypass actor. The merge host sees a missing or non-strict
-  rule, not a bypass: keep the bypass list empty.
+- An administrator can change or disable the ruleset, or add a bypass actor. The merge host refuses when the
+  rule is missing or not strict or the App itself may bypass it; it does not see that somebody else may.
 - While GitHub shows a merge that cannot be recorded, each pass may write the same audit rows again.
 - Every open attempt is read from GitHub again on every pass (30 s), however old it is.
