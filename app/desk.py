@@ -13,7 +13,8 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from pathlib import Path
 
-from app import business_reconciler, enums, goals, metrics_store, models, reconciler_heartbeat, watchdog, worker
+from app import (business_reconciler, enums, goals, metrics_store, models, project_profiles, reconciler_heartbeat, watchdog,
+                 worker)
 from app.notify import NotificationService
 from app.redact import MAX_SCAN_CHARS, redact
 
@@ -454,6 +455,14 @@ def runtime_view(db: Session, worker_view: dict) -> dict:
             "guardian_enabled": _guardian_enabled(), "drift": drift}
 
 
+def _code_files() -> dict:
+    """{project: files a code task may name}; empty when the profile registry cannot be read (no code task is offered)."""
+    try:
+        return {key: files for key in project_profiles.load()["projects"] if (files := project_profiles.code_files(key))}
+    except Exception:  # noqa: BLE001 - the Desk stays readable; Stage C admission refuses on its own
+        return {}
+
+
 def _merge_attention(db: Session) -> list[dict]:
     from app import main_watch, stage_c_merge_executor   # imported here: the executor imports the Stage C modules
     # main_watch reads the ledger only: rows a compromised worker erased or wrote cannot hide its warnings (blocker B).
@@ -659,6 +668,7 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
                        "project": project_by_id[g.project_id].key if g.project_id in project_by_id else None}
                       for g in db.execute(select(models.Goal).order_by(models.Goal.id)).scalars()
                       if g.status not in goals.CLOSED],
+            "code_files": _code_files(),
         },  # with source, observed_at and freshness; None = no verified source
         "overview": {
             # Null until a revenue source reports. Null is evidence; zero would be invented data.

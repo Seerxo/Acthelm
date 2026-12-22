@@ -100,3 +100,19 @@ def test_it_only_reads_github():
     import inspect
     src = inspect.getsource(main_guard)
     assert ".post(" not in src and ".put(" not in src and ".patch(" not in src and ".delete(" not in src
+
+
+def test_the_schedule_yields_only_to_a_running_merge_host(tmp_path):
+    """The real cron command with a fake docker: this check runs unless the merge host, which replaces it, is running."""
+    import os
+    import pathlib
+    import subprocess
+    line, = [x for x in (pathlib.Path(__file__).parents[1] / "scripts/company-os.cron").read_text().splitlines()
+             if "app.main_guard" in x and not x.startswith("#")]
+    command = line.split("root", 1)[1].split(">>")[0]
+    fake = tmp_path / "docker"
+    fake.write_text('#!/bin/sh\n[ "$1" = exec ] && { echo CHECKED; exit 0; }\n[ -n "$STATE" ] && echo "$STATE" || exit 1\n')
+    fake.chmod(0o755)
+    ran = {state: "CHECKED" in subprocess.run(["sh", "-c", command], capture_output=True, text=True, env={
+        "PATH": f"{tmp_path}:{os.environ['PATH']}", "STATE": state}).stdout for state in ("true", "false", "")}
+    assert ran == {"true": False, "false": True, "": True}

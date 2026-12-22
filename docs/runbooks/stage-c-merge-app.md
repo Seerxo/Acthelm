@@ -160,9 +160,10 @@ the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing on
    `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
    `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
    `ENABLE_STAGE_C_MERGE_EXECUTOR=false` and start `company-stage-c-merge` with the `stage-c-merge` profile.
-   When the merge host runs, remove the `app.main_guard` line from the host's cron: that check runs in the worker, accepts
-   only the founder as merger and would report every App merge. The merge host's own check replaces it, enabled or not,
-   but it reports in the Desk only: the removed line's Telegram alert has no replacement.
+   While the merge host runs, the scheduled `app.main_guard` check is skipped (scripts/company-os.cron): it runs in the
+   worker, accepts only the founder as merger and would report every App merge. The merge host's own check replaces it,
+   enabled or not, but it reports in the Desk only, without the Telegram alert. If the merge host is stopped, the old
+   check resumes from its last checkpoint and reports the App merges made since.
 4. Verify before enabling: a merge attempt without the grant does nothing; with the key absent the executor refuses
    (the read token cannot be minted first: the grant stays unspent and the Desk shows the merge host
    `github_unreadable`); a revoked token is rejected by GitHub; with the executor enabled and no grant, the Desk shows

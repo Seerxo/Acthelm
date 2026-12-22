@@ -38,7 +38,8 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # B5 interim detective control (app/main_guard.py): every commit on Seerxo/Acthelm main must be a founder-merged PR.
 # Detects only; production is protected by the release gateway. Exit 1 = alert recorded, 2 = no GH_TOKEN (DEGRADED).
-*/15 * * * * root  docker exec company-worker python -m app.main_guard >> /opt/company-os/backups/main-guard.log 2>&1
+# While the merge host runs it makes this check itself (app/main_watch.py) and knows the merge App, which this one does not.
+*/15 * * * * root  [ "$(docker inspect -f '{{.State.Running}}' company-stage-c-merge 2>/dev/null)" = true ] || docker exec company-worker python -m app.main_guard >> /opt/company-os/backups/main-guard.log 2>&1
 
 # Weekly notebook review (§53A): deduplicate, promote what recurred, archive what did
 # not. Promotion creates a CANDIDATE learning — the supervisor and, for high impact, the

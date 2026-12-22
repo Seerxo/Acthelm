@@ -23,7 +23,7 @@ from starlette._utils import get_route_path
 from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
-                 event_router, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, registry,
+                 event_router, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, project_profiles, registry,
                  runreport, schemas, main_watch, merge_authority, stage_c_ci, stage_c_merge_executor, stage_c_worker, worker)
 from app.config import settings
 from app.db import get_db
@@ -356,6 +356,21 @@ def founder_desk_memory(db: Session = Depends(get_db)) -> dict:
 DESK_UNATTENDED_AGENTS = ("research", "ceo")
 
 
+def _code_context(db: Session, body: schemas.DeskCommand, project) -> dict:
+    """The context of a code task, or 422: exactly what Stage C admission accepts, checked before anything is stored.
+    It grants nothing. The profile's other files are added as read-only context."""
+    if body.agent != "developer" or len((body.success_criteria or "").strip()) < 10:
+        raise HTTPException(422, "a code task needs the developer agent and success criteria of at least 10 characters")
+    files = (project_profiles.code_files(project.key) if project else None) or []
+    context = {"source": "founder-desk-command", "scope": "company-os", "autonomous": True, "write": True,
+               "stage_c": {"paths": list(body.code_paths), "context": [f for f in files if f not in body.code_paths]}}
+    refused = stage_c_worker.admission(db, models.Task(
+        project_id=project.id if project else None, context=context, risk_level=body.risk_level, approval_required=False))
+    if refused:
+        raise HTTPException(422, f"Stage C does not accept this code task: {refused}")
+    return context
+
+
 @app.post("/desk/command", status_code=201)
 def founder_desk_command(body: schemas.DeskCommand, db: Session = Depends(get_db), request: Request = None) -> dict:
     """Founder command -> READY task for an agent (CEO by default).
@@ -364,29 +379,36 @@ def founder_desk_command(body: schemas.DeskCommand, db: Session = Depends(get_db
     the CEO is opted in to the unattended worker (next tick); other agents' tasks wait for
     the attended dispatcher (herdr) or Stage C.
     """
+    code = body.code_paths is not None
+    if code:
+        approval_identity.require_founder(request)
     text = " ".join(body.text.split())
     project = _by_key(db, models.Project, body.project)
     unit = _by_key(db, models.BusinessUnit, body.business_unit)
     if project and unit and project.business_unit_id != unit.id:
         raise HTTPException(422, f"project '{project.key}' is not in business unit '{unit.key}'")
+    context = {"source": "founder-desk-command", "scope": body.business_unit or "company-os",
+               # The founder's own request to a Stage B agent runs unattended: research and CEO runs
+               # are tool-less in company-reasoner, so they can only produce text that lands in
+               # REVIEW. Other developer work stays on the attended path (herdr).
+               "autonomous": body.agent in DESK_UNATTENDED_AGENTS
+               and body.risk_level == enums.RiskLevel.LOW,
+               # An answer with no deliverable item is not an answer (2026-10-10, TASK-0048 promised a ranking
+               # "below" and returned none; it was approved). The supervisor now needs at least one item.
+               "verify": {"min_actions": 1}}
+    if code:
+        context = _code_context(db, body, project)
     task = create_task(schemas.TaskCreate(
         title=" ".join((body.title or text[:200]).split()), description=text,
-        status=enums.TaskStatus.READY, priority=body.priority, assigned_agent=body.agent,
+        status=enums.TaskStatus.BACKLOG if code else enums.TaskStatus.READY, priority=body.priority,
+        assigned_agent=body.agent,
         # The request text is the objective unless one was given: an empty objective would
         # hold the task at the worker's quality gate (underspecified).
         created_by="founder", objective=body.objective or text, risk_level=body.risk_level,
         business_unit=body.business_unit, project=body.project, goal=body.goal,
         success_criteria=body.success_criteria or "Request answered, routed to an owning agent "
                          "task, or declined with a recorded reason",
-        # The founder's own request to a Stage B agent runs unattended: research and CEO runs
-        # are tool-less in company-reasoner, so they can only produce text that lands in
-        # REVIEW. Developer work stays on the attended path (herdr) or Stage C.
-        context={"source": "founder-desk-command", "scope": body.business_unit or "company-os",
-                 "autonomous": body.agent in DESK_UNATTENDED_AGENTS
-                 and body.risk_level == enums.RiskLevel.LOW,
-                 # An answer with no deliverable item is not an answer (2026-10-10, TASK-0048 promised a ranking
-                 # "below" and returned none; it was approved). The supervisor now needs at least one item.
-                 "verify": {"min_actions": 1}},
+        context=context,
         dedupe_key="desk:" + hashlib.sha256(text.lower().encode()).hexdigest()[:32],
         reason="founder desk command",
     ), db, request)

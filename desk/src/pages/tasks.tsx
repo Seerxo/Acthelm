@@ -12,6 +12,7 @@ import { arrived, closedScope, isOpen, pinned, searchScope, signals } from "@/li
 import { useReasons } from "@/lib/use-reasons"
 import { useChange, useChanges, useData, useDesk, useDraft } from "@/state"
 import { homeAfterCreate } from "@/lib/draft"
+import { codeChoice, codeFields } from "@/lib/code-task"
 import { ChangeMark, Dot, PageHeader, PanelEmpty, PanelRow, Status, Tag, priorityTone } from "@/components/desk"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
@@ -42,7 +43,8 @@ function Pick({ label, value, onChange, options, none }: {
 
 /** The one create flow. By default a brief for the CEO (one field); "More options" makes it a full work contract (§35).
  *  Either way it is POST /desk/command: 201 means a READY task was recorded, nothing ran. The backend validates every
- *  reference; autonomy and repository writes are never offered here (Stage C admission decides them). */
+ *  reference. "This task changes code" names the files instead: that task is recorded in BACKLOG and runs nothing until
+ *  the founder authorizes it (lib/code-task.ts). */
 export function CreateTask({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const returnFocus = useReturnFocus()
   const d = useData()
@@ -52,6 +54,9 @@ export function CreateTask({ open, onOpenChange }: { open: boolean; onOpenChange
                   agent: "ceo", priority: "P2", risk: "LOW" }
   // Opened from Home's "More options", the dialog starts from the composer's draft (App remounts it per seed).
   const [f, setF] = useState(() => ({ ...blank, text: seed.text }))
+  const choice = codeChoice(d.catalog?.code_files)
+  const [picked, setPicked] = useState<string[] | null>(null)     // null: not a code task
+  const code = picked === null ? null : codeFields(choice, picked, f.success)
   const set = (k: keyof typeof blank) => (v: string) => setF(x => ({
     ...x, [k]: v,
     // Changing the unit or project clears what no longer belongs to it.
@@ -62,6 +67,7 @@ export function CreateTask({ open, onOpenChange }: { open: boolean; onOpenChange
   const opt = (v: string) => (v === NONE ? undefined : v)
   const submit: ComponentProps<"form">["onSubmit"] = async e => {
     e.preventDefault()
+    if (picked !== null && code === null) return
     // One request per open dialog: while it is in flight the dialog can neither close nor reopen (lib/draft.ts), and
     // its result settles only the open that started it.
     const key = startSend()
@@ -71,12 +77,14 @@ export function CreateTask({ open, onOpenChange }: { open: boolean; onOpenChange
       title: f.title.trim() || undefined, objective: f.objective.trim() || undefined,
       success_criteria: f.success.trim() || undefined, business_unit: opt(f.unit), project: opt(f.project),
       goal: f.goal === NONE ? undefined : Number(f.goal),
+      ...code,
     }
     const ok = await command(body)
     settleSend(key, !!ok)   // closes this dialog on success; a stale key changes nothing
     if (ok) {
       // The fields were read-only while recording, so `f` is exactly what was sent: clearing it loses nothing unsent.
       setF(blank)
+      setPicked(null)
       setDraft(cur => homeAfterCreate(cur, seed.text, body.text))   // only the part actually sent leaves Home
     }
   }
@@ -88,7 +96,8 @@ export function CreateTask({ open, onOpenChange }: { open: boolean; onOpenChange
         <form onSubmit={submit} className="grid gap-5">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2"><Sparkles className="size-4 text-brand" />New task</DialogTitle>
-            <DialogDescription>Describe the outcome you want. It is recorded as a READY task for {agentName}; nothing runs until an agent picks it up.</DialogDescription>
+            <DialogDescription>Describe the outcome you want. {picked === null ? <>It is recorded as a READY task for {agentName}; nothing runs until an agent picks it up.</>
+              : <>It is recorded in BACKLOG. Nothing runs until you open the task, authorize it and mark it READY.</>}</DialogDescription>
           </DialogHeader>
           {/* Read-only while the request is in flight: nothing can be typed that the request will not carry. */}
           <fieldset disabled={busy} className="grid min-w-0 gap-5">
@@ -96,7 +105,23 @@ export function CreateTask({ open, onOpenChange }: { open: boolean; onOpenChange
             <Textarea value={f.text} onChange={e => set("text")(e.target.value)} required minLength={3} maxLength={2000} rows={4} autoFocus
               placeholder="e.g. Find why trial users abandon Seerxo checkout and propose two fixes" className="font-normal" />
           </label>
-          <Collapsible>
+          {choice && <div className="grid gap-3 text-[13px]">
+            <label className="flex min-h-9 items-center gap-2 font-medium">
+              <input type="checkbox" checked={picked !== null} onChange={e => setPicked(e.target.checked ? [] : null)} />This task changes code
+            </label>
+            {picked !== null && <>
+              <fieldset className="grid gap-1.5 rounded-lg border p-3"><legend className="px-1 text-muted-foreground">Files it may change</legend>
+                {choice.files.map(p => <label key={p} className="flex min-h-7 items-center gap-2 font-mono text-xs">
+                  <input type="checkbox" checked={picked.includes(p)}
+                    onChange={e => setPicked(x => e.target.checked ? [...(x ?? []), p] : (x ?? []).filter(y => y !== p))} />{p}</label>)}
+              </fieldset>
+              <label className="grid gap-1.5 font-medium">Success criteria
+                <Textarea value={f.success} onChange={e => set("success")(e.target.value)} required minLength={10} maxLength={2000} rows={2}
+                  placeholder="How the reviewers and you will know it is done" className="font-normal" />
+              </label>
+            </>}
+          </div>}
+          {picked === null && <Collapsible>
             <CollapsibleTrigger className="group flex min-h-9 items-center gap-1.5 text-[13px] text-muted-foreground hover:text-foreground">
               <ChevronRight className="size-4 shrink-0 transition-transform group-data-[state=open]:rotate-90" /><span className="shrink-0">More options</span>
               <span className="min-w-0 text-left text-xs">· owner, project, priority, success criteria</span>
@@ -124,11 +149,11 @@ export function CreateTask({ open, onOpenChange }: { open: boolean; onOpenChange
                 <Pick label="Risk" value={f.risk} onChange={set("risk")} options={["LOW", "MEDIUM", "HIGH"].map(r => [r, r])} />
               </div>
             </CollapsibleContent>
-          </Collapsible>
+          </Collapsible>}
           </fieldset>
           <DialogFooter>
-            <Button type="submit" disabled={busy || f.text.trim().length < 3} className="h-10 px-4">
-              {busy ? "Recording…" : f.agent === "ceo" ? "Send to the CEO" : "Create READY task"}
+            <Button type="submit" disabled={busy || f.text.trim().length < 3 || (picked !== null && code === null)} className="h-10 px-4">
+              {busy ? "Recording…" : picked !== null ? "Create code task" : f.agent === "ceo" ? "Send to the CEO" : "Create READY task"}
             </Button>
           </DialogFooter>
         </form>
