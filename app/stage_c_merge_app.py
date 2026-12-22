@@ -32,6 +32,7 @@ API = "https://api.github.com"
 REPOSITORIES = ["Acthelm"]
 MERGE_PERMISSIONS = {"contents": "write", "pull_requests": "write"}
 READ_PERMISSIONS = {"pull_requests": "read", "actions": "read", "statuses": "read"}
+DIFF_PERMISSIONS = {"contents": "read"}         # the exact commit's diff, for the merge host's own review
 IMPLICIT = {"metadata": "read"}
 JWT_LIFETIME = timedelta(minutes=9)          # GitHub allows at most 10
 TOKEN_MAX_LIFETIME = timedelta(hours=1, seconds=60)
@@ -117,8 +118,8 @@ def installation_token(client: httpx.Client | None = None, now: datetime | None 
     read for the App's bot login (the identity GitHub records as the merger). The token is returned to the caller for a
     single merge call (or, with READ_PERMISSIONS, a single read) and is never stored here."""
     permissions = MERGE_PERMISSIONS if permissions is None else permissions
-    if permissions not in (MERGE_PERMISSIONS, READ_PERMISSIONS):
-        raise AppAuthError("only the merge or the read permission set may be requested")
+    if permissions not in (MERGE_PERMISSIONS, READ_PERMISSIONS, DIFF_PERMISSIONS):
+        raise AppAuthError("only the merge or a read permission set may be requested")
     if not configured():
         raise AppAuthError("the merge App is not configured")
     app_id, installation = os.environ[APP_ID_ENV], os.environ[INSTALLATION_ENV]

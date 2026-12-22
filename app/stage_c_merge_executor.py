@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import (approval_identity, audit, enums, merge_authority, models, repo_guardian_github, stage_c,
+from app import (approval_identity, audit, enums, merge_authority, merge_review, models, repo_guardian_github, stage_c,
                  stage_c_ci, stage_c_merge_app, stage_c_merge_gate)
 
 log = logging.getLogger("company.stage_c_merge_executor")
@@ -179,6 +179,8 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
     if value["signature"] is None or value["pr_number"] is None:
         raise ValueError(f"the merge authorization cannot be signed: {GRANT_KEY_ENV} is not set on the API, or the task "
                          "has no PR of this repository")
+    if (denial := merge_review.denial(task, value["pr_number"], head)) is not None:
+        raise ValueError(f"the merge host has no approving review of this head by both reviewers ({denial})")
     if any(kind == "called" for _, kind in merge_authority.records(task.key)):
         raise ValueError("a merge call was already made for this task, whatever the database says; no new grant is "
                          "accepted (close the PR and continue in a new task)")
@@ -306,7 +308,7 @@ def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None
         return "merge_grant_consumed"
     if now >= expires:
         return "merge_grant_expired"
-    return merge_authority.denial(task.key, v["signature"])
+    return merge_authority.denial(task.key, v["signature"]) or merge_review.denial(task, _number(task), head)
 
 
 # ---------------------------------------------------------------- the merge attempt (durable, written before the call)
@@ -419,11 +421,10 @@ def gh_merge(number: int, head: str, token: str, run=subprocess.run) -> tuple[in
         return 124, "merge call did not finish"
 
 
-def read_facts(number: int, *, mint_fn=None, revoke_fn=None, run=subprocess.run, on_unrevoked=None) -> dict:
-    """GitHub facts for one PR, read with a READ-ONLY App installation token minted for this read and revoked after it.
-    The merge host holds no other GitHub credential, and none of the process environment reaches gh. Any failure raises
-    (RuntimeError): an unreadable PR is never a settled fact."""
-    mint_fn = mint_fn or (lambda: stage_c_merge_app.installation_token(permissions=stage_c_merge_app.READ_PERMISSIONS))
+def _with_read_token(ask, permissions, mint_fn, revoke_fn, run, on_unrevoked):
+    """ask(run) with a READ-ONLY App installation token minted for this read and revoked after it. The merge host holds no
+    other GitHub credential, and none of the process environment reaches gh. Any failure raises."""
+    mint_fn = mint_fn or (lambda: stage_c_merge_app.installation_token(permissions=permissions))
     revoke_fn = revoke_fn or stage_c_merge_app.revoke_installation_token
     started = _now(None)
     try:
@@ -438,15 +439,22 @@ def read_facts(number: int, *, mint_fn=None, revoke_fn=None, run=subprocess.run,
     def bound(cmd, **kw):
         return run(cmd, **{**kw, "env": env, "stdin": subprocess.DEVNULL})
     try:
-        policy = stage_c_merge_gate._policy()
-        publisher, contexts = repo_guardian_github.merge_statuses(policy)
-        return stage_c_ci.gh_facts(stage_c_merge_gate.REPOSITORY, number, set(policy["workflows"]),
-                                   publisher=publisher, status_contexts=contexts, run=bound)
+        return ask(bound)
     finally:
         if (failure := revoke_fn(token)) is not None:
             log.warning("read installation token not revoked (%s); it expires within the hour", failure)
             if on_unrevoked:
                 on_unrevoked((expires + stage_c_merge_app.VISIBILITY_MARGIN).isoformat(), failure, True)
+
+
+def read_facts(number: int, *, mint_fn=None, revoke_fn=None, run=subprocess.run, on_unrevoked=None) -> dict:
+    """GitHub facts for one PR (_with_read_token). Any failure raises: an unreadable PR is never a settled fact."""
+    def ask(bound):
+        policy = stage_c_merge_gate._policy()
+        publisher, contexts = repo_guardian_github.merge_statuses(policy)
+        return stage_c_ci.gh_facts(stage_c_merge_gate.REPOSITORY, number, set(policy["workflows"]),
+                                   publisher=publisher, status_contexts=contexts, run=bound)
+    return _with_read_token(ask, stage_c_merge_app.READ_PERMISSIONS, mint_fn, revoke_fn, run, on_unrevoked)
 
 
 READ_WARNING = WARNING_PREFIX + "read-token"
@@ -830,7 +838,8 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             else:
                 try:
                     again = gate.authorize(db, locked, number, head, facts_now, via=ACTOR, commit=False)
-                    late = None if again["authorization_id"] == receipt["authorization_id"] else "authorization changed"
+                    late = ("authorization changed" if again["authorization_id"] != receipt["authorization_id"]
+                            else merge_review.denial(locked, number, head))
                 except ValueError as exc:
                     late = str(exc)[:300]
         # Last: the grant itself, under its row lock; both locks are then held through the call (revocation waits).
@@ -975,6 +984,47 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
                    github_read_at=_now(now).isoformat())
     db.commit()
     return out
+
+
+def read_diff(number: int, head: str, *, mint_fn=None, revoke_fn=None, run=subprocess.run, on_unrevoked=None) -> str:
+    """The change `head` brings to main, asked by commit SHA: read by PR number, a head swapped during the read and then
+    restored would have another change reviewed. Any failure raises."""
+    if not _SHA.fullmatch(head):
+        raise ValueError("invalid head sha")
+    def ask(bound):
+        out = bound(["gh", "api", "--method", "GET", "-H", "Accept: application/vnd.github.diff",
+                     f"repos/{stage_c_merge_gate.REPOSITORY}/compare/main...{head}"], capture_output=True, text=True, timeout=60)
+        if out.returncode:
+            raise RuntimeError("GitHub diff read failed")
+        return out.stdout
+    return _with_read_token(ask, stage_c_merge_app.DIFF_PERMISSIONS, mint_fn, revoke_fn, run, on_unrevoked)
+
+
+def review_pass(db: Session, reviewers: dict, *, diff_fn=None, now: datetime | None = None) -> dict | None:
+    """The merge host's own review (merge_review) of the first ready head that lacks one. None when there is none."""
+    from app import control
+    if not enabled() or control.agents_paused(db):
+        return None
+    unrevoked = []
+    diff_fn = diff_fn or (lambda number, head: read_diff(number, head, on_unrevoked=lambda *a: unrevoked.append(a)))
+    try:
+        for task in db.scalars(select(models.Task).where(models.Task.status == enums.TaskStatus.REVIEW)
+                               .order_by(models.Task.id)).all():
+            head, number = ready_head(task), _number(task)
+            if head is None or number is None or merge_review.denial(task, number, head) != "merge_review_missing":
+                continue
+            checks = "CI success is verified on GitHub for this exact commit before any merge."
+            try:
+                out = merge_review.obtain(task, number, head, checks, diff_fn, reviewers, _now(now))
+            except Exception as exc:  # noqa: BLE001 - this head has no review yet; the next one is still tried
+                log.warning("no review for %s (%s)", task.key, type(exc).__name__)
+                continue
+            return {"task": task.key, "head": head, **out}
+        return None
+    finally:
+        for warning in unrevoked:
+            _warn_read_token(db, *warning)
+        db.commit()
 
 
 def read_token_check() -> tuple[str, datetime]:

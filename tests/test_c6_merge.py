@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from app import enums, models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_gate as gate
+from app import enums, merge_authority, merge_review, models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_gate as gate
 from tests.test_founder_authorization import ASSERT, CALLERS, FID, _c, _founder, env  # noqa: F401 (fixture)
 from tests.test_stage_c_merge_gate import MERGE, SHA, _ready, _same_repository_publishing  # noqa: F401 (autouse)
 from tests.test_c6_app import key_file  # noqa: F401 (fixture)
@@ -19,6 +19,14 @@ def _grant_key(monkeypatch, tmp_path):
     monkeypatch.setenv("STAGE_C_MERGE_GRANT_KEY", "k" * 48)
     (tmp_path / "authority").mkdir(mode=0o700)
     monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "authority"))
+    _reviewed()
+
+
+def _reviewed():
+    """_ready()'s task, approved at SHA by the merge host's own review (merge_review)."""
+    asked = {"objective": "fix", "success_criteria": "reviewed CI"}
+    for p in merge_review.PROVIDERS:
+        merge_authority.write_review("TASK-0070", SHA, p, {"pr": 7, "head": SHA, "contract": asked, "verdict": "APPROVE"})
 
 
 class GitHub:
@@ -636,7 +644,7 @@ def test_read_token_requests_read_only(key_file):
     with pytest.raises(stage_c_merge_app.AppAuthError, match="other permissions"):     # a write answer is refused
         stage_c_merge_app.installation_token(client=Fake().client(), now=NOW,
                                              permissions=stage_c_merge_app.READ_PERMISSIONS)
-    with pytest.raises(stage_c_merge_app.AppAuthError, match="only the merge or the read"):
+    with pytest.raises(stage_c_merge_app.AppAuthError, match="only the merge or a read"):
         stage_c_merge_app.installation_token(client=Fake().client(), now=NOW, permissions={"administration": "write"})
 
 
@@ -1574,6 +1582,7 @@ def test_database_cannot_undo_authority(host, monkeypatch, tmp_path):
             ex.revoke_grant(db, task.key, actor=FID)
     (tmp_path / "new").mkdir()
     monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "new"))   # lost and recreated empty
+    _reviewed()
     restore(live)
     assert ex.grant_denial(db, task, SHA) == "merge_grant_not_issued"
     spent = _grant(db, task)
@@ -1647,3 +1656,70 @@ def test_app_merge_needs_recorded_call(host, tmp_path):
     db.commit()
     gh.facts["merged_by"] = BOT
     assert _run(db, task, gh)["outcome"] == "MERGED"
+
+
+def _drop_reviews(tmp_path):
+    for f in (tmp_path / "authority").glob("*.review"):
+        f.unlink()
+
+
+def test_worker_review_rows_are_not_a_review(ready, tmp_path):
+    """Blocker A: the database's approval passes the gate; without the host's own review nothing is granted or merged."""
+    db, task, gh = ready
+    _grant(db, task)
+    _drop_reviews(tmp_path)
+    out = _run(db, task, gh)
+    assert out == {"outcome": "NO_AUTHORITY", "reason": "merge_review_missing"} and gh.calls == []
+    with pytest.raises(ValueError, match="no approving review"):
+        _grant(db, task)
+
+
+def test_contract_edited_right_before_the_call(ready, monkeypatch):
+    """The review is checked again under the task's row lock: another objective than the reviewed one never merges."""
+    db, task, gh = ready
+    _grant(db, task)
+    read, n = gh.read, []
+
+    def edits(number):
+        n.append(1)
+        if len(n) == 2:                                   # the read right before the call
+            db.execute(models.Task.__table__.update().where(models.Task.id == task.id).values(success_criteria="any"))
+            db.commit()
+        return read(number)
+    monkeypatch.setattr(gate, "authorize", lambda *a, **k: {"authorization_id": 1})
+    gh.read = edits
+    out = _run(db, task, gh)
+    assert out["outcome"] == "REFUSED" and "merge_review_changed" in out["reason"] and gh.calls == []
+
+
+def test_review_pass_reviews_a_ready_head_once(ready, tmp_path, monkeypatch):
+    db, task, _ = ready
+    _drop_reviews(tmp_path)
+    asked = []
+
+    def approve(packet):
+        asked.append(packet["diff"])
+        return {"verdict": "APPROVE", "fingerprint": packet["fingerprint"]}
+    reviewers = {p: approve for p in merge_review.PROVIDERS}
+    read = lambda number, head: f"diff of {number} at {head}"                                   # noqa: E731
+    monkeypatch.setattr(stage_c_merge_app, "configured", lambda: True)
+    monkeypatch.setenv(ex.FLAG, "false")
+    assert ex.review_pass(db, reviewers, diff_fn=read) is None
+    monkeypatch.setenv(ex.FLAG, "true")
+    assert ex.review_pass(db, reviewers, diff_fn=read)["codex"] == "APPROVE" and asked == [f"diff of 7 at {SHA}"] * 2
+    assert ex.review_pass(db, reviewers, diff_fn=read) is None and len(asked) == 2
+    assert merge_review.denial(task, 7, SHA) is None
+
+
+def test_diff_is_read_by_commit_and_the_token_revoked():
+    from types import SimpleNamespace
+    cmds, revoked = [], []
+
+    def run(cmd, **kw):
+        cmds.append((cmd, kw["env"]["GH_TOKEN"]))
+        return SimpleNamespace(returncode=0, stdout="diff")
+    kw = dict(mint_fn=lambda: ("ghs_read", FUTURE, BOT), revoke_fn=lambda t: revoked.append(t), run=run)
+    assert ex.read_diff(7, SHA, **kw) == "diff" and revoked == ["ghs_read"]
+    assert cmds[0][0][-1].endswith(f"/compare/main...{SHA}") and cmds[0][1] == "ghs_read"      # never by PR number
+    with pytest.raises(ValueError):
+        ex.read_diff(7, "main", **kw)

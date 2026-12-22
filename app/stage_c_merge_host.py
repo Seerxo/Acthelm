@@ -6,16 +6,35 @@ worker or any container that can run a coder. stage_c_merge_executor.tick merges
 through the existing merge gate, and does nothing unless enabled.
 """
 import logging
+import os
+import threading
 import time
 
 from app.db import SessionLocal
-from app import stage_c_merge_executor
+from app import merge_review, providers, stage_c_merge_executor, stage_c_runner
 
 log = logging.getLogger("company.merge_host")
 INTERVAL_S = 30
+REVIEW_INTERVAL_S = 300                            # also the wait before a head without a verdict is asked again
+
+
+def _reviews() -> None:
+    """The host's own reviews, beside the merge loop: a model call takes minutes and must not delay a merge or the heartbeat."""
+    url = os.environ.get("REASONER_URL", "")
+    reviewers = {p: stage_c_runner.provider_reviewer(providers.RemoteProvider(p, url)) for p in merge_review.PROVIDERS}
+    while True:
+        with SessionLocal() as db:
+            try:
+                if done := stage_c_merge_executor.review_pass(db, reviewers):
+                    log.info("merge review: %s", done)
+            except Exception:  # noqa: BLE001 - retried next pass
+                db.rollback()
+                log.exception("merge review failed")
+        time.sleep(REVIEW_INTERVAL_S)
 
 
 def main() -> int:
+    threading.Thread(target=_reviews, name="reviews", daemon=True).start()
     while True:
         with SessionLocal() as db:
             try:

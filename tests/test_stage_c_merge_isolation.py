@@ -121,3 +121,10 @@ def test_merge_host_own_uid_and_pid_ns():
     assert all(str(s.get("user", "")).split(":")[0] != "10004" for n, s in svcs.items() if n != "company-stage-c-merge")
     assert all(not s.get("pid") for s in svcs.values())
     assert "10004" not in DOCKERFILE and "WORKER_UID = 10001" in (ROOT / "scripts/company-coder-launch").read_text()
+
+
+def test_worker_not_on_the_review_network():
+    """The merge host asks its reviewers over a network the worker cannot reach (blocker A)."""
+    on = {n for n, svc in COMPOSE["services"].items() if "merge-review-net" in (svc.get("networks") or [])}
+    assert on == {"company-reasoner", "company-stage-c-merge"}
+    assert COMPOSE["networks"]["merge-review-net"]["internal"] is True
