@@ -131,3 +131,19 @@ def test_desk_merge_needs_its_attempt(db):
             db.add(models.ControlState(key="stage-c-merge-grant:TASK-1", value=value, updated_by="t"))
         db.commit()
         assert main_guard.run(db, github)["status"] == status, value
+
+
+def test_a_forged_attempt_excuses_no_other_account(db):
+    """A worker can write any attempt row. GitHub's merged_by, which it cannot write, must still be the App's login."""
+    for login in ("seerxo-agent", "someone", "other-app[bot]"):
+        for old in db.scalars(select(models.ControlState)):
+            db.delete(old)
+        db.flush()
+        db.add(models.ControlState(key=main_guard.CHECKPOINT, value={"head": sha(1)}, updated_by="t"))
+        db.add(models.ControlState(key="stage-c-merge-grant:TASK-1", updated_by="t", value={
+            "consumed_at": "2026-12-23T00:00:00Z", "pr_number": 10,
+            "attempt": {"state": "MERGED", "head": sha(77), "merger_login": login}}))
+        db.commit()
+        history = GitHub([sha(2), sha(1)], {10: (sha(2), login)})
+        assert main_guard.run(db, lambda path: {**history(path), "head": {"sha": sha(77)}} if path.endswith("/pulls/10")
+                              else history(path))["status"] == "ALERT", login
