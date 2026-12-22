@@ -51,13 +51,14 @@ export function acceptancePreview(rt: AcceptRuntime): { sha: string | null; prob
 
 /** The scope a confirmation covers is the one shown when the dialog opened. If the live task files or deployed commit
  *  differ from it, the founder never reviewed the new scope: nothing is sent until the dialog is reopened. */
-export function scopeChanged(shown: { sha: string | null; paths?: string[] | null },
-                             live: { sha: string | null; paths?: string[] | null }): boolean {
-  return shown.sha !== live.sha || JSON.stringify(shown.paths ?? null) !== JSON.stringify(live.paths ?? null)
+export function scopeChanged(shown: { taskKey?: string; sha: string | null; paths?: string[] | null },
+                             live: { taskKey?: string; sha: string | null; paths?: string[] | null }): boolean {
+  return shown.taskKey !== live.taskKey || shown.sha !== live.sha || JSON.stringify(shown.paths ?? null) !== JSON.stringify(live.paths ?? null)
 }
 
-/** The request for what the founder saw (shown), or null if it is invalid or the live scope moved away from it. */
+/** The request for what the founder saw (shown), or null if the live scope moved away from it. Only the scope is frozen:
+ *  whether it is valid is judged now, because the founder may correct the minutes while the dialog is open. */
 export function confirmedGrantRequest(shown: GrantPreview | null, live: GrantPreview, minutes: number):
     ReturnType<typeof grantRequest> {
-  return shown === null || scopeChanged(shown, live) ? null : grantRequest(shown, minutes)
+  return shown === null || scopeChanged(shown, live) ? null : grantRequest({ ...shown, problem: live.problem }, minutes)
 }
