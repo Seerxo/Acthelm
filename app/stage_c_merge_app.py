@@ -47,6 +47,20 @@ DEFINITE_REFUSALS = frozenset({401, 403, 404, 422})
 def latest_expiry(start: datetime) -> datetime:
     """The latest a token requested at or after `start` (host clock) can still be valid, conservatively."""
     return start + TOKEN_MAX_LIFETIME + VISIBILITY_MARGIN
+
+
+def refused_expiry(stated, start: datetime) -> datetime:
+    """How long a minted token the checks refused may be valid: what GitHub stated when that is later than a token's
+    normal lifetime (it may be refused for exactly that), never less than the normal lifetime."""
+    try:
+        until = datetime.fromisoformat(str(stated).replace("Z", "+00:00"))
+    except ValueError:
+        return latest_expiry(start)                       # none stated readably: GitHub's documented lifetime
+    until = until if until.tzinfo is not None else until.replace(tzinfo=timezone.utc)
+    try:
+        return max(until.astimezone(timezone.utc) + VISIBILITY_MARGIN, latest_expiry(start))
+    except OverflowError:
+        return datetime.max.replace(tzinfo=timezone.utc)
 MAX_KEY_BYTES = 16384
 _DIGITS = re.compile(r"^[0-9]{1,20}$")
 
@@ -132,10 +146,10 @@ def installation_token(client: httpx.Client | None = None, now: datetime | None 
         if own:
             client.close()
     # A token GitHub minted (201) is write-capable until it expires: if any check below refuses it, it is revoked first.
-    minted = None
+    minted = stated = None
     if resp.status_code == 201:
         try:
-            minted = resp.json().get("token")
+            minted, stated = resp.json().get("token"), resp.json().get("expires_at")
         except (ValueError, AttributeError):
             minted = None
     try:
@@ -148,7 +162,7 @@ def installation_token(client: httpx.Client | None = None, now: datetime | None 
             err = AppAuthError(f"{exc}; the minted token was "
                                + ("revoked" if failure is None else f"NOT revoked ({failure})"))
             if failure is not None:                       # the caller records a founder-visible warning for it
-                err.unrevoked = {"failure": failure, "expires_by": latest_expiry(now).isoformat()}
+                err.unrevoked = {"failure": failure, "expires_by": refused_expiry(stated, now).isoformat()}
             raise err from None
         raise
 

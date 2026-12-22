@@ -258,3 +258,9 @@ def test_unrevoked_expiry_conservative(key_file):
         mint(Fake(repositories=[], delete_status=500))
     shown = datetime.fromisoformat(e.value.unrevoked["expires_by"])
     assert shown == app.latest_expiry(NOW) and shown - NOW >= app.TOKEN_MAX_LIFETIME + app.VISIBILITY_MARGIN
+    with pytest.raises(app.AppAuthError) as e:                    # refused BECAUSE GitHub gave it longer: shown that long
+        mint(Fake(ttl=timedelta(hours=3), delete_status=500))
+    assert datetime.fromisoformat(e.value.unrevoked["expires_by"]) == NOW + timedelta(hours=3) + app.VISIBILITY_MARGIN
+    latest = app.latest_expiry(NOW)
+    assert app.refused_expiry("9999-12-31T23:59:59Z", NOW).year == 9999 and app.refused_expiry("2000-01-01T00:00:00", NOW) == latest
+    assert app.refused_expiry(None, NOW) == latest

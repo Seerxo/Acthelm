@@ -113,7 +113,8 @@ unverified permissions, which may be able to write.)
 | GitHub definitely refused, or confirmed the revocation | nothing to show | the same |
 | Host stops while it holds one | shown (the kept INTENT) | not shown: it was requested read-only and expires within the hour |
 
-Every row is shown until the latest expiry the token can have (GitHub's, plus a clock margin), and a later warning never
+Every row is shown until the latest expiry the token can have (GitHub's, plus a clock margin; for a
+refused token also when GitHub stated more than an hour, and its documented hour when no expiry was readable), and a later warning never
 shortens it. Only a token whose permissions, repository and expiry GitHub confirmed as requested is ever used.
 
 ## Tokens and revocation
