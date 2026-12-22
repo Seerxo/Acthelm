@@ -172,7 +172,8 @@ class DeskCommand(BaseModel):
     goal: int | None = None
     risk_level: enums.RiskLevel = enums.RiskLevel.LOW
     # The files a code task may change. Only the verified founder may send them, Stage C admission must accept them, and
-    # the task still runs nothing: it waits in BACKLOG for a Stage C authorization and Mark READY.
+    # creating it runs nothing: it waits in BACKLOG until the founder or a host operator makes it READY, which needs a
+    # Stage C authorization that covers it (for this task, or a standing one).
     code_paths: list[str] | None = Field(default=None, min_length=1, max_length=20)
 
 

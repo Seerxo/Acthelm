@@ -350,7 +350,7 @@ export function DetailSheet() {
       <SheetContent side={narrow ? "bottom" : "right"}
         className={narrow ? "max-h-[88dvh] overflow-y-auto rounded-t-2xl" : "overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl"}
         onCloseAutoFocus={returnFocus}>
-        <SheetHeader className="sticky top-0 z-10 gap-1 border-b bg-popover/95 px-5 pt-5 pb-4 backdrop-blur-xl">
+        <SheetHeader className="sticky top-0 z-20 gap-1 border-b bg-popover/95 px-5 pt-5 pb-4 backdrop-blur-xl">
           <SheetDescription className="flex items-center gap-1.5 font-mono text-xs">{(body?.kind ?? detail?.kind) === "agent" ? "Agent · " : ""}{key}
             {key && <CopyKey value={key} />}</SheetDescription>
           <SheetTitle className="pr-6 text-[17px] leading-snug font-semibold tracking-tight">{title}</SheetTitle>

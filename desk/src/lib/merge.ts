@@ -3,6 +3,9 @@
 // short-lived grant for that head only, and the merge host's executor merges through the existing merge gate.
 // This file only reads the recorded head and decides what the page may offer; every rule is the API's.
 
+import type { Tone } from "./api.ts"
+import { when } from "./format.ts"
+
 const SHA = /^[0-9a-f]{40}$/
 
 /** The head a task is READY_TO_MERGE for, from its recorded improvement history; null in any other state. */
@@ -31,12 +34,21 @@ export const canAuthorize = (head: string | null, typed: string): boolean => hea
 export interface MergeReview { provider: string; verdict: "APPROVE" | "REJECT" | null; findings?: string[] | null; why?: string | null; base?: string; at?: string
   contract?: { objective: string | null; success_criteria: string | null } }
 export interface MergeEvidence { pr: number | null; head: string | null; reviews: MergeReview[]; denial: string | null
-  /** Verdicts against this head recorded under other tasks: they count here too. */
-  rejected_elsewhere: { task: string; provider: string; verdict: string | null; findings?: string[] | null }[]
-  calls: { head: string; state: string; by?: string | null; commit?: string | null }[] }
+  /** Verdicts that are not approvals, recorded elsewhere: against this head under other tasks (they count here too), and
+   *  against other heads of this PR (they do not: an amended commit is reviewed anew). */
+  rejected_elsewhere: { task: string; provider: string; head: string; verdict: string | null; findings?: string[] | null }[]
+  calls: { head: string; state: string; by?: string | null; at?: string | null; commit?: string | null }[] }
 
-/** Why the merge host's own reviews (kept where the worker cannot write) do not yet allow a merge; null when they do. */
-export const reviewProblem = (e: MergeEvidence | null, head: string | null): string | null => {
+export const verdictTone = (v: string | null | undefined): Tone => (v === "APPROVE" ? "success" : v === "REJECT" ? "danger" : "warning")
+
+/** Where a rejection of rejected_elsewhere was recorded, and whether it counts for the head the panel is about. */
+export const elsewhere = (r: { task: string; head: string }, head: string | null): string => head === null
+  ? `Head ${r.head.slice(0, 12)} of this PR, under ${r.task}` : r.head === head ? `This head, under ${r.task}: it counts here too` : `Another head of this PR (${r.head.slice(0, 12)}, ${r.task}): it does not count for this one`
+
+/** Why the merge host's own reviews (kept where the worker cannot write) do not yet allow a merge; null when they do.
+ *  undefined: the first answer has not arrived. */
+export const reviewProblem = (e: MergeEvidence | null | undefined, head: string | null): string | null => {
+  if (e === undefined) return "Reading the merge host's reviews…"
   if (e === null || e.head !== head) return "The merge host's reviews could not be read."
   switch (e.denial) {
     case null: return null
@@ -72,6 +84,23 @@ export const hostLabel = (h: MergeHostView): string => {
   }
 }
 
+export const hostTone = (h: MergeHostView): Tone => {
+  if (h.state === "enabled") return h.github_read === "ok" ? "success" : "warning"
+  if (h.state === "github_unreadable") return "danger"
+  return h.state === "disabled" && h.github_read !== "failed" ? "neutral" : "warning"
+}
+
+/** The panel's one line on what it is for now. */
+export const mergeIntro = (head: string | null, unsettled: boolean): string => unsettled
+  ? `An earlier merge of this task needs you (see Needs you).${head === null ? " No new merge can be authorized here." : ""}`
+  : head === null ? "No head of this task is ready to merge." : "Authorizes the merge of exactly this head. Nothing merges without it."
+
+/** What the founder's last action here did. It is about one head: another head, or the end of the authorization, ends
+ *  it. The outcome of a revocation stays when the task then has no ready head (a retired attempt). */
+export interface MergeNote { text: string; head: string | null; until: string | null }
+export const liveNote = (n: MergeNote | null, head: string | null, now: number): string | null =>
+  n !== null && (n.until === null ? n.head === head || head === null : n.head === head && Date.parse(n.until) > now) ? n.text : null
+
 export const mergeBody = (head: string, typed: string, minutes = 15) => ({ head_sha: head, typed_head: typed.trim(), minutes })
 
 export type MergeHostState = "enabled" | "disabled" | "paused" | "cooling" | "github_unreadable"
@@ -79,15 +108,18 @@ export interface MergeGrant { task: string; state: string; head_sha: string; exp
 
 /** What happens next, said after the grant, from the merge host's own reported state (never assumed). */
 export const nextStep = (g: Pick<MergeGrant, "executor" | "expires_at">): string => {
-  const until = `Merge authorized until ${g.expires_at}`
+  const until = `Merge authorized until ${when(g.expires_at)}`
   switch (g.executor) {
     case "enabled": return `${until}. The merge host merges it within a minute if the merge gate still passes; a refusal is shown under Needs you.`
     case "paused": return `${until}, but agents are paused: nothing merges until they are resumed.`
     case "cooling": return `${until}. The merge App failed to authenticate; the host retries in a few minutes.`
     case "github_unreadable": return `${until}, but the merge host cannot read GitHub: nothing merges until it can.`
-    default: return `${until}, but no merge host is running: merge the PR yourself (scripts/merge-pr).`
+    default: return `${until}, but the merge host is not enabled or not running, so it merges nothing: merge the PR yourself (scripts/merge-pr).`
   }
 }
+
+export const revokeTitle = (taskKey: string, r: { revoked: boolean }): string =>
+  r.revoked ? `${taskKey}: merge authorization revoked` : `${taskKey}: nothing to revoke`
 
 /** What a revocation did (POST /tasks/{key}/merge/revoke). A call already in flight finished before the revocation
  *  landed (they serialize on the grant); its outcome is GitHub's, so it is reported, never assumed. */

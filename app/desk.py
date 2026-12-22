@@ -13,7 +13,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from pathlib import Path
 
-from app import (business_reconciler, enums, goals, metrics_store, models, project_profiles, reconciler_heartbeat, watchdog,
+from app import (business_reconciler, control, enums, goals, metrics_store, models, project_profiles, reconciler_heartbeat, watchdog,
                  worker)
 from app.notify import NotificationService
 from app.redact import MAX_SCAN_CHARS, redact
@@ -75,9 +75,10 @@ def _scalar(value):
     return _clean(value, 300) if isinstance(value, str) else value if isinstance(value, (int, float, bool)) else None
 
 
-def _context_view(context) -> dict | None:
-    """What the Desk reads from task.context (lib/ready.ts, lib/pipeline.ts), nothing else: no previous diff,
-    failures, findings, approval or verify policy."""
+def _context_view(task: models.Task) -> dict | None:
+    """What the Desk reads from task.context (lib/ready.ts, lib/pipeline.ts, lib/stage-c-grant.ts), nothing else: no
+    previous diff, failures, findings, approval, verify policy or read-only file list."""
+    context = task.context
     if not isinstance(context, dict):
         return None
     view = {k: _scalar(context[k]) for k in ("write", "autonomous", "source") if k in context}
@@ -89,6 +90,10 @@ def _context_view(context) -> dict | None:
              "evidence": {k: _scalar(ev[k]) for k in _EVIDENCE_SHOWN if k in ev}}
             for h in history if isinstance(h, dict)
             for ev in [h.get("evidence") if isinstance(h.get("evidence"), dict) else {}]]}
+    # The files the founder authorizes: the exact value the grant compares (control._task_paths), or nothing at all.
+    paths = control._task_paths(task)
+    if paths is not None and all(_clean(p) == p for p in paths):
+        view["stage_c"] = {"paths": paths}
     return view or None
 
 
@@ -840,7 +845,7 @@ def task_detail(db: Session, task: models.Task) -> dict:
         "assigned_agent": agent.key if agent else None,
         "project": project.key if project else None,
         "business_unit": unit.key if unit else None,
-        "success_criteria": task.success_criteria, "context": _context_view(task.context),
+        "success_criteria": task.success_criteria, "context": _context_view(task),
         "origin": {**origin(task), "reason": _clean(created)},
         "goal": {"id": goal.id, "title": goal.title, "status": goal.status.value} if goal else None,
         "approval_required": task.approval_required,

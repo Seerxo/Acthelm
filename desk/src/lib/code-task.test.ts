@@ -17,5 +17,5 @@ test("a code task needs a listed file and checkable success criteria", () => {
   assert.equal(codeFields(c, ["app/main.py"], "the new test passes"), null)
   assert.equal(codeFields(c, ["app/goals.py"], "  short  "), null)
   assert.deepEqual(codeFields(c, ["tests/test_goals.py"], "the new test passes"), { agent: "developer", project: "company-os",
-    business_unit: undefined, goal: undefined, risk_level: "LOW", code_paths: ["tests/test_goals.py"] })
+    risk_level: "LOW", code_paths: ["tests/test_goals.py"] })
 })

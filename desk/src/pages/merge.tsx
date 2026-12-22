@@ -3,71 +3,107 @@
 // head again; POST /tasks/{key}/merge records a short-lived grant for that head and the merge host's executor merges.
 // Mounted by the task detail: <MergePanel taskKey={t.key} context={t.context} />.
 import { useEffect, useState } from "react"
+import { ExternalLink, GitMerge, Loader2, ShieldOff } from "lucide-react"
 import { toast } from "sonner"
-import { api, ApiError } from "@/lib/api"
-import { canAuthorize, mergeBody, mergeNeedsYou, nextStep, readyHead, reviewProblem, revokeOutcome, type MergeEvidence, type MergeGrant } from "@/lib/merge"
-import { Muted, Panel } from "@/components/desk"
+import { api, refusal } from "@/lib/api"
+import { canAuthorize, elsewhere, liveNote, mergeBody, mergeIntro, mergeNeedsYou, nextStep, readyHead, reviewProblem, revokeOutcome, revokeTitle,
+  verdictTone, type MergeEvidence, type MergeGrant, type MergeNote } from "@/lib/merge"
+import { ago, humanize, when } from "@/lib/format"
+import { Facts, Muted, Panel, Status } from "@/components/desk"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { useDesk } from "@/state"
+
+const NAME: Record<string, string> = { claude: "Claude", codex: "Codex" }
+const VERDICT: Record<string, string> = { APPROVE: "Approved", REJECT: "Rejected" }
+
+/** One reviewer: the verdict, then what it said. */
+function Verdict({ provider, verdict, where, why, findings }: {
+  provider: string; verdict: string | null; where?: string; why?: string | null; findings?: string[] | null
+}) {
+  return (
+    <div className="grid gap-1 px-4 py-3 text-[13px]">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        <span className="font-medium">{NAME[provider] ?? provider}</span>
+        <Status value={verdict} label={verdict ? VERDICT[verdict] ?? humanize(verdict) : "No verdict yet"} tone={verdictTone(verdict)} />
+      </div>
+      {where && <Muted className="text-xs [overflow-wrap:anywhere]">{where}</Muted>}
+      {why && <Muted className="text-xs [overflow-wrap:anywhere]">{why}</Muted>}
+      {!!findings?.length && <ul className="grid list-disc gap-1 pl-4 text-xs text-muted-foreground [overflow-wrap:anywhere]">{findings.map((f, i) => <li key={i}>{f}</li>)}</ul>}
+    </div>
+  )
+}
 
 export function MergePanel({ taskKey, context }: { taskKey: string; context: unknown }) {
   const { data } = useDesk()
   const head = readyHead(context)
   const unsettled = mergeNeedsYou(data?.needs_you, taskKey)
   const [typed, setTyped] = useState("")
-  const [busy, setBusy] = useState(false)
-  const [done, setDone] = useState<string | null>(null)
+  const [busy, setBusy] = useState<"authorize" | "revoke" | null>(null)
+  const [note, setNote] = useState<MergeNote | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [evidence, setEvidence] = useState<MergeEvidence | null>(null)
+  const [evidence, setEvidence] = useState<MergeEvidence | null>()   // undefined: not read yet; null: it could not be read
   const shown = head !== null || unsettled
-  useEffect(() => {                                        // re-read with every Desk update; an old answer is never kept
+  // Read again with every Desk update. The last answer stays until the new one arrives; reviewProblem refuses one for another head.
+  useEffect(() => {
     let live = true
     if (shown) api<MergeEvidence>(`/tasks/${taskKey}/merge`).then(e => { if (live) setEvidence(e) }, () => { if (live) setEvidence(null) })
     return () => { live = false }
   }, [taskKey, head, shown, data])
-  if (!shown && done === null) return null
+  const said = liveNote(note, head, Date.now())
+  if (!shown && said === null) return null
   const problem = reviewProblem(evidence, head)
   const judged = evidence?.reviews.find(r => r.contract)?.contract
-  const revoke = async () => {
+  const send = async (kind: "authorize" | "revoke", call: () => Promise<void>) => {
     if (busy) return
-    setBusy(true); setError(null)
-    try {
-      const r = await api<{ revoked: boolean; attempt: string | null }>(`/tasks/${taskKey}/merge/revoke`, {})
-      setDone(revokeOutcome(r)); toast.success(`${taskKey} merge authorization revoked`)
-    } catch (e) { setError(e instanceof ApiError ? e.message : "Could not reach the API") } finally { setBusy(false) }
+    setBusy(kind); setError(null)
+    try { await call() } catch (e) { setError(refusal(e)) } finally { setBusy(null) }
   }
-  const authorize = async () => {
-    if (head === null || problem !== null || !canAuthorize(head, typed) || busy) return
-    setBusy(true); setError(null)
-    try {
+  const revoke = () => send("revoke", async () => {
+    const r = await api<{ revoked: boolean; attempt: string | null }>(`/tasks/${taskKey}/merge/revoke`, {})
+    setNote({ text: revokeOutcome(r), head, until: null })
+    ;(r.revoked ? toast.success : toast)(revokeTitle(taskKey, r))
+  })
+  const authorize = () => {
+    if (head === null || problem !== null || !canAuthorize(head, typed)) return
+    void send("authorize", async () => {
       const g = await api<MergeGrant>(`/tasks/${taskKey}/merge`, mergeBody(head, typed))
-      setDone(nextStep(g)); toast.success(`${taskKey} merge authorized`)
-    } catch (e) { setError(e instanceof ApiError ? e.message : "Could not reach the API") } finally { setBusy(false) }
+      setNote({ text: nextStep(g), head, until: g.expires_at }); setTyped("")
+      toast.success(`${taskKey} merge authorized`)
+    })
   }
+  const pr = evidence?.pr
   return (
-    <Panel title="Merge" description={head === null ? "An earlier merge of this task needs you (see Needs you). No new merge can be authorized here."
-      : "Authorizes the merge of exactly this head. Nothing merges without it."}>
-      {head !== null && <p className="font-mono text-xs break-all">{head}</p>}
-      {evidence?.pr != null && <a className="text-xs underline" href={`https://github.com/Seerxo/Acthelm/pull/${evidence.pr}`} target="_blank" rel="noreferrer">PR #{evidence.pr} on GitHub</a>}
-      {head !== null && <div className="grid gap-1 text-xs" aria-label="Merge host reviews">
-        {evidence?.reviews.map(r => <div key={r.provider}><span className="font-medium">{r.provider}: {r.verdict ?? r.why ?? "no verdict yet"}</span>
-          {r.findings?.map((f, i) => <p key={i} className="text-muted-foreground">{f}</p>)}</div>)}
-        {evidence?.rejected_elsewhere.map(r => <div key={`${r.task}-${r.provider}`}><span className="font-medium">{r.provider} under {r.task}: {r.verdict ?? "unreadable verdict"}</span>
-          {r.findings?.map((f, i) => <p key={i} className="text-muted-foreground">{f}</p>)}</div>)}
-        {judged && <p className="text-muted-foreground">Reviewed against: {judged.objective} · {judged.success_criteria}</p>}
-        {problem && <p className="text-destructive">{problem}</p>}
-      </div>}
-      {evidence?.calls.map(c => <p key={c.head} className="text-xs text-muted-foreground">Merge call for {c.head.slice(0, 12)}: {c.state}{c.by ? ` by ${c.by}` : ""}</p>)}
-      {done ? <p className="text-[13px] text-muted-foreground">{done}</p> : head !== null && <div className="grid gap-2">
-        <label htmlFor="merge-typed" className="text-xs font-medium">Type the exact head to confirm</label>
-        <input id="merge-typed" className="rounded-md border border-border bg-background p-2 font-mono text-xs" value={typed}
-          onChange={e => setTyped(e.target.value)} autoComplete="off" spellCheck={false} />
-        <div><Button size="sm" disabled={busy || problem !== null || !canAuthorize(head, typed)} onClick={authorize}>Authorize merge</Button></div>
-        <Muted>The merge is refused unless the independent review, CI on this exact head and the delivery evidence all hold.</Muted>
-      </div>}
-      {/* Always offered: withdrawing authority is the safe direction, and the API says what it found. */}
-      <div><Button size="sm" variant="outline" disabled={busy} onClick={revoke}>Revoke merge authorization</Button></div>
-      {error && <p role="alert" className="text-[13px] text-destructive">{error}</p>}
+    <Panel title="Merge" description={mergeIntro(head, unsettled)}>
+      {(head !== null || pr != null) && <div className="px-4 py-3"><Facts items={[
+        ...(head !== null ? [["Head", <span key="h" className="font-mono text-xs break-all">{head}</span>] as [string, React.ReactNode]] : []),
+        ...(pr != null ? [["Pull request", <a key="p" className="inline-flex items-center gap-1 rounded-sm font-medium underline-offset-2 hover:underline focus-visible:underline focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+          href={`https://github.com/Seerxo/Acthelm/pull/${pr}`} target="_blank" rel="noreferrer">PR #{pr}<ExternalLink className="size-3" aria-hidden /><span className="sr-only">(opens GitHub)</span></a>] as [string, React.ReactNode]] : []),
+        ...(judged ? [["Reviewed against", `${judged.objective} · ${judged.success_criteria}`] as [string, React.ReactNode]] : []),
+      ]} /></div>}
+      {head !== null && evidence?.reviews.map(r => <Verdict key={r.provider} {...r} />)}
+      {evidence?.rejected_elsewhere.map(r => <Verdict key={`${r.task}-${r.head}-${r.provider}`} provider={r.provider} verdict={r.verdict ?? "UNREADABLE"}
+        where={elsewhere(r, head)} findings={r.findings} />)}
+      {evidence?.calls.map(c => <div key={c.head} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-4 py-3 text-[13px]">
+        <span>Merge call for <span className="font-mono text-xs">{c.head.slice(0, 12)}</span>{c.by && <Muted> by {c.by}</Muted>}{c.at && <Muted> · <span title={when(c.at)}>{ago(c.at)} ago</span></Muted>}</span>
+        <Status value={c.state} tone={c.state === "MERGED" ? "success" : "warning"} /></div>)}
+      <div className="grid gap-3 px-4 py-4">
+        {said && <p role="status" className="text-[13px] [overflow-wrap:anywhere]">{said}</p>}
+        {head !== null && problem && <p role={evidence === undefined ? "status" : undefined}
+          className={evidence === undefined ? "text-[13px] text-muted-foreground" : "text-[13px] text-warning"}>{problem}</p>}
+        {head !== null && <label className="grid gap-1.5 text-[13px] font-medium">Type the exact head to confirm
+          <Input id="merge-typed" className="font-mono font-normal" value={typed} onChange={e => setTyped(e.target.value)} autoComplete="off" spellCheck={false} />
+        </label>}
+        <div className="flex flex-wrap gap-2 max-sm:[&>*]:flex-1">
+          {head !== null && <Button className="h-9" disabled={busy !== null || problem !== null || !canAuthorize(head, typed)} onClick={authorize}>
+            {busy === "authorize" ? <Loader2 className="animate-spin" /> : <GitMerge />}Authorize merge</Button>}
+          {/* Always offered: withdrawing authority is the safe direction, and the API says what it found. */}
+          <Button variant="outline" className="h-9 text-destructive hover:text-destructive" disabled={busy !== null} onClick={() => void revoke()}>
+            {busy === "revoke" ? <Loader2 className="animate-spin" /> : <ShieldOff />}Revoke merge authorization</Button>
+        </div>
+        {error && <p role="alert" className="text-[13px] text-destructive [overflow-wrap:anywhere]">{error}</p>}
+        {head !== null && <p className="text-xs text-muted-foreground">The merge is refused unless both reviews, CI on this exact head and the delivery evidence all hold.</p>}
+      </div>
     </Panel>
   )
 }

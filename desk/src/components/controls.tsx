@@ -150,11 +150,11 @@ export function AuthorizeStageC({ task }: { task: { key: string; context: unknow
   return (
     <AlertDialog onOpenChange={open => { setTyped(""); setShown(open ? grantPreview(task, data?.runtime, minutes) : null) }}>
       <AlertDialogTrigger asChild><Button variant="outline" disabled={busy} className="h-9">{busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}Authorize Stage C</Button></AlertDialogTrigger>
-      <AlertDialogContent className="border-warning/40">
+      <AlertDialogContent className="max-h-[90dvh] overflow-y-auto border-warning/40">
         <AlertDialogHeader>
           <AlertDialogTitle className="flex items-center gap-2"><AlertTriangle className="size-4 text-warning" />Authorize one autonomous coding attempt</AlertDialogTitle>
           <AlertDialogDescription asChild>
-            <div className="grid gap-3 text-sm">
+            <div className="grid w-full gap-3 text-left text-sm">
               <p>One attempt on <span className="font-mono text-foreground">{taskKey}</span>, bound to the deployed commit, for at most {minutes} minutes. It enables nothing on its own: the Stage C flag, host acceptance and readiness still decide.</p>
               <Facts items={[
                 ["Deployed commit", <span key="c" className="break-all font-mono text-xs text-foreground">{p.sha ?? "unknown"}</span>],
@@ -250,15 +250,39 @@ export function RevokeStanding({ onDone }: { onDone: () => void }) {
 export function MarkReady({ taskKey, status, codeWrite, note }: { taskKey: string; status: string; codeWrite: boolean; note?: string | null }) {
   const { act } = useDesk()
   const [busy, setBusy] = useState(false)
-  return (
+  const [refused, setRefused] = useState<string | null>(null)
+  return <>
     <Confirm title={`Mark ${taskKey} READY?`} action="Mark READY"
       description={<>
         <Facts items={[["Task", <span key="k" className="font-mono">{taskKey}</span>], ["Now", <Status key="s" value={status} />], ["After", "READY: the worker may pick it up on its next pass"]]} />
         {note && <p className="text-warning">{note}</p>}
         {codeWrite && <p>This task writes code. The API makes it READY only if agents are running, autonomous code writing is on, the host acceptance and preflight are current for the deployed commit, an unexpired Stage C authorization covers it, and no published pull request owns it. Otherwise it refuses and says why.</p>}
       </>}
-      onConfirm={() => { setBusy(true); void act(`/tasks/${encodeURIComponent(taskKey)}/status`, { status: "READY", actor: "founder", reason: "Marked READY from Founder Desk" }, `${taskKey} is READY`).finally(() => setBusy(false)) }}>
+      onConfirm={() => { setBusy(true); setRefused(null); void act(`/tasks/${encodeURIComponent(taskKey)}/status`, { status: "READY", actor: "founder", reason: "Marked READY from Founder Desk" }, `${taskKey} is READY`, setRefused).finally(() => setBusy(false)) }}>
       <Button size="sm" className="h-9" disabled={busy}>{busy ? <Loader2 className="animate-spin" /> : <Play />}Mark READY</Button>
+    </Confirm>
+    {refused && <p role="alert" className="order-last basis-full text-[13px] text-destructive [overflow-wrap:anywhere]">Not marked READY: {refused}</p>}
+  </>
+}
+
+/** The founder's answer to a main-watch warning (Needs you): a commit they reviewed, or main's current head as the new
+ *  start. It is recorded and cannot be taken back, so the exact commit is shown before it is sent. */
+export function AnswerMainWatch({ commit, base }: { commit: string | null; base: { checked: string; head: string } | null }) {
+  const { act } = useDesk()
+  const [busy, setBusy] = useState(false)
+  const sha = commit ?? base?.head ?? ""
+  const send = () => {
+    setBusy(true)
+    void (commit !== null ? act("/main-watch/acknowledge", { commit }, `Commit ${commit} acknowledged`)
+      : act("/main-watch/baseline", base, `Head ${sha.slice(0, 12)} accepted`)).finally(() => setBusy(false))
+  }
+  return (
+    <Confirm title={commit !== null ? "Acknowledge this commit?" : "Accept this head of main?"} action={commit !== null ? "Acknowledge" : "Accept head"} onConfirm={send}
+      description={<><p>{commit !== null ? "Do this only after you reviewed the commit on GitHub. The warning about it does not come back."
+        : "Do this only after you reviewed every commit on main since the last checked one. Checks of main go on from this head."}</p>
+        <p className="font-mono text-xs break-all text-foreground">{sha}</p></>}>
+      <Button size="sm" variant="outline" disabled={busy} className="h-8 px-2.5 text-xs">{busy ? <Loader2 className="animate-spin" /> : <Check />}
+        {commit !== null ? "Acknowledge" : "Accept head"}</Button>
     </Confirm>
   )
 }

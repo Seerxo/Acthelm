@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from starlette._utils import get_route_path
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
@@ -373,7 +374,7 @@ def _code_context(db: Session, body: schemas.DeskCommand, project) -> dict:
 
 @app.post("/desk/command", status_code=201)
 def founder_desk_command(body: schemas.DeskCommand, db: Session = Depends(get_db), request: Request = None) -> dict:
-    """Founder command -> READY task for an agent (CEO by default).
+    """Founder command -> READY task for an agent (CEO by default); with code_paths, a code task that waits in BACKLOG.
 
     Deterministic on purpose: no model reads the text here. A LOW-risk task for research or
     the CEO is opted in to the unattended worker (next tick); other agents' tasks wait for
@@ -689,18 +690,21 @@ def list_tasks(status: enums.TaskStatus | None = None, db: Session = Depends(get
     return db.execute(stmt.order_by(models.Task.priority, models.Task.created_at)).scalars().all()
 
 
+def _active_twin(db: Session, dedupe_key: str | None, besides: str | None = None) -> str | None:
+    """The key of the open task with this dedupe key, other than `besides`."""
+    return db.scalar(select(models.Task.key).where(
+        models.Task.dedupe_key == dedupe_key, models.Task.status.in_(enums.OPEN_TASK_STATES),
+        models.Task.key != (besides or ""))) if dedupe_key else None
+
+
+STILL_ACTIVE = "which is still active; finish or cancel that one first"
+
+
 @app.post("/tasks", response_model=schemas.TaskOut, status_code=201)
 def create_task(body: schemas.TaskCreate, db: Session = Depends(get_db), request: Request = None):
     # §150 duplicate protection — an equivalent OPEN task blocks a new one.
-    if body.dedupe_key:
-        dup = db.execute(
-            select(models.Task).where(
-                models.Task.dedupe_key == body.dedupe_key,
-                models.Task.status.in_(enums.OPEN_TASK_STATES),
-            )
-        ).scalar_one_or_none()
-        if dup:
-            raise HTTPException(409, f"equivalent open task exists: {dup.key}")
+    if dup := _active_twin(db, body.dedupe_key):
+        raise HTTPException(409, f"equivalent open task exists: {dup}, {STILL_ACTIVE}")
 
     task = models.Task(
         title=body.title, description=body.description, objective=body.objective,
@@ -730,7 +734,7 @@ def create_task(body: schemas.TaskCreate, db: Session = Depends(get_db), request
     except keys.DuplicateOpenWork:
         # A concurrent writer committed the same open work after the check above.
         db.rollback()
-        raise HTTPException(409, "equivalent open task exists")
+        raise HTTPException(409, f"equivalent open task exists: {_active_twin(db, body.dedupe_key) or 'another one'}, {STILL_ACTIVE}")
     # The audit actor is the verified principal; `created_by` is the task's label, kept as the client's claim.
     who = approval_identity.principal_of(request)
     after = audit.snapshot(task)
@@ -795,6 +799,12 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     # re-coded until the founder decides"): a host operator may re-queue other work, not this.
     if body.status == enums.TaskStatus.READY and stage_c_worker.blocked_repair(db, task):
         who = approval_identity.require_founder(request)
+    # A task waiting outside the open states (BACKLOG) may have an equal one that is active by now.
+    twin = f"{task.key} has the same request as {{}}, {STILL_ACTIVE}"
+    dedupe_key = task.dedupe_key if body.status in enums.OPEN_TASK_STATES else None
+    if dup := _active_twin(db, dedupe_key, key):
+        db.rollback()
+        raise HTTPException(409, twin.format(dup))
     if body.status == enums.TaskStatus.READY and (refusal := worker.ready_refusal(db, task)):
         db.rollback()
         raise HTTPException(409, f"{task.key} cannot be made READY: {refusal}")
@@ -819,10 +829,16 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     after = redact_data(audit.snapshot(task))
     if body.actor != who.id:
         after["client_claimed_actor"] = body.actor
-    audit.record(db, actor=who.id, action="task.status", entity_type="task",
-                 entity_key=task.key, reason=body.reason or body.evidence,
-                 before=before, after=after, task_id=task.id)
-    db.commit()
+    try:
+        audit.record(db, actor=who.id, action="task.status", entity_type="task",
+                     entity_key=task.key, reason=body.reason or body.evidence,
+                     before=before, after=after, task_id=task.id)
+        db.commit()
+    except IntegrityError as e:              # an equal task became active after the check above: the index decides
+        db.rollback()
+        if not keys.is_duplicate(e):
+            raise
+        raise HTTPException(409, twin.format(_active_twin(db, dedupe_key, key) or "another task"))
     db.refresh(task)
 
     if body.status == enums.TaskStatus.FAILED and task.retry_count >= task.max_attempts:

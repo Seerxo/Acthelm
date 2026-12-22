@@ -38,6 +38,9 @@ def test_a_code_task_is_admissible_and_waits(db, monkeypatch):
     scope = task.context["stage_c"]
     assert scope["paths"] == ["tests/test_goals.py"] and "app/goals.py" in scope["context"]
     assert worker._admission_gate(db, task, registry.load())[0] == "code_write_disabled"
+    # A scope the Desk cannot show as it is (redacted) or that is malformed is not shown at all.
+    for paths in (["app/x.py", "app/" + "ghp_" + "a" * 36], ["a", "a"], "app/x.py"):
+        assert desk._context_view(SimpleNamespace(context={"stage_c": {"paths": paths}})) is None
     assert desk._code_files() == {"company-os": sorted(stage_c_worker.SAFE_FILES)}
 
 

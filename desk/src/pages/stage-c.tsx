@@ -11,7 +11,7 @@ import {
   nextAction, offerRevokeOnFailure, parseStageC, preflightView, privacyGateLabel, prHref, readFreshness, reviewView, short, steps, testView, workerReadyView,
   type LoadError, type StageCState, type StepState, type Task, type View,
 } from "@/lib/stage-c"
-import { hostLabel } from "@/lib/merge"
+import { hostLabel, hostTone } from "@/lib/merge"
 import { cn } from "@/lib/utils"
 import { useDesk, useNow } from "@/state"
 import { EmptyState, Facts, FigureStrip, Muted, PageHeader, Panel, PanelEmpty, Section, Status, TaskKey } from "@/components/desk"
@@ -143,7 +143,7 @@ function Overview({ s, onChanged }: { s: StageCState; onChanged: () => void }) {
             <AcceptHost rt={rt} onDone={onChanged} /></span>],
           ["Preflight", <span key="p" className="flex flex-wrap items-center gap-2"><Badge v={preflightView(rt.preflight)} />
             {rt.preflight.checked_at && <Muted>checked {ago(rt.preflight.checked_at)} ago</Muted>}<Sha s={rt.preflight.source_sha} /></span>],
-          ["Merge host", <span key="mh" className="flex flex-wrap items-center gap-2">{hostLabel(s.merge_host)}
+          ["Merge host", <span key="mh" className="flex flex-wrap items-center gap-2"><Status value={s.merge_host.state} label={hostLabel(s.merge_host)} tone={hostTone(s.merge_host)} className="whitespace-normal" />
             <Muted>{s.merge_host.heartbeat_at ? `heartbeat ${ago(s.merge_host.heartbeat_at)} ago` : "no heartbeat"}</Muted></span>],
           ["Host facts", <Badge key="hf" v={{ badge: "NOT_VERIFIED", label: "Not verified by the API" }} />],
         ]} />

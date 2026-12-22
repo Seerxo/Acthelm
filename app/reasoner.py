@@ -1,17 +1,18 @@
 """Stage B model runtime, outside the control plane (company-reasoner container).
 
-The worker holds DATABASE_URL, the Telegram token and the Stage C GitHub token. Filtering
+Its callers are the worker, the review signer and the merge host. The worker holds DATABASE_URL, the Telegram token and
+the Stage C GitHub token. Filtering
 the child environment (providers.child_env) is defence in depth, not a boundary: a model
 CLI in the same container can still read the container's files and reach its networks.
 So the CLIs run here instead, with only the provider logins: no database network, no
-control-plane secrets, no Docker socket. The worker sends one bounded JSON request and
+control-plane secrets, no Docker socket. A caller sends one bounded JSON request and
 gets a ProviderResult back (providers.RemoteProvider).
 
     POST /run     {provider, prompt, schema, timeout_s, max_turns} -> ProviderResult
     GET  /health  {provider: {health, why, version}}
 
-Reachable only on two networks: reasoner-net, which only company-worker joins, and merge-review-net, which only the merge
-host joins. ponytail: network membership is the caller check; add a shared token if another service joins.
+Reachable only on three internal networks, each joined by one caller: reasoner-net (company-worker), review-net
+(company-review-signer) and merge-review-net (company-stage-c-merge). ponytail: network membership is the caller check; add a shared token if another service joins.
 
 Usage: python -m app.reasoner   (port REASONER_PORT, default 8100)
 """
@@ -25,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from app import liveness, providers
 
-MAX_BODY = 2_000_000          # the worker's envelope is bounded far below this
+MAX_BODY = 2_000_000          # the callers bound what they send below this
 MAX_TIMEOUT_S = 1800
 MAX_TURNS = 20
 # No served liveness probe for this long: exit so docker restarts the reasoner (app/liveness.py).

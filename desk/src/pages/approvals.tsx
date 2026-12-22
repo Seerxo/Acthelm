@@ -8,7 +8,7 @@ import { ago, humanize, humanizeTokens, when } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { useData, useDesk } from "@/state"
 import { Dot, EmptyState, Facts, PageHeader, Panel, PanelRow, FigureStrip, Status } from "@/components/desk"
-import { ApprovalDecision, HIGH_RISK, RetryDelivery } from "@/components/controls"
+import { AnswerMainWatch, ApprovalDecision, HIGH_RISK, RetryDelivery } from "@/components/controls"
 import { needAction, useOpenNeed } from "@/lib/needs"
 import { retryEventId } from "@/lib/needs-pure"
 import { approvalSummary } from "@/lib/approvals"
@@ -46,7 +46,6 @@ function ApprovalCard({ a }: { a: Approval }) {
 function NeedRow({ n }: { n: Need }) {
   const openNeed = useOpenNeed()
   const retry = retryEventId(n)
-  const { act } = useDesk()
   const row = (
     <PanelRow onClick={() => openNeed(n)} lead={<Dot tone={LEVEL[n.level] ?? "info"} />}
       title={n.title}
@@ -59,14 +58,11 @@ function NeedRow({ n }: { n: Need }) {
       trail={<span className="hidden h-8 items-center rounded-md border px-2.5 text-xs font-medium text-foreground sm:inline-flex">{needAction(n)}</span>} />
   )
   const commit = mainChange(n.evidence)
-  if (commit !== null) return <div className="flex items-center gap-2 pr-3"><div className="min-w-0 flex-1">{row}</div>
-    <Button size="sm" variant="outline" onClick={() => void act("/main-watch/acknowledge", { commit }, `Commit ${commit} acknowledged`)}>Acknowledge</Button></div>
   const base = mainBaseline(n.evidence)
-  if (base !== null) return <div className="flex items-center gap-2 pr-3"><div className="min-w-0 flex-1">{row}</div>
-    <Button size="sm" variant="outline" onClick={() => void act("/main-watch/baseline", base, `Head ${base.head.slice(0, 12)} accepted`)}>Accept {base.head.slice(0, 12)}</Button></div>
-  if (retry === null) return row
-  // The retry sits beside the row (a button inside the row's button would be invalid and unreachable).
-  return <div className="flex items-center gap-2 pr-3 max-sm:flex-wrap max-sm:pb-3 max-sm:pl-11"><div className="min-w-0 flex-1 max-sm:-ml-11 max-sm:basis-[calc(100%+2.75rem)]">{row}</div><RetryDelivery eventId={retry} compact /></div>
+  const control = retry !== null ? <RetryDelivery eventId={retry} compact /> : commit !== null || base !== null ? <AnswerMainWatch commit={commit} base={base} /> : null
+  if (control === null) return row
+  // The control sits beside the row (a button inside the row's button would be invalid and unreachable).
+  return <div className="flex items-center gap-2 pr-3 max-sm:flex-wrap max-sm:pb-3 max-sm:pl-11"><div className="min-w-0 flex-1 max-sm:-ml-11 max-sm:basis-[calc(100%+2.75rem)]">{row}</div>{control}</div>
 }
 
 export function ApprovalsPage() {

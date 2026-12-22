@@ -7,7 +7,8 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
 
 0. beforehand, the merge host's OWN review (`app/merge_review.py`): it reads the complete change from GitHub by base and
    head commit, asks Claude and Codex over a network the worker is not on, and records each verdict in the ledger. Both
-   must approve; a rejection of a head counts under every task that names that head, so it needs a new commit. Without it no grant is issued and no merge is made. A change
+   must approve; a rejection of a head counts under every task that names that head, so it needs a new commit (the panel goes on showing the
+   rejections of the PR's other heads, which do not count for the new one). Without both approvals no grant is issued and no merge is made. A change
    the reviewers cannot see completely is never reviewed: a merge commit in the branch, a binary or non-UTF-8 file, a bare
    carriage return, or one that is too large. The Merge panel says why a head has no verdict yet;
 1. grant: present, for this head, not expired, not revoked, not spent, and its issuer matches the audited founder grant;
@@ -76,7 +77,7 @@ credential (no `GH_TOKEN`; `tests/test_c6_merge.py::test_merge_service_has_no_gi
 | Claim | Evidence |
 |---|---|
 | Only the merge host gets the key | the `/run/secrets/stage-c-merge-app.pem:ro` mount, `group_add` and every `STAGE_C_MERGE_APP_*` setting exist on `company-stage-c-merge` only (`tests/test_stage_c_merge_isolation.py`) |
-| The worker, coder and reasoner never see it | none of them mounts it or gets the group; the coder is a separate `docker run` with only its job copy and ack dir; the reasoner has no mount; no service mounts `docker.sock` |
+| The worker, coder and reasoner never see it | none of them mounts it or gets the group; the coder is a separate `docker run` with only its job copy and ack dir; the reasoner (called by the worker, the review signer and the merge host) has no mount of it; no service mounts `docker.sock` |
 | Not readable through another service's uid | the key is `root:<dedicated gid> 0440`; `read_key` refuses a key owned by its own uid, group- or world-writable modes, symlinks and the process's primary group |
 | The merge host executes no repository or model content | it reads diffs and sends them to the reviewers as text; `gh` children get PATH/HOME/LANG and the short-lived token, not the database URL or key path |
 | The key is in no image and no shared path | Dockerfile has no key; host path `/etc/acthelm/`, outside `/srv/company-coder` |
@@ -147,7 +148,8 @@ readable). Per task and kind of token the longest-lived one is listed. Only a to
 
 Each merge mints a fresh token (never cached) and revokes it right after (`DELETE /installation/token`, also on error or
 timeout; three attempts in all, failure class only in the audit). To shut the App off: delete its private key in GitHub AND suspend
-the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing one grant: Desk or
+the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false` and recreate the merge host (the command in step 4 below;
+a restart keeps the old environment). Withdrawing one grant: Desk or
 `POST /tasks/{key}/merge/revoke`.
 
 ## Founder setup (once; nothing here is run by an agent)
@@ -170,7 +172,7 @@ the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing on
    voids unspent grants, and leaves the merge of a still open attempt to your own review) therefore also goes with a release. The merge host is not part of that identity: then add
    `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
    `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
-   `ENABLE_STAGE_C_MERGE_EXECUTOR=false` and start `company-stage-c-merge` with the `stage-c-merge` profile.
+   `ENABLE_STAGE_C_MERGE_EXECUTOR=false` and start `company-stage-c-merge` with the command in step 4.
    While the merge host runs, the scheduled `app.main_guard` check is skipped (scripts/company-os.cron): it runs in the
    worker, accepts only the founder as merger and would report every App merge. The merge host's own check replaces it,
    enabled or not, but it reports in the Desk only, without the Telegram alert. If the merge host is stopped, the old
@@ -179,5 +181,16 @@ the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing on
    shows "Merge host: Running, disabled; reads GitHub" with a fresh heartbeat within a minute or two, and Needs you does not
    say "main is not being checked". Both need the App id, installation, key and read permissions to be right; "cannot read
    GitHub" means one of them is not (if GitHub answers a token request with other permissions than the table, it is
-   refused: fix the App's permissions, not the check). Then set `ENABLE_STAGE_C_MERGE_EXECUTOR=true` and restart only
-   `company-stage-c-merge`; the page then shows "Enabled". Without a grant nothing is merged.
+   refused: fix the App's permissions, not the check). Then set `ENABLE_STAGE_C_MERGE_EXECUTOR=true` in the host `.env` and recreate
+   only the merge host (a restart keeps the old environment), from the release directory:
+   `sudo env COMPANY_OS_GIT_SHA=<deployed sha> scripts/compose-bound.sh --profile stage-c-merge up -d --no-deps company-stage-c-merge`
+   The page then shows "Enabled". Without a grant nothing is merged.
+5. After EVERY release, run the same command with the new deployed sha: a release does not recreate the merge host, which
+   would otherwise go on with the old code and environment.
+
+## Known limits (accepted for V1)
+
+- A PR that conflicts with `main` uses up its merge call: GitHub refuses the merge after the grant is spent, and no new
+  grant follows for that task.
+- While GitHub shows a merge that cannot be recorded, each pass may write the same audit rows again.
+- Every open attempt is read from GitHub again on every pass (30 s), however old it is.

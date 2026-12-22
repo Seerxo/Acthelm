@@ -176,10 +176,15 @@ export class ApiError extends Error {
   readonly status: number
   /** A genuine sign-out: 401, or Access's sign-in page. An unreadable or broken body is not one (status 0 for both). */
   readonly signIn: boolean
+  /** The API's own sentence, without the status. */
+  readonly detail: string
   constructor(status: number, detail: string, signIn = status === 401) {
-    super(`${status} ${detail}`); this.status = status; this.signIn = signIn
+    super(`${status} ${detail}`); this.status = status; this.signIn = signIn; this.detail = detail
   }
 }
+
+/** Why an action was refused, to show beside the control that asked for it. */
+export const refusal = (e: unknown): string => e instanceof ApiError ? e.detail : "Could not reach the API"
 
 /** Positive evidence that a fetch ended on Cloudflare Access's login page: it was redirected to
  *  /cdn-cgi/access/login on the Access team domain (*.cloudflareaccess.com) or on this origin. Probed 2026-10-22: an
