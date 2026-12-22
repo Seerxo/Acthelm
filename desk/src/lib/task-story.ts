@@ -2,7 +2,7 @@
 // status, owner, timestamps, error, supervisor verdict and dependencies; nothing is invented and nothing is promoted
 // (REVIEW is never "done", queued is never "running", a missing reason says it is missing).
 import type { TaskDetail, TaskRow, Tone } from "./api"
-import { improvementStage, isCodeWrite, stoppedWithPr } from "./ready.ts"
+import { improvementStage, isCodeWrite, prEnded, stoppedWithPr } from "./ready.ts"
 
 /** Founder-facing groups, in the order the Work page shows them. */
 export type Group = "attention" | "running" | "review" | "next" | "waiting" | "backlog" | "closed"
@@ -92,6 +92,8 @@ export function story(t: TaskDetail, opts: { paused?: boolean } = {}): Story {
     : t.status === "FAILED" ? "Failed. It will not retry on its own"
     : nextLine({ status: t.status, agent: t.assigned_agent }, { paused: opts.paused })
   const next = review ? review[1]
+    : prEnded(t) === "closed" ? "Its pull request is closed, so this task is over. The same request can be made again as a new task."
+    : prEnded(t) === "merged" ? "Review that merge on GitHub and revert it there if it is unwanted. This task does not continue."
     : stoppedWithPr(t) ? "It cannot continue. Close its pull request on GitHub; a few minutes later the same request can be made again as a new task."
     : again && !opts.paused ? `The last attempt ended${lastRun.error?.trim() ? `: ${lastRun.error.trim()}` : ""}. The next one needs a new Stage C authorization, unless a standing one covers it.`
     : ({

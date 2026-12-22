@@ -2165,6 +2165,27 @@ def test_closing_the_pr_of_a_stopped_task_ends_it(monkeypatch, error, read):
     assert (task.dedupe_key is None) is read and task.error.startswith(stage_c_worker.PR_CLOSED if read else error)
 
 
+@pytest.mark.parametrize("stage", ["PR_OPEN", "READY_TO_MERGE"])
+def test_a_stopped_task_merged_on_github_is_shown_and_not_read_again(monkeypatch, stage):
+    from app import stage_c
+    db, reads = _db(), []
+    task = _published_task_for_merge_reconciliation(db)
+    if stage == "READY_TO_MERGE":
+        stage_c.advance(db, task, "CI", "stage-c-ci", {})
+        stage_c.advance(db, task, "READY_TO_MERGE", "stage-c-ci", {"commit": "a" * 40})
+    task.status, task.error, task.dedupe_key = enums.TaskStatus.BLOCKED, "PR head moved", "desk:" + "a" * 32
+    db.commit()
+    monkeypatch.setattr(stage_c_ci, "gh_facts", lambda *a, **k: reads.append(1) or {
+        "state": "closed", "merged": True, "merged_by": "semihbugrasezer", "merge_commit": "c" * 40, "head_sha": "a" * 40, "base_ref": "main"})
+    stage_c_worker.reconcile(db)
+    db.refresh(task)
+    assert task.status == enums.TaskStatus.BLOCKED and task.error.startswith(stage_c_ci.MERGE_NOT_RECORDED)
+    assert task.context["improvement"]["stage"] == stage and task.dedupe_key is None and len(reads) == 1
+    stage_c_worker.reconcile(db)
+    db.refresh(task)
+    assert len(reads) == 1 and task.context["improvement"]["stage"] == stage and task.status == enums.TaskStatus.BLOCKED
+
+
 def test_malformed_history_does_not_abort_reconcile(monkeypatch):
     db = _db()
     task = _published_task_for_merge_reconciliation(db)

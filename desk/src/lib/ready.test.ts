@@ -16,6 +16,11 @@ test("never while an agent run is still open, even if the status says stopped", 
     assert.equal(canOfferReady({ status: "BLOCKED", runs: [], context: { improvement: { stage } } }), offered, stage)
 })
 
+test("a task whose PR ended is never offered READY", () => {
+  for (const error of ["PR closed without merge; the founder decides", "Merge not recorded: merged at CI, before CI passed"])
+    assert.equal(canOfferReady({ status: "BLOCKED", runs: [], error, context: { improvement: { stage: "IMPLEMENTING" } } }), false, error)
+})
+
 test("the dialog says when READY will not make the worker run it", () => {
   assert.match(readyNote({ context: { autonomous: true }, retry_count: 3, max_attempts: 3 })!, /All 3 attempts are used/)
   assert.match(readyNote({ context: null })!, /Not opted in/)

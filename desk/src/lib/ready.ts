@@ -15,8 +15,13 @@ export const improvementStage = (context: unknown): string | null => {
   return typeof stage === "string" ? stage : null
 }
 
-export function canOfferReady(t: Pick<TaskDetail, "status" | "runs"> & { context?: unknown }): boolean {
-  return FROM.includes(t.status) && !stoppedWithPr(t) && !t.runs.some(r => r.status === "STARTED")
+/** How the PR of a stopped task ended, from the markers the API writes into its error (stage_c_worker.PR_CLOSED,
+ *  stage_c_ci.MERGE_NOT_RECORDED). It is never made READY after either. */
+export const prEnded = (t: Pick<TaskDetail, "status"> & { error?: string | null }): "closed" | "merged" | null =>
+  t.status !== "BLOCKED" ? null : t.error?.startsWith("PR closed without merge") ? "closed" : t.error?.startsWith("Merge not recorded: ") ? "merged" : null
+
+export function canOfferReady(t: Pick<TaskDetail, "status" | "runs"> & { context?: unknown; error?: string | null }): boolean {
+  return FROM.includes(t.status) && !stoppedWithPr(t) && prEnded(t) === null && !t.runs.some(r => r.status === "STARTED")
 }
 
 /** What READY will not change, said before the founder confirms: the worker skips a task whose attempts are used up

@@ -663,7 +663,7 @@ def blocked_repair(db, task) -> bool:
 
 def blocked_published(db, task) -> bool:
     """A BLOCKED task with a published PR that nothing else tracks: CI or its approval never came, the head moved. Only the
-    close of that PR is read (published_guard): it ends the task, so the founder can make the same request again."""
+    end of that PR is read (published_guard): it ends the task, so the founder can make the same request again."""
     imp = (task.context if isinstance(task.context, dict) else {}).get("improvement")
     return (task.status == enums.TaskStatus.BLOCKED and isinstance(imp, dict)
             and imp.get("stage") in ("PR_OPEN", "CI", "READY_TO_MERGE") and published_pr(task) is not None
@@ -743,6 +743,13 @@ def published_guard(db, task, expected=None) -> str | None:
     if locked is None or after != before:
         db.commit()  # release the lock; the row is not ours to change any more
         return "task_changed"
+    if facts.get("merged") and blocked_published(db, locked):
+        # Merged on GitHub while the task was stopped: never recorded as its merge, and not read again.
+        stage_c_ci._block(db, locked, stage_c_ci.MERGE_NOT_RECORDED + "merged while the task was stopped",
+                          {"pr_number": number, "reason": "merged", "merge_commit": facts.get("merge_commit")})
+        stage_c.release_request(locked)
+        db.commit()
+        return "merged:MERGE_UNVERIFIED"
     if facts.get("merged") and blocked_repair(db, locked):
         # ingest() skips BLOCKED tasks; an interrupted repair's merge is judged by the same rule as a READY
         # repair's: merged before CI passed, so it is recorded as a block, never as a verified merge.
