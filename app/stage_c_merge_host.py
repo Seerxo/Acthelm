@@ -15,6 +15,7 @@ from app import merge_review, providers, stage_c_merge_executor, stage_c_runner
 
 log = logging.getLogger("company.merge_host")
 INTERVAL_S = 30
+WATCH_INTERVAL_S = 600
 REVIEW_INTERVAL_S = 300                            # also the wait before a head without a verdict is asked again
 
 
@@ -33,7 +34,23 @@ def _reviews() -> None:
         time.sleep(REVIEW_INTERVAL_S)
 
 
+def _watch() -> None:
+    while True:
+        unrevoked = []
+        try:
+            out = stage_c_merge_executor.watch_pass(on_unrevoked=lambda *a: unrevoked.append(a))
+            log.info("main watch: %s", out)
+        except Exception:  # noqa: BLE001 - the Desk shows a check that stopped (main_watch.attention)
+            log.exception("main watch failed")
+        for warning in unrevoked:
+            with SessionLocal() as db:
+                stage_c_merge_executor._warn_read_token(db, *warning)
+                db.commit()
+        time.sleep(WATCH_INTERVAL_S)
+
+
 def main() -> int:
+    threading.Thread(target=_watch, name="main-watch", daemon=True).start()
     threading.Thread(target=_reviews, name="reviews", daemon=True).start()
     while True:
         with SessionLocal() as db:

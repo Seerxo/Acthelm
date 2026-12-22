@@ -25,7 +25,7 @@ def _says(verdict, seen=None):
 
 
 def _obtain(task, claude, codex, diff=DIFF):
-    return merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: diff, {"claude": claude, "codex": codex}, NOW)
+    return merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: ("c" * 40, diff), {"claude": claude, "codex": codex}, NOW)
 
 
 def test_both_providers_must_approve(task):
@@ -74,3 +74,10 @@ def test_a_damaged_or_missing_ledger_denies(task, tmp_path, monkeypatch):
     assert merge_review.denial(task, 7, HEAD) == "merge_authority_unavailable"
     monkeypatch.setenv(merge_authority.DIR_ENV, str(tmp_path / "none"))
     assert merge_review.denial(task, 7, HEAD) == "merge_authority_unavailable"
+
+
+def test_both_verdicts_name_one_base(task):
+    body = {"pr": 7, "head": HEAD, "contract": merge_review.contract(task), "verdict": "APPROVE"}
+    merge_authority.write_review(task.key, HEAD, "claude", {**body, "base": "c" * 40})
+    merge_authority.write_review(task.key, HEAD, "codex", {**body, "base": "d" * 40})
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_changed"

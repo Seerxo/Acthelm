@@ -26,7 +26,7 @@ def _reviewed():
     """_ready()'s task, approved at SHA by the merge host's own review (merge_review)."""
     asked = {"objective": "fix", "success_criteria": "reviewed CI"}
     for p in merge_review.PROVIDERS:
-        merge_authority.write_review("TASK-0070", SHA, p, {"pr": 7, "head": SHA, "contract": asked, "verdict": "APPROVE"})
+        merge_authority.write_review("TASK-0070", SHA, p, {"pr": 7, "base": "e" * 40, "head": SHA, "contract": asked, "verdict": "APPROVE"})
 
 
 class GitHub:
@@ -1059,7 +1059,7 @@ def test_crash_token_survives_settlement(ready, tmp_path):
     later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=5)
     ex._set_attempt(db, ex._grant_row(db, task.key, lock=True), task, state="NOT_MERGED", no_call=True, reason="x")
     db.commit()
-    next((tmp_path / "authority").glob("*.called")).unlink()                            # as if no call had been made
+    next((tmp_path / "authority").glob("TASK-*.called")).unlink()                            # as if no call had been made
     assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]          # still shown after settling
     _grant(db, task, now=later)                                                          # a new grant replaces the attempt
     assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]          # ... and it is still shown
@@ -1640,7 +1640,7 @@ def test_app_merge_needs_recorded_call(host, tmp_path):
     _grant(db, task)
     gh.completes = False
     assert _run(db, task, gh)["outcome"] == "UNKNOWN"
-    called = next((tmp_path / "authority").glob("*.called"))
+    called = next((tmp_path / "authority").glob("TASK-*.called"))
     called.unlink()
     gh.completes = True
     gh.merge(7, SHA, "someone else holding an App token")
@@ -1701,7 +1701,7 @@ def test_review_pass_reviews_a_ready_head_once(ready, tmp_path, monkeypatch):
         asked.append(packet["diff"])
         return {"verdict": "APPROVE", "fingerprint": packet["fingerprint"]}
     reviewers = {p: approve for p in merge_review.PROVIDERS}
-    read = lambda number, head: f"diff of {number} at {head}"                                   # noqa: E731
+    read = lambda number, head: ("e" * 40, f"diff of {number} at {head}")                                   # noqa: E731
     monkeypatch.setattr(stage_c_merge_app, "configured", lambda: True)
     monkeypatch.setenv(ex.FLAG, "false")
     assert ex.review_pass(db, reviewers, diff_fn=read) is None
@@ -1713,13 +1713,21 @@ def test_review_pass_reviews_a_ready_head_once(ready, tmp_path, monkeypatch):
 
 def test_diff_is_read_by_commit_and_the_token_revoked():
     from types import SimpleNamespace
-    cmds, revoked = [], []
+    import json
+    cmds, revoked, shown = [], [], ["x", "y"]
 
     def run(cmd, **kw):
         cmds.append((cmd, kw["env"]["GH_TOKEN"]))
-        return SimpleNamespace(returncode=0, stdout="diff")
+        body = "".join(f"diff --git a/{f} b/{f}\n" for f in shown) if "-H" in cmd else json.dumps(
+            {"merge_base_commit": {"sha": "e" * 40}, "files": [{}, {}]})
+        return SimpleNamespace(returncode=0, stdout=body)
     kw = dict(mint_fn=lambda: ("ghs_read", FUTURE, BOT), revoke_fn=lambda t: revoked.append(t), run=run)
-    assert ex.read_diff(7, SHA, **kw) == "diff" and revoked == ["ghs_read"]
+    base, diff = ex.read_diff(7, SHA, **kw)
+    assert base == "e" * 40 and diff.count("diff --git") == 2 and revoked == ["ghs_read"]
     assert cmds[0][0][-1].endswith(f"/compare/main...{SHA}") and cmds[0][1] == "ghs_read"      # never by PR number
+    assert all(c[0][-1].endswith(f"/compare/{'e' * 40}...{SHA}") for c in cmds[1:])
+    shown.pop()                                           # GitHub lists two files, the diff shows one
+    with pytest.raises(RuntimeError, match="complete"):
+        ex.read_diff(7, SHA, **kw)
     with pytest.raises(ValueError):
         ex.read_diff(7, "main", **kw)

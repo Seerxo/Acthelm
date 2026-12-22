@@ -32,7 +32,7 @@ API = "https://api.github.com"
 REPOSITORIES = ["Acthelm"]
 MERGE_PERMISSIONS = {"contents": "write", "pull_requests": "write"}
 READ_PERMISSIONS = {"pull_requests": "read", "actions": "read", "statuses": "read"}
-DIFF_PERMISSIONS = {"contents": "read"}         # the exact commit's diff, for the merge host's own review
+DIFF_PERMISSIONS = {"contents": "read", "pull_requests": "read"}   # an exact commit's diff; main's history and its PRs
 IMPLICIT = {"metadata": "read"}
 JWT_LIFETIME = timedelta(minutes=9)          # GitHub allows at most 10
 TOKEN_MAX_LIFETIME = timedelta(hours=1, seconds=60)

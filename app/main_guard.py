@@ -27,8 +27,9 @@ class Degraded(Exception):
     pass
 
 
-def check(fetch, last_head: str | None) -> tuple[str, list[str]]:
-    """(current head, problems). fetch(path) -> parsed JSON, raising on any HTTP or network error."""
+def check(fetch, last_head: str | None, app_merge=None) -> tuple[str, list[str]]:
+    """(current head, problems). fetch(path) -> parsed JSON, raising on any HTTP or network error.
+    app_merge(login, number, head): whether the merge host made that merge (app/main_watch.py); without it, founder only."""
     commits = fetch(f"/repos/{REPOSITORY}/commits?sha={BRANCH}&per_page={MAX_WALK}")
     if not isinstance(commits, list) or not commits:
         raise Degraded("no commits returned for main")
@@ -53,7 +54,7 @@ def check(fetch, last_head: str | None) -> tuple[str, list[str]]:
             continue
         pr = fetch(f"/repos/{REPOSITORY}/pulls/{merged[0]['number']}")
         who = ((pr.get("merged_by") or {}).get("login")) or "unknown"
-        if who not in FOUNDERS:
+        if who not in FOUNDERS and not (app_merge and app_merge(who, pr.get("number"), (pr.get("head") or {}).get("sha"))):
             problems.append(f"{sha[:12]}: PR #{pr.get('number')} merged by {who}, not the founder")
     return head, problems
 

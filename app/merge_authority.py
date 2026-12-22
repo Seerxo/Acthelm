@@ -6,6 +6,8 @@ and never changed or removed by this code; its existence is the whole statement:
   <task>.<grant signature>.issued   the API issued this grant
   <task>.<grant signature>.void     withdrawn (API), or refused after the spend without a call (merge host)
   <task>.<grant signature>.called   written before the merge call: a merge of this task may have been requested
+  pr-<number>.<head>.called         written with it: the PR and head that call names
+  main.state                        JSON, replaced each check: main as the merge host saw it (app/main_watch.py)
   <task>.<head>.<provider>.review   JSON: the verdict the merge host itself obtained for that head (app/merge_review.py)
 The directory is 10004:10004 0700 (the merge host's own uid); the API writes it as root. Only the merge host writes
 reviews and the API (root) reads them; of the API's root-owned records only the existence is read.
@@ -16,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import time
 
 DIR_ENV = "STAGE_C_MERGE_AUTHORITY_DIR"
@@ -25,6 +28,8 @@ _NAME = re.compile(r"^(TASK-\d{1,6})\.([0-9a-f]{64})\.(issued|void|called)$")
 
 _REVIEW = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.(claude|codex)\.review$")
 MAX_REVIEW = 256 * 1024
+_CALL = re.compile(r"^pr-(\d{1,9})\.([0-9a-f]{40})\.called$")
+STATE = "main.state"
 
 
 class Unavailable(RuntimeError):
@@ -36,6 +41,16 @@ def _open() -> int:
         return os.open(os.environ.get(DIR_ENV) or "/nonexistent", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
         raise Unavailable(f"the merge authority directory is not available ({type(exc).__name__})") from None
+
+
+def provisioned() -> bool:
+    """False when no host directory is configured: unset, or the /dev/null device compose mounts then. Anything else that
+    is not a readable directory is a broken ledger, which the other functions report."""
+    path = os.environ.get(DIR_ENV)
+    try:
+        return bool(path) and not stat.S_ISCHR(os.stat(path).st_mode)
+    except OSError:
+        return True
 
 
 def records(task_key: str) -> set[tuple[str, str]]:
@@ -52,8 +67,27 @@ def records(task_key: str) -> set[tuple[str, str]]:
 
 def record(task_key: str, signature: str, kind: str) -> None:
     """Durable when this returns. A record that is already there stays as it is."""
-    name = f"{task_key}.{signature}.{kind}"
-    if not _NAME.fullmatch(name):
+    _create(f"{task_key}.{signature}.{kind}", _NAME)
+
+
+def record_call(number: int, head: str) -> None:
+    _create(f"pr-{number}.{head}.called", _CALL)
+
+
+def calls() -> set[tuple[int, str]]:
+    """(PR number, head) of every merge call the merge host may have made."""
+    fd = _open()
+    try:
+        found = (_CALL.fullmatch(name) for name in os.listdir(fd))
+        return {(int(m[1]), m[2]) for m in found if m}
+    except OSError as exc:
+        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+
+
+def _create(name: str, form) -> None:
+    if not form.fullmatch(name):
         raise Unavailable("not a merge authority record")
     fd = _open()
     try:
@@ -109,11 +143,11 @@ def withdraw(task_key: str) -> bool:
     return bool(live) and not any(kind == "called" for _, kind in seen)
 
 
-def write_review(task_key: str, head: str, provider: str, body: dict) -> None:
-    """Complete and durable when this returns, or absent. The first verdict for a head stays: it is never replaced."""
-    name, data = f"{task_key}.{head}.{provider}.review", json.dumps(body, sort_keys=True).encode()
-    if not _REVIEW.fullmatch(name) or len(data) > MAX_REVIEW:
-        raise Unavailable("not a review record")
+def _write(name: str, body: dict, *, replace: bool) -> None:
+    """Complete and durable when this returns, or not there at all. replace=False: an existing file stays as it is."""
+    data = json.dumps(body, sort_keys=True).encode()
+    if len(data) > MAX_REVIEW:
+        raise Unavailable("the record is too large")
     fd, tmp = _open(), f".tmp-{secrets.token_hex(8)}"
     try:
         out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
@@ -122,22 +156,23 @@ def write_review(task_key: str, head: str, provider: str, body: dict) -> None:
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
-            with contextlib.suppress(FileExistsError):
-                os.link(tmp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            if replace:
+                os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            else:
+                with contextlib.suppress(FileExistsError):
+                    os.link(tmp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
         finally:
-            os.unlink(tmp, dir_fd=fd)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp, dir_fd=fd)
         os.fsync(fd)
     except OSError as exc:
-        raise Unavailable(f"the review record was not written ({type(exc).__name__})") from None
+        raise Unavailable(f"the record was not written ({type(exc).__name__})") from None
     finally:
         os.close(fd)
 
 
-def read_review(task_key: str, head: str, provider: str) -> dict | None:
-    """The recorded verdict, None when there is none. An unreadable or malformed record is Unavailable, never "none"."""
-    name = f"{task_key}.{head}.{provider}.review"
-    if not _REVIEW.fullmatch(name):
-        raise Unavailable("not a review record")
+def _read(name: str) -> dict | None:
+    """None when it does not exist. An unreadable or malformed record is Unavailable, never "none"."""
     fd = _open()
     try:
         with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as handle:
@@ -145,9 +180,33 @@ def read_review(task_key: str, head: str, provider: str) -> dict | None:
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
-        raise Unavailable(f"the review record cannot be read ({type(exc).__name__})") from None
+        raise Unavailable(f"the record cannot be read ({type(exc).__name__})") from None
     finally:
         os.close(fd)
     if not isinstance(body, dict):
-        raise Unavailable("the review record is malformed")
+        raise Unavailable("the record is malformed")
     return body
+
+
+def _review(task_key: str, head: str, provider: str) -> str:
+    name = f"{task_key}.{head}.{provider}.review"
+    if not _REVIEW.fullmatch(name):
+        raise Unavailable("not a review record")
+    return name
+
+
+def write_review(task_key: str, head: str, provider: str, body: dict) -> None:
+    """The first verdict for a head stays: it is never replaced."""
+    _write(_review(task_key, head, provider), body, replace=False)
+
+
+def read_review(task_key: str, head: str, provider: str) -> dict | None:
+    return _read(_review(task_key, head, provider))
+
+
+def write_state(body: dict) -> None:
+    _write(STATE, body, replace=True)
+
+
+def read_state() -> dict | None:
+    return _read(STATE)

@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import (approval_identity, audit, enums, merge_authority, merge_review, models, repo_guardian_github, stage_c,
+from app import (approval_identity, audit, enums, main_watch, merge_authority, merge_review, models, repo_guardian_github, stage_c,
                  stage_c_ci, stage_c_merge_app, stage_c_merge_gate)
 
 log = logging.getLogger("company.stage_c_merge_executor")
@@ -51,6 +51,7 @@ GRANT_MAX_TTL = timedelta(minutes=30)
 MERGE_CALL_TIMEOUT, KILL_GRACE = 30, 2        # the same bounds as scripts/merge-pr
 VERIFY_TRIES, VERIFY_INTERVAL = 6, 5
 MAX_PER_TICK = 1
+COMPARE_FILES = 300                         # GitHub's comparison lists at most this many files
 RECONCILE_WINDOW = timedelta(hours=24)   # an UNKNOWN merge outcome is re-read from GitHub this long, then left to the founder
 REVOKE_TRIES, REVOKE_BACKOFF = 3, (1, 3)      # bounded retries within the tick
 WARNING_PREFIX = "stage-c-merge-token-warning:"
@@ -848,7 +849,8 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         late = late or _late_denial(granted, number, head, now, spend_id)
         if late is None:
             try:
-                merge_authority.record(task.key, spent, "called")       # durable before the call
+                merge_authority.record_call(number, head)               # both durable before the call
+                merge_authority.record(task.key, spent, "called")
             except merge_authority.Unavailable as exc:
                 late = str(exc)
         if late is not None:                                     # no call was made: settled, not merged
@@ -986,18 +988,53 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
     return out
 
 
-def read_diff(number: int, head: str, *, mint_fn=None, revoke_fn=None, run=subprocess.run, on_unrevoked=None) -> str:
-    """The change `head` brings to main, asked by commit SHA: read by PR number, a head swapped during the read and then
-    restored would have another change reviewed. Any failure raises."""
+def read_diff(number: int, head: str, *, mint_fn=None, revoke_fn=None, run=subprocess.run, on_unrevoked=None) -> tuple[str, str]:
+    """(base, diff): the complete change from `base`, where the branch left main, to `head`, asked by commit SHA. By PR
+    number, a head swapped during the read and then restored would have another change reviewed. `head` may only add to
+    main, so what is reviewed is what the merge brings, less anything main has taken from it since. Raises if GitHub's
+    file list and the diff do not agree, or the list may be cut (GitHub stops at 300 files)."""
     if not _SHA.fullmatch(head):
         raise ValueError("invalid head sha")
+
     def ask(bound):
-        out = bound(["gh", "api", "--method", "GET", "-H", "Accept: application/vnd.github.diff",
-                     f"repos/{stage_c_merge_gate.REPOSITORY}/compare/main...{head}"], capture_output=True, text=True, timeout=60)
-        if out.returncode:
-            raise RuntimeError("GitHub diff read failed")
-        return out.stdout
+        def get(span: str, *args) -> str:
+            out = bound(["gh", "api", "--method", "GET", *args, f"repos/{stage_c_merge_gate.REPOSITORY}/compare/{span}"],
+                        capture_output=True, text=True, timeout=60)
+            if out.returncode:
+                raise RuntimeError("GitHub diff read failed")
+            return out.stdout
+        base = json.loads(get(f"main...{head}"))["merge_base_commit"]["sha"]
+        if not _SHA.fullmatch(base or ""):
+            raise RuntimeError("GitHub's comparison names no base")
+        files = json.loads(get(f"{base}...{head}"))["files"]
+        diff = get(f"{base}...{head}", "-H", "Accept: application/vnd.github.diff")
+        if not 0 < len(files) < COMPARE_FILES or len(re.findall(r"(?m)^diff --git ", diff)) != len(files):
+            raise RuntimeError("GitHub's diff is not shown to be complete")
+        return base, diff
     return _with_read_token(ask, stage_c_merge_app.DIFF_PERMISSIONS, mint_fn, revoke_fn, run, on_unrevoked)
+
+
+def watch_pass(*, now: datetime | None = None, mint_fn=None, revoke_fn=None, run=subprocess.run, on_unrevoked=None) -> dict:
+    """main, checked by the merge host (main_watch). It runs whether or not the executor is enabled or agents are paused."""
+    login = []
+
+    def mint():
+        token, expires, who = (mint_fn or (lambda: stage_c_merge_app.installation_token(
+            permissions=stage_c_merge_app.DIFF_PERMISSIONS)))()
+        login.append(who)
+        return token, expires, who
+
+    def ask(bound):
+        def fetch(path: str):
+            out = bound(["gh", "api", "--method", "GET", path.lstrip("/")], capture_output=True, text=True, timeout=30)
+            if out.returncode:
+                raise RuntimeError("GitHub read failed")
+            return json.loads(out.stdout)
+        return main_watch.run(fetch, login[0], _now(now))
+    try:
+        return _with_read_token(ask, stage_c_merge_app.DIFF_PERMISSIONS, mint, revoke_fn, run, on_unrevoked)
+    except RuntimeError as exc:                                  # no token: said in the ledger, never silent
+        return main_watch.failed(exc, _now(now))
 
 
 def review_pass(db: Session, reviewers: dict, *, diff_fn=None, now: datetime | None = None) -> dict | None:

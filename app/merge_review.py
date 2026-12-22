@@ -22,17 +22,20 @@ def contract(task) -> dict:
     return {"objective": task.objective or task.title, "success_criteria": task.success_criteria}
 
 
-def fingerprint(number: int, head: str, asked: dict, diff: str) -> str:
-    return hashlib.sha256(json.dumps([number, head, asked, diff], sort_keys=True).encode()).hexdigest()
+def fingerprint(number: int, base: str, head: str, asked: dict, diff: str) -> str:
+    return hashlib.sha256(json.dumps([number, base, head, asked, diff], sort_keys=True).encode()).hexdigest()
 
 
 def denial(task, number: int | None, head: str) -> str | None:
     """None only when every provider approved exactly this PR, head, objective and criteria."""
+    bases: dict = {}
     try:
         for provider in PROVIDERS:
             r = merge_authority.read_review(task.key, head, provider)
             if r is None:
                 return "merge_review_missing"
+            if not isinstance(r.get("base"), str) or r.get("base") != bases.setdefault("base", r.get("base")):
+                return "merge_review_changed"                # both reviewers judged the same change
             if r.get("pr") != number or r.get("head") != head or r.get("contract") != contract(task):
                 return "merge_review_changed"
             if r.get("verdict") != "APPROVE":
@@ -52,13 +55,13 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
             todo.append(provider)
     if not todo:
         return out
-    diff = read_diff(number, head)                                     # raises unless GitHub shows exactly this head
+    base, diff = read_diff(number, head)                  # the complete change from commit `base` to commit `head`, or raises
     if (not diff.strip() or len(diff) > MAX_DIFF
             or any(line.startswith(_UNSEEN) for line in diff.splitlines())):
         return {**out, **{p: "UNREVIEWABLE" for p in todo}}
     asked = contract(task)
-    fp = fingerprint(number, head, asked, diff)
-    packet = {**asked, "fingerprint": fp, "checks": checks, "diff": diff}
+    fp = fingerprint(number, base, head, asked, diff)
+    packet = {**asked, "fingerprint": fp, "base": base, "head": head, "checks": checks, "diff": diff}
     for provider in todo:
         try:
             answer = reviewers[provider](packet)
@@ -71,7 +74,7 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
             continue
         findings = [str(f)[:2000] for f in list(answer.get("findings") or [])[:20]]
         merge_authority.write_review(task.key, head, provider, {
-            "pr": number, "head": head, "contract": asked, "fingerprint": fp, "verdict": answer["verdict"],
+            "pr": number, "base": base, "head": head, "contract": asked, "fingerprint": fp, "verdict": answer["verdict"],
             "findings": stage_c_runner._redact_items(findings), "provider": provider, "at": now.isoformat()})
         out[provider] = answer["verdict"]
     return out

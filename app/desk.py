@@ -275,7 +275,7 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
                 "Inspect the event and retry with verified founder identity if needed", "activity")
     for m in merge_attention:   # stage_c_merge_executor.attention: an unrevoked token or an unsettled merge outcome
         add("SECURITY", "critical", m["title"], m["why"], m["task"], m.get("since"), m["kind"], m["action"],
-            "tasks", m["task"])
+            "tasks" if m["task"] else "health", m["task"])
     for event in recovery_events:
         pending = event.notify_reason == "recovery delivery pending"
         add("SECURITY", "critical", "Recovery alert delivery needs review",
@@ -455,8 +455,9 @@ def runtime_view(db: Session, worker_view: dict) -> dict:
 
 
 def _merge_attention(db: Session) -> list[dict]:
-    from app import stage_c_merge_executor   # imported here: the executor imports the Stage C modules
-    return stage_c_merge_executor.attention(db)
+    from app import main_watch, stage_c_merge_executor   # imported here: the executor imports the Stage C modules
+    # main_watch reads the ledger only: rows a compromised worker erased or wrote cannot hide its warnings (blocker B).
+    return main_watch.attention() + stage_c_merge_executor.attention(db)
 
 
 def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
