@@ -1,8 +1,8 @@
 """B5 interim detective control: every commit on Seerxo/Acthelm `main` must be a pull request merged by the founder, or by
 the merge host under the founder's Desk authorization.
 
-It DETECTS, it does not prevent: GitHub Free offers no branch protection for a private repository, so a Write token
-can still push or merge. Production is protected by the release gateway, never by this alarm. A GitHub login is not
+It DETECTS, it does not prevent: what GitHub refuses on `main` is a repository setting that an administrator can change.
+Production is protected by the release gateway, never by this alarm. A GitHub login is not
 a person either; this only tells the founder that `main` moved in a way he did not make through a reviewed PR.
 
 Walks `main`'s first-parent chain from the last checked head. Each commit must be the merge (or squash) commit of a

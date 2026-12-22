@@ -7,8 +7,8 @@ company-reasoner, and keeps each verdict in the merge authority ledger, which th
 Both providers must approve. Which provider wrote the code is a database claim too; two approvals mean one of them is
 independent of the coder whoever that was. The objective and criteria also come from the database: the record keeps the
 text that was reviewed, a later edit of it voids the record, and the Desk shows the founder the recorded text.
-A recorded verdict is not asked for again, and a rejection of a head counts under every task that names that head: it needs
-a new head. No verdict records nothing and is asked again.
+A recorded verdict is not asked for again, and a rejection of a head counts under every task that names that head. No
+verdict records nothing and is asked again.
 What a merge brings equals the reviewed diff only while the branch still leaves main at the reviewed base: the executor reads
 that again right before the call, and a branch containing a merge commit is not reviewed at all (its base is ambiguous)."""
 import hashlib

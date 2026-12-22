@@ -65,7 +65,7 @@ MAX_PROBLEMS = 20                                     # unusable rows named in t
 ROW_LOCK_WAIT = "5s"
 BASE_READ_TIMEOUT = 15                       # three such reads are made while the ledger lock is held (merge_authority.LOCK_WAIT)
 _SHA = re.compile(r"^[0-9a-f]{40}$")
-MAIN_MOVED = "main moved since the review: bring the change up to date with main and have it reviewed again"
+MAIN_MOVED = "main moved past the commit this change was reviewed against: close this PR and continue in a new task, which starts from main"
 _KEY = re.compile(r"^TASK-\d{1,6}$")
 
 
@@ -219,7 +219,7 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
                          "database says; no new grant is accepted (close the PR and continue in a new task)")
     if (value["pr_number"], head) in merge_authority.calls():
         raise ValueError("a merge call may already have been made for this PR at this head (the ledger holds its record); no "
-                         "new grant is accepted for this head: push a new head and have it reviewed, or continue in a new task")
+                         "new grant is accepted for this head (close the PR and continue in a new task)")
     task_key = task.key
     merge_authority.withdraw(task_key)                # a newer grant replaces every older one, in the ledger too
     try:
@@ -1255,7 +1255,7 @@ def read_diff(number: int, head: str, *, mint_fn=None, revoke_fn=None, run=subpr
         if not 0 < len(commits) == span["total_commits"]:
             raise merge_review.Unreviewable("the branch has too many commits to list")
         if any(len(c["parents"]) != 1 for c in commits):
-            raise merge_review.Unreviewable("the branch contains a merge commit; rebase it onto main")
+            raise merge_review.Unreviewable("the branch contains a merge commit; close the PR and continue in a new task")
         try:
             diff = get(f"{base}...{head}", "-H", "Accept: application/vnd.github.diff").decode()
         except UnicodeDecodeError:

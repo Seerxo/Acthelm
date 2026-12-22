@@ -7,8 +7,8 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
 
 0. beforehand, the merge host's OWN review (`app/merge_review.py`): it reads the complete change from GitHub by base and
    head commit, asks Claude and Codex over a network the worker is not on, and records each verdict in the ledger. Both
-   must approve; a rejection of a head counts under every task that names that head, so it needs a new commit (the panel goes on showing the
-   rejections of the PR's other heads, which do not count for the new one). Without both approvals no grant is issued and no merge is made. A change
+   must approve; a rejection of a head counts under every task that names that head: close the PR and continue in a new task (the panel also shows
+   rejections of the PR's other heads, which do not count for this one). Without both approvals no grant is issued and no merge is made. A change
    the reviewers cannot see completely is never reviewed: a merge commit in the branch, a binary or non-UTF-8 file, a bare
    carriage return, or one that is too large. The Merge panel says why a head has no verdict yet;
 1. grant: present, for this head, not expired, not revoked, not spent, and its issuer matches the audited founder grant;
@@ -18,9 +18,9 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
    - `main` has an active ruleset that requires at least one status check on an up-to-date branch (strict),
    - the PR is still open at that head against `main`, and
    - `main`'s tip is the reviewed base and the branch contains it.
-   Otherwise nothing is spent and the Desk says why. If `main` moved, bring the change up to date with it (rebase: a merge
-   commit in the branch cannot be reviewed) and have the new head reviewed. Then spend the grant (in the ledger, then in the
-   database), authorize again (same authorization id) and, holding the ledger lock and the row locks, make the same three
+   Otherwise nothing is spent and the Desk says why. If `main` moved, close the PR and continue in a new task, which starts
+   from the current `main`: a new head pushed to the PR blocks this task (`stage_c_ci.ingest`). Then spend the grant (in the ledger, then in the
+   database), authorize again (same authorization id) and, holding the ledger lock and the task's row lock, make the same three
    reads again: a refusal here is settled as "no call". The merge call can name the head but not the base; if `main` moves
    between the last read and the call, GitHub itself refuses the merge, because the branch is no longer up to date;
 4. `gh pr merge --merge --match-head-commit <head>` with only that token in its environment, bounded by `timeout`;
@@ -40,11 +40,11 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
   head, a closed PR (it can be reopened), an exit code and elapsed time settle nothing. The attempt stays IN_FLIGHT, then
   UNRESOLVED after 24 h; both are shown in the Desk's Needs you, and the host keeps reading GitHub for both. A merge
   GitHub shows that cannot be recorded stays open with the refusal shown, and is never merged again.
-- NOT_MERGED means that the host knows it made no call: GitHub was unreadable, or the gate, task or grant refused, after
+- NOT_MERGED means that the host knows it made no call: GitHub was unreadable, `main` had moved or its ruleset was gone, or the gate, task or grant refused, after
   the spend and before the call; or the host stopped in between, and on a later pass found the spend in the ledger without
   a call record. A new grant is then accepted for the task, with one exception: if writing the call's record itself
   failed half way, the ledger may already name the PR and head, and the Desk answers "a merge call may already have been
-  made for this PR at this head". Push a new head to the PR and have it reviewed, or continue in a new task.
+  made for this PR at this head". Close the PR and continue in a new task.
 - A host that stops after the ledger's spend and before the database commit leaves a grant that looks live and is refused
   (shown in Needs you): authorize the merge again.
 - The Desk shows the merge host's own heartbeat, from the ledger, on the Stage C page ("Merge host") without any grant:

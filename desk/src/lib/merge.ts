@@ -53,7 +53,7 @@ export const reviewProblem = (e: MergeEvidence | null | undefined, head: string 
   switch (e.denial) {
     case null: return null
     case "merge_review_missing": return "Waiting for the merge host's own reviews of this head."
-    case "merge_review_rejected": return "A reviewer rejected this head: it needs a new commit."
+    case "merge_review_rejected": return "A reviewer rejected this head: it cannot be merged. Close the PR and continue in a new task."
     case "merge_review_changed": return "The task's objective, criteria or PR changed after the review."
     default: return "The merge authority records cannot be read."
   }

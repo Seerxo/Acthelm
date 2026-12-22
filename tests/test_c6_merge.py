@@ -2097,7 +2097,7 @@ def test_same_pr_and_head_never_called_for_another_task(ready):
     _grant(db, task)
     merge_authority.record_call(7, SHA)                               # the call was made under another task's key
     assert _run(db, task, gh) == {"outcome": "NO_AUTHORITY", "reason": "merge_grant_consumed"} and gh.calls == []
-    with pytest.raises(ValueError, match="for this PR at this head .* push a new head"):
+    with pytest.raises(ValueError, match="for this PR at this head .*close the PR and continue in a new task"):
         _grant(db, task)
 
 
