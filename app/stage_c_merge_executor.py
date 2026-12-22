@@ -803,6 +803,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         if (denial := _spend(db, task, head, now, login, receipt["authorization_id"], spend_id)) is not None:
             db.rollback()
             return {"outcome": "NO_AUTHORITY", "reason": denial}
+        spent = _grant_row(db, task.key).value["signature"]      # this pass's grant: the only one it writes records for
         db.commit()                                              # durable: spent grant + IN_FLIGHT attempt, before any call
         mine = _ident(attempt_of(db, task.key))                  # this pass's attempt, for every later settlement
         late = None
@@ -838,13 +839,13 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         late = late or _late_denial(granted, number, head, now, spend_id)
         if late is None:
             try:
-                merge_authority.record(task.key, granted["signature"], "called")       # durable before the call
+                merge_authority.record(task.key, spent, "called")       # durable before the call
             except merge_authority.Unavailable as exc:
                 late = str(exc)
         if late is not None:                                     # no call was made: settled, not merged
             row = _grant_row(db, task.key, lock=True)
             with contextlib.suppress(merge_authority.Unavailable):   # spent without a call: never usable again either
-                merge_authority.record(task.key, str(granted.get("signature")), "void")
+                merge_authority.record(task.key, spent, "void")
             mine = ((row.value or {}).get("attempt") or {}).get("spend_id") == spend_id
             if mine and ((row.value or {}).get("attempt") or {}).get("state") == "IN_FLIGHT":   # never another grant's
                 _set_attempt(db, row, task, state="NOT_MERGED", no_call=True, settled_at=_now(now).isoformat(),

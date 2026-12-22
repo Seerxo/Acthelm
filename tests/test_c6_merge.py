@@ -1154,6 +1154,7 @@ def test_late_check_binds_the_spent_grant(ready):
     assert out["outcome"] == "REFUSED" and out["reason"] == "merge_grant_replaced" and gh.calls == []
     v = ex._grant_row(db, task.key).value
     assert v.get("consumed_at") is None and (v.get("attempt") or {}).get("state") is None   # the new grant: untouched
+    assert ex.grant_denial(db, task, SHA) is None and _run(db, task, gh)["outcome"] == "MERGED"   # and still usable
 
 def test_stale_settle_never_judges_newer_attempt(ready):
     """Facts read for attempt A (head moved) must not settle attempt B that replaced it meanwhile (B may have merged)."""
