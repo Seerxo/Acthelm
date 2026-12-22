@@ -18,6 +18,7 @@ FUTURE = datetime.now(timezone.utc) + timedelta(minutes=50)
 def _grant_key(monkeypatch, tmp_path):
     monkeypatch.setenv("STAGE_C_MERGE_GRANT_KEY", "k" * 48)
     (tmp_path / "authority").mkdir(mode=0o700)
+    monkeypatch.setattr(ex, "read_base", lambda number, head, token: "e" * 40)     # the branch still leaves main there
     monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "authority"))
     _reviewed()
 
@@ -1059,7 +1060,8 @@ def test_crash_token_survives_settlement(ready, tmp_path):
     later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=5)
     ex._set_attempt(db, ex._grant_row(db, task.key, lock=True), task, state="NOT_MERGED", no_call=True, reason="x")
     db.commit()
-    next((tmp_path / "authority").glob("TASK-*.called")).unlink()                            # as if no call had been made
+    for record in (tmp_path / "authority").glob("*.called"):                                 # as if no call had been made
+        record.unlink()
     assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]          # still shown after settling
     _grant(db, task, now=later)                                                          # a new grant replaces the attempt
     assert [i["kind"] for i in ex.attention(db, now=later)] == ["merge_token"]          # ... and it is still shown
@@ -1719,8 +1721,8 @@ def test_diff_is_read_by_commit_and_the_token_revoked():
     def run(cmd, **kw):
         cmds.append((cmd, kw["env"]["GH_TOKEN"]))
         body = "".join(f"diff --git a/{f} b/{f}\n" for f in shown) if "-H" in cmd else json.dumps(
-            {"merge_base_commit": {"sha": "e" * 40}, "files": [{}, {}]})
-        return SimpleNamespace(returncode=0, stdout=body)
+            {"merge_base_commit": {"sha": "e" * 40}, "files": [{}, {}], "total_commits": 1, "commits": [{"parents": [{}]}]})
+        return SimpleNamespace(returncode=0, stdout=body.encode())
     kw = dict(mint_fn=lambda: ("ghs_read", FUTURE, BOT), revoke_fn=lambda t: revoked.append(t), run=run)
     base, diff = ex.read_diff(7, SHA, **kw)
     assert base == "e" * 40 and diff.count("diff --git") == 2 and revoked == ["ghs_read"]
@@ -1757,3 +1759,232 @@ def test_the_call_is_on_record_before_it_is_made(ready):
     gh.merge = recorded
     assert merge_authority.calls() == set()
     assert _run(db, task, gh)["outcome"] == "MERGED" and seen == [{(7, SHA)}]
+
+
+# ---------------------------------------------------------------- independent review of ebdf069
+@pytest.mark.parametrize("answer", ["d" * 40, ValueError("the PR is no longer open at this head against main"),
+                                    RuntimeError("GitHub base read failed")], ids=["base-moved", "pr-moved", "unread"])
+def test_no_call_unless_the_reviewed_change_is_merged(ready, answer):
+    """main took part of the branch, or the PR was retargeted, after the review: a merge would bring something else."""
+    db, task, gh = ready
+    _grant(db, task)
+
+    def base(number, head, token):
+        assert (number, head, token) == (7, SHA, "ghs_one_merge_token")
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, base_fn=base,
+                     sleep=lambda s: None)
+    assert out["outcome"] == "REFUSED" and gh.calls == [] and ex.attempt_of(db, task.key)["no_call"] is True
+
+
+def _read_base(pr=("open", "main", SHA), rc=0):
+    import importlib
+    import json
+    from types import SimpleNamespace
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append((cmd[4], kw["env"]["GH_TOKEN"], kw["timeout"]))
+        return SimpleNamespace(returncode=rc, stdout=json.dumps(list(pr) if "/pulls/" in cmd[4] else ["e" * 40]))
+    fresh = importlib.util.module_from_spec(ex.__spec__)              # the fixture replaces read_base on the module
+    ex.__spec__.loader.exec_module(fresh)
+    return fresh.read_base(7, SHA, "ghs_t", run=run), seen
+
+
+def test_read_base_checks_the_pr_and_asks_by_commit():
+    base, seen = _read_base()
+    assert base == "e" * 40 and {t for _, t, _ in seen} == {"ghs_t"}
+    assert seen[1][0].endswith(f"/compare/main...{SHA}")
+    assert sum(t for _, _, t in seen) + ex.MERGE_CALL_TIMEOUT + 20 < merge_authority.LOCK_WAIT
+    for pr in (("open", "other", SHA), ("open", "main", "c" * 40), ("closed", "main", SHA)):
+        with pytest.raises(ValueError):
+            _read_base(pr)
+    with pytest.raises(RuntimeError):
+        _read_base(rc=1)
+
+
+def _diff(diff=b"diff --git a/x b/x\n+a\n", **span):
+    import json
+    from types import SimpleNamespace
+    body = {"merge_base_commit": {"sha": "e" * 40}, "files": [{}], "total_commits": 1, "commits": [{"parents": [{}]}], **span}
+    return ex.read_diff(7, SHA, mint_fn=lambda: ("ghs_read", FUTURE, BOT), revoke_fn=lambda t: None, run=lambda cmd, **kw:
+                        SimpleNamespace(returncode=0, stdout=diff if "-H" in cmd else json.dumps(body).encode()))[1]
+
+
+def test_only_a_plain_line_of_commits_is_read():
+    assert _diff()
+    for span in ({"commits": [{"parents": [{}, {}]}]}, {"total_commits": 2}, {"commits": [], "total_commits": 0}):
+        with pytest.raises(merge_review.Unreviewable):
+            _diff(**span)
+
+
+def test_the_diff_is_githubs_bytes():
+    assert "a = 2\r    print" in _diff(b"diff --git a/x b/x\n+    a = 2\r    print('x')\n")       # never shown as a new line
+    with pytest.raises(merge_review.Unreviewable, match="UTF-8"):
+        _diff(b"diff --git a/x b/x\n+\xff\n")
+
+
+def test_same_pr_and_head_never_called_for_another_task(ready):
+    db, task, gh = ready
+    _grant(db, task)
+    merge_authority.record_call(7, SHA)                               # the call was made under another task's key
+    assert _run(db, task, gh) == {"outcome": "NO_AUTHORITY", "reason": "merge_grant_consumed"} and gh.calls == []
+    with pytest.raises(ValueError, match="under another task"):
+        _grant(db, task)
+
+
+def test_the_last_check_reads_the_calls_too(ready):
+    db, task, gh = ready
+    _grant(db, task)
+    reads = []
+
+    def read(number):
+        reads.append(1)
+        if len(reads) == 2:
+            merge_authority.record_call(7, SHA)
+        return gh.read(number)
+    out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert out["outcome"] == "REFUSED" and gh.calls == []
+
+
+def test_a_revocation_is_recorded_before_it_waits(ready, monkeypatch):
+    import contextlib
+    db, task, _ = ready
+    signature, at_lock = _grant(db, task)["signature"], []
+
+    @contextlib.contextmanager
+    def busy():
+        at_lock.append(merge_authority.denial(task.key, signature, 7, SHA))
+        raise merge_authority.Unavailable("the merge authority directory is locked")
+        yield
+    monkeypatch.setattr(merge_authority, "lock", busy)
+    with pytest.raises(merge_authority.Unavailable):
+        ex.revoke_grant(db, task.key, actor=FID)
+    assert at_lock == ["merge_grant_revoked"]
+
+
+def _locked_error():
+    from sqlalchemy.exc import OperationalError
+    return OperationalError("select for update", {}, Exception("lock timeout"))
+
+
+def test_a_held_row_lock_means_no_call(ready, monkeypatch):
+    """The row stays locked at the last check: no call, the grant is void and the token is revoked."""
+    db, task, gh = ready
+    _grant(db, task)
+    authorize, n = gate.authorize, []
+
+    def locked(*a, **kw):
+        n.append(1)
+        if len(n) == 2:
+            raise _locked_error()
+        return authorize(*a, **kw)
+    monkeypatch.setattr(gate, "authorize", locked)
+    out = _run(db, task, gh)
+    assert out["outcome"] == "REFUSED" and "locked" in out["reason"] and gh.calls == [] and out["token_revoked"] is True
+    assert ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
+
+
+def test_a_locked_grant_row_never_ends_the_pass(host, monkeypatch):
+    db, task, gh = host
+    _grant(db, task)
+    _drop = merge_authority.withdraw(task.key)                        # live in the database, withdrawn in the ledger
+    assert _drop
+
+    def locked(*a, **kw):
+        raise _locked_error()
+    monkeypatch.setattr(ex, "_grant_row", locked)
+    assert _tick(db, gh) == [] and gh.calls == []
+
+
+def test_pg_a_held_row_cannot_hold_up_a_revocation(monkeypatch):
+    """A worker holding the task row: the revocation is in the ledger at once and answers after the bounded lock wait."""
+    import time as _time
+    from sqlalchemy.orm import Session as _S
+    monkeypatch.setattr(ex, "ROW_LOCK_WAIT", "300ms")
+    engine = _pg_engine()
+    try:
+        db, task, facts = _ready(engine)
+        db.commit()
+        key, gh = task.key, GitHub(facts)
+        signature = _grant(db, task)["signature"]
+        with _S(engine) as worker, _S(engine) as api:
+            worker.scalar(select(models.Task).where(models.Task.key == key).with_for_update())
+            worker.scalar(select(models.ControlState).where(models.ControlState.key == ex.KEY_PREFIX + key).with_for_update())
+            started = _time.monotonic()
+            with pytest.raises(merge_authority.Unavailable, match="locked"):
+                ex.revoke_grant(api, key, actor=FID)
+            assert _time.monotonic() - started < 5
+            assert merge_authority.denial(key, signature, 7, SHA) == "merge_grant_revoked"
+            with pytest.raises(ValueError, match="locked"):
+                _grant(api, api.scalar(select(models.Task).where(models.Task.key == key)))
+            worker.rollback()
+        assert _run(db, task, gh)["outcome"] == "NO_AUTHORITY" and gh.calls == []
+    finally:
+        db.close()
+        models.Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_an_unreviewable_head_never_holds_up_another(ready, tmp_path, monkeypatch):
+    db, task, _ = ready
+    _drop_reviews(tmp_path)
+    context = {**task.context}
+    db.add(models.Task(key="TASK-0071", title="later", objective="fix", success_criteria="reviewed CI", context=context,
+                       status=enums.TaskStatus.REVIEW, priority=enums.Priority.P1))
+    db.commit()
+    monkeypatch.setattr(stage_c_merge_app, "configured", lambda: True)
+    monkeypatch.setenv(ex.FLAG, "true")
+    bodies, asked = ["Binary files a/x and b/x differ\n", "diff"], []
+
+    def approve(packet):
+        asked.append(packet["diff"])
+        return {"verdict": "APPROVE", "fingerprint": packet["fingerprint"]}
+    reviewers = {p: approve for p in merge_review.PROVIDERS}
+    out = ex.review_pass(db, reviewers, diff_fn=lambda n, h: ("e" * 40, bodies.pop(0)))
+    assert out["task"] == "TASK-0071" and out["claude"] == "APPROVE" and asked == ["diff"] * 2
+    from app import main_watch
+    shown = main_watch.merge_view(task, 7, SHA)["reviews"]
+    assert [r["verdict"] for r in shown] == [None, None] and all("binary" in r["why"] for r in shown)
+
+
+def test_the_longest_untried_head_is_reviewed_first(ready, tmp_path, monkeypatch):
+    db, task, _ = ready
+    _drop_reviews(tmp_path)
+    db.add(models.Task(key="TASK-0071", title="later", objective="fix", success_criteria="reviewed CI",
+                       context={**task.context}, status=enums.TaskStatus.REVIEW, priority=enums.Priority.P1))
+    db.commit()
+    monkeypatch.setattr(stage_c_merge_app, "configured", lambda: True)
+    monkeypatch.setenv(ex.FLAG, "true")
+    merge_authority.write_try("TASK-0070", SHA, {"at": "2026-12-22T00:00:00+00:00", "out": {}})
+    reviewers = {p: lambda packet: {"verdict": "APPROVE", "fingerprint": packet["fingerprint"]} for p in merge_review.PROVIDERS}
+    read = lambda n, h: ("e" * 40, "diff")                                                                 # noqa: E731
+    assert [ex.review_pass(db, reviewers, diff_fn=read)["task"] for _ in range(2)] == ["TASK-0071", "TASK-0070"]
+
+
+def test_accept_baseline_route_is_the_founders(env):   # noqa: F811
+    body = {"checked": "a" * 40, "head": "b" * 40}
+    for label, headers, host in CALLERS:
+        assert _c(host=host).post("/main-watch/baseline", json=body, headers=headers).status_code in (401, 403), label
+    assert _founder().post("/main-watch/baseline", json=body, headers=ASSERT).status_code == 409           # not reported
+    merge_authority.write_state({"head": "a" * 40, "unlinked": "b" * 40})
+    assert _founder().post("/main-watch/baseline", json={**body, "head": "c" * 40}, headers=ASSERT).status_code == 409
+    assert _founder().post("/main-watch/baseline", json=body, headers=ASSERT).status_code == 200
+    assert merge_authority.baselines("a" * 40) == {"b" * 40}
+
+
+def test_malformed_database_rows_keep_the_ledger_warnings(ready, monkeypatch):
+    from app import desk, main_watch
+    db, _, _ = ready
+    monkeypatch.setattr(main_watch, "attention", lambda: [{"task": None, "kind": "main_watch", "title": "ledger", "why": "w",
+                                                           "since": 5, "action": "a"}])
+
+    def broken(db):
+        raise TypeError("rows")
+    monkeypatch.setattr(ex, "attention", broken)
+    items = desk._merge_attention(db)
+    assert [i["title"] for i in items] == ["ledger", "The merge records in the database are malformed"]
+    items[1]["since"] = "2026-12-22T00:00:00+00:00"                  # a number beside a text never breaks the list
+    assert len([i for i in desk.needs_you([], [], [], {}, None, False, merge_attention=items) if i["kind"] == "SECURITY"]) == 2

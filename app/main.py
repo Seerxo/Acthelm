@@ -880,6 +880,22 @@ def acknowledge_main(body: schemas.MainAcknowledge, request: Request, db: Sessio
     return {"acknowledged": body.commit}
 
 
+@app.post("/main-watch/baseline")
+def accept_main_baseline(body: schemas.MainBaseline, request: Request, db: Session = Depends(get_db)) -> dict:
+    """The founder accepts main's current head after its history stopped leading back to the last checked commit."""
+    who = approval_identity.require_founder(request)
+    try:
+        main_watch.accept(body.checked, body.head)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    except merge_authority.Unavailable as e:
+        raise HTTPException(503, str(e))
+    audit.record(db, actor=who.id, action="main-watch.baseline", entity_type="commit", entity_key=body.head,
+                 reason=f"replaces {body.checked}")
+    db.commit()
+    return {"accepted": body.head}
+
+
 @app.post("/tasks/{key}/merge", status_code=202)
 def merge_task(key: str, body: schemas.MergeRequest, request: Request, db: Session = Depends(get_db)) -> dict:
     """C6: the verified founder authorizes the merge of ONE Stage C task's PR at exactly `head_sha` (typed twice, like

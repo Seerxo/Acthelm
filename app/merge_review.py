@@ -7,15 +7,25 @@ company-reasoner, and keeps each verdict in the merge authority ledger, which th
 Both providers must approve. Which provider wrote the code is a database claim too; two approvals mean one of them is
 independent of the coder whoever that was. The objective and criteria also come from the database: the record keeps the
 text that was reviewed, a later edit of it voids the record, and the Desk shows the founder the recorded text.
-A first verdict is final for its head (a REJECT needs a new head); no verdict records nothing and is asked again."""
+A first verdict is final for its task and head (a REJECT needs a new head); no verdict records nothing and is asked again.
+What a merge brings equals the reviewed diff only while the branch still leaves main at the reviewed base: the executor reads
+that again right before the call, and a branch containing a merge commit is not reviewed at all (its base is ambiguous)."""
 import hashlib
 import json
+import re
 
 from app import merge_authority, stage_c_runner
 
 PROVIDERS = ("claude", "codex")
 MAX_DIFF = 400_000                                # characters; a larger change is not reviewable here, so not mergeable
+MAX_CONTRACT = 20_000                             # encoded bytes; with it and at most 20 redacted findings a verdict always fits merge_authority.MAX_REVIEW
+MAX_REQUEST = 1_500_000                           # bytes of the packet encoded twice, as it is sent (reasoner.MAX_BODY is 2,000,000)
+_BARE_CR = re.compile(r"\r(?!\n)")                # a line break to Python but not to a diff: it can hide an added line
 _UNSEEN = ("Binary files ", "GIT binary patch")   # content a diff does not show the reviewer
+
+
+class Unreviewable(Exception):
+    """The change cannot be shown to a reviewer completely. The message is ours and is shown in the Desk."""
 
 
 def contract(task) -> dict:
@@ -45,6 +55,24 @@ def denial(task, number: int | None, head: str) -> str | None:
     return None
 
 
+def reviewed_base(task_key: str, head: str) -> str | None:
+    """The commit the reviewed diff starts from. Meaningful only when denial() is None (both records name one base)."""
+    return (merge_authority.read_review(task_key, head, PROVIDERS[0]) or {}).get("base")
+
+
+def _unseen(diff: str, packet: dict) -> str | None:
+    """Why a reviewer would not see the complete change, or None."""
+    if not diff.strip():
+        return "the change is empty"
+    if any(line.startswith(_UNSEEN) for line in diff.splitlines()):
+        return "it changes a binary file"
+    if _BARE_CR.search(diff):
+        return "it contains a carriage return without a line feed"
+    if len(diff) > MAX_DIFF or len(json.dumps(json.dumps(packet))) > MAX_REQUEST:
+        return "the change is too large"
+    return None
+
+
 def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict, now) -> dict:
     """Ask every provider that has no recorded verdict for this head. {provider: verdict, or why there is none}."""
     out, todo = {}, []
@@ -55,13 +83,17 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
             todo.append(provider)
     if not todo:
         return out
-    base, diff = read_diff(number, head)                  # the complete change from commit `base` to commit `head`, or raises
-    if (not diff.strip() or len(diff) > MAX_DIFF
-            or any(line.startswith(_UNSEEN) for line in diff.splitlines())):
-        return {**out, **{p: "UNREVIEWABLE" for p in todo}}
     asked = contract(task)
+    if len(json.dumps(asked)) > MAX_CONTRACT:
+        return {**out, **{p: "UNREVIEWABLE (the objective and criteria are too long)" for p in todo}}
+    try:
+        base, diff = read_diff(number, head)              # the complete change from commit `base` to commit `head`, or raises
+    except Unreviewable as exc:
+        return {**out, **{p: f"UNREVIEWABLE ({exc})" for p in todo}}
     fp = fingerprint(number, base, head, asked, diff)
     packet = {**asked, "fingerprint": fp, "base": base, "head": head, "checks": checks, "diff": diff}
+    if (why := _unseen(diff, packet)) is not None:
+        return {**out, **{p: f"UNREVIEWABLE ({why})" for p in todo}}
     for provider in todo:
         try:
             answer = reviewers[provider](packet)
@@ -72,7 +104,8 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
                 or answer.get("fingerprint") != fp):
             out[provider] = "NO_VERDICT (invalid)"
             continue
-        findings = [str(f)[:2000] for f in list(answer.get("findings") or [])[:20]]
+        said = answer.get("findings") or []
+        findings = [str(f)[:2000] for f in (said if isinstance(said, list) else [said])[:20]]
         merge_authority.write_review(task.key, head, provider, {
             "pr": number, "base": base, "head": head, "contract": asked, "fingerprint": fp, "verdict": answer["verdict"],
             "findings": stage_c_runner._redact_items(findings), "provider": provider, "at": now.isoformat()})

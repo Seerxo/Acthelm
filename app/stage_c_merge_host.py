@@ -42,10 +42,13 @@ def _watch() -> None:
             log.info("main watch: %s", out)
         except Exception:  # noqa: BLE001 - the Desk shows a check that stopped (main_watch.attention)
             log.exception("main watch failed")
-        for warning in unrevoked:
-            with SessionLocal() as db:
-                stage_c_merge_executor._warn_read_token(db, *warning)
-                db.commit()
+        try:
+            for warning in unrevoked:
+                with SessionLocal() as db:
+                    stage_c_merge_executor._warn_read_token(db, *warning)
+                    db.commit()
+        except Exception:  # noqa: BLE001 - the check of main goes on without the database
+            log.exception("read token warning not recorded")
         time.sleep(WATCH_INTERVAL_S)
 
 

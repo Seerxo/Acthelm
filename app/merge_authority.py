@@ -8,8 +8,10 @@ and never changed or removed by this code; its existence is the whole statement:
   <task>.<grant signature>.called   written before the merge call: a merge of this task may have been requested
   pr-<number>.<head>.called         written with it: the PR and head that call names
   main.<commit>.acknowledged        the founder reviewed that commit on main (API)
+  main.<checked>.<head>.baseline    the founder accepted <head> as main after the checked commit <checked> (API)
   main.state                        JSON, replaced each check: main as the merge host saw it (app/main_watch.py)
   <task>.<head>.<provider>.review   JSON: the verdict the merge host itself obtained for that head (app/merge_review.py)
+  <task>.<head>.review-try          JSON, replaced each try: why that head has no verdict yet
 The directory is 10004:10004 0700 (the merge host's own uid); the API writes it as root. Only the merge host writes
 reviews and the API (root) reads them; of the API's root-owned records only the existence is read.
 No directory, or any error: no grant is issued and no merge call is made."""
@@ -28,10 +30,12 @@ _NAME = re.compile(r"^(TASK-\d{1,6})\.([0-9a-f]{64})\.(issued|void|called)$")
 
 
 _REVIEW = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.(claude|codex)\.review$")
+_TRY = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.review-try$")
 MAX_REVIEW = 256 * 1024
 _CALL = re.compile(r"^pr-(\d{1,9})\.([0-9a-f]{40})\.called$")
 STATE = "main.state"
 _ACK = re.compile(r"^main\.([0-9a-f]{12})\.acknowledged$")
+_BASELINE = re.compile(r"^main\.([0-9a-f]{40})\.([0-9a-f]{40})\.baseline$")
 
 
 class Unavailable(RuntimeError):
@@ -102,6 +106,21 @@ def acknowledged() -> set[str]:
         os.close(fd)
 
 
+def accept_baseline(checked: str, head: str) -> None:
+    _create(f"main.{checked}.{head}.baseline", _BASELINE)
+
+
+def baselines(checked: str) -> set[str]:
+    """The heads the founder accepted in place of a history that reaches `checked`."""
+    fd = _open()
+    try:
+        return {m[2] for m in map(_BASELINE.fullmatch, os.listdir(fd)) if m and m[1] == checked}
+    except OSError as exc:
+        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+
+
 def _create(name: str, form) -> None:
     if not form.fullmatch(name):
         raise Unavailable("not a merge authority record")
@@ -116,13 +135,14 @@ def _create(name: str, form) -> None:
         os.close(fd)
 
 
-def denial(task_key: str, signature) -> str | None:
-    """None only for a grant the API issued, that was not withdrawn, on a task no merge call was ever made for."""
+def denial(task_key: str, signature, number: int | None, head: str | None) -> str | None:
+    """None only for a grant the API issued, that was not withdrawn, when no merge call was ever made for the task, nor
+    for this PR and head under any other task."""
     try:
-        seen = records(task_key)
+        seen, made = records(task_key), calls()
     except Unavailable:
         return "merge_authority_unavailable"
-    if any(kind == "called" for _, kind in seen):
+    if (number, head) in made or any(kind == "called" for _, kind in seen):
         return "merge_grant_consumed"
     if (signature, "issued") not in seen:
         return "merge_grant_not_issued"
@@ -150,8 +170,8 @@ def lock(wait: float = LOCK_WAIT):
 
 
 def withdraw(task_key: str) -> bool:
-    """Void EVERY grant issued for the task, whatever the database says about them. True if one was still live. The
-    caller holds lock(): otherwise a grant issued meanwhile would be missed."""
+    """Void EVERY grant issued for the task, whatever the database says about them. True if one was still live. Only
+    under lock() is it complete: without it a grant issued meanwhile is missed."""
     seen = records(task_key)
     live = [s for s, kind in seen if kind == "issued" and (s, "void") not in seen]
     for signature in live:
@@ -218,6 +238,18 @@ def write_review(task_key: str, head: str, provider: str, body: dict) -> None:
 
 def read_review(task_key: str, head: str, provider: str) -> dict | None:
     return _read(_review(task_key, head, provider))
+
+
+def write_try(task_key: str, head: str, body: dict) -> None:
+    if not _TRY.fullmatch(name := f"{task_key}.{head}.review-try"):
+        raise Unavailable("not a review record")
+    _write(name, body, replace=True)
+
+
+def read_try(task_key: str, head: str) -> dict | None:
+    if not _TRY.fullmatch(name := f"{task_key}.{head}.review-try"):
+        raise Unavailable("not a review record")
+    return _read(name)
 
 
 def write_state(body: dict) -> None:

@@ -60,6 +60,7 @@ FOUNDER_SCOPE = [("POST", r"/control/agents"), ("POST", r"/tasks/[A-Za-z0-9_-]+/
                  ("POST", r"/notifications/[0-9]+/retry"),
                  # C6: the founder's merge grant for one Stage C head (the handler re-checks the founder).
                  ("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke"), ("POST", r"/main-watch/acknowledge"),
+                 ("POST", r"/main-watch/baseline"),
                  # Read-only: the merge host's own reviews and merge outcomes of one task.
                  ("GET", r"/tasks/TASK-[0-9]+/merge"),
                  # Goals steer the business reconciler; the handlers require the founder (no operator path).
@@ -126,7 +127,8 @@ ENFORCE_ALWAYS = [("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/
                   ("POST", r"/stage-c/standing"), ("POST", r"/stage-c/standing/revoke"), ("POST", r"/stage-c/acceptance"),
                   ("POST", r"/experiments/[A-Za-z0-9_-]+/[a-z-]+"),
                   ("POST", r"/notifications/[0-9]+/retry"),
-                  ("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke"), ("POST", r"/main-watch/acknowledge")]   # C6
+                  ("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke"), ("POST", r"/main-watch/acknowledge"),
+                 ("POST", r"/main-watch/baseline")]   # C6
 
 
 def _match(routes, method: str, path: str) -> bool:

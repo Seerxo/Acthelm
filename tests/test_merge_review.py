@@ -62,10 +62,11 @@ def test_no_verdict_records_nothing_and_is_asked_again(task):
     assert merge_review.denial(task, 7, HEAD) is None
 
 
-@pytest.mark.parametrize("diff", ["", "Binary files a/x and b/x differ\n", "x" * (merge_review.MAX_DIFF + 1)],
-                         ids=["empty", "binary", "large"])
+@pytest.mark.parametrize("diff", ["", "Binary files a/x and b/x differ\n", "x" * (merge_review.MAX_DIFF + 1),
+                                  "+    a = 2\r    print('x')\n", "\u20ac" * (merge_review.MAX_REQUEST // 7)],
+                         ids=["empty", "binary", "large", "bare-cr", "encoded"])
 def test_what_a_reviewer_cannot_see_is_never_approved(task, diff):
-    assert set(_obtain(task, _says("APPROVE"), _says("APPROVE"), diff).values()) == {"UNREVIEWABLE"}
+    assert all(v.startswith("UNREVIEWABLE (") for v in _obtain(task, _says("APPROVE"), _says("APPROVE"), diff).values())
     assert merge_review.denial(task, 7, HEAD) == "merge_review_missing"
 
 
@@ -81,3 +82,21 @@ def test_both_verdicts_name_one_base(task):
     merge_authority.write_review(task.key, HEAD, "claude", {**body, "base": "c" * 40})
     merge_authority.write_review(task.key, HEAD, "codex", {**body, "base": "d" * 40})
     assert merge_review.denial(task, 7, HEAD) == "merge_review_changed"
+
+
+def test_a_crlf_file_is_reviewable(task):
+    assert _obtain(task, _says("APPROVE"), _says("APPROVE"), "+a\r\n+b\r\n")["codex"] == "APPROVE"
+
+
+def test_a_padded_contract_is_never_asked(task):
+    task.objective = "fix x" + " " * merge_review.MAX_CONTRACT
+    seen = []
+    assert "too long" in _obtain(task, _says("REJECT", seen), _says("REJECT", seen))["claude"] and seen == []
+
+
+@pytest.mark.parametrize("findings", [["\U0001f600" * 2000] * 20, 5, "why"], ids=["huge", "number", "text"])
+def test_a_rejection_is_recorded_whatever_its_findings(task, findings):
+    reject = lambda p: {"verdict": "REJECT", "fingerprint": p["fingerprint"], "findings": findings}         # noqa: E731
+    _obtain(task, reject, reject)
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_rejected"
+    assert merge_authority.read_review(task.key, HEAD, "codex")["findings"]

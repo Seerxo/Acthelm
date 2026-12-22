@@ -10,8 +10,8 @@ gets a ProviderResult back (providers.RemoteProvider).
     POST /run     {provider, prompt, schema, timeout_s, max_turns} -> ProviderResult
     GET  /health  {provider: {health, why, version}}
 
-Reachable only on the reasoner network, which only company-worker joins.
-ponytail: network membership is the caller check; add a shared token if a second service joins.
+Reachable only on two networks: reasoner-net, which only company-worker joins, and merge-review-net, which only the merge
+host joins. ponytail: network membership is the caller check; add a shared token if another service joins.
 
 Usage: python -m app.reasoner   (port REASONER_PORT, default 8100)
 """

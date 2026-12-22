@@ -19,13 +19,16 @@ class GitHub:
 
     def __call__(self, path):
         if "/commits?" in path:
-            return [{"sha": s, "parents": [{"sha": p}] if p else []} for s, p in zip(self.chain, self.chain[1:] + [None])]
+            page = int(path.partition("&page=")[2] or 1)
+            rows = [{"sha": s, "parents": [{"sha": p}] if p else []} for s, p in zip(self.chain, self.chain[1:] + [None])]
+            return rows[(page - 1) * main_guard.MAX_WALK:page * main_guard.MAX_WALK]
         if "/commits/" in path:
             c = path.split("/commits/")[1].split("/")[0]
             return [{"number": n, "merge_commit_sha": c, "merged_at": "t"} for n, p in self.prs.items() if p.get("merge") == c]
         n = int(path.rsplit("/", 1)[1])
         p = self.prs[n]
         return {"number": n, "merged": bool(p.get("merge")), "state": p.get("state", "closed"), "head": {"sha": p["head"]},
+                "base": {"ref": p.get("base", "main")},
                 "merged_by": {"login": p.get("by")}, "merge_commit_sha": p.get("merge"), "merged_at": "t"}
 
 
@@ -122,3 +125,89 @@ def test_the_founder_acknowledges_one_commit(ledger):
     assert kinds == [f"main_change {sha(2 << 120)[:12]}", f"main_change {sha(3 << 120)[:12]}"]
     merge_authority.acknowledge(sha(2 << 120)[:12])
     assert [i["kind"] for i in main_watch.attention(NOW)] == kinds[1:]
+
+
+def test_a_long_move_of_main_is_followed_page_by_page(ledger):
+    chain = [sha(n) for n in range(180, 0, -1)]
+    assert main_watch.run(GitHub(chain, {}), BOT, NOW)["problems"] == 179
+    assert merge_authority.read_state()["head"] == sha(180)
+
+
+def test_the_founder_accepts_a_rewritten_main(ledger):
+    new, prs = [sha(12), sha(11), sha(10)], {}
+    assert main_watch.run(GitHub(new, prs), BOT, NOW) == {"error": "Unlinked"}
+    item = main_watch.attention(NOW)[0]
+    assert item["kind"] == f"main_baseline {sha(1)} {sha(12)}" and merge_authority.read_state()["head"] == sha(1)
+
+    def down(path):
+        raise RuntimeError("502")
+    main_watch.run(down, BOT, NOW)
+    assert main_watch.attention(NOW)[0]["kind"] == item["kind"]                              # a GitHub error does not hide it
+    for checked, head in ((sha(1), sha(11)), (sha(2), sha(12))):
+        with pytest.raises(ValueError):
+            main_watch.accept(checked, head)
+    main_watch.accept(sha(1), sha(12))
+    assert _titles() == []
+    moved = GitHub([sha(13), *new], prs)                                                     # moved again meanwhile
+    assert main_watch.run(moved, BOT, NOW)["problems"] == 1                                  # judged after the accepted head
+    assert merge_authority.read_state()["head"] == sha(13) and _titles() == ["main changed outside an authorized merge"]
+    main_watch.run(GitHub([sha(22), sha(21)], prs), BOT, NOW)                                # another rewrite asks again
+    assert any(i["kind"].startswith("main_baseline") for i in main_watch.attention(NOW))
+
+
+def test_a_call_recorded_while_main_is_read_is_no_false_alarm(ledger):
+    gh = GitHub([sha(2), sha(1)], {7: {"merge": sha(2), "by": BOT, "head": sha(70)}})
+
+    def racing(path):
+        merge_authority.record_call(7, sha(70))
+        return gh(path)
+    assert main_watch.run(racing, BOT, NOW)["problems"] == 0
+
+
+def test_a_merge_into_another_base_is_shown_until_acknowledged(ledger):
+    merge_authority.record_call(7, sha(70))
+    main_watch.run(GitHub([sha(1)], {7: {"merge": sha(5 << 120), "by": BOT, "head": sha(70), "base": "other"}}), BOT, NOW)
+    item = main_watch.attention(NOW)[0]
+    assert "another branch" in item["title"] and item["kind"] == f"main_change {sha(5 << 120)[:12]}"
+    merge_authority.acknowledge(sha(5 << 120)[:12])
+    assert _titles() == []
+
+
+def test_a_pr_merged_at_another_head_settles_the_call(ledger):
+    merge_authority.record_call(7, sha(70))
+    gh = GitHub([sha(2), sha(1)], {7: {"merge": sha(2), "by": "semihbugrasezer", "head": sha(71)}})
+    main_watch.run(gh, BOT, NOW)
+    assert merge_authority.read_state()["merges"][f"7.{sha(70)}"]["state"] == "MERGED_OTHER_HEAD" and _titles() == []
+
+
+def test_unacknowledged_changes_are_never_dropped(ledger, monkeypatch):
+    monkeypatch.setattr(main_watch, "KEEP", 2)
+    chain = [sha(n << 120) for n in (4, 3, 2)] + [sha(1)]
+    assert main_watch.run(GitHub(chain, {}), BOT, NOW) == {"error": "Degraded"}
+    main_watch.run(GitHub(chain[1:], {}), BOT, NOW)
+    merge_authority.acknowledge(chain[2][:12])
+    assert main_watch.run(GitHub(chain, {}), BOT, NOW)["problems"] == 1                      # room again: the check goes on
+    assert [p["commit"] for p in merge_authority.read_state()["problems"]] == [chain[1][:12], chain[0][:12]]
+
+
+def test_a_database_error_never_ends_the_watch(monkeypatch):
+    from app import stage_c_merge_host as host
+    passes = []
+
+    def watch(on_unrevoked):
+        passes.append(1)
+        on_unrevoked("2026-12-22T00:00:00+00:00", "HTTP 500", True)
+        return {}
+
+    def down():
+        raise RuntimeError("database down")
+
+    def sleep(seconds):
+        if len(passes) == 2:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(ex, "watch_pass", watch)
+    monkeypatch.setattr(host, "SessionLocal", down)
+    monkeypatch.setattr(host.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        host._watch()
+    assert len(passes) == 2

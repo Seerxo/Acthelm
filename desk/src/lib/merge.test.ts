@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { canAuthorize, mainChange, reviewProblem, mergeBody, mergeNeedsYou, nextStep, readyHead, revokeOutcome } from "./merge.ts"
+import { canAuthorize, mainBaseline, mainChange, reviewProblem, mergeBody, mergeNeedsYou, nextStep, readyHead, revokeOutcome } from "./merge.ts"
 
 const H = "a".repeat(40)
 const ctx = (stage: string, commit: unknown = H) => ({ improvement: { stage, history: [
@@ -65,4 +65,11 @@ test("a merge is offered only with the merge host's reviews of this very head", 
 test("only a main change can be acknowledged", () => {
   assert.equal(mainChange("main_change 0123456789ab"), "0123456789ab")
   for (const x of ["main_watch", "main_change 01", null, 5]) assert.equal(mainChange(x), null)
+})
+
+test("a new baseline names both exact commits", () => {
+  const c = "c".repeat(40)
+  assert.deepEqual(mainBaseline(`main_baseline ${c} ${H}`), { checked: c, head: H })
+  for (const x of ["main_watch", `main_change ${H.slice(0, 12)}`, `main_baseline ${c}`, `main_baseline None ${H}`, null])
+    assert.equal(mainBaseline(x), null)
 })

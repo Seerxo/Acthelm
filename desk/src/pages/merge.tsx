@@ -50,7 +50,7 @@ export function MergePanel({ taskKey, context }: { taskKey: string; context: unk
       {head !== null && <p className="font-mono text-xs break-all">{head}</p>}
       {evidence?.pr != null && <a className="text-xs underline" href={`https://github.com/Seerxo/Acthelm/pull/${evidence.pr}`} target="_blank" rel="noreferrer">PR #{evidence.pr} on GitHub</a>}
       {head !== null && <div className="grid gap-1 text-xs" aria-label="Merge host reviews">
-        {evidence?.reviews.map(r => <div key={r.provider}><span className="font-medium">{r.provider}: {r.verdict ?? "no verdict yet"}</span>
+        {evidence?.reviews.map(r => <div key={r.provider}><span className="font-medium">{r.provider}: {r.verdict ?? r.why ?? "no verdict yet"}</span>
           {r.findings?.map((f, i) => <p key={i} className="text-muted-foreground">{f}</p>)}</div>)}
         {judged && <p className="text-muted-foreground">Reviewed against: {judged.objective} · {judged.success_criteria}</p>}
         {problem && <p className="text-destructive">{problem}</p>}

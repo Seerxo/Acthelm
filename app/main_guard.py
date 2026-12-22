@@ -20,11 +20,19 @@ REPOSITORY = "Seerxo/Acthelm"
 BRANCH = "main"
 FOUNDERS = frozenset({"semihbugrasezer"})
 CHECKPOINT = "main-guard"
-MAX_WALK = 50
+MAX_WALK, MAX_PAGES = 50, 10                    # commits per page, pages: branch commits of a merge count too
 
 
 class Degraded(Exception):
     pass
+
+
+class Unlinked(Degraded):
+    """main's history does not lead back to the last checked head. `head` is main now."""
+
+    def __init__(self, head: str, message: str):
+        super().__init__(message)
+        self.head = head
 
 
 def check(fetch, last_head: str | None, app_merge=None) -> tuple[str, list[str]]:
@@ -34,14 +42,20 @@ def check(fetch, last_head: str | None, app_merge=None) -> tuple[str, list[str]]
     if not isinstance(commits, list) or not commits:
         raise Degraded("no commits returned for main")
     by_sha = {c["sha"]: c for c in commits}
-    head = commits[0]["sha"]
+    head, page = commits[0]["sha"], 1
     if last_head is None or head == last_head:
         return head, []                       # first run records a baseline; no movement, nothing to judge
     chain, sha = [], head
     while sha != last_head:
+        while sha is not None and sha not in by_sha and page < MAX_PAGES:   # older pages of the same head
+            page += 1
+            more = fetch(f"/repos/{REPOSITORY}/commits?sha={head}&per_page={MAX_WALK}&page={page}")
+            if not isinstance(more, list) or not more:
+                break
+            by_sha.update({c["sha"]: c for c in more})
         commit = by_sha.get(sha)
         if commit is None:
-            raise Degraded(f"previous head {last_head[:12]} not within the last {MAX_WALK} commits "
+            raise Unlinked(head, f"previous head {last_head[:12]} not within the last {len(by_sha)} commits "
                            "(history rewritten or too many commits): main must be checked by hand")
         chain.append(sha)
         sha = (commit.get("parents") or [{}])[0].get("sha")

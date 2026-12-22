@@ -34,7 +34,8 @@ import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app import (approval_identity, audit, enums, main_watch, merge_authority, merge_review, models, repo_guardian_github, stage_c,
@@ -61,6 +62,8 @@ APP_COOLDOWN = timedelta(minutes=5)                   # after an App auth failur
 HEARTBEAT_FRESH = timedelta(minutes=3)
 READ_CHECK = timedelta(minutes=10)                    # an idle host proves its read token this often
 ACTOR = "stage-c-merge-executor"
+ROW_LOCK_WAIT = "5s"
+BASE_READ_TIMEOUT = 15                       # two such reads are made while the ledger lock is held (merge_authority.LOCK_WAIT)
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _KEY = re.compile(r"^TASK-\d{1,6}$")
 
@@ -144,6 +147,13 @@ def _signed(v: dict, number: int | None) -> bool:
             and number is not None and v.get("pr_number") == number)
 
 
+def _bound_locks(db: Session) -> None:
+    """A row lock another session holds is waited for a bounded time in this transaction, then OperationalError: a
+    compromised worker holding one cannot keep a revocation, a grant or the merge host waiting."""
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(select(func.set_config("lock_timeout", ROW_LOCK_WAIT, True)))
+
+
 def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founder: str, ttl: timedelta = timedelta(minutes=15),
                 now: datetime | None = None) -> dict:
     """The verified founder's merge authority for exactly `head`. `typed` is the head the founder typed (merge-pr's
@@ -153,6 +163,9 @@ def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founde
     try:
         with merge_authority.lock():                  # before the row locks, until the commit: never beside a withdrawal
             return _issue_row(db, task, head, typed, founder=founder, ttl=ttl, now=_now(now))
+    except OperationalError:
+        db.rollback()
+        raise ValueError("the task is locked by another operation; nothing was authorized, try again") from None
     except merge_authority.Unavailable as exc:
         raise ValueError(f"the merge authorization cannot be recorded: {exc}") from None
 
@@ -161,6 +174,7 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
     if not _KEY.fullmatch(task.key or "") or not _SHA.fullmatch(head or "") or typed != head \
             or not timedelta(0) < ttl <= GRANT_MAX_TTL:
         raise ValueError("a merge grant needs the exact 40-hex head typed again, and a ttl up to 30 minutes")
+    _bound_locks(db)
     db.refresh(task, with_for_update=True)
     if task.status != enums.TaskStatus.REVIEW or ready_head(task) != head:
         raise ValueError("the task is not READY_TO_MERGE for that exact head")
@@ -185,6 +199,8 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
     if any(kind == "called" for _, kind in merge_authority.records(task.key)):
         raise ValueError("a merge call was already made for this task, whatever the database says; no new grant is "
                          "accepted (close the PR and continue in a new task)")
+    if (value["pr_number"], head) in merge_authority.calls():
+        raise ValueError("a merge call was already made for this PR at this head, under another task; no new grant is accepted")
     merge_authority.withdraw(task.key)                # a newer grant replaces every older one, in the ledger too
     merge_authority.record(task.key, value["signature"], "issued")
     if row is None:
@@ -225,16 +241,23 @@ def _retire(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
 
 def revoke_grant(db: Session, task_key: str, *, actor: str, reason: str = "revoked") -> bool:
     """The withdrawal is recorded in the merge authority ledger first (the worker cannot undo it there), then in the
-    database. If the ledger cannot be written the database is still updated, and Unavailable is raised."""
+    database. It is written before waiting for any lock, so a merge host that is itself still waiting for one sees it at its
+    last check, and again under the ledger's lock, for a grant issued meanwhile. If the ledger cannot be written or locked,
+    or the row stays locked, Unavailable is raised (after the database was updated, in the first case)."""
     if not isinstance(actor, str) or not (approval_identity.is_founder_id(actor) or actor.startswith("operator:")):
         raise PermissionError("revocation needs a verified founder or operator identity")
     try:
-        with merge_authority.lock():
-            withdrawn = merge_authority.withdraw(task_key)
-            return _revoke_row(db, task_key, actor=actor, reason=reason) or withdrawn
-    except merge_authority.Unavailable:
-        _revoke_row(db, task_key, actor=actor, reason=reason)
-        raise
+        try:
+            early = merge_authority.withdraw(task_key)
+            with merge_authority.lock():
+                withdrawn = merge_authority.withdraw(task_key) or early
+                return _revoke_row(db, task_key, actor=actor, reason=reason) or withdrawn
+        except merge_authority.Unavailable:
+            _revoke_row(db, task_key, actor=actor, reason=reason)
+            raise
+    except OperationalError:
+        db.rollback()
+        raise merge_authority.Unavailable("the task is locked by another operation in the database") from None
 
 
 def _revoke_row(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
@@ -246,6 +269,7 @@ def _revoke_row(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
     if (attempt_of(db, task_key) or {}).get("pr_state") == "closed" and approval_identity.is_founder_id(actor) \
             and _retire(db, task_key, actor=actor, reason=reason):
         return True
+    _bound_locks(db)
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == key).with_for_update()
                     .execution_options(populate_existing=True))
     if row is None or not isinstance(row.value, dict):
@@ -309,7 +333,7 @@ def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None
         return "merge_grant_consumed"
     if now >= expires:
         return "merge_grant_expired"
-    return merge_authority.denial(task.key, v["signature"]) or merge_review.denial(task, _number(task), head)
+    return merge_authority.denial(task.key, v["signature"], _number(task), head) or merge_review.denial(task, _number(task), head)
 
 
 # ---------------------------------------------------------------- the merge attempt (durable, written before the call)
@@ -344,6 +368,7 @@ def _grant_row(db: Session, task_key: str, *, lock: bool = False):
     held without the task lock while one is written."""
     q = select(models.ControlState).where(models.ControlState.key == KEY_PREFIX + task_key)
     if lock:
+        _bound_locks(db)
         db.execute(select(models.Task.id).where(models.Task.key == task_key).with_for_update())
         q = q.with_for_update()
     return db.scalar(q.execution_options(populate_existing=True))
@@ -380,7 +405,7 @@ def _late_denial(v: dict, number: int, head: str, now: datetime | None, spend_id
         return "merge_grant_revoked"
     if expires is None or _now(now) >= expires:
         return "merge_grant_expired"
-    return merge_authority.denial(str(v.get("task_key")), v["signature"])
+    return merge_authority.denial(str(v.get("task_key")), v["signature"], number, head)
 
 
 def _spend(db: Session, task: models.Task, head: str, now: datetime | None, login: str, authorization_id,
@@ -388,6 +413,7 @@ def _spend(db: Session, task: models.Task, head: str, now: datetime | None, logi
     """Spend the grant once and record the attempt, in the caller's transaction, under the TASK row lock and then the
     grant row lock (the one order used everywhere). The task lock serializes with the Stage C worker, which judges a PR
     only under that lock and skips it once an attempt exists: so the worker never sees this merge without the attempt."""
+    _bound_locks(db)
     locked = db.scalar(select(models.Task).where(models.Task.id == task.id).with_for_update()
                        .execution_options(populate_existing=True))
     imp = ((locked.context or {}).get("improvement") or {}) if locked is not None else {}
@@ -420,6 +446,26 @@ def gh_merge(number: int, head: str, token: str, run=subprocess.run) -> tuple[in
         return out.returncode, "merge call finished"          # output may carry secrets: never surfaced
     except (OSError, subprocess.SubprocessError):
         return 124, "merge call did not finish"
+
+
+def read_base(number: int, head: str, token: str, run=subprocess.run) -> str:
+    """The commit where `head` leaves main now, read right before the merge call with that call's own token. Raises
+    ValueError when the PR is no longer open at `head` against main, RuntimeError when GitHub cannot be read."""
+    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C", "GH_TOKEN": token,
+           "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
+
+    def get(path: str, jq: str):
+        try:
+            out = run(["gh", "api", "--method", "GET", f"repos/{stage_c_merge_gate.REPOSITORY}/{path}", "--jq", jq],
+                      capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=BASE_READ_TIMEOUT)
+            if out.returncode == 0:
+                return json.loads(out.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        raise RuntimeError("GitHub base read failed")
+    if get(f"pulls/{int(number)}", "[.state, .base.ref, .head.sha]") != ["open", main_watch.main_guard.BRANCH, head]:
+        raise ValueError("the PR is no longer open at this head against main")
+    return get(f"compare/main...{head}", "[.merge_base_commit.sha]")[0]
 
 
 def _with_read_token(ask, permissions, mint_fn, revoke_fn, run, on_unrevoked):
@@ -756,9 +802,27 @@ def _settle(db: Session, task: models.Task, number: int, head: str, facts, *, no
     return {"outcome": "UNKNOWN" if a.get("state") == "IN_FLIGHT" else a.get("state", "UNKNOWN")}
 
 
+LOCKED = "the task or its grant is locked by another operation in the database"
+
+
+def _moved(task_key: str, number: int, head: str, token: str, base_fn) -> str | None:
+    """None only while the branch still leaves main where the reviewed diff starts. If main has taken part of the branch
+    since, git merges from a later base than the reviewed one, and the merge can undo what the reviewers never saw. What
+    remains is a move of main by someone else in the moment between this read and the call."""
+    try:
+        base = base_fn(number, head, token)
+        if base != merge_review.reviewed_base(task_key, head):
+            return "main has taken part of this branch since the review: the merge would not bring the reviewed change"
+    except ValueError as exc:
+        return str(exc)
+    except (RuntimeError, merge_authority.Unavailable) as exc:
+        return f"the merge base could not be checked ({str(exc)[:120]})"
+    return None
+
+
 def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merge_fn=None, mint_fn=None, revoke_fn=None,
-             sleep=time.sleep, now: datetime | None = None) -> dict:
-    facts_fn = facts_fn or read_facts
+             base_fn=None, sleep=time.sleep, now: datetime | None = None) -> dict:
+    facts_fn, base_fn = facts_fn or read_facts, base_fn or read_base
     mint_fn = mint_fn or stage_c_merge_app.installation_token
     revoke_fn = revoke_fn or stage_c_merge_app.revoke_installation_token
     gate = stage_c_merge_gate
@@ -809,7 +873,11 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             db.commit()
             return {"outcome": "APP_AUTH_FAILED", "reason": "the installation token is about to expire"}
         spend_id = secrets.token_hex(8)                          # binds this pass to the grant and attempt it spends
-        if (denial := _spend(db, task, head, now, login, receipt["authorization_id"], spend_id)) is not None:
+        try:
+            denial = _spend(db, task, head, now, login, receipt["authorization_id"], spend_id)
+        except OperationalError:                                 # nothing is spent
+            denial = LOCKED
+        if denial is not None:
             db.rollback()
             return {"outcome": "NO_AUTHORITY", "reason": denial}
         spent = _grant_row(db, task.key).value["signature"]      # this pass's grant: the only one it writes records for
@@ -826,27 +894,32 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
                 authority.enter_context(merge_authority.lock())
             except merge_authority.Unavailable as exc:
                 late = str(exc)
-        if late is None:
-            # The last re-check, under the TASK row lock (re-read from the database), then the grant lock; nothing is
-            # committed until the call returns, so neither the task's approval and delivery evidence nor the grant
-            # can change between this decision and the call.
-            locked = db.scalar(select(models.Task).where(models.Task.id == task.id).with_for_update()
-                               .execution_options(populate_existing=True))
-            imp = ((locked.context or {}).get("improvement") or {}) if locked is not None else {}
-            if locked is None or locked.status != enums.TaskStatus.REVIEW or imp.get("stage") != "READY_TO_MERGE" \
-                    or ready_head(locked) != head:
-                late = "the task is no longer ready to merge at this head"
-            else:
-                try:
-                    again = gate.authorize(db, locked, number, head, facts_now, via=ACTOR, commit=False)
-                    late = ("authorization changed" if again["authorization_id"] != receipt["authorization_id"]
-                            else merge_review.denial(locked, number, head))
-                except ValueError as exc:
-                    late = str(exc)[:300]
-        # Last: the grant itself, under its row lock; both locks are then held through the call (revocation waits).
-        # The authority ledger's lock is held with them, so a withdrawal waits even if the database locks are broken.
-        granted = _grant_row(db, task.key, lock=True).value
-        late = late or _late_denial(granted, number, head, now, spend_id)
+        try:
+            if late is None:
+                # The last re-check, under the TASK row lock (re-read from the database), then the grant lock; nothing is
+                # committed until the call returns, so neither the task's approval and delivery evidence nor the grant
+                # can change between this decision and the call.
+                _bound_locks(db)
+                locked = db.scalar(select(models.Task).where(models.Task.id == task.id).with_for_update()
+                                   .execution_options(populate_existing=True))
+                imp = ((locked.context or {}).get("improvement") or {}) if locked is not None else {}
+                if locked is None or locked.status != enums.TaskStatus.REVIEW or imp.get("stage") != "READY_TO_MERGE" \
+                        or ready_head(locked) != head:
+                    late = "the task is no longer ready to merge at this head"
+                else:
+                    try:
+                        again = gate.authorize(db, locked, number, head, facts_now, via=ACTOR, commit=False)
+                        late = ("authorization changed" if again["authorization_id"] != receipt["authorization_id"]
+                                else merge_review.denial(locked, number, head) or _moved(task.key, number, head, app_token, base_fn))
+                    except ValueError as exc:
+                        late = str(exc)[:300]
+            # Last: the grant itself, under its row lock; both locks are then held through the call. A withdrawal is in the
+            # ledger before it waits for them, so it is seen here or it waits until the call returned.
+            granted = _grant_row(db, task.key, lock=True).value
+            late = late or _late_denial(granted, number, head, now, spend_id)
+        except OperationalError:
+            db.rollback()
+            late = LOCKED
         if late is None:
             try:
                 merge_authority.record_call(number, head)               # both durable before the call
@@ -854,9 +927,13 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             except merge_authority.Unavailable as exc:
                 late = str(exc)
         if late is not None:                                     # no call was made: settled, not merged
-            row = _grant_row(db, task.key, lock=True)
             with contextlib.suppress(merge_authority.Unavailable):   # spent without a call: never usable again either
                 merge_authority.record(task.key, spent, "void")
+            try:
+                row = _grant_row(db, task.key, lock=True)
+            except OperationalError:                             # still locked: the attempt stays open and shown
+                db.rollback()
+                return {"outcome": "REFUSED", "reason": late, "grant_spent": True}
             mine = ((row.value or {}).get("attempt") or {}).get("spend_id") == spend_id
             if mine and ((row.value or {}).get("attempt") or {}).get("state") == "IN_FLIGHT":   # never another grant's
                 _set_attempt(db, row, task, state="NOT_MERGED", no_call=True, settled_at=_now(now).isoformat(),
@@ -885,6 +962,17 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
                      after={"pr_number": number, "head_sha": head, "rc": rc})
         db.commit()
     return {**out, "rc": rc, "called": True}
+
+
+def _note_refusal(db: Session, task_key: str, outcome: str, reason: str, now: datetime | None) -> None:
+    """Why a live grant was not used, kept on it for the Desk. A row someone else holds never ends the pass."""
+    try:
+        g = _grant_row(db, task_key, lock=True)
+        if g is not None and isinstance(g.value, dict) and g.value.get("consumed_at") is None:
+            g.value = {**g.value, "last_refusal": {"outcome": outcome, "reason": reason, "at": _now(now).isoformat()}}
+        db.commit()
+    except OperationalError:
+        db.rollback()
 
 
 def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = None) -> list[dict]:
@@ -938,10 +1026,7 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
             head = ready_head(task)
             denial = grant_denial(db, task, head, now) if head is not None else "merge_grant_head_mismatch"
             if denial in UNTRUSTED and (v.get("last_refusal") or {}).get("outcome") != denial:
-                g = _grant_row(db, task.key, lock=True)           # never merged under, and never skipped silently
-                g.value = {**g.value, "last_refusal": {"at": _now(now).isoformat(), "outcome": denial, "reason":
-                           UNTRUSTED[denial]}}
-                db.commit()
+                _note_refusal(db, task.key, denial, UNTRUSTED[denial], now)   # never merged under, never skipped silently
             if cooling or calls >= MAX_PER_TICK or denial is not None:
                 continue
         try:
@@ -955,12 +1040,7 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
         out.append({"task": task.key, **result})
         if a is None and not result.get("called") and result["outcome"] not in ("MERGED", "MERGED_ELSEWHERE"):
             # A live grant the host could not use this pass: kept on the grant, so the Desk says why nothing merged.
-            g = _grant_row(db, task.key, lock=True)
-            if g is not None and isinstance(g.value, dict) and g.value.get("consumed_at") is None:
-                g.value = {**g.value, "last_refusal": {"outcome": result["outcome"],
-                                                       "reason": str(result.get("reason") or "")[:200],
-                                                       "at": _now(now).isoformat()}}
-            db.commit()
+            _note_refusal(db, task.key, result["outcome"], str(result.get("reason") or "")[:200], now)
         if a is None and result.get("called"):
             calls += 1
         if result["outcome"] == "APP_AUTH_FAILED":
@@ -990,24 +1070,33 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
 
 def read_diff(number: int, head: str, *, mint_fn=None, revoke_fn=None, run=subprocess.run, on_unrevoked=None) -> tuple[str, str]:
     """(base, diff): the complete change from `base`, where the branch left main, to `head`, asked by commit SHA. By PR
-    number, a head swapped during the read and then restored would have another change reviewed. `head` may only add to
-    main, so what is reviewed is what the merge brings, less anything main has taken from it since. Raises if GitHub's
-    file list and the diff do not agree, or the list may be cut (GitHub stops at 300 files)."""
+    number, a head swapped during the read and then restored would have another change reviewed. The branch must be a plain
+    line of commits from `base` (a merge commit in it makes the base ambiguous), or Unreviewable; _moved checks before the
+    call that `base` is still where it leaves main. The diff is GitHub's bytes, no line ending translated. Raises if
+    GitHub's file list and the diff do not agree, or the list may be cut (GitHub stops at 300 files)."""
     if not _SHA.fullmatch(head):
         raise ValueError("invalid head sha")
 
     def ask(bound):
-        def get(span: str, *args) -> str:
+        def get(span: str, *args) -> bytes:
             out = bound(["gh", "api", "--method", "GET", *args, f"repos/{stage_c_merge_gate.REPOSITORY}/compare/{span}"],
-                        capture_output=True, text=True, timeout=60)
+                        capture_output=True, timeout=60)
             if out.returncode:
                 raise RuntimeError("GitHub diff read failed")
             return out.stdout
         base = json.loads(get(f"main...{head}"))["merge_base_commit"]["sha"]
         if not _SHA.fullmatch(base or ""):
             raise RuntimeError("GitHub's comparison names no base")
-        files = json.loads(get(f"{base}...{head}"))["files"]
-        diff = get(f"{base}...{head}", "-H", "Accept: application/vnd.github.diff")
+        span = json.loads(get(f"{base}...{head}"))
+        files, commits = span["files"], span["commits"]
+        if not 0 < len(commits) == span["total_commits"]:
+            raise merge_review.Unreviewable("the branch has too many commits to list")
+        if any(len(c["parents"]) != 1 for c in commits):
+            raise merge_review.Unreviewable("the branch contains a merge commit; rebase it onto main")
+        try:
+            diff = get(f"{base}...{head}", "-H", "Accept: application/vnd.github.diff").decode()
+        except UnicodeDecodeError:
+            raise merge_review.Unreviewable("the change is not UTF-8 text") from None
         if not 0 < len(files) < COMPARE_FILES or len(re.findall(r"(?m)^diff --git ", diff)) != len(files):
             raise RuntimeError("GitHub's diff is not shown to be complete")
         return base, diff
@@ -1038,26 +1127,34 @@ def watch_pass(*, now: datetime | None = None, mint_fn=None, revoke_fn=None, run
 
 
 def review_pass(db: Session, reviewers: dict, *, diff_fn=None, now: datetime | None = None) -> dict | None:
-    """The merge host's own review (merge_review) of the first ready head that lacks one. None when there is none."""
+    """The merge host's own review (merge_review) of ready heads that lack one, the longest untried first, until one got a
+    verdict: a head that cannot be reviewed never holds up the others. Why a head got none is kept in the ledger for the
+    Desk. None when no head lacks a review; otherwise the last one tried."""
     from app import control
     if not enabled() or control.agents_paused(db):
         return None
     unrevoked = []
     diff_fn = diff_fn or (lambda number, head: read_diff(number, head, on_unrevoked=lambda *a: unrevoked.append(a)))
+    last = None
     try:
+        waiting = []
         for task in db.scalars(select(models.Task).where(models.Task.status == enums.TaskStatus.REVIEW)
                                .order_by(models.Task.id)).all():
             head, number = ready_head(task), _number(task)
-            if head is None or number is None or merge_review.denial(task, number, head) != "merge_review_missing":
-                continue
+            if head is not None and number is not None and merge_review.denial(task, number, head) == "merge_review_missing":
+                waiting.append((str((merge_authority.read_try(task.key, head) or {}).get("at") or ""), task.id, task, head, number))
+        for _, _, task, head, number in sorted(waiting, key=lambda w: w[:2]):
             checks = "CI success is verified on GitHub for this exact commit before any merge."
             try:
                 out = merge_review.obtain(task, number, head, checks, diff_fn, reviewers, _now(now))
             except Exception as exc:  # noqa: BLE001 - this head has no review yet; the next one is still tried
                 log.warning("no review for %s (%s)", task.key, type(exc).__name__)
-                continue
-            return {"task": task.key, "head": head, **out}
-        return None
+                out = {p: f"NO_VERDICT (the change could not be read or recorded: {type(exc).__name__})" for p in merge_review.PROVIDERS}
+            merge_authority.write_try(task.key, head, {"at": _now(now).isoformat(), "out": out})
+            last = {"task": task.key, "head": head, **out}
+            if any(v in ("APPROVE", "REJECT") for v in out.values()):
+                break
+        return last
     finally:
         for warning in unrevoked:
             _warn_read_token(db, *warning)

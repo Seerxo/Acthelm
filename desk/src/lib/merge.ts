@@ -28,7 +28,7 @@ export const mergeNeedsYou = (needs: unknown, taskKey: string): boolean => Array
 /** Authorize is offered only when the typed text is exactly the head shown. */
 export const canAuthorize = (head: string | null, typed: string): boolean => head !== null && typed.trim() === head
 
-export interface MergeReview { provider: string; verdict: "APPROVE" | "REJECT" | null; findings?: string[] | null; base?: string; at?: string
+export interface MergeReview { provider: string; verdict: "APPROVE" | "REJECT" | null; findings?: string[] | null; why?: string | null; base?: string; at?: string
   contract?: { objective: string | null; success_criteria: string | null } }
 export interface MergeEvidence { pr: number | null; head: string | null; reviews: MergeReview[]; denial: string | null
   calls: { head: string; state: string; by?: string | null; commit?: string | null }[] }
@@ -48,6 +48,12 @@ export const reviewProblem = (e: MergeEvidence | null, head: string | null): str
 /** The commit a "main changed" warning is about (app/main_watch.py), so it can be acknowledged; null for any other item. */
 export const mainChange = (evidence: unknown): string | null =>
   typeof evidence === "string" ? /^main_change ([0-9a-f]{12})$/.exec(evidence)?.[1] ?? null : null
+
+/** The checked commit and the head a "history does not lead back" warning names, so the founder can accept that head. */
+export const mainBaseline = (evidence: unknown): { checked: string; head: string } | null => {
+  const m = typeof evidence === "string" ? /^main_baseline ([0-9a-f]{40}) ([0-9a-f]{40})$/.exec(evidence) : null
+  return m ? { checked: m[1], head: m[2] } : null
+}
 
 export const mergeBody = (head: string, typed: string, minutes = 15) => ({ head_sha: head, typed_head: typed.trim(), minutes })
 

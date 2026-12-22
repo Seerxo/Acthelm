@@ -7,11 +7,17 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
 
 0. beforehand, the merge host's OWN review (`app/merge_review.py`): it reads the complete change from GitHub by base and
    head commit, asks Claude and Codex over a network the worker is not on, and records each verdict in the ledger. Both
-   must approve; a rejection is final for that head. Without it no grant is issued and no merge is made;
+   must approve; a rejection is final for that task and head. Without it no grant is issued and no merge is made. A change
+   the reviewers cannot see completely is never reviewed: a merge commit in the branch, a binary or non-UTF-8 file, a bare
+   carriage return, or one that is too large. The Merge panel says why a head has no verdict yet;
 1. grant: present, for this head, not expired, not revoked, not spent, and its issuer matches the audited founder grant;
 2. `stage_c_merge_gate.authorize` on live GitHub facts: independent review APPROVE for that head, reviewer not the coder,
    CI success on the exact head, delivery evidence for that commit;
 3. mint one installation token (below); spend the grant; authorize again (same authorization id);
+   Then, holding the ledger lock and the row locks, read from GitHub that the PR is still open at that head against `main` and
+   that the branch still leaves `main` at the reviewed base. If `main` has taken part of the branch since, the reviewed diff is
+   not what a merge brings: refused, and it needs a new head. Do not merge anything else into `main` while a merge runs: a
+   move of `main` between that read and the call is not excluded;
 4. `gh pr merge --merge --match-head-commit <head>` with only that token in its environment, bounded by `timeout`;
 5. revoke the token; read the PR again; record `improvement.merge_completed` only if GitHub says merged at that head by
    the App's own login (history `merge_path: stage_c_merge_app`, `merged_by` the App). A timed-out call is UNKNOWN,
@@ -81,18 +87,20 @@ worker holding the database credential:
 | Write a merge grant, or change the PR, head, expiry or issuer of a real one | refused: the API signs each grant (`STAGE_C_MERGE_GRANT_KEY`, API and merge host only) and records it as issued |
 | Restore an older grant the founder replaced | refused: a new grant withdraws every older one of the task |
 | Undo a spend or a revocation, or swap the row while the founder revokes | refused: the ledger decides; a revocation voids every grant issued for the task, whatever the database says |
-| Erase an unresolved attempt to obtain a second grant | refused: a task with a recorded merge call never gets another grant or call |
+| Erase an unresolved attempt, or move it to another task, to obtain a second grant | refused: a task, or a PR at a head, with a recorded merge call never gets another grant or call |
+| Hold the task's or grant's row lock while the founder revokes | the withdrawal is already in the ledger, where the merge host reads it last; every row lock wait ends after 5 seconds |
 | Write a spent grant and an open attempt, so that a merge by the App is recorded as authorized | refused by the merge host: the App counts as the merger only if the ledger recorded the call for that signed grant, under the login the merge host itself signed; shown in Needs you |
 | Break the database lock held through the merge call | a revocation still waits: it takes the ledger's own lock |
 | Forge the recorded review or delivery evidence | no merge follows: the merge host relies on its own two reviews of that head, kept in the ledger (`tests/test_merge_review.py`) |
 | Change the objective or criteria after the review | refused: the record keeps the reviewed text, checked again under the task lock before the call; the Desk shows the founder that text |
-| Hide a merge call or a change of main from the Desk | shown anyway: the merge host checks main and every call on GitHub, keeps the result in the ledger, and the API reads it from there (`app/main_watch.py`); a check that stops is shown after 45 minutes |
+| Hide a merge call or a change of main from the Desk | shown anyway: the merge host checks main and every call on GitHub, keeps the result in the ledger, and the API reads it from there (`app/main_watch.py`); a check that stops is shown after 45 minutes. If `main` was rewritten, or moved further than 500 commits, the Desk asks you to accept its current head as the new start |
 | Write a task's merge history directly | possible, and not evidence: the authoritative history is GitHub's answer for each call in the ledger, shown in the task's Merge panel |
 | Edit the objective or criteria BEFORE the review | not prevented: the founder reads the reviewed text in the Merge panel before typing the head |
 
 The directory is 10004:10004 0700. The merge host is uid 10004; the API container runs as root with default capabilities, so
 it can write there (`tests/test_stage_c_merge_isolation.py` holds it to that). Issuing, revoking and the merge call each hold
-the ledger's lock, taken before any row lock, until their database half is committed.
+the ledger's lock, taken before any row lock, until their database half is committed; a revocation is written to the ledger
+once before it waits for that lock, and again under it.
 No directory, or any error: no grant is issued, no call is made; a revocation is applied to the database and reported as
 incomplete (503). A lost directory voids unspent grants. Do not empty it: it is the only record the worker cannot change.
 The merge host runs as its own uid 10004 (no other service, the coder included, uses it) in its own container and
@@ -153,7 +161,8 @@ the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing on
    `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
    `ENABLE_STAGE_C_MERGE_EXECUTOR=false` and start `company-stage-c-merge` with the `stage-c-merge` profile.
    When the merge host runs, remove the `app.main_guard` line from the host's cron: that check runs in the worker, accepts
-   only the founder as merger and would report every App merge. The merge host's own check replaces it, enabled or not.
+   only the founder as merger and would report every App merge. The merge host's own check replaces it, enabled or not,
+   but it reports in the Desk only: the removed line's Telegram alert has no replacement.
 4. Verify before enabling: a merge attempt without the grant does nothing; with the key absent the executor refuses
    (the read token cannot be minted first: the grant stays unspent and the Desk shows the merge host
    `github_unreadable`); a revoked token is rejected by GitHub; with the executor enabled and no grant, the Desk shows

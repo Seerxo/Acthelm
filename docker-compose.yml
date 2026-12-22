@@ -223,8 +223,8 @@ services:
 
   # Stage B model runtime (app/reasoner.py). The provider CLIs and their logins live here,
   # away from the worker's DATABASE_URL, Telegram and GitHub tokens: not on the database
-  # network, no control-plane secret, no Docker socket, no published port. The worker is
-  # its only caller (reasoner-net). Own minimal image (Dockerfile `reasoner`), worker hardening.
+  # network, no control-plane secret, no Docker socket, no published port. Its callers are
+  # the worker (reasoner-net) and the merge host (merge-review-net). Own minimal image (Dockerfile `reasoner`), worker hardening.
   company-reasoner:
     build:
       context: .

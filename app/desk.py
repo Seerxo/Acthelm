@@ -354,7 +354,7 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
     if paused:
         add("OTHER", "info", "Agents are paused", "Autonomous execution is stopped by founder control.",
             "all agents", None, "control: agents_paused", "Resume when ready", "overview")
-    return sorted(items, key=lambda x: (x["rank"], x["since"] or ""))
+    return sorted(items, key=lambda x: (x["rank"], str(x["since"] or "")))
 
 
 def _aware(value: datetime) -> datetime:
@@ -457,7 +457,12 @@ def runtime_view(db: Session, worker_view: dict) -> dict:
 def _merge_attention(db: Session) -> list[dict]:
     from app import main_watch, stage_c_merge_executor   # imported here: the executor imports the Stage C modules
     # main_watch reads the ledger only: rows a compromised worker erased or wrote cannot hide its warnings (blocker B).
-    return main_watch.attention() + stage_c_merge_executor.attention(db)
+    ledger = main_watch.attention()
+    try:
+        return ledger + stage_c_merge_executor.attention(db)
+    except (TypeError, ValueError, AttributeError, KeyError) as exc:       # malformed rows never take the ledger's warnings down
+        return ledger + [{"task": None, "kind": "merge_outcome", "title": "The merge records in the database are malformed",
+                          "why": type(exc).__name__, "since": None, "action": "Check the stage-c-merge rows of control_state"}]
 
 
 def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:

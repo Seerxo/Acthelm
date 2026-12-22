@@ -323,6 +323,12 @@ class MainAcknowledge(BaseModel):
     commit: str = Field(pattern=r"^[0-9a-f]{12}$")
 
 
+class MainBaseline(BaseModel):
+    """main's last checked commit, and the head the founder accepts in place of a history that leads back to it."""
+    checked: str = Field(pattern=r"^[0-9a-f]{40}$")
+    head: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
 class MergeRequest(BaseModel):
     """The founder's merge authority for exactly one head: the head, and the same head typed again (merge-pr's prompt)."""
     head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
