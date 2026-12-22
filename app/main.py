@@ -1204,7 +1204,7 @@ def stage_c_acceptance(request: Request, raw: dict | None = Body(default=None), 
     """The verified founder accepts the Stage C host for the deployed SHA, from the fresh all-PASS candidate the host
     wizard recorded. The body only carries the commit the founder was shown (a precondition, never the binding); the
     API and the worker must agree on the SHA and it must be that commit."""
-    who = approval_identity.require_founder(request)        # who first: a non-founder never learns what a body needs
+    who = approval_identity.require_founder(request)        # who first: a JSON object's fields are judged for the founder only
     try:
         body = schemas.StageCAccept.model_validate(raw or {})
     except ValidationError:

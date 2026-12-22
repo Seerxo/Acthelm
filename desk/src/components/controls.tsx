@@ -162,7 +162,7 @@ export function AuthorizeStageC({ task }: { task: { key: string; context: unknow
                 ["Expires", `${minutes} minutes after you confirm (the server starts the clock)`],
               ]} />
               {p.problem && <p className="text-destructive">Cannot authorize: {p.problem}.</p>}
-              {moved && <p className="text-destructive">The task's files or the deployed commit changed since this dialog opened. Close it and open it again to review the new scope.</p>}
+              {moved && !p.problem && <p className="text-destructive">The task's files or the deployed commit changed since this dialog opened. Close it and open it again to review the new scope.</p>}
               <label className="grid gap-1.5 text-muted-foreground"><span>Minutes (1–60)</span>
                 <Input type="number" min={1} max={60} value={minutes} onChange={e => setMinutes(Math.max(1, Math.min(60, Number(e.target.value) || 30)))} aria-label="Minutes" /></label>
               <label className="grid gap-1.5 text-muted-foreground"><span>Type <span className="font-mono text-foreground">{taskKey}</span> to authorize</span>
@@ -199,7 +199,7 @@ export function AcceptHost({ rt, onDone }: {
       onOpenChange={open => setShown(open ? p.sha : null)}
       description={<><p>Records your acceptance of the host's latest all-PASS check for the deployed commit. The server refuses if
         that check is missing, stale or for another commit.</p><p className="break-all font-mono text-xs text-foreground">{shown ?? p.sha}</p>
-        {moved && <p className="text-destructive">The deployed commit changed since this dialog opened. Close it and open it again.</p>}</>}
+        {moved && <p className="text-destructive">{p.problem ? `Cannot accept: ${p.problem}.` : "The deployed commit changed since this dialog opened. Close it and open it again."}</p>}</>}
       onConfirm={() => { if (moved || shown === null) return; setBusy(true); void act("/stage-c/acceptance", { expected_sha: shown }, "Stage C host accepted for the deployed commit")
         .then(ok => { if (ok) onDone() }).finally(() => setBusy(false)) }}>
       <Button size="sm" variant="outline" disabled={busy} className="h-9 w-fit">{busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}Accept host</Button>

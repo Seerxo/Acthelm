@@ -16,7 +16,7 @@ AUTO_ID_MAX = 20                   # longer automatic parametrize ids are shorte
 
 
 def pytest_make_parametrize_id(config, val, argname):
-    """A long parameter VALUE used as its own id (a 70-digit number, a YAML document, a command line) becomes a short
+    """A long str, bytes or int VALUE used as its own id (a 70-digit number, a YAML document, a command line) becomes a short
     readable prefix plus 40 bits of the value's SHA-256: printable, and the same in every run because it depends on the
     value alone. Were two values of one test ever to share it, pytest numbers them in parameter order. The test and its
     assertions are unchanged; only the `PASSED <id>` evidence line gets shorter (the launcher keeps only its file part)."""

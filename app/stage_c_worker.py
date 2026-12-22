@@ -267,8 +267,8 @@ def execute(db, task, spec, usable):
                 "run_id": None, "model_calls": 0, "blocked": "job_unfinished"}
     db.add(run)  # under the task row lock taken by owns_claim, committed with the authorization below
     db.flush()
-    # The files the grant is checked against, captured under the same lock: the attempt codes only these, and a later
-    # edit to the task makes the pre-publish check below stop it (WAITING_BEFORE_PUBLISH).
+    # The files the grant is checked against, captured under the same lock: the attempt codes only these, and if
+    # the task names other files at the pre-publish check below, that check stops it (WAITING_BEFORE_PUBLISH).
     granted_paths = tuple(task.context["stage_c"]["paths"])     # immutable: nothing downstream can change it
     denial = control.consume_write_authorization(db, task, os.environ.get("COMPANY_OS_GIT_SHA", ""), run.id)
     if denial:  # lost the authorization between selection and claim: undo the claim, spend nothing
@@ -385,9 +385,10 @@ def execute(db, task, spec, usable):
                     db.expire_all()
                     reason, _ = worker._admission_gate(db, task, {spec.key: spec},
                                                 allowed_statuses=(enums.TaskStatus.IN_PROGRESS,))
-                    # The files the grant verified under the claim lock (granted_paths): any edit to the task's
-                    # files since, by any session, stops publication: here, and again in before_publish under the
-                    # task row lock that is held through the push, so an edit cannot land in between.
+                    # The files the grant verified under the claim lock (granted_paths): if the task
+                    # names other files now, whoever changed them, publication stops: here, and again in before_publish
+                    # under the task row lock that is held through the push, so an edit cannot land in between. An edit
+                    # that was reverted before the check is the granted scope again.
                     def scope_moved():
                         return (tuple(control._task_paths(task) or ()) != granted_paths      # None if malformed
                                 or tuple(job.paths) != granted_paths

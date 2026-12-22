@@ -2365,8 +2365,8 @@ def test_a_malformed_scope_during_review_waits_and_never_raises(monkeypatch, tmp
         with _Session(db.get_bind()) as other:
             t = other.get(models.Task, task.id)
             ctx = {k: v for k, v in t.context.items() if k != "stage_c"}
-            t.context = ctx if scope is None else {**ctx, "stage_c": {**t.context["stage_c"], **scope}
-                                                    if scope else {}}
+            rest = {k: v for k, v in t.context["stage_c"].items() if k != "paths"}      # {}: only the paths key is gone
+            t.context = ctx if scope is None else {**ctx, "stage_c": {**rest, **scope}}
             other.commit()
         return out
     monkeypatch.setattr(stage_c_runner, "review", break_scope)

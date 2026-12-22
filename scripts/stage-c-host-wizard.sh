@@ -554,7 +554,7 @@ with SessionLocal() as db:
     control.record_acceptance_candidate(db, v["source_sha"], v["checks"], evidence="stage-c-host-wizard accept log")
 print("candidate recorded")'
   ev "candidate recorded"
-  (( ALL )) && say "Founder: open the Access-protected API and POST /stage-c/acceptance within 2 hours." \
+  (( ALL )) && say "Founder: open the Desk, Stage C page, and press Accept host within 2 hours." \
     || warn "not all checks passed: the founder cannot accept this candidate; fix the ✗ items and re-run 'accept'"
 fi
 say ""
