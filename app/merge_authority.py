@@ -6,18 +6,25 @@ and never changed or removed by this code; its existence is the whole statement:
   <task>.<grant signature>.issued   the API issued this grant
   <task>.<grant signature>.void     withdrawn (API), or refused after the spend without a call (merge host)
   <task>.<grant signature>.called   written before the merge call: a merge of this task may have been requested
-The directory is 10004:10004 0700 (the merge host's own uid); the API writes it as root. Only a record's existence is read,
-so the API's root-owned files need no shared mode.
+  <task>.<head>.<provider>.review   JSON: the verdict the merge host itself obtained for that head (app/merge_review.py)
+The directory is 10004:10004 0700 (the merge host's own uid); the API writes it as root. Only the merge host writes
+reviews and the API (root) reads them; of the API's root-owned records only the existence is read.
 No directory, or any error: no grant is issued and no merge call is made."""
 import contextlib
 import fcntl
+import json
 import os
 import re
+import secrets
 import time
 
 DIR_ENV = "STAGE_C_MERGE_AUTHORITY_DIR"
 LOCK_WAIT = 120                                   # longer than the bounded merge call the merge host holds the lock for
 _NAME = re.compile(r"^(TASK-\d{1,6})\.([0-9a-f]{64})\.(issued|void|called)$")
+
+
+_REVIEW = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.(claude|codex)\.review$")
+MAX_REVIEW = 256 * 1024
 
 
 class Unavailable(RuntimeError):
@@ -100,3 +107,47 @@ def withdraw(task_key: str) -> bool:
     for signature in live:
         record(task_key, signature, "void")
     return bool(live) and not any(kind == "called" for _, kind in seen)
+
+
+def write_review(task_key: str, head: str, provider: str, body: dict) -> None:
+    """Complete and durable when this returns, or absent. The first verdict for a head stays: it is never replaced."""
+    name, data = f"{task_key}.{head}.{provider}.review", json.dumps(body, sort_keys=True).encode()
+    if not _REVIEW.fullmatch(name) or len(data) > MAX_REVIEW:
+        raise Unavailable("not a review record")
+    fd, tmp = _open(), f".tmp-{secrets.token_hex(8)}"
+    try:
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(out, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            with contextlib.suppress(FileExistsError):
+                os.link(tmp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        finally:
+            os.unlink(tmp, dir_fd=fd)
+        os.fsync(fd)
+    except OSError as exc:
+        raise Unavailable(f"the review record was not written ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+
+
+def read_review(task_key: str, head: str, provider: str) -> dict | None:
+    """The recorded verdict, None when there is none. An unreadable or malformed record is Unavailable, never "none"."""
+    name = f"{task_key}.{head}.{provider}.review"
+    if not _REVIEW.fullmatch(name):
+        raise Unavailable("not a review record")
+    fd = _open()
+    try:
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as handle:
+            body = json.loads(handle.read(MAX_REVIEW + 1))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise Unavailable(f"the review record cannot be read ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+    if not isinstance(body, dict):
+        raise Unavailable("the review record is malformed")
+    return body

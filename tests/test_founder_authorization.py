@@ -669,3 +669,26 @@ def test_paths_bound_to_issue_audit(env):
         s.commit()
         assert control.pilot_authorization_denial(s, "TASK-0045", SHA) == "stage_c_authorization_invalid"
         assert control.consume_pilot_authorization(s, "TASK-0045", SHA, 9) == "stage_c_authorization_invalid"
+
+
+def test_grant_without_files_or_malformed_scope_is_void(env):
+    """A grant issued before grants named their files, and a task whose file list is not a list of distinct non-empty
+    names, authorize nothing, even when the audit row agrees."""
+    engine, _ = env
+    _issue(engine)
+    with Session(engine) as s:
+        row = s.get(models.ControlState, control.PILOT_AUTHORIZATION)
+        audited = s.scalars(select(models.AuditLog).where(models.AuditLog.action == "stage-c.authorization.issue")
+                            .order_by(models.AuditLog.id.desc())).first()
+        old = {k: v for k, v in row.value.items() if k != "paths"}
+        row.value, audited.after = old, {k: v for k, v in audited.after.items() if k != "paths"}
+        s.commit()
+        assert control.pilot_authorization_denial(s, "TASK-0045", SHA) == "stage_c_authorization_invalid"
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0045"))
+        for paths in ([""], [1], ["a", "a"], [], "app/main.py", None):
+            task.context = {"stage_c": {"paths": paths}}
+            s.commit()
+            assert control._task_paths(task) is None
+            with pytest.raises(control.ScopeChanged):
+                control.authorize_pilot(s, "TASK-0045", SHA, founder=row.updated_by, paths=paths)
+            s.rollback()

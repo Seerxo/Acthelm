@@ -1,0 +1,77 @@
+"""The review a merge relies on, obtained by the merge host itself (activation blocker A).
+
+The worker records its own review in the database, and a compromised worker can write any row there. So before a merge
+grant can be issued or used, the merge host reads the PR's diff for the exact head from GitHub, asks the reviewers through
+company-reasoner, and keeps each verdict in the merge authority ledger, which the worker cannot write.
+
+Both providers must approve. Which provider wrote the code is a database claim too; two approvals mean one of them is
+independent of the coder whoever that was. The objective and criteria also come from the database: the record keeps the
+text that was reviewed, a later edit of it voids the record, and the Desk shows the founder the recorded text.
+A first verdict is final for its head (a REJECT needs a new head); no verdict records nothing and is asked again."""
+import hashlib
+import json
+
+from app import merge_authority, stage_c_runner
+
+PROVIDERS = ("claude", "codex")
+MAX_DIFF = 400_000                                # characters; a larger change is not reviewable here, so not mergeable
+_UNSEEN = ("Binary files ", "GIT binary patch")   # content a diff does not show the reviewer
+
+
+def contract(task) -> dict:
+    return {"objective": task.objective or task.title, "success_criteria": task.success_criteria}
+
+
+def fingerprint(number: int, head: str, asked: dict, diff: str) -> str:
+    return hashlib.sha256(json.dumps([number, head, asked, diff], sort_keys=True).encode()).hexdigest()
+
+
+def denial(task, number: int | None, head: str) -> str | None:
+    """None only when every provider approved exactly this PR, head, objective and criteria."""
+    try:
+        for provider in PROVIDERS:
+            r = merge_authority.read_review(task.key, head, provider)
+            if r is None:
+                return "merge_review_missing"
+            if r.get("pr") != number or r.get("head") != head or r.get("contract") != contract(task):
+                return "merge_review_changed"
+            if r.get("verdict") != "APPROVE":
+                return "merge_review_rejected"
+    except merge_authority.Unavailable:
+        return "merge_authority_unavailable"
+    return None
+
+
+def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict, now) -> dict:
+    """Ask every provider that has no recorded verdict for this head. {provider: verdict, or why there is none}."""
+    out, todo = {}, []
+    for provider in PROVIDERS:
+        r = merge_authority.read_review(task.key, head, provider)
+        out[provider] = r.get("verdict") if r else None
+        if r is None:
+            todo.append(provider)
+    if not todo:
+        return out
+    diff = read_diff(number, head)                                     # raises unless GitHub shows exactly this head
+    if (not diff.strip() or len(diff) > MAX_DIFF
+            or any(line.startswith(_UNSEEN) for line in diff.splitlines())):
+        return {**out, **{p: "UNREVIEWABLE" for p in todo}}
+    asked = contract(task)
+    fp = fingerprint(number, head, asked, diff)
+    packet = {**asked, "fingerprint": fp, "checks": checks, "diff": diff}
+    for provider in todo:
+        try:
+            answer = reviewers[provider](packet)
+        except Exception as exc:  # noqa: BLE001 - no verdict; asked again on a later pass
+            out[provider] = f"NO_VERDICT ({type(exc).__name__})"
+            continue
+        if (not isinstance(answer, dict) or answer.get("verdict") not in ("APPROVE", "REJECT")
+                or answer.get("fingerprint") != fp):
+            out[provider] = "NO_VERDICT (invalid)"
+            continue
+        findings = [str(f)[:2000] for f in list(answer.get("findings") or [])[:20]]
+        merge_authority.write_review(task.key, head, provider, {
+            "pr": number, "head": head, "contract": asked, "fingerprint": fp, "verdict": answer["verdict"],
+            "findings": stage_c_runner._redact_items(findings), "provider": provider, "at": now.isoformat()})
+        out[provider] = answer["verdict"]
+    return out

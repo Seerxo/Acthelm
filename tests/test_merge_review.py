@@ -1,0 +1,76 @@
+"""Activation blocker A: the merge host's own review, kept where the worker cannot write."""
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from app import merge_authority, merge_review
+
+HEAD, NOW = "a" * 40, datetime(2026, 12, 22, tzinfo=timezone.utc)
+DIFF = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n"
+
+
+@pytest.fixture
+def task(tmp_path, monkeypatch):
+    monkeypatch.setenv(merge_authority.DIR_ENV, str(tmp_path))
+    return SimpleNamespace(key="TASK-0070", objective="fix x", title="t", success_criteria="x is b")
+
+
+def _says(verdict, seen=None):
+    def ask(packet):
+        if seen is not None:
+            seen.append(packet)
+        return {"verdict": verdict, "fingerprint": packet["fingerprint"], "findings": ["why"]}
+    return ask
+
+
+def _obtain(task, claude, codex, diff=DIFF):
+    return merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: diff, {"claude": claude, "codex": codex}, NOW)
+
+
+def test_both_providers_must_approve(task):
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_missing"
+    seen = []
+    assert _obtain(task, _says("APPROVE", seen), _says("APPROVE", seen)) == {"claude": "APPROVE", "codex": "APPROVE"}
+    assert [p["diff"] for p in seen] == [DIFF, DIFF]
+    assert merge_review.denial(task, 7, HEAD) is None
+
+
+def test_one_rejection_is_final_for_the_head(task):
+    _obtain(task, _says("APPROVE"), _says("REJECT"))
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_rejected"
+    assert _obtain(task, _says("APPROVE"), _says("APPROVE"))["codex"] == "REJECT"
+    merge_authority.write_review(task.key, HEAD, "codex", {"verdict": "APPROVE"})
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_rejected"
+
+
+def test_an_approval_covers_only_its_pr_head_and_contract(task):
+    _obtain(task, _says("APPROVE"), _says("APPROVE"))
+    assert merge_review.denial(task, 8, HEAD) == "merge_review_changed"
+    assert merge_review.denial(task, 7, "b" * 40) == "merge_review_missing"
+    task.success_criteria = "anything"
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_changed"
+
+
+def test_no_verdict_records_nothing_and_is_asked_again(task):
+    def down(packet):
+        raise RuntimeError("quota")
+    wrong = lambda packet: {"verdict": "APPROVE", "fingerprint": "0" * 64}      # noqa: E731
+    assert _obtain(task, down, wrong) == {"claude": "NO_VERDICT (RuntimeError)", "codex": "NO_VERDICT (invalid)"}
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_missing"
+    _obtain(task, _says("APPROVE"), _says("APPROVE"))
+    assert merge_review.denial(task, 7, HEAD) is None
+
+
+@pytest.mark.parametrize("diff", ["", "Binary files a/x and b/x differ\n", "x" * (merge_review.MAX_DIFF + 1)],
+                         ids=["empty", "binary", "large"])
+def test_what_a_reviewer_cannot_see_is_never_approved(task, diff):
+    assert set(_obtain(task, _says("APPROVE"), _says("APPROVE"), diff).values()) == {"UNREVIEWABLE"}
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_missing"
+
+
+def test_a_damaged_or_missing_ledger_denies(task, tmp_path, monkeypatch):
+    (tmp_path / f"{task.key}.{HEAD}.claude.review").write_text("{")
+    assert merge_review.denial(task, 7, HEAD) == "merge_authority_unavailable"
+    monkeypatch.setenv(merge_authority.DIR_ENV, str(tmp_path / "none"))
+    assert merge_review.denial(task, 7, HEAD) == "merge_authority_unavailable"
