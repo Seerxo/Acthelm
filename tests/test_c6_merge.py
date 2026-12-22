@@ -1743,3 +1743,17 @@ def test_merge_evidence_and_acknowledge_are_the_founders(env, tmp_path):   # noq
     assert r.status_code == 200 and r.json()["reviews"] == [] and r.json()["calls"] == []
     assert _founder().post("/main-watch/acknowledge", json={"commit": "a" * 12}, headers=ASSERT).status_code == 200
     assert merge_authority.acknowledged() == {"a" * 12}
+
+
+def test_the_call_is_on_record_before_it_is_made(ready):
+    """main_watch accepts the App's merge only for a recorded PR and head, so the record precedes the call."""
+    db, task, gh = ready
+    _grant(db, task)
+    merge, seen = gh.merge, []
+
+    def recorded(number, head, token):
+        seen.append(merge_authority.calls())
+        return merge(number, head, token)
+    gh.merge = recorded
+    assert merge_authority.calls() == set()
+    assert _run(db, task, gh)["outcome"] == "MERGED" and seen == [{(7, SHA)}]
