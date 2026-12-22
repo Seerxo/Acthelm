@@ -1,4 +1,4 @@
-"""B5 interim detective control: main may only move through PRs merged by the founder or the Desk's merge host; anything else alerts, and
+"""B5 interim detective control: main may only move through PRs merged by the founder; anything else alerts, and
 an unrunnable check reports DEGRADED instead of passing silently."""
 import pytest
 from sqlalchemy import create_engine, select
@@ -121,3 +121,21 @@ def test_a_merge_by_the_app_always_alerts(db):
     (_, message), = events(db)
     assert "merged by acthelm-stagec-merge[bot]" in message and "expected only if you just authorized it" in message
     assert db.sent == ["MAIN_UNEXPECTED_CHANGE"]
+
+
+def test_an_app_merge_does_not_use_up_the_alert(db, monkeypatch):
+    """Through the real notifier: a Desk merge, another one and then a direct push are three messages, each head once."""
+    class Telegram:
+        configured, sent = True, 0
+
+        def send(self, text):
+            Telegram.sent += 1
+    monkeypatch.setattr(main_guard, "notifier", notify.NotificationService(Telegram()))
+    bot = "acthelm-stagec-merge[bot]"
+    chain, prs = [sha(1)], {10: (sha(2), bot), 11: (sha(3), bot)}
+    main_guard.run(db, GitHub(chain, {}))
+    for n, new in enumerate((sha(2), sha(3), sha(4)), start=1):
+        chain = [new, *chain]
+        for _ in range(2):                                          # the second run finds nothing new
+            main_guard.run(db, GitHub(chain, prs))
+        assert Telegram.sent == n

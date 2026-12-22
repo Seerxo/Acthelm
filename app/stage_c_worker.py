@@ -752,6 +752,7 @@ def published_guard(db, task, expected=None) -> str | None:
         if locked.status != enums.TaskStatus.BLOCKED or blocked_repair(db, locked):
             stage_c_ci._block(db, locked, f"{PR_CLOSED}; the founder decides",
                               {"pr_number": number, "reason": "closed"})
+        stage_c.release_request(locked)
         db.commit()
         return "pr_closed"
     db.commit()

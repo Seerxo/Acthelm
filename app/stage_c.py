@@ -116,6 +116,13 @@ def prepare_worktree(mirror: Path, workspaces: Path, task_key: str, base: str) -
     return path
 
 
+def release_request(task: models.Task) -> None:
+    """The PR of a Desk request was closed or its work abandoned: the founder may make the same request again, so this task
+    no longer counts as its duplicate. A key of an automatic task stays: its source must not recreate what was closed."""
+    if (task.dedupe_key or "").startswith("desk:"):
+        task.dedupe_key = None
+
+
 def advance(db: Session, task: models.Task, stage: str, actor: str,
             evidence: dict | None = None) -> None:
     """Record the next improvement stage on the task. Raises on a skipped or backward step."""
@@ -133,6 +140,8 @@ def advance(db: Session, task: models.Task, stage: str, actor: str,
         raise PermissionError("only the founder merges")
     if stage == "IMPLEMENTING":
         imp.pop("approval", None)
+    if stage == "ABANDONED":
+        release_request(task)
     imp["history"] = [*imp.get("history", []), {"stage": stage, "actor": actor,
                                         "at": datetime.now(timezone.utc).isoformat(),
                                         "evidence": evidence or {}}]

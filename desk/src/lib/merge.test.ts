@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { canAuthorize, mainBaseline, mainChange, hostLabel, reviewProblem, mergeBody, mergeNeedsYou, nextStep, readyHead, revokeOutcome } from "./merge.ts"
+import { canAuthorize, mainBaseline, mainChange, hostLabel, reviewProblem, mergeBody, mergeNeedsYou, nextStep, readyHead, revokeOutcome, type MergeEvidence } from "./merge.ts"
 
 const H = "a".repeat(40)
 const ctx = (stage: string, commit: unknown = H) => ({ improvement: { stage, history: [
@@ -54,12 +54,22 @@ test("a revocation reports what happened to a merge already started, never assum
 })
 
 test("a merge is offered only with the merge host's reviews of this very head", () => {
-  const e = { pr: 7, head: H, reviews: [], denial: null, calls: [], rejected_elsewhere: [] }
+  const e: MergeEvidence = { host: "enabled", pr: 7, head: H, reviews: [], denial: null, calls: [], rejected_elsewhere: [] }
   assert.equal(reviewProblem(e, H), null)
   assert.match(reviewProblem(null, H) ?? "", /could not be read/)
   assert.match(reviewProblem({ ...e, head: "b".repeat(40) }, H) ?? "", /could not be read/)
   for (const d of ["merge_review_missing", "merge_review_rejected", "merge_review_changed", "anything_else"])
     assert.notEqual(reviewProblem({ ...e, denial: d }, H), null)
+  assert.match(reviewProblem({ ...e, calls: [{ head: H, state: "NOT_READ_YET" }] }, H) ?? "", /already on record/)
+  assert.equal(reviewProblem({ ...e, calls: [{ head: "b".repeat(40), state: "CLOSED" }] }, H), null)
+})
+
+test("a missing review says what to do when none will come", () => {
+  const e: MergeEvidence = { host: "enabled", pr: 7, head: H, reviews: [], denial: "merge_review_missing", calls: [], rejected_elsewhere: [] }
+  assert.match(reviewProblem(e, H) ?? "", /^Waiting/)
+  assert.match(reviewProblem({ ...e, host: "disabled" }, H) ?? "", /enable it, or merge the PR yourself/)
+  assert.match(reviewProblem({ ...e, host: "paused" }, H) ?? "", /resumed/)
+  assert.match(reviewProblem({ ...e, reviews: [{ provider: "codex", verdict: null, why: "UNREVIEWABLE (too large)" }] }, H) ?? "", /new task/)
 })
 
 test("only a main change can be acknowledged", () => {

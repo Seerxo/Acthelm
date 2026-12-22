@@ -1116,10 +1116,13 @@ def test_reconcile_keeps_tracking_the_pr_of_an_interrupted_repair(monkeypatch):
         reads.append(a)
         return {"state": "closed", "merged": False}
     monkeypatch.setattr(stage_c_ci, "gh_facts", closed)
+    task.dedupe_key = "desk:" + "a" * 32
+    db.commit()
     stage_c_worker.reconcile(db)
     db.refresh(task)
     assert len(reads) == 1 and reads[0][1] == 7                           # this PR, looked up by number
     assert task.status == enums.TaskStatus.BLOCKED and "closed" in (task.error or "").lower()
+    assert task.dedupe_key is None                          # the founder may make the same request again
 
 
 def test_an_interrupted_repair_records_a_merge_outside_the_gate_and_stops_polling(monkeypatch):

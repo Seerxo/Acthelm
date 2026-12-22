@@ -697,7 +697,7 @@ def _active_twin(db: Session, dedupe_key: str | None, besides: str | None = None
         models.Task.key != (besides or ""))) if dedupe_key else None
 
 
-STILL_ACTIVE = "which is still active; finish or cancel that one first"
+STILL_ACTIVE = "which is still active; finish or cancel that one first, or close its pull request and try again in a few minutes"
 
 
 @app.post("/tasks", response_model=schemas.TaskOut, status_code=201)
@@ -900,7 +900,8 @@ def merge_evidence(key: str, request: Request, db: Session = Depends(get_db)) ->
     approval_identity.require_founder(request)
     task = _by_key(db, models.Task, key)
     try:
-        return main_watch.merge_view(task, stage_c_merge_executor._number(task), stage_c_merge_executor.ready_head(task))
+        return {**main_watch.merge_view(task, stage_c_merge_executor._number(task), stage_c_merge_executor.ready_head(task)),
+                "host": stage_c_merge_executor.host_state()}
     except merge_authority.Unavailable as e:
         raise HTTPException(503, str(e))
 

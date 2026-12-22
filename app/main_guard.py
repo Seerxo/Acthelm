@@ -6,7 +6,7 @@ a person either; this only tells the founder that `main` moved in a way he did n
 
 Walks `main`'s first-parent chain from the last checked head. Each commit must be the merge (or squash) commit of a
 merged PR whose `merged_by` is the founder; anything else is MAIN_UNEXPECTED_CHANGE (critical, Telegram). A merge by the merge
-App is reported too, each time: nothing the worker can read proves the founder authorized it, so it is to be compared
+App is reported too: nothing the worker can read proves the founder authorized it, so it is to be compared
 with the authorization given in the Desk. app/main_watch.py checks it against the merge authority ledger, in the merge host. When the
 check cannot run (no token, GitHub error, history rewritten or too long) it reports MAIN_GUARD_DEGRADED instead of
 staying silent. Read-only on GitHub. Runs in company-worker from host cron:
@@ -75,9 +75,10 @@ def check(fetch, last_head: str | None, app_merge=None) -> tuple[str, list[str]]
     return head, problems
 
 
-def _record(db, event_type: str, severity: enums.Severity, title: str, detail: str) -> None:
+def _record(db, event_type: str, severity: enums.Severity, title: str, detail: str, condition: str | None = None) -> None:
+    """condition: what this alert is about. The notifier sends one alert per condition, so each new head of main is its own."""
     ev = models.Event(event_type=event_type, source="main-guard", severity=severity,
-                      payload={"title": title, "message": detail[:400]},
+                      payload={"title": title, "message": detail[:400], **({"condition_key": condition} if condition else {})},
                       dedupe_key=fingerprint(event_type, "main-guard", title + detail[:200]))
     db.add(ev)
     db.commit()
@@ -97,7 +98,8 @@ def run(db, fetch) -> dict:
     if problems:
         _record(db, "MAIN_UNEXPECTED_CHANGE", enums.Severity.HIGH,
                 f"Seerxo/Acthelm main changed outside a founder-merged PR ({len(problems)})",
-                "; ".join(problems) + ". A merge by the merge App is expected only if you just authorized it in the Desk.")
+                "; ".join(problems) + ". A merge by the merge App is expected only if you just authorized it in the Desk.",
+                condition=f"main:{head}")
     if row is None:
         db.add(models.ControlState(key=CHECKPOINT, value={"head": head}, updated_by="main-guard"))
     else:

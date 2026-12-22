@@ -519,8 +519,16 @@ def test_plain_automation_cannot_claim_the_founders_merge():
 
 def test_closed_pr_is_abandoned():
     db, t = _task()
-    assert _ingest(db, t, facts(state="closed"))["outcome"] == "ABANDONED"
+    t.dedupe_key = "desk:" + "a" * 32
+    assert _ingest(db, t, facts(state="closed"))["outcome"] == "ABANDONED" and t.dedupe_key is None
     assert _ingest(db, t, facts(OK))["outcome"] == "SKIPPED"
+
+
+def test_only_a_desk_request_is_released_for_repetition():
+    for key, after in (("desk:" + "a" * 32, None), ("repo-guardian:x", "repo-guardian:x"), (None, None)):
+        task = models.Task(key="TASK-1", dedupe_key=key)
+        stage_c.release_request(task)
+        assert task.dedupe_key == after
 
 
 def _status(context, state, id=1, creator=PUBLISHER):

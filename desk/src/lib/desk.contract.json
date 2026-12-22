@@ -283,7 +283,8 @@
    ],
    "rejected_elsewhere": [],
    "denial": null,
-   "calls": []
+   "calls": [],
+   "host": "disabled"
   },
   "granted": {
    "task": "TASK-0070",
@@ -308,10 +309,10 @@
    "accepted": "2222222222222222222222222222222222222222"
   },
   "not_ready": {
-   "detail": "TASK-0003 has the same request as TASK-0004, which is still active; finish or cancel that one first"
+   "detail": "TASK-0003 has the same request as TASK-0004, which is still active; finish or cancel that one first, or close its pull request and try again in a few minutes"
   },
   "not_created": {
-   "detail": "equivalent open task exists: TASK-0004, which is still active; finish or cancel that one first"
+   "detail": "equivalent open task exists: TASK-0004, which is still active; finish or cancel that one first, or close its pull request and try again in a few minutes"
   }
  }
 }

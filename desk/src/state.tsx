@@ -223,7 +223,8 @@ export function DeskProvider({ children }: { children: ReactNode }) {
       // A refused action (403) may be a missing permission, not a lost session: re-read once. If the session is gone
       // that read fails too and the Desk stays cleared; a live stream would otherwise never bring the data back.
       if (sessionLost(e)) { endSession(e); void reload() }
-      if (refused) refused(refusal(e))         // shown where it was asked, for as long as it matters
+      // Shown where it was asked, for as long as it matters; a lost session closes that place, so then as a toast.
+      if (refused && !sessionLost(e)) refused(refusal(e))
       else toast.error((e as Error).message)
       return false
     }
@@ -246,7 +247,7 @@ export function DeskProvider({ children }: { children: ReactNode }) {
       // A refused action (403) may be a missing permission, not a lost session: re-read once. If the session is gone
       // that read fails too and the Desk stays cleared; a live stream would otherwise never bring the data back.
       if (sessionLost(e)) { endSession(e); void reload() }
-      if (refused) refused(refusal(e))
+      if (refused && !sessionLost(e)) refused(refusal(e))
       else toast.error(`Command not accepted: ${(e as Error).message}`)
       return null
     }

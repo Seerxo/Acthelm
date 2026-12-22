@@ -33,7 +33,7 @@ export const canAuthorize = (head: string | null, typed: string): boolean => hea
 
 export interface MergeReview { provider: string; verdict: "APPROVE" | "REJECT" | null; findings?: string[] | null; why?: string | null; base?: string; at?: string
   contract?: { objective: string | null; success_criteria: string | null } }
-export interface MergeEvidence { pr: number | null; head: string | null; reviews: MergeReview[]; denial: string | null
+export interface MergeEvidence { host: MergeHostState; pr: number | null; head: string | null; reviews: MergeReview[]; denial: string | null
   /** Verdicts that are not approvals, recorded elsewhere: against this head under other tasks (they count here too), and
    *  against other heads of this PR (they do not: an amended commit is reviewed anew). */
   rejected_elsewhere: { task: string; provider: string; head: string; verdict: string | null; findings?: string[] | null }[]
@@ -49,10 +49,16 @@ export const elsewhere = (r: { task: string; head: string }, head: string | null
  *  undefined: the first answer has not arrived. */
 export const reviewProblem = (e: MergeEvidence | null | undefined, head: string | null): string | null => {
   if (e === undefined) return "Reading the merge host's reviews…"
-  if (e === null || e.head !== head) return "The merge host's reviews could not be read."
+  if (e === null) return "The merge host's reviews could not be read. Without a merge host, merge the PR yourself (scripts/merge-pr)."
+  if (e.head !== head) return "The merge host's reviews of this head could not be read yet."
+  if (e.calls.some(c => c.head === head)) return "A merge call for this head is already on record: no new authorization is accepted. Its outcome is shown above."
   switch (e.denial) {
     case null: return null
-    case "merge_review_missing": return "Waiting for the merge host's own reviews of this head."
+    case "merge_review_missing":
+      if (e.reviews.some(r => r.why?.startsWith("UNREVIEWABLE"))) return "This change cannot be reviewed: close the PR and continue in a new task."
+      if (e.host === "disabled") return "The merge host is not enabled or not running, so it reviews nothing: enable it, or merge the PR yourself (scripts/merge-pr)."
+      if (e.host === "paused") return "Agents are paused: the merge host reviews this head when they are resumed."
+      return "Waiting for the merge host's own reviews of this head."
     case "merge_review_rejected": return "A reviewer rejected this head: it cannot be merged. Close the PR and continue in a new task."
     case "merge_review_changed": return "The task's objective, criteria or PR changed after the review."
     default: return "The merge authority records cannot be read."

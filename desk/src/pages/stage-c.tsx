@@ -1,6 +1,6 @@
 // Stage C: the autonomous coding loop as GET /stage-c/state reports it (app/stage_c_state.py). The backend owns the
-// lifecycle; this page parses and shows it (lib/stage-c.ts) and never upgrades missing evidence to success. Its one
-// action is the emergency revoke of the standing grant. Green CI here is a PR check, not a production deploy.
+// lifecycle; this page parses and shows it (lib/stage-c.ts) and never upgrades missing evidence to success. Its
+// actions are accepting the host and the emergency revoke of the standing grant. Green CI here is a PR check, not a production deploy.
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { ExternalLink, RefreshCw } from "lucide-react"
 import { api } from "@/lib/api"

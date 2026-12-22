@@ -94,7 +94,7 @@ test("a refused duplicate names the active task, at creation and at READY", asyn
     for (const name of ["not_created", "not_ready"]) {
       globalThis.fetch = async () => new Response(JSON.stringify(answers[name]), { status: 409, headers: { "content-type": "application/json" } })
       const why = await api("/x", {}).then(() => "accepted", refusal)
-      assert.match(why, /TASK-\d{4}, which is still active; finish or cancel that one first$/)
+      assert.match(why, /TASK-\d{4}, which is still active; finish or cancel that one first, or close its pull request and try again in a few minutes$/)
       assert.doesNotMatch(why, /409|[{}]/)
     }
   } finally { globalThis.fetch = real }

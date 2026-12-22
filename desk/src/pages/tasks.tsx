@@ -73,7 +73,7 @@ export function CreateTask({ open, onOpenChange }: { open: boolean; onOpenChange
     if (key === null) return
     const body = taskBody(f, code)
     setRefused(null)
-    const ok = await command(body, setRefused)     // refused: the form keeps what was typed and says why
+    const ok = await command(body, setRefused)     // refused: the form keeps what was typed and says why (a lost session closes it)
     settleSend(key, !!ok)   // closes this dialog on success; a stale key changes nothing
     if (ok) {
       // The fields were read-only while recording, so `f` is exactly what was sent: clearing it loses nothing unsent.

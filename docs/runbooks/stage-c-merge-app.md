@@ -178,9 +178,9 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
    `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
    `ENABLE_STAGE_C_MERGE_EXECUTOR=false` and start `company-stage-c-merge` with the command in step 5.
-   The scheduled `app.main_guard` check (scripts/company-os.cron) goes on beside it. It alerts by Telegram on every merge you
-   did not make yourself, so also once for each Desk merge: expect that message right after you authorized one, and treat
-   any other as an incident. The merge host's own check reports in the Desk, from the ledger.
+   The scheduled `app.main_guard` check (scripts/company-os.cron) goes on beside it. It alerts by Telegram whenever `main`
+   moved by a merge you did not make yourself, so also after a Desk merge. It runs every 15 minutes and sends one message for
+   all changes since the last run; the Desk names the PRs. Any change you did not authorize is an incident. The merge host's own check reports in the Desk, from the ledger.
 4. MANDATORY before the merge host is enabled: a ruleset on `main` that requires status checks with "Require branches to be
    up to date before merging" and has an EMPTY bypass list. GitHub, not this code, refuses a merge once `main` has moved;
    without the rule the merge host merges nothing. Check it:
