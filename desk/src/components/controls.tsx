@@ -144,7 +144,7 @@ export function AuthorizeStageC({ task }: { task: { key: string; context: unknow
   // Frozen when the dialog opens: the founder confirms what was shown, never a scope that changed while it was open.
   const [shown, setShown] = useState<GrantPreview | null>(null)
   const live = grantPreview(task, data?.runtime, minutes)
-  const p = shown ?? live
+  const p = shown ? { ...shown, problem: live.problem } : live
   const moved = shown !== null && scopeChanged(shown, live)
   const req = confirmedGrantRequest(shown, live, minutes)
   return (

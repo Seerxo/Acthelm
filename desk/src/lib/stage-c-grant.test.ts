@@ -46,3 +46,10 @@ test("a confirmation covers only the scope shown when the dialog opened", () => 
   assert.deepEqual(frozen.paths, ["app/goals.py"])                        // edited in place: what was shown stays as shown
   assert.equal(confirmedGrantRequest(frozen, grantPreview(mine, rt(S, S), 30), 30), null)
 })
+
+test("minutes corrected in the open dialog count, and another task never does", () => {
+  const at = (minutes: number, key = "TASK-12") => grantPreview({ ...task(["app/goals.py"]), key }, rt(S, S), minutes)
+  assert.equal(confirmedGrantRequest(at(1.5), at(30), 30)?.minutes, 30)
+  assert.equal(confirmedGrantRequest(at(30), at(1.5), 1.5), null)
+  assert.equal(confirmedGrantRequest(at(30), at(30, "TASK-13"), 30), null)
+})
