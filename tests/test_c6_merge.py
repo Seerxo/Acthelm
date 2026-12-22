@@ -19,7 +19,7 @@ FUTURE = datetime.now(timezone.utc) + timedelta(minutes=50)
 def _grant_key(monkeypatch, tmp_path):
     monkeypatch.setenv("STAGE_C_MERGE_GRANT_KEY", "k" * 48)
     (tmp_path / "authority").mkdir(mode=0o700)
-    monkeypatch.setattr(ex, "read_base", lambda number, head, token: "e" * 40)     # the branch still leaves main there
+    monkeypatch.setattr(ex, "read_base", lambda number, head, token: "e" * 40)     # main's tip, as reviewed
     monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "authority"))
     _reviewed()
 
@@ -99,6 +99,8 @@ def test_grant_merges_head_once(ready):
     assert gh.calls == [(7, SHA, "ghs_one_merge_token")] and gh.revoked == ["ghs_one_merge_token"]
     done = [a for a in db.scalars(select(models.AuditLog)) if a.action == "improvement.merge_completed"]
     assert len(done) == 1 and done[0].after["merged_by"] == BOT
+    from app import main_guard                        # the worker's check of main reads the same attempt
+    assert main_guard.desk_merge(db, BOT, 7, SHA) is True
     assert "stage-c.merge-grant.consume" in _actions(db)
     assert ex.grant_denial(db, task, SHA) == "merge_grant_consumed"       # spent once: never a second merge call
 
@@ -1987,47 +1989,86 @@ def test_the_call_is_on_record_before_it_is_made(ready):
 
 
 # ---------------------------------------------------------------- independent review of ebdf069
-@pytest.mark.parametrize("answer", ["d" * 40, ValueError("the PR is no longer open at this head against main"),
-                                    RuntimeError("GitHub base read failed")], ids=["base-moved", "pr-moved", "unread"])
-def test_no_call_unless_the_reviewed_change_is_merged(ready, answer):
-    """main took part of the branch, or the PR was retargeted, after the review: a merge would bring something else."""
-    db, task, gh = ready
-    _grant(db, task)
-
-    def base(number, head, token):
-        assert (number, head, token) == (7, SHA, "ghs_one_merge_token")
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-    out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, base_fn=base,
-                     sleep=lambda s: None)
-    assert out["outcome"] == "REFUSED" and gh.calls == [] and ex.attempt_of(db, task.key)["no_call"] is True
+TIP = "e" * 40                                            # main's tip, and the base the reviewers saw
+RULES = [{"type": kind, "ruleset_source_type": "Repository", "ruleset_source": "Seerxo/Acthelm", "ruleset_id": 1, **more}
+         for kind, more in (("deletion", {}), ("non_fast_forward", {}), ("pull_request", {"parameters": {
+             "required_approving_review_count": 0, "allowed_merge_methods": ["merge"]}}), ("required_status_checks", {"parameters": {
+                 "strict_required_status_checks_policy": True, "do_not_enforce_on_create": False, "required_status_checks": [
+                     {"context": c, "integration_id": 15368} for c in ("python-tests", "frontend-tests", "trufflehog")]}}))]
+APP_ONLY = [{**RULES[0], "type": kind, "ruleset_id": 2} for kind in ("update", "deletion", "non_fast_forward")]   # its own ruleset
+UP_TO_DATE = {"base_commit": {"sha": TIP}, "merge_base_commit": {"sha": TIP}, "behind_by": 0, "status": "ahead"}
+OPEN = {"state": "open", "base": {"ref": "main"}, "head": {"sha": SHA}}
 
 
-def _read_base(pr=("open", "main", SHA), rc=0):
+def _strict(**changes):
+    return [*RULES[:3], {**RULES[3], "parameters": {**RULES[3]["parameters"], **changes}}]
+
+
+# What GitHub may answer to one of the three reads (None: no answer), and the refusal it must give.
+REFUSED = [({"rules": []}, "no active ruleset"), ({"rules": RULES[:3]}, "no active ruleset"), ({"rules": {}}, "no active ruleset"),
+           ({"rules": APP_ONLY}, "no active ruleset"),
+           ({"rules": [{**r, "current_user_can_bypass": "always"} for r in RULES]}, "no active ruleset"),
+           ({"rules": _strict(strict_required_status_checks_policy=False)}, "no active ruleset"),
+           ({"rules": _strict(required_status_checks=[])}, "no active ruleset"), ({"rules": None}, "did not answer rules"),
+           ({"pulls": {**OPEN, "base": {"ref": "other"}}}, "no longer open"), ({"pulls": {**OPEN, "state": "closed"}}, "no longer open"),
+           ({"pulls": {**OPEN, "head": {"sha": "c" * 40}}}, "no longer open"), ({"pulls": None}, "did not answer pulls"),
+           ({"compare": {**UP_TO_DATE, "base_commit": {"sha": "d" * 40}, "behind_by": 1, "status": "diverged"}}, "main moved"),
+           ({"compare": {**UP_TO_DATE, "behind_by": 1}}, "main moved"), ({"compare": None}, "did not answer compare"),
+           # up to date with a main that is not the one the reviewers saw
+           ({"compare": {**UP_TO_DATE, "base_commit": {"sha": "d" * 40}, "merge_base_commit": {"sha": "d" * 40}}}, "main moved")]
+
+
+def _github(answers, seen=None):
+    """The real read_base over GitHub's own answers: rules/branches/main, the PR, main...head."""
     import importlib
     import json
     from types import SimpleNamespace
-    seen = []
-
-    def run(cmd, **kw):
-        seen.append((cmd[4], kw["env"]["GH_TOKEN"], kw["timeout"]))
-        return SimpleNamespace(returncode=rc, stdout=json.dumps(list(pr) if "/pulls/" in cmd[4] else ["e" * 40]))
     fresh = importlib.util.module_from_spec(ex.__spec__)              # the fixture replaces read_base on the module
     ex.__spec__.loader.exec_module(fresh)
-    return fresh.read_base(7, SHA, "ghs_t", run=run), seen
+
+    def pick(body, jq):
+        def at(path):
+            value = body
+            for name in path.strip().lstrip(".").split("."):
+                value = value[name]
+            return value
+        return body if jq == "." else [at(p) for p in jq.strip("[]").split(",")]
+
+    def run(cmd, **kw):
+        path, jq = cmd[4].split("/", 3)[3], cmd[6]
+        if seen is not None:
+            seen.append((path, kw["env"]["GH_TOKEN"], kw["timeout"]))
+        body = {"rules": RULES, "pulls": OPEN, "compare": UP_TO_DATE, **answers}[path.split("/")[0]]
+        return SimpleNamespace(returncode=int(body is None), stdout="" if body is None else json.dumps(pick(body, jq)))
+    return lambda number, head, token: fresh.read_base(number, head, token, run=run)
+
+
+def test_no_call_unless_the_reviewed_change_is_merged(ready):
+    """Every refusal, before the spend (the grant stays usable) and between the spend and the call (settled: no call)."""
+    db, task, gh = ready
+
+    def go(*bases):
+        turn = iter(bases)
+        return ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
+                          base_fn=lambda *a: next(turn)(*a), sleep=lambda s: None)
+    for answers, why in REFUSED:
+        _grant(db, task)
+        out = go(_github(answers))
+        assert out["outcome"] == "REFUSED" and why in out["reason"] and "grant_spent" not in out, answers
+        assert ex.grant_denial(db, task, SHA) is None, answers
+        out = go(_github({}), _github(answers))                       # it changed after the spend
+        assert out["outcome"] == "REFUSED" and why in out["reason"] and out["grant_spent"] is True, answers
+        assert ex.attempt_of(db, task.key)["no_call"] is True and gh.calls == [], answers
+    assert len(gh.revoked) == 2 * len(REFUSED)
+    _grant(db, task)
+    assert go(_github({}), _github({"rules": APP_ONLY + RULES}))["outcome"] == "MERGED" and len(gh.calls) == 1
 
 
 def test_read_base_checks_the_pr_and_asks_by_commit():
-    base, seen = _read_base()
-    assert base == "e" * 40 and {t for _, t, _ in seen} == {"ghs_t"}
-    assert seen[1][0].endswith(f"/compare/main...{SHA}")
+    seen = []
+    assert _github({}, seen)(7, SHA, "ghs_t") == TIP and {t for _, t, _ in seen} == {"ghs_t"}
+    assert [p for p, _, _ in seen] == ["rules/branches/main?per_page=100", "pulls/7", f"compare/main...{SHA}"]
     assert sum(t for _, _, t in seen) + ex.MERGE_CALL_TIMEOUT + 20 < merge_authority.LOCK_WAIT
-    for pr in (("open", "other", SHA), ("open", "main", "c" * 40), ("closed", "main", SHA)):
-        with pytest.raises(ValueError):
-            _read_base(pr)
-    with pytest.raises(RuntimeError):
-        _read_base(rc=1)
 
 
 def _diff(diff=b"diff --git a/x b/x\n+a\n", **span):

@@ -116,7 +116,7 @@ def installation_token(client: httpx.Client | None = None, now: datetime | None 
                        permissions: dict | None = None) -> tuple[str, datetime, str]:
     """(token, expires_at, merger login). One token request limited to the repository and permissions above, and one /app
     read for the App's bot login (the identity GitHub records as the merger). The caller uses the
-    token for one merge (read_base's two reads and the call) or, with a read permission set, for one task's reads, then
+    token for one merge (read_base's reads, twice, and the call) or, with a read permission set, for one task's reads, then
     revokes it. It is not stored here."""
     permissions = MERGE_PERMISSIONS if permissions is None else permissions
     if permissions not in (MERGE_PERMISSIONS, READ_PERMISSIONS, DIFF_PERMISSIONS):

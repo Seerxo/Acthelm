@@ -1,4 +1,4 @@
-"""B5 interim detective control: main may only move through PRs merged by the founder; anything else alerts, and
+"""B5 interim detective control: main may only move through PRs merged by the founder or the Desk's merge host; anything else alerts, and
 an unrunnable check reports DEGRADED instead of passing silently."""
 import pytest
 from sqlalchemy import create_engine, select
@@ -102,17 +102,32 @@ def test_it_only_reads_github():
     assert ".post(" not in src and ".put(" not in src and ".patch(" not in src and ".delete(" not in src
 
 
-def test_the_schedule_yields_only_to_a_running_merge_host(tmp_path):
-    """The real cron command with a fake docker: this check runs unless the merge host, which replaces it, is running."""
-    import os
+def test_the_schedule_is_unconditional():
     import pathlib
-    import subprocess
     line, = [x for x in (pathlib.Path(__file__).parents[1] / "scripts/company-os.cron").read_text().splitlines()
              if "app.main_guard" in x and not x.startswith("#")]
-    command = line.split("root", 1)[1].split(">>")[0]
-    fake = tmp_path / "docker"
-    fake.write_text('#!/bin/sh\n[ "$1" = exec ] && { echo CHECKED; exit 0; }\n[ -n "$STATE" ] && echo "$STATE" || exit 1\n')
-    fake.chmod(0o755)
-    ran = {state: "CHECKED" in subprocess.run(["sh", "-c", command], capture_output=True, text=True, env={
-        "PATH": f"{tmp_path}:{os.environ['PATH']}", "STATE": state}).stdout for state in ("true", "false", "")}
-    assert ran == {"true": False, "false": True, "": True}
+    assert line.split("root", 1)[1].split(">>")[0].strip() == "docker exec company-worker python -m app.main_guard"
+
+
+def test_desk_merge_needs_its_attempt(db):
+    """The App's merge is accepted on the attempt for that PR, head and login only; anything else alerts as before."""
+    bot, head = "acthelm-stagec-merge[bot]", sha(77)
+    attempt = {"state": "IN_FLIGHT", "head": head, "merger_login": bot}
+    good = {"consumed_at": "2026-12-23T00:00:00Z", "pr_number": 10, "attempt": attempt}
+    history = GitHub([sha(2), sha(1)], {10: (sha(2), bot)})
+
+    def github(path):
+        out = history(path)
+        return {**out, "head": {"sha": head}} if path.endswith("/pulls/10") else out
+    for value, status in ((None, "ALERT"), (good, "OK"), ({**good, "pr_number": 11}, "ALERT"), ({**good, "consumed_at": None}, "ALERT"),
+                          ({**good, "attempt": "x"}, "ALERT"), (["x"], "ALERT"), ({}, "ALERT"),
+                          *(({**good, "attempt": {**attempt, **bad}}, "ALERT") for bad in (
+                              {"head": sha(78)}, {"merger_login": "someone"}, {"merger_login": None}, {"no_call": True}))):
+        for old in db.scalars(select(models.ControlState)):
+            db.delete(old)
+        db.flush()
+        db.add(models.ControlState(key=main_guard.CHECKPOINT, value={"head": sha(1)}, updated_by="t"))
+        if value is not None:
+            db.add(models.ControlState(key="stage-c-merge-grant:TASK-1", value=value, updated_by="t"))
+        db.commit()
+        assert main_guard.run(db, github)["status"] == status, value

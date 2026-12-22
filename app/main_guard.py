@@ -1,13 +1,17 @@
-"""B5 interim detective control: every commit on Seerxo/Acthelm `main` must be a pull request merged by the founder.
+"""B5 interim detective control: every commit on Seerxo/Acthelm `main` must be a pull request merged by the founder, or by
+the merge host under the founder's Desk authorization.
 
 It DETECTS, it does not prevent: GitHub Free offers no branch protection for a private repository, so a Write token
 can still push or merge. Production is protected by the release gateway, never by this alarm. A GitHub login is not
 a person either; this only tells the founder that `main` moved in a way he did not make through a reviewed PR.
 
 Walks `main`'s first-parent chain from the last checked head. Each commit must be the merge (or squash) commit of a
-merged PR whose `merged_by` is the founder; anything else is MAIN_UNEXPECTED_CHANGE (critical, Telegram). When the
+merged PR whose `merged_by` is the founder, or the login a merge attempt in the database names for exactly that PR and head
+(desk_merge); anything else is MAIN_UNEXPECTED_CHANGE (critical, Telegram). When the
 check cannot run (no token, GitHub error, history rewritten or too long) it reports MAIN_GUARD_DEGRADED instead of
-staying silent. Read-only on GitHub. Runs in company-worker from host cron:
+staying silent. It always runs, whatever the merge host does. Trust: the checkpoint and the attempt are database rows, so a
+compromised worker can forge the attempt, as it can already silence this check; app/main_watch.py, which accepts the App's
+merge only on the merge authority ledger's record of the call, covers that case. Read-only on GitHub. Runs in company-worker from host cron:
     docker exec company-worker python -m app.main_guard
 """
 import os
@@ -20,6 +24,7 @@ REPOSITORY = "Seerxo/Acthelm"
 BRANCH = "main"
 FOUNDERS = frozenset({"semihbugrasezer"})
 CHECKPOINT = "main-guard"
+GRANTS = "stage-c-merge-grant:"                   # stage_c_merge_executor.KEY_PREFIX (which imports this module)
 MAX_WALK, MAX_PAGES = 50, 10                    # commits per page, pages: branch commits of a merge count too
 
 
@@ -37,7 +42,7 @@ class Unlinked(Degraded):
 
 def check(fetch, last_head: str | None, app_merge=None) -> tuple[str, list[str]]:
     """(current head, problems). fetch(path) -> parsed JSON, raising on any HTTP or network error.
-    app_merge(login, number, head): whether the merge host made that merge (app/main_watch.py); without it, founder only."""
+    app_merge(login, number, head): whether the merge host made that merge (desk_merge here, the ledger in app/main_watch.py); without it, founder only."""
     commits = fetch(f"/repos/{REPOSITORY}/commits?sha={BRANCH}&per_page={MAX_WALK}")
     if not isinstance(commits, list) or not commits:
         raise Degraded("no commits returned for main")
@@ -73,6 +78,18 @@ def check(fetch, last_head: str | None, app_merge=None) -> tuple[str, list[str]]
     return head, problems
 
 
+def desk_merge(db, login, number, head) -> bool:
+    """The database holds the merge host's attempt for this PR and head under this login. It is committed before the call, so
+    it precedes the merge. One settled as "no call was made" is none. A malformed row is not one either."""
+    from sqlalchemy import select
+    for v in db.scalars(select(models.ControlState.value).where(models.ControlState.key.startswith(GRANTS))):
+        a = v.get("attempt") if isinstance(v, dict) and v.get("consumed_at") else None
+        if (isinstance(a, dict) and login and head and a.get("merger_login") == login and a.get("head") == head
+                and v.get("pr_number") == number and a.get("no_call") is not True):
+            return True
+    return False
+
+
 def _record(db, event_type: str, severity: enums.Severity, title: str, detail: str) -> None:
     ev = models.Event(event_type=event_type, source="main-guard", severity=severity,
                       payload={"title": title, "message": detail[:400]},
@@ -87,14 +104,14 @@ def run(db, fetch) -> dict:
     row = db.get(models.ControlState, CHECKPOINT)
     last = (row.value or {}).get("head") if row else None
     try:
-        head, problems = check(fetch, last)
+        head, problems = check(fetch, last, lambda *merge: desk_merge(db, *merge))
     except Exception as error:            # any failure is reported, never a silent pass
         _record(db, "MAIN_GUARD_DEGRADED", enums.Severity.MEDIUM, "main guard could not check Seerxo/Acthelm main",
                 f"{type(error).__name__}: {error}")
         return {"status": "DEGRADED", "error": type(error).__name__}
     if problems:
         _record(db, "MAIN_UNEXPECTED_CHANGE", enums.Severity.HIGH,
-                f"Seerxo/Acthelm main changed outside a founder-merged PR ({len(problems)})", "; ".join(problems))
+                f"Seerxo/Acthelm main changed outside an authorized merge ({len(problems)})", "; ".join(problems))
     if row is None:
         db.add(models.ControlState(key=CHECKPOINT, value={"head": head}, updated_by="main-guard"))
     else:

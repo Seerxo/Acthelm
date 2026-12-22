@@ -20,7 +20,7 @@ Acthelm never claims who performed the merge beyond GitHub's merged_by.
 
 CREDENTIAL (founder GO 2026-12-03): a dedicated GitHub App, installed on Seerxo/Acthelm only (app/stage_c_merge_app.py). Per
 merge the executor mints a short-lived installation token limited to that repository and to Contents: write + Pull requests:
-write, uses it for the two reads right before the merge call (read_base) and for that call, revokes it, and does not log or
+write, uses it for the reads before the spend and right before the merge call (read_base) and for that call, revokes it, and does not log or
 store it. No App configuration, or any App-auth error, means no
 merge: never a fallback to another token. ENABLE_STAGE_C_MERGE_EXECUTOR defaults off.
 """
@@ -63,8 +63,9 @@ READ_CHECK = timedelta(minutes=10)                    # an idle host, enabled or
 ACTOR = "stage-c-merge-executor"
 MAX_PROBLEMS = 20                                     # unusable rows named in the Desk per loop; the rest are counted
 ROW_LOCK_WAIT = "5s"
-BASE_READ_TIMEOUT = 15                       # two such reads are made while the ledger lock is held (merge_authority.LOCK_WAIT)
+BASE_READ_TIMEOUT = 15                       # three such reads are made while the ledger lock is held (merge_authority.LOCK_WAIT)
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+MAIN_MOVED = "main moved since the review: bring the change up to date with main and have it reviewed again"
 _KEY = re.compile(r"^TASK-\d{1,6}$")
 
 
@@ -499,9 +500,28 @@ def gh_merge(number: int, head: str, token: str, run=subprocess.run) -> tuple[in
         return 124, "merge call did not finish"
 
 
+def _enforced(rules) -> bool:
+    """One of the active rules GitHub lists for main requires at least one status check on a branch that is up to date
+    (strict). Without a check GitHub ignores strict. The rule that lets only the App update main is another ruleset: neither
+    needed here nor enough. A rule shown as one this token may bypass does not count (GitHub documents no such field here)."""
+    for rule in rules if isinstance(rules, list) else ():
+        p = rule.get("parameters") if isinstance(rule, dict) and rule.get("type") == "required_status_checks" else None
+        if (isinstance(p, dict) and p.get("strict_required_status_checks_policy") is True
+                and rule.get("current_user_can_bypass", "never") == "never"):
+            checks = p.get("required_status_checks")
+            if isinstance(checks, list) and any(isinstance(c, dict) and c.get("context") for c in checks):
+                return True
+    return False
+
+
 def read_base(number: int, head: str, token: str, run=subprocess.run) -> str:
-    """The commit where `head` leaves main now, read right before the merge call with the merge token. Raises
-    ValueError when the PR is no longer open at `head` against main, RuntimeError when GitHub cannot be read."""
+    """main's tip, which `head` contains, read with the merge token before the spend and again right before the call. Raises
+    ValueError when GitHub would not enforce that at the merge itself, the PR is no longer open at `head` against main, or
+    main moved past the branch; RuntimeError when GitHub cannot be read.
+
+    GitHub's merge call names the head but no base, so a move of main after this read is GitHub's to refuse: main's strict
+    required checks rule does (GET /rules/branches/main, Metadata: read). That answer does not show who may bypass a ruleset,
+    and the App has no permission to read it: the runbook has the founder check that nobody may."""
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C", "GH_TOKEN": token,
            "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
 
@@ -513,10 +533,16 @@ def read_base(number: int, head: str, token: str, run=subprocess.run) -> str:
                 return json.loads(out.stdout)
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
-        raise RuntimeError("GitHub base read failed")
+        raise RuntimeError(f"GitHub did not answer {path.split('/')[0]}")
+    if not _enforced(get(f"rules/branches/{main_watch.main_guard.BRANCH}?per_page=100", ".")):
+        raise ValueError("main has no active ruleset that requires status checks on an up-to-date branch: GitHub would not "
+                         "refuse a merge after main moved. Enable the main ruleset (runbook stage-c-merge-app)")
     if get(f"pulls/{int(number)}", "[.state, .base.ref, .head.sha]") != ["open", main_watch.main_guard.BRANCH, head]:
         raise ValueError("the PR is no longer open at this head against main")
-    return get(f"compare/main...{head}", "[.merge_base_commit.sha]")[0]
+    tip, base, behind = get(f"compare/main...{head}", "[.base_commit.sha, .merge_base_commit.sha, .behind_by]")
+    if not _SHA.fullmatch(str(tip)) or base != tip or type(behind) is not int or behind != 0:
+        raise ValueError(MAIN_MOVED)
+    return tip
 
 
 def _with_read_token(ask, permissions, mint_fn, revoke_fn, run, on_unrevoked):
@@ -906,13 +932,12 @@ def _settle_uncalled(db: Session, task: models.Task, number: int, ident: tuple, 
 
 
 def _moved(task_key: str, number: int, head: str, token: str, base_fn) -> str | None:
-    """None only while the branch still leaves main where the reviewed diff starts. If main has taken part of the branch
-    since, git merges from a later base than the reviewed one, and the merge can undo what the reviewers never saw. What
-    remains is a move of main by someone else in the moment between this read and the call."""
+    """None only while main's tip is the base the reviewers saw and the branch contains it: the merge then brings exactly the
+    reviewed change. If main moves between this read and the call, GitHub refuses the merge (read_base: the strict rule)."""
     try:
         base = base_fn(number, head, token)
         if base != merge_review.reviewed_base(task_key, head):
-            return "main has taken part of this branch since the review: the merge would not bring the reviewed change"
+            return MAIN_MOVED
     except ValueError as exc:
         return str(exc)
     except (RuntimeError, merge_authority.Unavailable) as exc:
@@ -977,6 +1002,8 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         if _now(now) + stage_c_merge_app.TOKEN_MIN_LEFT >= expires:
             _heartbeat(now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
             return {"outcome": "APP_AUTH_FAILED", "reason": "the installation token is about to expire"}
+        if (early := _moved(key, number, head, app_token, base_fn)) is not None:
+            return {"outcome": "REFUSED", "reason": early}       # nothing is spent
         spend_id = secrets.token_hex(8)                          # binds this pass to the grant and attempt it spends
         try:
             denial = _spend(db, task, head, now, login, receipt["authorization_id"], spend_id)
