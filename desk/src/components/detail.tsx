@@ -176,7 +176,7 @@ function TaskBody({ t }: { t: TaskDetail }) {
   return (
     <div className="grid min-w-0 grid-cols-1 gap-6">
       <StandsNow t={t} />
-      <MergePanel taskKey={t.key} context={t.context} />
+      <MergePanel taskKey={t.key} status={t.status} context={t.context} />
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted-foreground">
         <Tag tone={priorityTone(t.priority)}>{t.priority}</Tag>
         <span>{t.risk.toLowerCase()} risk</span>

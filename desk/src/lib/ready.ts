@@ -6,8 +6,17 @@ import type { TaskDetail } from "./api"
 
 const FROM = ["BACKLOG", "IDEA", "BLOCKED", "FAILED", "WAITING_EXTERNAL"]
 
-export function canOfferReady(t: Pick<TaskDetail, "status" | "runs">): boolean {
-  return FROM.includes(t.status) && !t.runs.some(r => r.status === "STARTED")
+/** A stopped code task whose PR is published: the API never makes it READY again (worker.ready_refusal). */
+export const stoppedWithPr = (t: Pick<TaskDetail, "status"> & { context?: unknown }): boolean =>
+  t.status === "BLOCKED" && ["PR_OPEN", "CI", "READY_TO_MERGE"].includes(improvementStage(t.context) ?? "")
+
+export const improvementStage = (context: unknown): string | null => {
+  const stage = (context as { improvement?: { stage?: unknown } } | null | undefined)?.improvement?.stage
+  return typeof stage === "string" ? stage : null
+}
+
+export function canOfferReady(t: Pick<TaskDetail, "status" | "runs"> & { context?: unknown }): boolean {
+  return FROM.includes(t.status) && !stoppedWithPr(t) && !t.runs.some(r => r.status === "STARTED")
 }
 
 /** What READY will not change, said before the founder confirms: the worker skips a task whose attempts are used up

@@ -1,7 +1,7 @@
 // C6 merge authority panel for ONE Stage C task: shown while the task is READY_TO_MERGE, or while an earlier merge of it
 // needs the founder (then only the revoke, which acknowledges it, is offered). The founder types the exact
 // head again; POST /tasks/{key}/merge records a short-lived grant for that head and the merge host's executor merges.
-// Mounted by the task detail: <MergePanel taskKey={t.key} context={t.context} />.
+// Mounted by the task detail: <MergePanel taskKey={t.key} status={t.status} context={t.context} />.
 import { useEffect, useState } from "react"
 import { ExternalLink, GitMerge, Loader2, ShieldOff } from "lucide-react"
 import { toast } from "sonner"
@@ -34,9 +34,9 @@ function Verdict({ provider, verdict, where, why, findings }: {
   )
 }
 
-export function MergePanel({ taskKey, context }: { taskKey: string; context: unknown }) {
+export function MergePanel({ taskKey, status, context }: { taskKey: string; status: string; context: unknown }) {
   const { data } = useDesk()
-  const head = readyHead(context)
+  const head = status === "REVIEW" ? readyHead(context) : null      // the API grants a merge in REVIEW only
   const unsettled = mergeNeedsYou(data?.needs_you, taskKey)
   const [typed, setTyped] = useState("")
   const [busy, setBusy] = useState<"authorize" | "revoke" | null>(null)

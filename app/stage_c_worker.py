@@ -661,6 +661,16 @@ def blocked_repair(db, task) -> bool:
             and (error != "PR_FAILED" or _publication_run(db, task) is None))
 
 
+def blocked_published(db, task) -> bool:
+    """A BLOCKED task with a published PR that nothing else tracks: CI or its approval never came, the head moved. Only the
+    close of that PR is read (published_guard): it ends the task, so the founder can make the same request again."""
+    imp = (task.context if isinstance(task.context, dict) else {}).get("improvement")
+    return (task.status == enums.TaskStatus.BLOCKED and isinstance(imp, dict)
+            and imp.get("stage") in ("PR_OPEN", "CI", "READY_TO_MERGE") and published_pr(task) is not None
+            and not (task.error or "").startswith((stage_c_ci.MERGE_NOT_RECORDED, PR_CLOSED)) and task.error != "PR_FAILED"
+            and not _merge_attempt_open(db, task.key))
+
+
 class ScopeMoved(Exception):
     """The task's files, context or objective changed after the pre-publish check: nothing is pushed."""
 
@@ -749,7 +759,7 @@ def published_guard(db, task, expected=None) -> str | None:
         db.commit()
         return f"merged:{outcome['outcome']}"
     if facts.get("state") == "closed":
-        if locked.status != enums.TaskStatus.BLOCKED or blocked_repair(db, locked):
+        if locked.status != enums.TaskStatus.BLOCKED or blocked_repair(db, locked) or blocked_published(db, locked):
             stage_c_ci._block(db, locked, f"{PR_CLOSED}; the founder decides",
                               {"pr_number": number, "reason": "closed"})
         stage_c.release_request(locked)
@@ -901,7 +911,8 @@ def reconcile(db):
     # push failure) keeps its PR tracked the same way until its merge or close is recorded.
     for task in db.scalars(select(models.Task).where(
             models.Task.status.in_((enums.TaskStatus.READY, enums.TaskStatus.BLOCKED)))).all():
-        if (task.status == enums.TaskStatus.READY and published_pr(task) is not None) or blocked_repair(db, task):
+        if ((task.status == enums.TaskStatus.READY and published_pr(task) is not None) or blocked_repair(db, task)
+                or blocked_published(db, task)):
             outcomes.append({"task": task.key, "guard": published_guard(db, task)})
     for task_id in ids:
         task = db.scalar(select(models.Task).where(models.Task.id == task_id,

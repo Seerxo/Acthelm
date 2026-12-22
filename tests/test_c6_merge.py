@@ -725,9 +725,12 @@ def test_unreadable_after_spend_settles_no_call(ready):
         return gh.read(number)
     out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
     assert out["outcome"] == "REFUSED" and "unreadable" in out["reason"] and gh.calls == []
-    assert ex.attempt_of(db, task.key)["state"] == "NOT_MERGED" and _shown(db) == []
+    assert ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
+    (item,) = ex.attention(db)                                    # said, with what to do; a new grant ends it
+    assert item["task"] == task.key and "used up" in item["why"] and "Authorize the merge again" in item["action"]
     assert gh.revoked == ["ghs_one_merge_token"]
     _grant(db, task)                                              # settled: the founder may grant again
+    assert ex.attention(db) == []
 
 
 def test_error_without_spend_keeps_slot(host, monkeypatch):
@@ -1112,7 +1115,7 @@ def test_crash_token_survives_settlement(ready, tmp_path):
     db.commit()
     for record in (tmp_path / "authority").glob("*.called"):                                 # as if no call had been made
         record.unlink()
-    assert [i["kind"] for i in _shown(db, now=later)] == ["merge_token"]          # still shown after settling
+    assert [i["kind"] for i in _shown(db, now=later)] == ["merge_token", "merge_refused"]   # still shown after settling, with the used-up grant
     _grant(db, task, now=later)                                                          # a new grant replaces the attempt
     assert [i["kind"] for i in _shown(db, now=later)] == ["merge_token"]          # ... and it is still shown
     still = t0 + stage_c_merge_app.TOKEN_MAX_LIFETIME + timedelta(seconds=1)       # GitHub's hour may start later

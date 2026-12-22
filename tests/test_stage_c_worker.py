@@ -2144,6 +2144,27 @@ def test_shared_pr_number_parser_rejects_oversized_numbers():
     assert stage_c_ci.pr_number("https://github.com/seerxo/acthelm/pull/81") == 81
 
 
+@pytest.mark.parametrize("error, read", [("CI ended without a result: workflow approval required", True), ("PR head moved", True),
+                                         (stage_c_ci.MERGE_NOT_RECORDED + "x", False), (stage_c_worker.PR_CLOSED + "; the founder decides", False)])
+def test_closing_the_pr_of_a_stopped_task_ends_it(monkeypatch, error, read):
+    """BLOCKED after publication: only the close of its PR is read. Then the same request can be made again."""
+    db, reads = _db(), []
+    task = _published_task_for_merge_reconciliation(db)
+    task.status, task.error, task.dedupe_key = enums.TaskStatus.BLOCKED, error, "desk:" + "a" * 32
+    db.commit()
+    state = {"state": "open", "merged": False, "head_sha": "d" * 40}
+    monkeypatch.setattr(stage_c_ci, "gh_facts", lambda *a, **k: reads.append(1) or dict(state))
+    stage_c_worker.reconcile(db)
+    db.refresh(task)
+    assert bool(reads) is read and task.error == error and task.dedupe_key and task.status == enums.TaskStatus.BLOCKED
+    state["state"] = "closed"
+    stage_c_worker.reconcile(db)
+    stage_c_worker.reconcile(db)                                          # not read again once it is recorded
+    db.refresh(task)
+    assert task.status == enums.TaskStatus.BLOCKED and len(reads) == (2 if read else 0)
+    assert (task.dedupe_key is None) is read and task.error.startswith(stage_c_worker.PR_CLOSED if read else error)
+
+
 def test_malformed_history_does_not_abort_reconcile(monkeypatch):
     db = _db()
     task = _published_task_for_merge_reconciliation(db)

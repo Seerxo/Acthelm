@@ -717,7 +717,7 @@ def _warn_unrevoked(db: Session, task_key: str, task_id: int, expires_by: str, f
 def attention(db: Session, now: datetime | None = None) -> list[dict]:
     """What the database adds to main_watch.attention for the Desk (desk.needs_you): merge attempts whose outcome is not
     settled (UNRESOLVED, IN_FLIGHT longer than one bounded call and its verification, or merged on GitHub but not recorded),
-    and live grants the host could not use. Each item says what will happen next, from the merge host's own heartbeat."""
+    grants used up without a call, and live grants the host could not use. Each item says what will happen next, from the merge host's own heartbeat."""
     now, out = _now(now), []
     state = host_state(now)
     host = ("" if state in ("enabled", "cooling") else
@@ -738,6 +738,12 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
                         "why": f"{refusal.get('outcome')}: {refusal.get('reason') or 'see the merge host log'}",
                         "since": refusal.get("at"),
                         "action": "The merge host retries until the authorization expires; fix the cause, or revoke it"})
+        if a and a.get("state") == "NOT_MERGED" and a.get("no_call") is True and not v.get("revoked_at"):
+            task = db.scalar(select(models.Task).where(models.Task.key == v.get("task_key")))
+            if task is not None and task.status == enums.TaskStatus.REVIEW and ready_head(task) == a.get("head"):
+                out.append({"task": task.key, "kind": "merge_refused", "title": f"{task.key}: merge authorized, not made",
+                            "why": f"{a.get('reason')}. The authorization is used up", "since": a.get("settled_at"),
+                            "action": "Authorize the merge again on the task once the cause is gone"})
         if not a or a.get("state") not in ATTEMPT_OPEN:
             continue
         started, key, head = _utc(a.get("started_at")), v.get("task_key"), str(a.get("head"))[:12]
