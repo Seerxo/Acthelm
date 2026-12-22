@@ -1,9 +1,11 @@
 """The Stage C offline checks run on an exported tree with no .git, where the release-archive tests have nothing
 to archive. They are skipped there (named, never silently); CI has the repository and runs every one of them."""
 import inspect
+import os
 from pathlib import Path
 
 import pytest
+from sqlalchemy.engine import make_url
 
 ROOT = Path(__file__).resolve().parents[1]
 NEEDS_GIT_REPOSITORY = {"test_deploy_authorization.py", "test_release_acceptance.py",
@@ -50,3 +52,24 @@ def _fake_tmpfs(monkeypatch):
     monkeypatch.setattr(providers, "_fs_type", fs_type)
     monkeypatch.setattr(providers, "swap_off", lambda: True)   # tests with swap on set it back explicitly
     return real
+
+
+def unsafe_test_database(url: str, environ=os.environ) -> str | None:
+    """Why tests must not touch this PostgreSQL, or None. They drop every table, so the database must have the disposable
+    name AND be on this machine; libpq settings that could redirect the connection elsewhere are refused."""
+    u = make_url(url)
+    if u.database != "company_external_release_test":
+        return "it is not the disposable database company_external_release_test"
+    if u.host not in ("127.0.0.1", "::1", "localhost"):
+        return "its host is not this machine"
+    if set(u.query) & {"host", "hostaddr", "port", "dbname", "service"} or any(
+            environ.get(k) for k in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE")):
+        return "a libpq setting could redirect it to another server"
+    return None
+
+
+def pytest_sessionstart(session):
+    """Before any test can run: one guard for every test that wipes EXTERNAL_RELEASE_TEST_DATABASE_URL."""
+    url = os.environ.get("EXTERNAL_RELEASE_TEST_DATABASE_URL")
+    if url and (why := unsafe_test_database(url)):
+        pytest.exit(f"EXTERNAL_RELEASE_TEST_DATABASE_URL refused: {why}. No test ran.", returncode=3)
