@@ -38,3 +38,15 @@ def test_no_test_runs_with_a_refused_database(args):
     out = run.stdout + run.stderr
     assert run.returncode == 3 and "its host is not this machine" in out and "passed" not in out
     assert "hidden" not in out and "::" not in out
+
+
+def test_a_run_from_a_distant_parent_directory_is_refused_too(tmp_path):
+    tests = tmp_path / "a" / "repo" / "tests"           # pytest loads this conftest only while collecting
+    tests.mkdir(parents=True)
+    (tests / "conftest.py").write_text((ROOT / "tests" / "conftest.py").read_text())
+    (tests / "test_wipe.py").write_text("def test_wipe():\n    open('ran', 'w').close()\n")
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tmp_path)], cwd=tmp_path,
+                         text=True, capture_output=True, timeout=120, env={
+                             **os.environ, "EXTERNAL_RELEASE_TEST_DATABASE_URL": f"postgresql+psycopg://u@db.example.com/{NAME}"})
+    assert run.returncode and "its host is not this machine" in run.stdout + run.stderr      # a collection error there
+    assert not (tmp_path / "ran").exists()

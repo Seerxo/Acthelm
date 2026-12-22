@@ -68,8 +68,9 @@ def unsafe_test_database(url: str, environ=os.environ) -> str | None:
     return None
 
 
-def pytest_sessionstart(session):
-    """Before any test can run: one guard for every test that wipes EXTERNAL_RELEASE_TEST_DATABASE_URL."""
+def pytest_configure(config):
+    """Before any test can run: one guard for every test that wipes EXTERNAL_RELEASE_TEST_DATABASE_URL. pytest also calls
+    this hook for a conftest it loads late (a run started from a distant parent directory); pytest_sessionstart it does not."""
     url = os.environ.get("EXTERNAL_RELEASE_TEST_DATABASE_URL")
     if url and (why := unsafe_test_database(url)):
         pytest.exit(f"EXTERNAL_RELEASE_TEST_DATABASE_URL refused: {why}. No test ran.", returncode=3)

@@ -11,5 +11,5 @@ def test_long_auto_ids_short_unique_stable():
     assert mk("short") is None and mk(7) is None and mk(True) is None and mk(None) is None   # default ids kept
     a, b = mk("branches:\n  seerxo/acthelm: main\n" + "x" * 500), mk("branches:\n  seerxo/acthelm: main\n" + "y" * 500)
     assert a != b and a == mk("branches:\n  seerxo/acthelm: main\n" + "x" * 500)                # unique and stable
-    assert len(a) <= 15 and a.isascii() and "\n" not in a and a.startswith("branches")
+    assert len(a) <= 15 and a.isascii() and "\n" not in a and a.startswith("bran~") and len(a.split("~")[1]) == 10
     assert len(mk(10 ** 70)) <= 15 and len(mk(b"\xff" * 64)) <= 15
