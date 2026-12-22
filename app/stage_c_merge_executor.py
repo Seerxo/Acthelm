@@ -118,13 +118,22 @@ def ready_head(task: models.Task) -> str | None:
     return head if imp.get("stage") == "READY_TO_MERGE" and isinstance(head, str) and _SHA.fullmatch(head) else None
 
 
-def _signature(v: dict) -> str | None:
-    """HMAC-SHA256 over everything the founder authorized (SIGNED), or None without a usable key. Never logged."""
+def _mac(*fields) -> str | None:
+    """HMAC-SHA256 with the key the worker does not hold, or None without a usable key. Never logged."""
     key = os.environ.get(GRANT_KEY_ENV, "")
     if len(key) < GRANT_KEY_MIN:
         return None
-    text = json.dumps(["acthelm-stage-c-merge-grant-v1", stage_c_merge_gate.REPOSITORY, *(v.get(k) for k in SIGNED)])
-    return hmac.new(key.encode(), text.encode(), hashlib.sha256).hexdigest()
+    return hmac.new(key.encode(), json.dumps(fields).encode(), hashlib.sha256).hexdigest()
+
+
+def _signature(v: dict) -> str | None:
+    """Over everything the founder authorized (SIGNED)."""
+    return _mac("acthelm-stage-c-merge-grant-v1", stage_c_merge_gate.REPOSITORY, *(v.get(k) for k in SIGNED))
+
+
+def _login_proof(signature, login) -> str | None:
+    """The merge host's own statement of which App login this grant's call is made as."""
+    return _mac("acthelm-stage-c-merger-login-v1", signature, login)
 
 
 def _signed(v: dict, number: int | None) -> bool:
@@ -140,7 +149,14 @@ def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founde
     confirmation); it must equal `head` and the head the task is READY_TO_MERGE for. Raises ValueError, writes nothing."""
     if not approval_identity.is_founder_id(founder):
         raise PermissionError("only a verified founder identity may issue a merge grant")
-    now = _now(now)
+    try:
+        with merge_authority.lock():                  # before the row locks, until the commit: never beside a withdrawal
+            return _issue_row(db, task, head, typed, founder=founder, ttl=ttl, now=_now(now))
+    except merge_authority.Unavailable as exc:
+        raise ValueError(f"the merge authorization cannot be recorded: {exc}") from None
+
+
+def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder: str, ttl: timedelta, now: datetime) -> dict:
     if not _KEY.fullmatch(task.key or "") or not _SHA.fullmatch(head or "") or typed != head \
             or not timedelta(0) < ttl <= GRANT_MAX_TTL:
         raise ValueError("a merge grant needs the exact 40-hex head typed again, and a ttl up to 30 minutes")
@@ -163,13 +179,11 @@ def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founde
     if value["signature"] is None or value["pr_number"] is None:
         raise ValueError(f"the merge authorization cannot be signed: {GRANT_KEY_ENV} is not set on the API, or the task "
                          "has no PR of this repository")
-    try:
-        if any(kind == "called" for _, kind in merge_authority.records(task.key)):
-            raise ValueError("a merge call was already made for this task, whatever the database says; no new grant is "
-                             "accepted (close the PR and continue in a new task)")
-        merge_authority.record(task.key, value["signature"], "issued")
-    except merge_authority.Unavailable as exc:
-        raise ValueError(f"the merge authorization cannot be recorded: {exc}") from None
+    if any(kind == "called" for _, kind in merge_authority.records(task.key)):
+        raise ValueError("a merge call was already made for this task, whatever the database says; no new grant is "
+                         "accepted (close the PR and continue in a new task)")
+    merge_authority.withdraw(task.key)                # a newer grant replaces every older one, in the ledger too
+    merge_authority.record(task.key, value["signature"], "issued")
     if row is None:
         db.add(models.ControlState(key=key, value=value, updated_by=founder))
     else:
@@ -211,15 +225,13 @@ def revoke_grant(db: Session, task_key: str, *, actor: str, reason: str = "revok
     database. If the ledger cannot be written the database is still updated, and Unavailable is raised."""
     if not isinstance(actor, str) or not (approval_identity.is_founder_id(actor) or actor.startswith("operator:")):
         raise PermissionError("revocation needs a verified founder or operator identity")
-    withdrawn, failed = False, None
     try:
-        withdrawn = merge_authority.withdraw(task_key)
-    except merge_authority.Unavailable as exc:
-        failed = exc
-    revoked = _revoke_row(db, task_key, actor=actor, reason=reason)
-    if failed is not None and revoked:
-        raise failed
-    return revoked or withdrawn
+        with merge_authority.lock():
+            withdrawn = merge_authority.withdraw(task_key)
+            return _revoke_row(db, task_key, actor=actor, reason=reason) or withdrawn
+    except merge_authority.Unavailable:
+        _revoke_row(db, task_key, actor=actor, reason=reason)
+        raise
 
 
 def _revoke_row(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
@@ -387,6 +399,7 @@ def _spend(db: Session, task: models.Task, head: str, now: datetime | None, logi
     audit.record(db, actor=ACTOR, action="stage-c.merge-grant.consume", entity_type="control_state",
                  entity_key=row.key, reason=f"{task.key} @ {head[:7]}", before=before, after=row.value, task_id=task.id)
     _set_attempt(db, row, task, state="IN_FLIGHT", head=head, started_at=_now(now).isoformat(), merger_login=login,
+                 merger_proof=_login_proof(before["signature"], login),
                  authorization_id=authorization_id, spend_id=spend_id, reason="grant spent; the merge call comes next")
     return None
 
@@ -623,13 +636,29 @@ def execute(db: Session, task: models.Task, **kw) -> dict:
     return {**_execute(db, task, notes=notes, **kw), **notes}
 
 
+def _call_recorded(db: Session, task_key: str, number: int, head: str, login: str) -> bool:
+    """The ledger (not the database) says the merge host made a call under this task's grant, signed for this PR and head,
+    and the merge host itself named `login` as the App's."""
+    row = _grant_row(db, task_key)
+    v = row.value if row is not None and isinstance(row.value, dict) else {}
+    try:
+        proof = str((v.get("attempt") or {}).get("merger_proof"))
+        return (_signed(v, number) and hmac.compare_digest((_login_proof(v["signature"], login) or "").encode(), proof.encode())
+                and v.get("task_key") == task_key and v.get("head_sha") == head
+                and (v["signature"], "called") in merge_authority.records(task_key))
+    except merge_authority.Unavailable:
+        return False
+
+
 def _record(db: Session, task: models.Task, number: int, head: str, facts: dict, ident: tuple) -> dict:
     """Record a merge GitHub shows. The App counts as the merger ONLY with durable evidence: this task's spent grant has an
-    open attempt for exactly this head (written before the call). Otherwise the gate's founder-only rule applies."""
+    open attempt for exactly this head, and the authority ledger recorded the call before it was made. Otherwise the
+    gate's founder-only rule applies."""
     gate = stage_c_merge_gate
     a = attempt_of(db, task.key)
     evidence = a is not None and a.get("state") in ATTEMPT_OPEN and a.get("head") == head and _ident(a) == ident
-    login = a.get("merger_login") if evidence and isinstance(a.get("merger_login"), str) else None
+    login = (a.get("merger_login") if evidence and isinstance(a.get("merger_login"), str)
+             and _call_recorded(db, task.key, number, head, a["merger_login"]) else None)
     accepted = (gate.FOUNDER, login) if login else (gate.FOUNDER,)
     # The merger the CI record expects is whoever GitHub shows, when accepted here; anything else is refused by
     # gate.complete below and never recorded.
@@ -782,6 +811,11 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         except Exception as exc:  # noqa: BLE001 - known here: no call was made, so the attempt settles NOT_MERGED
             db.rollback()
             late = f"GitHub unreadable right before the call ({type(exc).__name__})"
+        if late is None:                                         # the ledger's lock first, then the row locks (one order)
+            try:
+                authority.enter_context(merge_authority.lock())
+            except merge_authority.Unavailable as exc:
+                late = str(exc)
         if late is None:
             # The last re-check, under the TASK row lock (re-read from the database), then the grant lock; nothing is
             # committed until the call returns, so neither the task's approval and delivery evidence nor the grant
@@ -804,10 +838,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         late = late or _late_denial(granted, number, head, now, spend_id)
         if late is None:
             try:
-                authority.enter_context(merge_authority.lock())
-                late = _late_denial(granted, number, head, now, spend_id)
-                if late is None:
-                    merge_authority.record(task.key, granted["signature"], "called")   # durable before the call
+                merge_authority.record(task.key, granted["signature"], "called")       # durable before the call
             except merge_authority.Unavailable as exc:
                 late = str(exc)
         if late is not None:                                     # no call was made: settled, not merged

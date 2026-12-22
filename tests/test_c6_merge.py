@@ -491,7 +491,7 @@ def test_pg_revoke_waits_for_call():
         engine.dispose()
 
 
-def test_pg_revoke_before_call_lock(monkeypatch):
+def test_pg_revoke_before_call_lock():
     from sqlalchemy.orm import Session as _S
     engine = _pg_engine()
     try:
@@ -499,15 +499,14 @@ def test_pg_revoke_before_call_lock(monkeypatch):
         db.commit()
         gh = GitHub(facts)
         _grant(db, task)
-        real, fired = ex._grant_row, []
-        def grant_row(session, key, *, lock=False):
-            if lock and not fired and ex.attempt_of(session, key):             # spent and committed, lock not yet taken
+        fired = []
+        def read(number):
+            if not fired and ex.attempt_of(db, task.key):          # spent and committed; the last read before the locks
                 fired.append(1)
-                with _S(engine) as other:                                     # the founder revokes from the Desk
-                    ex.revoke_grant(other, key, actor=FID)
-            return real(session, key, lock=lock)
-        monkeypatch.setattr(ex, "_grant_row", grant_row)
-        out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
+                with _S(engine) as other:                          # the founder revokes from the Desk
+                    ex.revoke_grant(other, task.key, actor=FID)
+            return gh.read(number)
+        out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
                          sleep=lambda s: None)
         assert fired and out["outcome"] == "REFUSED" and out["reason"] == "merge_grant_revoked" and gh.calls == []
         assert ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
@@ -1551,6 +1550,8 @@ def test_database_cannot_undo_authority(host, monkeypatch, tmp_path):
     def restore(value):
         db.query(models.ControlState).filter_by(key=ex.KEY_PREFIX + task.key).delete()
         db.add(models.ControlState(key=ex.KEY_PREFIX + task.key, value=value, updated_by=FID))
+        db.add(models.AuditLog(actor=FID, action="stage-c.merge-grant.issue", entity_type="control_state",
+                               entity_key=ex.KEY_PREFIX + task.key, after=value))       # its audit row forged as well
         db.commit()
     revoked = _grant(db, task)
     restore({"task_key": task.key})                              # swapped away while the founder revokes
@@ -1559,13 +1560,17 @@ def test_database_cannot_undo_authority(host, monkeypatch, tmp_path):
     assert ex.grant_denial(db, task, SHA) == "merge_grant_revoked"
     _tick(db, gh)
     assert gh.calls == [] and "altered" in ex.attention(db)[0]["why"]
-    live = _grant(db, task)
+    replaced, live = _grant(db, task), _grant(db, task)
+    restore(replaced)                                            # the founder's newer grant withdraws the older one
+    assert ex.grant_denial(db, task, SHA) == "merge_grant_revoked"
+    restore(live)
     monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", "/dev/null")   # not provisioned
     assert ex.grant_denial(db, task, SHA) == "merge_authority_unavailable"
     with pytest.raises(ValueError, match="cannot be recorded"):
         _grant(db, task)
-    with pytest.raises(ex.merge_authority.Unavailable):
-        ex.revoke_grant(db, task.key, actor=FID)
+    for _ in range(2):                                           # a retry never reads as "nothing left to revoke"
+        with pytest.raises(ex.merge_authority.Unavailable):
+            ex.revoke_grant(db, task.key, actor=FID)
     (tmp_path / "new").mkdir()
     monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "new"))   # lost and recreated empty
     restore(live)
@@ -1589,9 +1594,55 @@ def test_withdrawal_waits_for_call(ready):
     key, done, during = task.key, threading.Event(), []
     _grant(db, task)
     def merge(number, head, token):
-        t = threading.Thread(target=lambda: (ex.merge_authority.withdraw(key), done.set()))
+        def founder():
+            with ex.merge_authority.lock():
+                ex.merge_authority.withdraw(key)
+            done.set()
+        t = threading.Thread(target=founder)
         t.start()
         during.append(done.wait(0.3))
         return gh.merge(number, head, token)
     out = ex.execute(db, task, facts_fn=gh.read, merge_fn=merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
     assert out["outcome"] == "MERGED" and during == [False] and done.wait(5)
+
+
+def test_issue_and_revoke_hold_ledger_lock(ready, monkeypatch):
+    """Preflight of 70507bb: a grant issued between a revocation's enumeration and its return stayed live. Both now hold
+    the ledger lock from before their first read until their database half is committed."""
+    db, task, _ = ready
+    held, commit = [], db.commit
+    def committing():
+        try:
+            with ex.merge_authority.lock(0):
+                held.append(False)
+        except ex.merge_authority.Unavailable:
+            held.append(True)
+        commit()
+    monkeypatch.setattr(db, "commit", committing)
+    _grant(db, task)
+    assert ex.revoke_grant(db, task.key, actor=FID) and held == [True, True]
+
+
+def test_app_merge_needs_recorded_call(host, tmp_path):
+    """Preflight of 70507bb: a spent grant and an open attempt in the database are no evidence that the merge host made
+    the call. Everything the database holds is real here; only the ledger's record of the call is missing."""
+    db, task, gh = host
+    _grant(db, task)
+    gh.completes = False
+    assert _run(db, task, gh)["outcome"] == "UNKNOWN"
+    called = next((tmp_path / "authority").glob("*.called"))
+    called.unlink()
+    gh.completes = True
+    gh.merge(7, SHA, "someone else holding an App token")
+    assert _run(db, task, gh)["outcome"] == "UNRECORDED"
+    assert "improvement.merge_completed" not in _actions(db) and ex.attention(db)          # shown to the founder
+    called.touch()
+    row = ex._grant_row(db, task.key)                                                      # another account, named as the App
+    row.value = {**row.value, "attempt": {**row.value["attempt"], "merger_login": "intruder"}}
+    db.commit()
+    gh.facts["merged_by"] = "intruder"
+    assert _run(db, task, gh)["outcome"] == "UNRECORDED"
+    row.value = {**row.value, "attempt": {**row.value["attempt"], "merger_login": BOT}}
+    db.commit()
+    gh.facts["merged_by"] = BOT
+    assert _run(db, task, gh)["outcome"] == "MERGED"

@@ -6,6 +6,8 @@ and never changed or removed by this code; its existence is the whole statement:
   <task>.<grant signature>.issued   the API issued this grant
   <task>.<grant signature>.void     withdrawn (API), or refused after the spend without a call (merge host)
   <task>.<grant signature>.called   written before the merge call: a merge of this task may have been requested
+The directory is 10004:10004 0700 (the merge host's own uid); the API writes it as root. Only a record's existence is read,
+so the API's root-owned files need no shared mode.
 No directory, or any error: no grant is issued and no merge call is made."""
 import contextlib
 import fcntl
@@ -72,7 +74,8 @@ def denial(task_key: str, signature) -> str | None:
 
 @contextlib.contextmanager
 def lock(wait: float = LOCK_WAIT):
-    """Serializes a withdrawal with the merge call, independently of database locks (the kernel drops it with the process)."""
+    """Serializes issuing, withdrawing and the merge call, independently of database locks (the kernel drops it with the
+    process). Always taken BEFORE any task or grant row lock, and held until the database half is committed."""
     fd = _open()
     try:
         end = time.monotonic() + wait
@@ -90,10 +93,10 @@ def lock(wait: float = LOCK_WAIT):
 
 
 def withdraw(task_key: str) -> bool:
-    """Void EVERY grant issued for the task, whatever the database says about them. True if one was still live."""
-    with lock():
-        seen = records(task_key)
-        live = [s for s, kind in seen if kind == "issued" and (s, "void") not in seen]
-        for signature in live:
-            record(task_key, signature, "void")
-        return bool(live) and not any(kind == "called" for _, kind in seen)
+    """Void EVERY grant issued for the task, whatever the database says about them. True if one was still live. The
+    caller holds lock(): otherwise a grant issued meanwhile would be missed."""
+    seen = records(task_key)
+    live = [s for s, kind in seen if kind == "issued" and (s, "void") not in seen]
+    for signature in live:
+        record(task_key, signature, "void")
+    return bool(live) and not any(kind == "called" for _, kind in seen)

@@ -103,7 +103,7 @@ services:
       # The company's real permanent facts stay on the host; the image only carries the public template.
       - /opt/company-os/facts:/run/company-facts:ro
       # Which merge grants were issued, withdrawn or used (app/merge_authority.py): API and merge host only, NEVER the
-      # worker. A host directory 10004:10004 0700. Unset: /dev/null, which is refused (no grant, no merge).
+      # worker. A host directory 10004:10004 0700 (the API writes it as root). Unset: /dev/null, which is refused (no grant, no merge).
       - ${STAGE_C_MERGE_AUTHORITY_HOST:-/dev/null}:/run/stage-c-merge-authority
     networks:
       - default
@@ -204,7 +204,7 @@ services:
       # refused), read-only, in this service only. Unset: /dev/null, which read_key refuses.
       - ${STAGE_C_MERGE_APP_KEY_HOST:-/dev/null}:/run/secrets/stage-c-merge-app.pem:ro
       # Which merge grants were issued, withdrawn or used (app/merge_authority.py): API and merge host only, NEVER the
-      # worker. A host directory 10004:10004 0700. Unset: /dev/null, which is refused (no grant, no merge).
+      # worker. A host directory 10004:10004 0700 (the API writes it as root). Unset: /dev/null, which is refused (no grant, no merge).
       - ${STAGE_C_MERGE_AUTHORITY_HOST:-/dev/null}:/run/stage-c-merge-authority
     # The key is read through a DEDICATED host group, never the worker uid's own group.
     group_add:

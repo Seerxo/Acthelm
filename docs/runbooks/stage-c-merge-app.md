@@ -76,11 +76,16 @@ worker holding the database credential:
 | Attempt | Result |
 |---|---|
 | Write a merge grant, or change the PR, head, expiry or issuer of a real one | refused: the API signs each grant (`STAGE_C_MERGE_GRANT_KEY`, API and merge host only) and records it as issued |
+| Restore an older grant the founder replaced | refused: a new grant withdraws every older one of the task |
 | Undo a spend or a revocation, or swap the row while the founder revokes | refused: the ledger decides; a revocation voids every grant issued for the task, whatever the database says |
 | Erase an unresolved attempt to obtain a second grant | refused: a task with a recorded merge call never gets another grant or call |
+| Write a spent grant and an open attempt, so that a merge by the App is recorded as authorized | refused by the merge host: the App counts as the merger only if the ledger recorded the call for that signed grant, under the login the merge host itself signed; shown in Needs you |
 | Break the database lock held through the merge call | a revocation still waits: it takes the ledger's own lock |
-| Forge the recorded review or delivery evidence | NOT prevented: the worker is the service that writes that evidence, so neither the ledger nor a separate database role changes it. No merge follows without the founder's grant for that exact head and CI read from GitHub, and production needs the binding release review |
+| Forge the recorded review or delivery evidence, write a task's merge history directly, or hide an attempt or a warning from the Desk | NOT prevented: the worker is the service that writes that evidence, so neither the ledger nor a separate database role changes it. No merge follows without the founder's grant for that exact head and CI read from GitHub, and production needs the binding release review |
 
+The directory is 10004:10004 0700. The merge host is uid 10004; the API container runs as root with default capabilities, so
+it can write there (`tests/test_stage_c_merge_isolation.py` holds it to that). Issuing, revoking and the merge call each hold
+the ledger's lock, taken before any row lock, until their database half is committed.
 No directory, or any error: no grant is issued, no call is made; a revocation is applied to the database and reported as
 incomplete (503). A lost directory voids unspent grants. Do not empty it: it is the only record the worker cannot change.
 The merge host runs as its own uid 10004 (no other service, the coder included, uses it) in its own container and
@@ -135,7 +140,7 @@ the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing on
    `sudo sh -c 'umask 077; grep -q "^STAGE_C_MERGE_GRANT_KEY=" <env file> || echo "STAGE_C_MERGE_GRANT_KEY=$(openssl rand -hex 32)" >> <env file>'`).
    That release's deploy gives both to `company-api`. Never recreate `company-api` by hand for this: its environment and
    mounts are part of the recorded production identity, so the next release would be BLOCKED. Changing the key (which
-   voids unspent grants) therefore also goes with a release. The merge host is not part of that identity: then add
+   voids unspent grants, and leaves the merge of a still open attempt to your own review) therefore also goes with a release. The merge host is not part of that identity: then add
    `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
    `STAGE_C_MERGE_APP_KEY_HOST=/etc/acthelm/stage-c-merge-app.pem`, `STAGE_C_MERGE_APP_KEY_GID=10003`,
    `ENABLE_STAGE_C_MERGE_EXECUTOR=false` and start `company-stage-c-merge` with the `stage-c-merge` profile.
