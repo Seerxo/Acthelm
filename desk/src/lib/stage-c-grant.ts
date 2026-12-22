@@ -21,7 +21,7 @@ function scopePaths(context: unknown): string[] | null {
   const p = sc?.paths
   if (!Array.isArray(p) || p.length < 1 || p.length > 20 || !p.every(x => typeof x === "string" && x.length > 0)
       || new Set(p).size !== p.length) return null
-  return p as string[]
+  return [...p] as string[]     // a copy: what the founder was shown never follows a later edit of the task
 }
 
 export function grantPreview(task: GrantTask, rt: Runtime | null | undefined, minutes: number): GrantPreview {
