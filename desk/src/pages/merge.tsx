@@ -52,6 +52,8 @@ export function MergePanel({ taskKey, context }: { taskKey: string; context: unk
       {head !== null && <div className="grid gap-1 text-xs" aria-label="Merge host reviews">
         {evidence?.reviews.map(r => <div key={r.provider}><span className="font-medium">{r.provider}: {r.verdict ?? r.why ?? "no verdict yet"}</span>
           {r.findings?.map((f, i) => <p key={i} className="text-muted-foreground">{f}</p>)}</div>)}
+        {evidence?.rejected_elsewhere.map(r => <div key={`${r.task}-${r.provider}`}><span className="font-medium">{r.provider} under {r.task}: {r.verdict ?? "unreadable verdict"}</span>
+          {r.findings?.map((f, i) => <p key={i} className="text-muted-foreground">{f}</p>)}</div>)}
         {judged && <p className="text-muted-foreground">Reviewed against: {judged.objective} · {judged.success_criteria}</p>}
         {problem && <p className="text-destructive">{problem}</p>}
       </div>}

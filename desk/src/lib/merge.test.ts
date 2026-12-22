@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { canAuthorize, mainBaseline, mainChange, reviewProblem, mergeBody, mergeNeedsYou, nextStep, readyHead, revokeOutcome } from "./merge.ts"
+import { canAuthorize, mainBaseline, mainChange, hostLabel, reviewProblem, mergeBody, mergeNeedsYou, nextStep, readyHead, revokeOutcome } from "./merge.ts"
 
 const H = "a".repeat(40)
 const ctx = (stage: string, commit: unknown = H) => ({ improvement: { stage, history: [
@@ -54,7 +54,7 @@ test("a revocation reports what happened to a merge already started, never assum
 })
 
 test("a merge is offered only with the merge host's reviews of this very head", () => {
-  const e = { pr: 7, head: H, reviews: [], denial: null, calls: [] }
+  const e = { pr: 7, head: H, reviews: [], denial: null, calls: [], rejected_elsewhere: [] }
   assert.equal(reviewProblem(e, H), null)
   assert.match(reviewProblem(null, H) ?? "", /could not be read/)
   assert.match(reviewProblem({ ...e, head: "b".repeat(40) }, H) ?? "", /could not be read/)
@@ -72,4 +72,13 @@ test("a new baseline names both exact commits", () => {
   assert.deepEqual(mainBaseline(`main_baseline ${c} ${H}`), { checked: c, head: H })
   for (const x of ["main_watch", `main_change ${H.slice(0, 12)}`, `main_baseline ${c}`, `main_baseline None ${H}`, null])
     assert.equal(mainBaseline(x), null)
+})
+
+test("the merge host line never calls a stopped or unproven host ready", () => {
+  const h = { state: "disabled", running: true, github_read: "ok" } as const
+  assert.equal(hostLabel(h), "Running, disabled; reads GitHub")                 // what the setup check waits for
+  assert.equal(hostLabel({ ...h, running: false }), "Not running")
+  assert.match(hostLabel({ ...h, github_read: "failed" }), /cannot read GitHub/)
+  assert.match(hostLabel({ ...h, state: "enabled", github_read: null }), /not read yet/)
+  assert.equal(hostLabel({ state: "UNKNOWN", running: null, github_read: null }), "Not reported")
 })

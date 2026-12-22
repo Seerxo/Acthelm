@@ -5,6 +5,7 @@
 // imports beyond ApiError, so `npm test` runs them without a browser.
 import { ApiError } from "./api.ts"
 import type { Tone } from "./api.ts"
+import type { MergeHostView } from "./merge.ts"
 
 export const CONTRACT_VERSION = 1
 export const BADGES = ["ACTIVE", "READY", "BLOCKED", "FAILED", "EXPIRED", "UNKNOWN", "NOT_VERIFIED"] as const
@@ -66,6 +67,7 @@ export interface StageCState {
     preflight: { status: (typeof PREFLIGHT)[number] | U; checked_at: string | null; source_sha: string | null }
     host_facts: "NOT_VERIFIED"
   }
+  merge_host: MergeHostView & { heartbeat_at: string | null }
   /** null = explicitly absent; undefined = missing or malformed, existence unknown. */
   authorizations: { one_task: OneTask | null | undefined; standing: Standing | null | undefined }
   tasks: Task[] | null
@@ -120,7 +122,7 @@ function task(raw: unknown): Task {
 export function parseStageC(raw: unknown): StageCState {
   const r = obj(raw)
   const rt = obj(r.runtime), acc = obj(rt.acceptance), pre = obj(rt.preflight)
-  const auth = obj(r.authorizations)
+  const auth = obj(r.authorizations), mh = obj(r.merge_host)
   const m = obj(r.metrics), mt = obj(m.tasks), ma = obj(m.attempts)
   const one = isObj(auth.one_task) ? { ...grant(auth.one_task), task_key: taskKey(auth.one_task.task_key) } : auth.one_task === null ? null : undefined
   const s = isObj(auth.standing) ? auth.standing : null
@@ -148,6 +150,9 @@ export function parseStageC(raw: unknown): StageCState {
       preflight: { status: oneOf(pre.status, PREFLIGHT), checked_at: ts(pre.checked_at), source_sha: sha(pre.source_sha) },
       host_facts: "NOT_VERIFIED",   // the API cannot see host facts; whatever it sends, the Desk does not claim them
     },
+    merge_host: { state: oneOf(mh.state, ["enabled", "disabled", "paused", "cooling", "github_unreadable"] as const),
+      running: bool(mh.running), github_read: mh.github_read === "ok" || mh.github_read === "failed" ? mh.github_read : null,
+      heartbeat_at: ts(mh.heartbeat_at) },
     authorizations: { one_task: one, standing },
     tasks: Array.isArray(r.tasks) ? r.tasks.map(task) : null,
     metrics: {

@@ -274,7 +274,7 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
                 "Telegram may have accepted this alert; automatic retries are stopped to avoid duplicates.",
                 "notification", n.attempted_at, f"event {n.event_id} · {n.delivery_status}",
                 "Inspect the event and retry with verified founder identity if needed", "activity")
-    for m in merge_attention:   # stage_c_merge_executor.attention: an unrevoked token or an unsettled merge outcome
+    for m in merge_attention:   # _merge_attention: unrevoked tokens, unsettled merges, main
         add("SECURITY", "critical", m["title"], m["why"], m["task"], m.get("since"), m["kind"], m["action"],
             "tasks" if m["task"] else "health", m["task"])
     for event in recovery_events:

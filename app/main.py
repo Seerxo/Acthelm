@@ -936,7 +936,7 @@ def merge_task(key: str, body: schemas.MergeRequest, request: Request, db: Sessi
         db.rollback()
         raise HTTPException(422, str(e))
     return {"task": key, "state": "MERGE_AUTHORIZED", "head_sha": grant["head_sha"], "expires_at": grant["expires_at"],
-            "issued_by": grant["issued_by"], "executor": stage_c_merge_executor.host_state(db)}
+            "issued_by": grant["issued_by"], "executor": stage_c_merge_executor.host_state()}
 
 
 @app.post("/tasks/{key}/merge/revoke")

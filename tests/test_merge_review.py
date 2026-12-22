@@ -44,6 +44,22 @@ def test_one_rejection_is_final_for_the_head(task):
     assert merge_review.denial(task, 7, HEAD) == "merge_review_rejected"
 
 
+def test_a_rejected_head_stays_rejected(task):
+    """Which task a head belongs to is a database claim: a rejection follows the head to every task key."""
+    from app import main_watch
+    _obtain(task, _says("REJECT"), _says("APPROVE"))
+    other = SimpleNamespace(**{**vars(task), "key": "TASK-0071"})
+    asked = []
+    assert merge_review.denial(other, 7, HEAD) == "merge_review_rejected"
+    assert "rejected under TASK-0070" in _obtain(other, _says("APPROVE", asked), _says("APPROVE", asked))["claude"] and asked == []
+    for p in merge_review.PROVIDERS:                                       # approvals from before that rejection
+        merge_authority.write_review(other.key, HEAD, p, {"pr": 7, "base": "c" * 40, "head": HEAD, "verdict": "APPROVE",
+                                                          "contract": merge_review.contract(other)})
+    view = main_watch.merge_view(other, 7, HEAD)
+    assert view["denial"] == "merge_review_rejected"
+    assert [(r["task"], r["provider"], r["verdict"]) for r in view["rejected_elsewhere"]] == [("TASK-0070", "claude", "REJECT")]
+
+
 def test_an_approval_covers_only_its_pr_head_and_contract(task):
     _obtain(task, _says("APPROVE"), _says("APPROVE"))
     assert merge_review.denial(task, 8, HEAD) == "merge_review_changed"

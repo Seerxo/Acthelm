@@ -1,4 +1,4 @@
-"""GitHub App authentication for the C6 merge executor: a short-lived INSTALLATION access token per merge, nothing else.
+"""GitHub App authentication for the C6 merge executor: short-lived INSTALLATION access tokens.
 
 The App (`acthelm-stagec-merge`, owner Seerxo, installed on Seerxo/Acthelm only, webhook off) holds the minimal permission
 set; this module never uses any other credential and never falls back to one (every failure is AppAuthError, the executor
@@ -9,9 +9,9 @@ then refuses before spending the founder's grant).
   Why both: `gh pr merge` calls GraphQL mergePullRequest (Pull requests: write); GitHub's REST permissions table lists
   Contents: write for PUT /pulls/{n}/merge. If the founder's verification (c) shows Contents alone suffices, drop
   pull_requests from MERGE_PERMISSIONS (one line): the token request and its response check follow it.
-  Reads (the merge host has no other GitHub credential): a separate READ-ONLY token per read, READ_PERMISSIONS (Pull
-  requests, Actions and Commit statuses: read), for the PR, its exact-head workflow runs and its commit statuses; revoked
-  after the read. So the App also holds Actions: read and Commit statuses: read; neither can change anything.
+  Reads (the merge host has no other GitHub credential) use READ-ONLY tokens of two shapes, each revoked after its use:
+  READ_PERMISSIONS (Pull requests, Actions, Commit statuses: read) for a PR, its exact-head workflow runs and its commit
+  statuses; DIFF_PERMISSIONS (Contents, Pull requests: read) for an exact commit's diff and for main's history and its PRs.
 
 Config (all unset = executor disabled): STAGE_C_MERGE_APP_ID, STAGE_C_MERGE_APP_INSTALLATION_ID, STAGE_C_MERGE_APP_KEY_FILE
 (path of the PEM: a regular file root:<DEDICATED group> 0440; this process reads it only through that group, from group_add). The key
@@ -115,8 +115,9 @@ def app_jwt(app_id: str, pem: str, now: datetime) -> str:
 def installation_token(client: httpx.Client | None = None, now: datetime | None = None,
                        permissions: dict | None = None) -> tuple[str, datetime, str]:
     """(token, expires_at, merger login). One token request limited to the repository and permissions above, and one /app
-    read for the App's bot login (the identity GitHub records as the merger). The token is returned to the caller for a
-    single merge call (or, with READ_PERMISSIONS, a single read) and is never stored here."""
+    read for the App's bot login (the identity GitHub records as the merger). The caller uses the
+    token for one merge (read_base's two reads and the call) or, with a read permission set, for one task's reads, then
+    revokes it. It is not stored here."""
     permissions = MERGE_PERMISSIONS if permissions is None else permissions
     if permissions not in (MERGE_PERMISSIONS, READ_PERMISSIONS, DIFF_PERMISSIONS):
         raise AppAuthError("only the merge or a read permission set may be requested")

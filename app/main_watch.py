@@ -3,6 +3,7 @@
 app/main_guard.py runs in the worker with its checkpoint in the shared database, so a compromised worker can silence it, and
 it knows no merger but the founder. Here the same check runs in the merge host. Its checkpoint, its findings and the outcome
 of every merge call are kept in the merge authority ledger, which the worker cannot write, and the API reads them from there.
+So are the GitHub tokens that may still be valid and the rows the merge host could not handle (attention()).
 
 The merge App's login is accepted only for a PR and head the ledger holds a call record for. The merge history is GitHub's
 answer for each of those calls; the database's own merge rows are never evidence here."""
@@ -35,7 +36,7 @@ def run(fetch, app_login: str, now: datetime) -> dict:
             raise main_guard.Degraded("too many unacknowledged changes of main")
     except main_guard.Unlinked as exc:
         return failed(exc, now, unlinked=exc.head)
-    except Exception as exc:  # noqa: BLE001 - any failure is recorded, never a silent pass
+    except Exception as exc:  # noqa: BLE001 - any failure is recorded
         return failed(exc, now)
     state = {"head": head, "checked_at": now.isoformat(), "error": None, "merges": merges,
              "problems": kept}
@@ -86,54 +87,106 @@ def accept(checked: str, head: str) -> None:
     merge_authority.accept_baseline(checked, head)
 
 
+def _item(title, why, since, action, kind="main_watch", task=None) -> dict:
+    return {"task": task, "kind": kind, "title": title, "why": why, "since": since, "action": action}
+
+
+LOOK = "Check main on GitHub and the merge host (company-stage-c-merge)"
+
+
 def attention(now: datetime | None = None) -> list[dict]:
     """What the Desk must show, from the ledger alone. Nothing while the ledger is not provisioned (no merge is possible)."""
     if not merge_authority.provisioned():
         return []
-    now = now or datetime.now(timezone.utc)
+    now, out, unread = now or datetime.now(timezone.utc), [], None
+    for part in (_main, _tokens, _merge_loop, _review_loop):     # one unreadable record never hides what the others say
+        try:
+            out += part(now)
+        except merge_authority.Unavailable as exc:
+            unread = exc
+    return out if unread is None else [_item("The merge authority records cannot be read", str(unread), None, LOOK), *out]
 
-    def item(title, why, since, action, kind="main_watch"):
-        return {"task": None, "kind": kind, "title": title, "why": why, "since": since, "action": action}
-    look = "Check main on GitHub and the merge host (company-stage-c-merge)"
+
+def _at(text) -> datetime | None:
     try:
-        state, made = merge_authority.read_state() or {}, merge_authority.calls()
-        seen = merge_authority.acknowledged()
-        accepted = merge_authority.baselines(str(state.get("head")))
-    except merge_authority.Unavailable as exc:
-        return [item("The merge authority records cannot be read", str(exc), None, look)]
-    out = [item("main changed outside an authorized merge", p.get("what"), p.get("at"),
-                "Review that commit on GitHub; revert it there if it is not yours, then acknowledge it here",
-                f"main_change {p['commit']}") for p in state.get("problems") or [] if p.get("commit") not in seen]
+        at = datetime.fromisoformat(str(text))
+    except ValueError:
+        return None
+    return at if at.tzinfo is not None else None
+
+
+def _tokens(now: datetime) -> list[dict]:
+    """GitHub tokens the merge host could not show to be revoked, until the latest expiry each can have: per task and kind
+    of token, the one that lives longest. `shown_from`: a merge token still inside its normal call is not a warning yet."""
+    latest: dict = {}
+    for token_id, t in merge_authority.tokens().items():
+        until = _at((t or {}).get("expires_at"))
+        if until is None:
+            t, until = {"kind": "GitHub token", "why": f"its record token.{token_id} cannot be read"}, None
+        elif until <= now or (_at(t.get("shown_from")) or now) > now:
+            continue
+        key = (t.get("task"), t.get("kind"), until is None)
+        if key not in latest or (until is not None and until > latest[key][0]):
+            latest[key] = (until, t)
+    return [_item(f"{t.get('task') or 'merge host'}: {t.get('kind')} may be unrevoked",
+                  f"{t.get('why')}; " + (f"it expires by {until.isoformat()}" if until else "its expiry is unknown"), None,
+                  "The token expires on its own by the time shown; revoke the App installation token if it must end sooner",
+                  "merge_token", t.get("task")) for until, t in latest.values()]
+
+
+def _unhandled(name: str) -> list[dict]:
+    """Rows of the shared database one of the merge host's loops could not handle on its last pass."""
+    state = merge_authority.read_state(name) or {}
+    return [_item(f"{p.get('row')}: the merge host cannot handle this row", p.get("why"), state.get("at"),
+                  "Check that task and its stage-c-merge row in the database", "merge_host") for p in state.get("problems") or []]
+
+
+def _merge_loop(now: datetime) -> list[dict]:
+    return _unhandled(merge_authority.HOST_STATE)
+
+
+def _review_loop(now: datetime) -> list[dict]:
+    return _unhandled(merge_authority.REVIEWS_STATE)
+
+
+def _main(now: datetime) -> list[dict]:
+    state, made = merge_authority.read_state() or {}, merge_authority.calls()
+    seen = merge_authority.acknowledged()
+    accepted = merge_authority.baselines(str(state.get("head")))
+    out = [_item("main changed outside an authorized merge", p.get("what"), p.get("at"),
+                 "Review that commit on GitHub; revert it there if it is not yours, then acknowledge it here",
+                 f"main_change {p['commit']}") for p in state.get("problems") or [] if p.get("commit") not in seen]
     try:
         fresh = now - datetime.fromisoformat(state["checked_at"]) <= STALE
     except (KeyError, TypeError, ValueError):
         fresh = False
     if not fresh:
-        out.append(item("main is not being checked", f"no completed check in {int(STALE.total_seconds() // 60)} minutes"
-                        + (f" ({state['error']})" if state.get("error") else ""), state.get("checked_at"), look))
+        out.append(_item("main is not being checked", f"no completed check in {int(STALE.total_seconds() // 60)} minutes"
+                         + (f" ({state['error']})" if state.get("error") else ""), state.get("checked_at"), LOOK))
     if state.get("unlinked") and state["unlinked"] not in accepted:
-        out.append(item("main's history does not lead back to the last checked commit",
-                        f"last checked {str(state.get('head'))[:12]}, now {state['unlinked'][:12]}: rewritten, or too many commits "
-                        "to follow. Nothing on main is checked until you accept that head", state.get("failed_at"),
-                        "Review every commit on main since the last checked one on GitHub, then accept the head here",
-                        f"main_baseline {state.get('head')} {state['unlinked']}"))
+        out.append(_item("main's history does not lead back to the last checked commit",
+                         f"last checked {str(state.get('head'))[:12]}, now {state['unlinked'][:12]}: rewritten, or too many "
+                         "commits to follow. Nothing on main is checked until you accept that head", state.get("failed_at"),
+                         "Review every commit on main since the last checked one on GitHub, then accept the head here",
+                         f"main_baseline {state.get('head')} {state['unlinked']}"))
     for number, sha in sorted(made):
         merge = (state.get("merges") or {}).get(f"{number}.{sha}") or {}
         outcome = merge.get("state")
         if outcome == "MERGED_OTHER_BASE":
             if (commit := str(merge.get("commit"))[:12]) not in seen:
-                out.append(item(f"PR #{number} was merged into another branch than main", f"head {sha[:12]}, merge {commit}",
-                                merge.get("at"), "Review that merge on GitHub, then acknowledge it here", f"main_change {commit}"))
+                out.append(_item(f"PR #{number} was merged into another branch than main", f"head {sha[:12]}, merge {commit}",
+                                 merge.get("at"), "Review that merge on GitHub, then acknowledge it here", f"main_change {commit}"))
         # Merged at another head: that PR is final, so this call can no longer land; main_guard judged the merge itself.
         elif outcome not in ("MERGED", "MERGED_OTHER_HEAD", "CLOSED"):
-            out.append(item(f"PR #{number}: a merge was requested and GitHub does not show it",
-                            f"head {sha[:12]}: {outcome or 'not read yet'}", None, "Check the PR on GitHub"))
+            out.append(_item(f"PR #{number}: a merge may have been requested and GitHub does not show it",
+                             f"head {sha[:12]}: {outcome or 'not read yet'}", None, "Check the PR on GitHub"))
     return out
 
 
 def merge_view(task, number: int | None, head: str | None) -> dict:
     """What the founder sees beside the merge button, from the ledger: the host's reviews of this head, the text they
-    judged, and GitHub's answer for the merge calls of this PR. Raises merge_authority.Unavailable."""
+    judged, rejections of this head recorded under other tasks, and GitHub's answer for the merge calls of this PR. Raises
+    merge_authority.Unavailable."""
     reviews = []
     tried = ((merge_authority.read_try(task.key, head) or {}) if head else {}).get("out") or {}
     for provider in merge_review.PROVIDERS if head else ():
@@ -141,6 +194,9 @@ def merge_view(task, number: int | None, head: str | None) -> dict:
         reviews.append({"provider": provider, **({k: r.get(k) for k in ("verdict", "findings", "base", "at", "contract")}
                                                  if r else {"verdict": None, "why": tried.get(provider)})})
     merges = (merge_authority.read_state() or {}).get("merges") or {}
-    return {"pr": number, "head": head, "reviews": reviews, "denial": merge_review.denial(task, number, head) if head else None,
+    other = [{"task": t, "provider": p, **{k: r.get(k) for k in ("verdict", "findings", "at")}}
+             for t, p, r in (merge_review.rejections(head) if head else ()) if t != task.key]
+    return {"pr": number, "head": head, "reviews": reviews, "rejected_elsewhere": other,
+            "denial": merge_review.denial(task, number, head) if head else None,
             "calls": [{"head": sha, **(merges.get(f"{n}.{sha}") or {"state": "NOT_READ_YET"})}
                       for n, sha in sorted(merge_authority.calls()) if n == number]}

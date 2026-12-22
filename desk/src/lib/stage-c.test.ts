@@ -57,6 +57,12 @@ test("a complete ready-to-merge task: every step up to merge done, approved, CI 
   assert.deepEqual(driftView(s.runtime), { badge: "NOT_VERIFIED", label: "API = worker; reasoner not verified" })
 })
 
+test("the merge host's state is shown as reported, and a missing one is unknown", () => {
+  assert.deepEqual(parseStageC(raw()).merge_host, { state: "UNKNOWN", running: null, github_read: null, heartbeat_at: null })
+  const mh = { state: "enabled", running: true, github_read: "ok", heartbeat_at: NOW }
+  assert.deepEqual(parseStageC(raw({ merge_host: mh })).merge_host, mh)
+})
+
 test("matching API and worker commits do not verify the reasoner; known drift and missing commits stay distinct", () => {
   for (const [api_sha, worker_sha, sha_agree, badge, label] of [
     [SHA, SHA, null, "NOT_VERIFIED", "API = worker; reasoner not verified"],

@@ -2,6 +2,7 @@
 that exact head, through the existing merge gate, and records the result the same way scripts/merge-pr does.
 
 Authority, in the order the executor checks it (any miss refuses; nothing here widens the founder's merge default):
+  0. the merge host's own review of that head, kept in the merge authority ledger (merge_review);
   1. a per-task FOUNDER MERGE GRANT: issued through the Desk (POST /tasks/{key}/merge) by the verified founder, naming the
      exact head the founder typed, short-lived (<= 30 min), audited, spent once. It is its own row (a merge scope
      of the per-task founder grant), never the singleton coding/publication grant, so it can never start a coder. The API
@@ -11,7 +12,7 @@ Authority, in the order the executor checks it (any miss refuses; nothing here w
      the coder (Codex vs Claude), CI success on the exact head, delivery-evidence commit == PR head (stage_c_ci._eligibility);
   3. authorize again right before the merge call (the re-check merge-pr makes; it must return the same authorization id).
 The merge call is bounded (timeout -k) like scripts/merge-pr. Before it, the spent grant and a durable merge ATTEMPT are
-committed; the call runs under the grant row's lock so revocation serializes with it; afterwards GitHub's PR state settles
+committed; the call runs under the ledger's lock and the grant row's, so revocation serializes with it; afterwards GitHub's PR state settles
 the attempt only when it shows the merge; anything else stays IN_FLIGHT, then UNRESOLVED, visible in the Desk and never
 retried (see "the merge attempt" below for exactly what is and is not guaranteed). Recording goes through
 stage_c_merge_gate.complete, which accepts the App's login as merger only with that durable attempt for the exact head.
@@ -19,7 +20,8 @@ Acthelm never claims who performed the merge beyond GitHub's merged_by.
 
 CREDENTIAL (founder GO 2026-12-03): a dedicated GitHub App, installed on Seerxo/Acthelm only (app/stage_c_merge_app.py). Per
 merge the executor mints a short-lived installation token limited to that repository and to Contents: write + Pull requests:
-write, uses it only for the merge call, and never logs or keeps it. No App configuration, or any App-auth error, means no
+write, uses it for the two reads right before the merge call (read_base) and for that call, revokes it, and does not log or
+store it. No App configuration, or any App-auth error, means no
 merge: never a fallback to another token. ENABLE_STAGE_C_MERGE_EXECUTOR defaults off.
 """
 import contextlib
@@ -35,7 +37,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import (approval_identity, audit, enums, main_watch, merge_authority, merge_review, models, repo_guardian_github, stage_c,
@@ -54,14 +56,12 @@ VERIFY_TRIES, VERIFY_INTERVAL = 6, 5
 MAX_PER_TICK = 1
 COMPARE_FILES = 300                         # GitHub's comparison lists at most this many files
 RECONCILE_WINDOW = timedelta(hours=24)   # an UNKNOWN merge outcome is re-read from GitHub this long, then left to the founder
-REVOKE_TRIES, REVOKE_BACKOFF = 3, (1, 3)      # bounded retries within the tick
-WARNING_PREFIX = "stage-c-merge-token-warning:"
-INTENT_PREFIX = "stage-c-merge-token-intent:"         # one per merge-token mint: written BEFORE it, removed on revocation
-HOST_HEARTBEAT = "stage-c-merge-host"                 # written by the merge host each pass; read by the API
+REVOKE_TRIES, REVOKE_BACKOFF = 3, (1, 3)      # attempts in all, and the waits between them
 APP_COOLDOWN = timedelta(minutes=5)                   # after an App auth failure no token is minted for this long
 HEARTBEAT_FRESH = timedelta(minutes=3)
-READ_CHECK = timedelta(minutes=10)                    # an idle host proves its read token this often
+READ_CHECK = timedelta(minutes=10)                    # an idle host, enabled or not, proves its read token this often
 ACTOR = "stage-c-merge-executor"
+MAX_PROBLEMS = 20                                     # unusable rows named in the Desk per loop; the rest are counted
 ROW_LOCK_WAIT = "5s"
 BASE_READ_TIMEOUT = 15                       # two such reads are made while the ledger lock is held (merge_authority.LOCK_WAIT)
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -75,31 +75,48 @@ def enabled() -> bool:
 HOST_STATES = ("enabled", "disabled", "paused", "cooling", "github_unreadable")
 
 
-def host_state(db: Session, now: datetime | None = None) -> str:
-    """What the merge host (the only process holding the App key) will do, from its own heartbeat; the API process never
-    has the App configuration, so its enabled() says nothing. "enabled" only when the heartbeat is fresh, agents are not
-    paused, no App cooldown runs and the last GitHub read worked; otherwise the reason (HOST_STATES)."""
-    row = db.get(models.ControlState, HOST_HEARTBEAT)
-    v = row.value if row is not None and isinstance(row.value, dict) else {}
+def host_view(now: datetime | None = None) -> dict:
+    """What the merge host (the only process holding the App key) will do, from its own heartbeat in the ledger; the API
+    process does not have the App configuration, so its enabled() says nothing. state: "enabled" only when the heartbeat is
+    fresh, agents are not paused, no App cooldown runs and the last GitHub read worked; otherwise the reason (HOST_STATES)."""
+    try:
+        v = merge_authority.read_state(merge_authority.HOST_STATE) or {}
+    except merge_authority.Unavailable:                         # main_watch.attention says so
+        v = {}
     at, now = _utc(v.get("at")), _now(now)
-    if v.get("enabled") is not True or at is None or now - at >= HEARTBEAT_FRESH:
-        return "disabled"
-    if v.get("paused"):
-        return "paused"
-    if (_utc(v.get("app_cooldown_until")) or now) > now:
-        return "cooling"
-    if v.get("github_read") == "failed":
-        return "github_unreadable"
-    return "enabled"
+    fresh = at is not None and now - at < HEARTBEAT_FRESH
+    state = ("disabled" if v.get("enabled") is not True or not fresh else "paused" if v.get("paused")
+             else "cooling" if (_utc(v.get("app_cooldown_until")) or now) > now
+             else "github_unreadable" if v.get("github_read") == "failed" else "enabled")
+    return {"state": state, "running": fresh, "heartbeat_at": v.get("at"), "github_read": v.get("github_read"),
+            "github_read_at": v.get("github_read_at")}
 
 
-def _heartbeat(db: Session, now: datetime | None, **extra) -> None:
-    row = db.get(models.ControlState, HOST_HEARTBEAT)
-    value = {**((row.value or {}) if row is not None else {}), **extra, "enabled": True, "at": _now(now).isoformat()}
-    if row is None:
-        db.add(models.ControlState(key=HOST_HEARTBEAT, value=value, updated_by=ACTOR))
-    else:
-        row.value, row.updated_by = value, ACTOR
+def host_state(now: datetime | None = None) -> str:
+    return host_view(now)["state"]
+
+
+def _heartbeat(now: datetime | None, **extra) -> dict:
+    """Written by the merge loop only (one writer). A ledger that cannot be written stops no reconciliation: the heartbeat
+    then goes stale, which the Desk shows as a host that is not running."""
+    try:
+        value = {**(merge_authority.read_state(merge_authority.HOST_STATE) or {}), "enabled": True, **extra,
+                 "at": _now(now).isoformat()}
+        merge_authority.write_state(value, merge_authority.HOST_STATE)
+        return value
+    except merge_authority.Unavailable as exc:
+        log.error("merge host heartbeat not recorded (%s)", exc)
+        return {}
+
+
+def _problem(row: str, exc: Exception) -> dict:
+    """One row a loop could not handle, as the Desk shows it: its key and the error's type, no content of the row."""
+    return {"row": re.sub(r"[^\w:-]", "?", str(row))[:80], "why": f"{type(exc).__name__} while handling it; the other rows are handled"}
+
+
+def _named(problems: list[dict]) -> list[dict]:
+    more = len(problems) - MAX_PROBLEMS
+    return problems[:MAX_PROBLEMS] + ([{"row": f"{more} more", "why": "see the merge host's log"}] if more > 0 else [])
 
 
 def _now(now: datetime | None) -> datetime:
@@ -157,11 +174,11 @@ def _bound_locks(db: Session) -> None:
 def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founder: str, ttl: timedelta = timedelta(minutes=15),
                 now: datetime | None = None) -> dict:
     """The verified founder's merge authority for exactly `head`. `typed` is the head the founder typed (merge-pr's
-    confirmation); it must equal `head` and the head the task is READY_TO_MERGE for. Raises ValueError, writes nothing."""
+    confirmation); it must equal `head` and the head the task is READY_TO_MERGE for. Raises ValueError when refused."""
     if not approval_identity.is_founder_id(founder):
         raise PermissionError("only a verified founder identity may issue a merge grant")
     try:
-        with merge_authority.lock():                  # before the row locks, until the commit: never beside a withdrawal
+        with merge_authority.lock():                  # before the row locks, held until the commit
             return _issue_row(db, task, head, typed, founder=founder, ttl=ttl, now=_now(now))
     except OperationalError:
         db.rollback()
@@ -197,10 +214,11 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
     if (denial := merge_review.denial(task, value["pr_number"], head)) is not None:
         raise ValueError(f"the merge host has no approving review of this head by both reviewers ({denial})")
     if any(kind == "called" for _, kind in merge_authority.records(task.key)):
-        raise ValueError("a merge call was already made for this task, whatever the database says; no new grant is "
-                         "accepted (close the PR and continue in a new task)")
+        raise ValueError("a merge call may already have been made for this task (the ledger holds its record), whatever the "
+                         "database says; no new grant is accepted (close the PR and continue in a new task)")
     if (value["pr_number"], head) in merge_authority.calls():
-        raise ValueError("a merge call was already made for this PR at this head, under another task; no new grant is accepted")
+        raise ValueError("a merge call may already have been made for this PR at this head (the ledger holds its record); no "
+                         "new grant is accepted for this head: push a new head and have it reviewed, or continue in a new task")
     merge_authority.withdraw(task.key)                # a newer grant replaces every older one, in the ledger too
     merge_authority.record(task.key, value["signature"], "issued")
     if row is None:
@@ -214,13 +232,14 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
 
 
 def _no_call(attempt) -> bool:
-    """The one proof that a spent grant reached no merge call: written by the pre-call refusal branch only."""
+    """A spent grant that reached no merge call, as the merge host settled it (_execute, _settle_uncalled). A database claim:
+    _issue_row also asks the ledger, where the record of a call precedes the call."""
     return isinstance(attempt, dict) and attempt.get("state") == "NOT_MERGED" and attempt.get("no_call") is True
 
 
 def _retire(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
     """The founder gives up on an attempt whose PR the host last saw closed: the task becomes ABANDONED. This claims
-    nothing about the merge: the attempt stays open for the host, and no grant can ever replace it."""
+    nothing about the merge: the attempt stays open for the host, and the abandoned task accepts no grant."""
     row = _grant_row(db, task_key, lock=True)
     a = (row.value or {}).get("attempt") or {} if row is not None else {}
     task = db.scalar(select(models.Task).where(models.Task.key == task_key).execution_options(populate_existing=True))
@@ -298,11 +317,13 @@ def _revoke_row(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
 
 SIGNATURE_INVALID = "merge_grant_signature_invalid"
 _ALTERED = "the merge authority ledger says otherwise than the database: the database record may have been altered"
+_USED = ("the merge authority ledger says this authorization was used: the merge host stopped while using it, or the database "
+         "record was altered. Authorize the merge again")
 UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify: it was not written by the API, or the API "
              f"and the merge host have different {GRANT_KEY_ENV} values",
              "merge_authority_unavailable": f"the merge host cannot read the merge authority directory "
              f"({merge_authority.DIR_ENV})", "merge_grant_not_issued": _ALTERED, "merge_grant_revoked": _ALTERED,
-             "merge_grant_consumed": _ALTERED}          # a live-looking row (tick skips rows that say spent or revoked)
+             "merge_grant_consumed": _USED}             # a live-looking row (tick skips rows that say spent or revoked)
 
 
 def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None = None, *, lock: bool = False) -> str | None:
@@ -338,22 +359,25 @@ def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None
 
 # ---------------------------------------------------------------- the merge attempt (durable, written before the call)
 # What is and is not guaranteed around the external GitHub merge (there is no atomicity across the two systems):
-# - The grant is spent and an ATTEMPT is recorded (state IN_FLIGHT, exact head, the App's login) in one committed
-#   transaction BEFORE any merge call. Whatever then happens to this process, the outcome stays reconcilable.
-# - The merge call is made while holding the grant row's lock, after re-reading revocation and expiry under that lock.
-#   (The gate re-check before it commits; the lock that counts is the one taken for the final grant re-read, held from
-#   that re-read through the call.) A revocation committed before that re-read prevents the call. A revocation issued
-#   after it waits for the call (the call is bounded) and then takes effect; the call may already have merged on GitHub, so its outcome is
-#   reconciled and shown in the Desk, never assumed either way.
-# - GitHub's PR state is the only truth about whether a merge happened. A merge is recorded as AUTHORIZED only with
-#   durable evidence: this task's spent grant carries an open attempt for exactly that head. Any other merge (another
-#   client, another token) keeps the gate's founder-only rule and is never recorded as authorized by the executor.
-# - Ambiguity is never settled optimistically. Once the merge call may have been made, the ONLY thing that settles the
-#   attempt is GitHub showing the PR merged. An open PR, a moved or restored head, a closed PR (it can be reopened), an
-#   exit code and elapsed time prove nothing: a request GitHub received may still complete. The attempt stays IN_FLIGHT
-#   for RECONCILE_WINDOW, then UNRESOLVED, and the host keeps reading GitHub for it.
-# - NOT_MERGED means one thing: this process knows it made no call (a refusal after the spend and before the call). It is
-#   written with no_call=True by that branch only, and it is the only spent attempt a new grant may replace (issue_grant).
+# - The grant is recorded as spent in the ledger, then its ATTEMPT (state IN_FLIGHT, exact head, the App's login) is
+#   committed, BEFORE any merge call. The call itself is recorded in the ledger before it is made.
+# - The merge call is made while holding the ledger's lock, the task row's and the grant row's, after re-reading revocation
+#   and expiry under them (the gate's re-check there flushes and does not commit). A revocation in the ledger before that
+#   re-read prevents the call. One issued after it waits for the call (the call is bounded) and then takes effect; the call
+#   may already have merged on GitHub, so its outcome is reconciled and shown in the Desk.
+# - GitHub's PR state is what says whether a merge happened. A merge is recorded as AUTHORIZED only with durable evidence:
+#   this task's spent grant carries an open attempt for exactly that head and the ledger holds its call. Any other merge
+#   (another client, another token) keeps the gate's founder-only rule.
+# - Once the merge call may have been made (the ledger holds a call record), only GitHub showing the PR merged settles the
+#   attempt. An open PR, a moved or restored head, a closed PR (it can be reopened), an exit code and elapsed time prove
+#   nothing: a request GitHub received may still complete. The attempt stays IN_FLIGHT for RECONCILE_WINDOW, then
+#   UNRESOLVED, and the host keeps reading GitHub for it.
+# - NOT_MERGED with no_call=True: the merge host knows it made no call. Either the pass that spent the grant refused before
+#   the call, or a later pass found the spend in the ledger without a call record (_settle_uncalled: the host stopped
+#   between the two). A new grant may replace such an attempt (issue_grant).
+# - Where a stop leaves things: before the ledger's spend, the grant is still live. After it and before the commit, the
+#   database shows a live grant the ledger refuses: the founder authorizes again. After the commit and before the call
+#   record: _settle_uncalled. After the call record: open until GitHub shows the merge.
 # - Recovery without a new grant: the founder merges the PR (scripts/merge-pr or GitHub) and the host records it; or
 #   closes the PR and revokes the authorization in the Desk, which retires the attempt (revoke_grant): the task becomes
 #   ABANDONED and the work continues as a new task. The host still watches a retired attempt, and a reopened PR or a
@@ -363,8 +387,8 @@ STALE_IN_FLIGHT = timedelta(seconds=MERGE_CALL_TIMEOUT + KILL_GRACE + VERIFY_TRI
 
 
 def _grant_row(db: Session, task_key: str, *, lock: bool = False):
-    """With lock: the task row first, then the grant row: the one order every path uses (issue_grant, the spend, the
-    call, settling, recording). An audit row naming the task needs a key-share lock on it, so the grant lock is never
+    """With lock: the task row first, then the grant row: the order of issue_grant, the spend, the call, settling and
+    recording. An audit row naming the task needs a key-share lock on it, so the grant lock is not
     held without the task lock while one is written."""
     q = select(models.ControlState).where(models.ControlState.key == KEY_PREFIX + task_key)
     if lock:
@@ -382,8 +406,15 @@ def attempt_of(db: Session, task_key: str) -> dict | None:
     return a if isinstance(a, dict) and v.get("consumed_at") is not None else None
 
 
+def _value(row) -> dict:
+    """The row's content; {} for one that is gone or malformed (any service can delete or rewrite it)."""
+    return row.value if row is not None and isinstance(row.value, dict) else {}
+
+
 def _set_attempt(db: Session, row, task: models.Task, **changes) -> None:
-    before = dict(row.value)
+    """Nothing on a row that is gone: the ledger, not this row, decides what follows."""
+    if not (before := dict(_value(row))):
+        return
     row.value = {**before, "attempt": {**(before.get("attempt") or {}), **changes}}
     audit.record(db, actor=ACTOR, action="stage-c.merge-attempt." + str(changes.get("state", "update")).lower(),
                  entity_type="control_state", entity_key=row.key, task_id=task.id, before=before, after=row.value,
@@ -392,7 +423,9 @@ def _set_attempt(db: Session, row, task: models.Task, **changes) -> None:
 
 def _late_denial(v: dict, number: int, head: str, now: datetime | None, spend_id: str) -> str | None:
     """Under the row lock, after the spend: None only while the grant is still THE one this pass spent (same spend, its
-    attempt still IN_FLIGHT: not settled, not replaced by a new grant), as signed, for this head, unrevoked, unexpired."""
+    attempt still IN_FLIGHT: not settled, not replaced by a new grant), as signed, for this head, unrevoked, unexpired. The
+    spend id is a database value and can be copied onto another grant: the ledger must hold the spend of this signature, and
+    a grant replaced by a newer one is void there."""
     expires = _utc(v.get("expires_at"))
     a = v.get("attempt") if isinstance(v.get("attempt"), dict) else {}
     if v.get("spend_id") != spend_id or a.get("spend_id") != spend_id or a.get("state") != "IN_FLIGHT":
@@ -405,13 +438,14 @@ def _late_denial(v: dict, number: int, head: str, now: datetime | None, spend_id
         return "merge_grant_revoked"
     if expires is None or _now(now) >= expires:
         return "merge_grant_expired"
-    return merge_authority.denial(str(v.get("task_key")), v["signature"], number, head)
+    return merge_authority.denial(str(v.get("task_key")), v["signature"], number, head, spent=True)
 
 
 def _spend(db: Session, task: models.Task, head: str, now: datetime | None, login: str, authorization_id,
            spend_id: str) -> str | None:
     """Spend the grant once and record the attempt, in the caller's transaction, under the TASK row lock and then the
-    grant row lock (the one order used everywhere). The task lock serializes with the Stage C worker, which judges a PR
+    grant row lock. The spend is in the ledger when this returns None, before the caller commits: from then on no database
+    row makes this grant usable. The task lock serializes with the Stage C worker, which judges a PR
     only under that lock and skips it once an attempt exists: so the worker never sees this merge without the attempt."""
     _bound_locks(db)
     locked = db.scalar(select(models.Task).where(models.Task.id == task.id).with_for_update()
@@ -430,13 +464,18 @@ def _spend(db: Session, task: models.Task, head: str, now: datetime | None, logi
     _set_attempt(db, row, task, state="IN_FLIGHT", head=head, started_at=_now(now).isoformat(), merger_login=login,
                  merger_proof=_login_proof(before["signature"], login),
                  authorization_id=authorization_id, spend_id=spend_id, reason="grant spent; the merge call comes next")
+    db.flush()                                                   # what the database refuses, it refuses before the spend
+    try:
+        merge_authority.record(task.key, before["signature"], "spent")
+    except merge_authority.Unavailable:
+        return "merge_authority_unavailable"
     return None
 
 
 # ---------------------------------------------------------------- the bounded GitHub merge call
 def gh_merge(number: int, head: str, token: str, run=subprocess.run) -> tuple[int, str]:
     """`gh pr merge` bounded by timeout -k, pinned to the head, with the installation token only in this call's environment."""
-    # A MINIMAL environment: nothing of the worker's own (database URL, other tokens, the key file's path) reaches gh.
+    # A MINIMAL environment: nothing of this process's own (database URL, other tokens, the key file's path) reaches gh.
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C", "GH_TOKEN": token,
            "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
     try:
@@ -449,7 +488,7 @@ def gh_merge(number: int, head: str, token: str, run=subprocess.run) -> tuple[in
 
 
 def read_base(number: int, head: str, token: str, run=subprocess.run) -> str:
-    """The commit where `head` leaves main now, read right before the merge call with that call's own token. Raises
+    """The commit where `head` leaves main now, read right before the merge call with the merge token. Raises
     ValueError when the PR is no longer open at `head` against main, RuntimeError when GitHub cannot be read."""
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C", "GH_TOKEN": token,
            "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
@@ -469,8 +508,8 @@ def read_base(number: int, head: str, token: str, run=subprocess.run) -> str:
 
 
 def _with_read_token(ask, permissions, mint_fn, revoke_fn, run, on_unrevoked):
-    """ask(run) with a READ-ONLY App installation token minted for this read and revoked after it. The merge host holds no
-    other GitHub credential, and none of the process environment reaches gh. Any failure raises."""
+    """ask(run) with a READ-ONLY App installation token minted for this use and revoked after it (a diff takes three requests,
+    a check of main many). The merge host holds no other GitHub credential, and none of the process environment reaches gh. Any failure raises."""
     mint_fn = mint_fn or (lambda: stage_c_merge_app.installation_token(permissions=permissions))
     revoke_fn = revoke_fn or stage_c_merge_app.revoke_installation_token
     started = _now(None)
@@ -504,21 +543,6 @@ def read_facts(number: int, *, mint_fn=None, revoke_fn=None, run=subprocess.run,
     return _with_read_token(ask, stage_c_merge_app.READ_PERMISSIONS, mint_fn, revoke_fn, run, on_unrevoked)
 
 
-READ_WARNING = WARNING_PREFIX + "read-token"
-
-
-def _keep_latest(db: Session, key: str, value: dict) -> None:
-    """One warning row per key: it keeps the LATEST expiry of every unrevoked token it stands for."""
-    row = db.get(models.ControlState, key)
-    if row is None:
-        db.add(models.ControlState(key=key, value=value, updated_by=ACTOR))
-        db.flush()                          # a second warning in this transaction finds the row
-        return
-    prior = _utc((row.value or {}).get("expires_at")) if isinstance(row.value, dict) else None
-    if prior is None or (_utc(value["expires_at"]) or prior) >= prior:
-        row.value, row.updated_by = value, ACTOR
-
-
 UNANSWERED = "token request not answered"
 UNVERIFIED = "GitHub's answer was not verified as what was requested: it may be able to write, up to everything the App may do"
 
@@ -526,7 +550,7 @@ UNVERIFIED = "GitHub's answer was not verified as what was requested: it may be 
 def _left_behind(exc, started: datetime) -> tuple | None:
     """(latest expiry, why, verified=False) of a token a failed READ mint may have left valid at GitHub, or None: one the
     checks refused and that was not revoked, or one GitHub may have minted without our getting a usable answer. (For a
-    merge mint the same two cases are the _warn_unrevoked call and the kept intent in _execute.)"""
+    merge mint the same two cases are handled in _execute, on the intent.)"""
     if getattr(exc, "unrevoked", None):
         return exc.unrevoked["expires_by"], exc.unrevoked["failure"], False
     if exc.maybe_minted:
@@ -534,18 +558,55 @@ def _left_behind(exc, started: datetime) -> tuple | None:
     return None
 
 
-def _warn_read_token(db: Session, expires_by: str, failure, read_only: bool) -> None:
-    """A token minted for reading that we could not revoke: audited and shown in the Desk until it expires. `read_only`
-    only when GitHub's answer passed every check; a token refused by them may carry any authority the App has, so it is
-    never called read-only, and it has its own row: a read-only warning cannot replace it."""
-    kind = "read-only token" if read_only else "token of unverified permissions"
-    authority = "It is read-only: it can change nothing" if read_only else UNVERIFIED
-    value = {"task_key": "merge host", "token": kind, "authority": authority, "expires_at": expires_by,
-             "failure": str(failure)[:60]}
-    key = READ_WARNING if read_only else READ_WARNING + "-unverified"
-    audit.record(db, actor=ACTOR, action="improvement.merge_executor.token_revoke_failed", entity_type="control_state",
-                 entity_key=key, reason=f"{kind} not revoked; expires by {expires_by}", after=value)
-    _keep_latest(db, key, value)
+def _note_token(token_id: str, task_key: str | None, kind: str, why: str, expires_at: str, **more) -> None:
+    """A token that may still be valid, in the ledger, where main_watch.attention shows it until it expires. No token
+    material. Never raises: when it cannot be written, the log says so, and an earlier record of the same token stays."""
+    try:
+        merge_authority.write_token(token_id, {"task": task_key, "kind": kind, "why": why, "expires_at": expires_at, **more})
+        for old, t in merge_authority.tokens().items():          # long expired: shown nowhere any more
+            until = _utc((t or {}).get("expires_at"))
+            if until is not None and until < _now(None) - READ_CHECK and old != token_id:
+                merge_authority.drop_token(old)
+    except merge_authority.Unavailable as exc:
+        log.error("%s may be unrevoked until %s; not recorded for the Desk (%s)", kind, expires_at, exc)
+
+
+def _why(failure) -> str:
+    return (f"{UNANSWERED}, so GitHub may hold one that was never received" if failure == UNANSWERED
+            else f"installation token revocation failed ({str(failure)[:60]})")
+
+
+def _read_token_left(expires_by: str, failure, read_only: bool) -> None:
+    """A token minted for reading that we could not revoke. `read_only` only when GitHub's answer passed every check; a token
+    refused by them may carry any authority the App has, so it is not called read-only and is shown as its own kind."""
+    _note_token(secrets.token_hex(8), None, "read-only token" if read_only else "token of unverified permissions",
+                f"{_why(failure)}. " + ("It is read-only: it can change nothing" if read_only else UNVERIFIED), expires_by)
+
+
+def _collect(unrevoked: list):
+    """on_unrevoked for a loop: in the ledger at once; the audit row follows when the loop next uses the database."""
+    def seen(expires_by: str, failure, read_only: bool) -> None:
+        _read_token_left(expires_by, failure, read_only)
+        unrevoked.append((expires_by, failure, read_only))
+    return seen
+
+
+def _audit_read_tokens(db: Session, unrevoked: list) -> None:
+    for expires_by, failure, read_only in unrevoked:
+        kind = "read-only token" if read_only else "token of unverified permissions"
+        _audit(db, action="improvement.merge_executor.token_revoke_failed", entity_type="control_state",
+               entity_key="stage-c-merge-host", reason=f"{kind} not revoked; expires by {expires_by}",
+               after={"token": kind, "expires_at": expires_by, "failure": str(failure)[:60]})
+
+
+def _audit(db: Session, **entry) -> None:
+    """An audit row in its own transaction, best effort: what it reports is already done or in the ledger."""
+    try:
+        audit.record(db, actor=ACTOR, **entry)
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        log.error("audit row %s not written (%s)", entry.get("action"), type(exc).__name__)
 
 
 def _number(task: models.Task) -> int | None:
@@ -555,10 +616,12 @@ def _number(task: models.Task) -> int | None:
 
 
 # ---------------------------------------------------------------- the executor
-def _revoke(db: Session, task: models.Task, token: str, expires: datetime, revoke_fn, sleep, notes: dict) -> None:
-    """Revoke the installation token now. Success is recorded as token_revoked only when GitHub confirmed it; a failure is
-    retried a bounded number of times, then recorded as token_revoke_failed (failure class only, no token material) with a
-    founder-visible warning until the token expires on its own. The merge outcome is never changed by it."""
+def _revoke(db: Session, task_key: str, task_id: int, token: str, expires: datetime, intent: str, revoke_fn, sleep,
+            notes: dict) -> None:
+    """Revoke the installation token now, then say so: in the ledger, then as an audit row. Success is recorded as
+    token_revoked only when GitHub confirmed it; a failure (after REVOKE_TRIES attempts) as token_revoke_failed (failure class
+    only, no token material) with a founder-visible warning until the token expires on its own. The merge outcome is not
+    changed by it."""
     failure = "unknown"
     for attempt in range(REVOKE_TRIES):
         try:
@@ -570,76 +633,52 @@ def _revoke(db: Session, task: models.Task, token: str, expires: datetime, revok
         if attempt + 1 < REVOKE_TRIES:
             sleep(REVOKE_BACKOFF[min(attempt, len(REVOKE_BACKOFF) - 1)])
     if failure is None:
-        audit.record(db, actor=ACTOR, action="improvement.merge_executor.token_revoked", entity_type="task",
-                     entity_key=task.key, task_id=task.id, reason="installation token revoked by GitHub (204)")
+        _token_done(intent)
         notes["token_revoked"] = True
+        _audit(db, action="improvement.merge_executor.token_revoked", entity_type="task", entity_key=task_key, task_id=task_id,
+               reason="installation token revoked by GitHub (204)")
     else:
         # GitHub's expiry is on GitHub's clock: shown with the same margin, never shorter than the token can live
-        _warn_unrevoked(db, task, (expires + stage_c_merge_app.VISIBILITY_MARGIN).isoformat(), failure, notes)
+        _warn_unrevoked(db, task_key, task_id, (expires + stage_c_merge_app.VISIBILITY_MARGIN).isoformat(), failure, notes, intent)
 
 
-def _token_intent(db: Session, task: models.Task, now: datetime | None) -> str:
-    """Committed before a merge token is minted: a host that stops anywhere from the mint to the revocation leaves it,
-    so the Desk shows that a write-capable token may exist until the latest expiry GitHub can give one."""
-    key = f"{INTENT_PREFIX}{task.key}:{secrets.token_hex(8)}"
-    db.add(models.ControlState(key=key, updated_by=ACTOR, value={
-        "task_key": task.key, "minted_at": _now(now).isoformat(),
-        "expires_at": stage_c_merge_app.latest_expiry(_now(now)).isoformat()}))
-    db.commit()
-    return key
+def _token_intent(task_key: str, now: datetime | None) -> str:
+    """In the ledger before a merge token is minted, or Unavailable and none is minted: a host that stops anywhere from the
+    mint to the revocation leaves it, so the Desk shows that a write-capable token may exist until the latest expiry GitHub
+    can give one."""
+    intent, at = secrets.token_hex(8), _now(now)
+    merge_authority.write_token(intent, {
+        "task": task_key, "kind": "merge token", "why": "the merge host stopped between minting a merge token and revoking it",
+        "expires_at": stage_c_merge_app.latest_expiry(at).isoformat(), "shown_from": (at + STALE_IN_FLIGHT).isoformat()})
+    return intent
 
 
-def _token_done(db: Session, key: str) -> None:
-    """The token was revoked (GitHub confirmed), never minted, or is now covered by a revocation-failure warning."""
-    row = db.get(models.ControlState, key)
-    if row is not None:
-        db.delete(row)
+def _token_done(intent: str) -> None:
+    """GitHub confirmed the revocation, or nothing was minted. If the record cannot be removed it stays shown to its expiry."""
+    try:
+        merge_authority.drop_token(intent)
+    except merge_authority.Unavailable as exc:
+        log.error("token record %s not removed (%s)", intent, exc)
 
 
-def _warn_unrevoked(db: Session, task: models.Task, expires_by: str, failure, notes: dict, *, verified: bool = True) -> None:
-    """A write-capable installation token we could not revoke: audited, and shown in the Desk until it expires. One the
-    checks refused (`verified` False) may carry more than a merge token does: it says so, in its own row."""
+def _warn_unrevoked(db: Session, task_key: str, task_id: int, expires_by: str, failure, notes: dict, intent: str, *,
+                    verified: bool = True) -> None:
+    """A write-capable installation token we could not revoke: its intent now says why, and it is shown in the Desk until it
+    expires. One the checks refused (`verified` False) may carry more than a merge token does, and is shown as such."""
     warning = f"installation token revocation failed; token expires by {expires_by}"
-    audit.record(db, actor=ACTOR, action="improvement.merge_executor.token_revoke_failed", entity_type="task",
-                 entity_key=task.key, task_id=task.id, reason=warning,
-                 after={"failure": str(failure)[:60], "attempts": REVOKE_TRIES, "expires_at": expires_by})
-    value = {"task_key": task.key, "expires_at": expires_by, "failure": str(failure)[:60]}
-    if not verified:
-        value.update(token="merge token of unverified permissions", authority=UNVERIFIED)
-    _keep_latest(db, WARNING_PREFIX + task.key + ("" if verified else "-unverified"), value)
+    _note_token(intent, task_key, "merge token" if verified else "merge token of unverified permissions",
+                _why(failure) + ("" if verified else f". {UNVERIFIED}"), expires_by)
     notes.update(token_revoked=False, warning=warning)
-
-
-def active_warnings(db: Session, now: datetime | None = None) -> list[dict]:
-    """Failed token revocations whose token has not yet expired."""
-    now, out = _now(now), []
-    for row in db.scalars(select(models.ControlState).where(models.ControlState.key.like(WARNING_PREFIX + "%"))):
-        v = row.value if isinstance(row.value, dict) else {}
-        at = _utc(v.get("expires_at"))
-        if at is not None and at > now:
-            out.append({"task": v.get("task_key"), "kind": v.get("token") or "merge token",
-                        "warning": (f"{UNANSWERED}, so GitHub may hold one that was never received; it expires by "
-                                    if v.get("failure") == UNANSWERED else
-                                    "installation token revocation failed; token expires by ") + v["expires_at"]
-                                   + (f". {v['authority']}" if v.get("authority") else "")})
-    for row in db.scalars(select(models.ControlState).where(models.ControlState.key.like(INTENT_PREFIX + "%"))):
-        v = row.value if isinstance(row.value, dict) else {}
-        at, minted = _utc(v.get("expires_at")), _utc(v.get("minted_at"))
-        if at is not None and at > now and (minted is None or now - minted > STALE_IN_FLIGHT):
-            out.append({"task": v.get("task_key"), "warning": "the merge host stopped between minting a merge token and "
-                        f"revoking it; the token may be valid until {v['expires_at']}"})
-    return out
+    _audit(db, action="improvement.merge_executor.token_revoke_failed", entity_type="task", entity_key=task_key, task_id=task_id,
+           reason=warning, after={"failure": str(failure)[:60], "attempts": REVOKE_TRIES, "expires_at": expires_by})
 
 
 def attention(db: Session, now: datetime | None = None) -> list[dict]:
-    """What the Desk must show the founder (desk.needs_you): an unrevoked merge token, and every merge attempt whose
-    outcome is not settled (UNRESOLVED, IN_FLIGHT longer than one bounded call and its verification, or merged on GitHub
-    but not recorded). Each item says what will happen next, from the merge host's actual state."""
-    now = _now(now)
-    state = host_state(db, now)
-    token_action = "The token expires on its own by the time shown; revoke the App installation token if it must end sooner"
-    out = [{"task": w["task"], "kind": "merge_token", "title": f"{w['task']}: {w.get('kind') or 'merge token'} may be unrevoked",
-            "why": w["warning"], "since": None, "action": token_action} for w in active_warnings(db, now)]
+    """What the database adds to main_watch.attention for the Desk (desk.needs_you): merge attempts whose outcome is not
+    settled (UNRESOLVED, IN_FLIGHT longer than one bounded call and its verification, or merged on GitHub but not recorded),
+    and live grants the host could not use. Each item says what will happen next, from the merge host's own heartbeat."""
+    now, out = _now(now), []
+    state = host_state(now)
     host = ("" if state in ("enabled", "cooling") else
             f"The merge host is {state.replace('_', ' ')}: nothing reads this PR until it runs again. ")
     todo = {"open": "Merge the PR yourself (scripts/merge-pr) and the host records it; or close it, then revoke the merge "
@@ -686,16 +725,32 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
 
 
 def execute(db: Session, task: models.Task, **kw) -> dict:
-    """One merge attempt (or one reconciliation) for `task`. Returns {"outcome": ...} plus token_revoked/warning; commits."""
+    """One merge attempt (or one reconciliation) for `task`. Returns {"outcome": ...} plus token_revoked/warning; commits.
+    A row that stays locked, or a database that does not answer, is tried again on the next pass."""
     notes: dict = {}
-    return {**_execute(db, task, notes=notes, **kw), **notes}
+    try:
+        out = _execute(db, task, notes=notes, **kw)
+    except Exception as exc:
+        _rollback(db)
+        if notes.get("called"):                          # the ledger holds the call; the attempt is reconciled later
+            log.error("after the merge call (%s)", type(exc).__name__)
+            out = {"outcome": "UNKNOWN", "reason": type(exc).__name__}
+        elif isinstance(exc, OperationalError):
+            out = {"outcome": "LOCKED", "reason": LOCKED}
+        else:
+            raise
+    return {**out, **notes}
+
+
+def _rollback(db: Session) -> None:
+    with contextlib.suppress(SQLAlchemyError):
+        db.rollback()
 
 
 def _call_recorded(db: Session, task_key: str, number: int, head: str, login: str) -> bool:
     """The ledger (not the database) says the merge host made a call under this task's grant, signed for this PR and head,
     and the merge host itself named `login` as the App's."""
-    row = _grant_row(db, task_key)
-    v = row.value if row is not None and isinstance(row.value, dict) else {}
+    v = _value(_grant_row(db, task_key))
     try:
         proof = str((v.get("attempt") or {}).get("merger_proof"))
         return (_signed(v, number) and hmac.compare_digest((_login_proof(v["signature"], login) or "").encode(), proof.encode())
@@ -776,12 +831,13 @@ def _ident(a: dict | None) -> tuple:
 
 
 def _settle(db: Session, task: models.Task, number: int, head: str, facts, *, now, ident: tuple) -> dict:
-    """Settle an open attempt only when GitHub shows the PR merged; nothing else proves an outcome. The facts were read
+    """Settle an open attempt whose call may have been made: only when GitHub shows the PR merged. The facts were read
     for the attempt `ident`; under the row lock nothing is settled unless it is still that attempt, still open (a newer
-    attempt is never judged on facts read for an older one). A merge GitHub shows is final and is recorded as such."""
+    attempt is not judged on facts read for an older one). A merge GitHub shows is final and is recorded as such."""
     row = _grant_row(db, task.key, lock=True)
-    a = (row.value or {}).get("attempt") or {}
-    if (row.value or {}).get("consumed_at") is None or _ident(a) != ident or a.get("state") not in ATTEMPT_OPEN:
+    v = _value(row)
+    a = v.get("attempt") if isinstance(v.get("attempt"), dict) else {}
+    if v.get("consumed_at") is None or _ident(a) != ident or a.get("state") not in ATTEMPT_OPEN:
         db.commit()
         return {"outcome": "SUPERSEDED", "reason": "the attempt these facts were read for is no longer the open one"}
     if facts is not None and facts.get("merged"):
@@ -802,7 +858,39 @@ def _settle(db: Session, task: models.Task, number: int, head: str, facts, *, no
     return {"outcome": "UNKNOWN" if a.get("state") == "IN_FLIGHT" else a.get("state", "UNKNOWN")}
 
 
-LOCKED = "the task or its grant is locked by another operation in the database"
+LOCKED = "the task or its grant is locked by another operation in the database, or the database did not answer"
+
+
+def _uncalled(task_key: str, number: int, v: dict) -> bool:
+    """The ledger holds this grant's spend and no merge call of its task, nor of this PR at its head."""
+    seen = merge_authority.records(task_key)
+    return ((v.get("signature"), "spent") in seen and not any(kind == "called" for _, kind in seen)
+            and (number, v.get("head_sha")) not in merge_authority.calls())
+
+
+def _settle_uncalled(db: Session, task: models.Task, number: int, ident: tuple, now: datetime | None) -> dict | None:
+    """The host stopped after the spend and before the call: the call's record would precede the call, so without one none
+    was made. Settled under the ledger's lock, which the call is made under, so it is never settled beside a call. None when
+    this does not apply; the attempt then stays open."""
+    try:
+        if not _uncalled(task.key, number, _value(_grant_row(db, task.key))):
+            return None
+        with merge_authority.lock():
+            row = _grant_row(db, task.key, lock=True)
+            v = _value(row)
+            a = v.get("attempt") if isinstance(v.get("attempt"), dict) else {}
+            if (_ident(a) != ident or a.get("state") not in ATTEMPT_OPEN or not _signed(v, number)
+                    or not _uncalled(task.key, number, v)):
+                db.rollback()
+                return None
+            merge_authority.record(task.key, v["signature"], "void")       # first: that spend can no longer reach a call
+            reason = "no call: the merge host stopped between the spend and the call"
+            _set_attempt(db, row, task, state="NOT_MERGED", no_call=True, settled_at=_now(now).isoformat(), reason=reason)
+            db.commit()
+            return {"outcome": "REFUSED", "reason": reason, "grant_spent": True}
+    except merge_authority.Unavailable:
+        db.rollback()
+        return None
 
 
 def _moved(task_key: str, number: int, head: str, token: str, base_fn) -> str | None:
@@ -831,7 +919,10 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         return {"outcome": "NOT_READY"}
     a = attempt_of(db, task.key)
     if a is not None and a.get("state") in ATTEMPT_OPEN:        # an earlier attempt: reconcile it, never call again
-        return _settle(db, task, number, a.get("head", ""), _read(facts_fn, number), now=now, ident=_ident(a))
+        facts = _read(facts_fn, number)
+        if not (facts or {}).get("merged") and (settled := _settle_uncalled(db, task, number, _ident(a), now)):
+            return settled
+        return _settle(db, task, number, a.get("head", ""), facts, now=now, ident=_ident(a))
     head = ready_head(task)
     if head is None:
         return {"outcome": "NOT_READY"}
@@ -853,38 +944,41 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
     except ValueError as exc:
         db.rollback()
         return {"outcome": "REFUSED", "reason": str(exc)[:300]}
-    intent = _token_intent(db, task, now)                        # durable before any token can exist
+    key, task_id = task.key, task.id                             # for what must be said even if the row is gone by then
+    try:
+        intent = _token_intent(key, now)                         # durable before any token can exist
+    except merge_authority.Unavailable:
+        return {"outcome": "NO_AUTHORITY", "reason": "merge_authority_unavailable"}
     try:                                                         # the App token first: an auth failure never spends the grant
         app_token, expires, login = mint_fn()
     except stage_c_merge_app.AppAuthError as exc:
         db.rollback()
         if getattr(exc, "unrevoked", None):                       # GitHub minted a token we refused and could not revoke
-            _warn_unrevoked(db, task, exc.unrevoked["expires_by"], exc.unrevoked["failure"], notes, verified=False)
-        if not exc.maybe_minted:                                  # a token we never received stays shown until expiry
-            _token_done(db, intent)
-        _heartbeat(db, now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
-        db.commit()
+            _warn_unrevoked(db, key, task_id, exc.unrevoked["expires_by"], exc.unrevoked["failure"], notes, intent,
+                            verified=False)
+        elif not exc.maybe_minted:                                # a token we never received stays shown until expiry
+            _token_done(intent)
+        _heartbeat(now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
         return {"outcome": "APP_AUTH_FAILED", "reason": str(exc)[:200]}
     called, rc, authority = False, None, contextlib.ExitStack()
-    try:                                                         # the token lives only until the merge call returns
+    try:                                                         # the token is revoked once this ends, call or not
         if _now(now) + stage_c_merge_app.TOKEN_MIN_LEFT >= expires:
-            db.rollback()
-            _heartbeat(db, now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
-            db.commit()
+            _heartbeat(now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
             return {"outcome": "APP_AUTH_FAILED", "reason": "the installation token is about to expire"}
         spend_id = secrets.token_hex(8)                          # binds this pass to the grant and attempt it spends
         try:
             denial = _spend(db, task, head, now, login, receipt["authorization_id"], spend_id)
-        except OperationalError:                                 # nothing is spent
+            if denial is None:
+                own = _grant_row(db, key).value                  # still locked: the grant this pass writes records for,
+                spent, mine = own["signature"], _ident(own["attempt"])   # and its attempt, for every later settlement
+                db.commit()                                      # durable: spent grant + IN_FLIGHT attempt, before any call
+        except OperationalError:                                 # no call; if the ledger has the spend, _USED is shown
             denial = LOCKED
         if denial is not None:
-            db.rollback()
+            _rollback(db)
             return {"outcome": "NO_AUTHORITY", "reason": denial}
-        spent = _grant_row(db, task.key).value["signature"]      # this pass's grant: the only one it writes records for
-        db.commit()                                              # durable: spent grant + IN_FLIGHT attempt, before any call
-        mine = _ident(attempt_of(db, task.key))                  # this pass's attempt, for every later settlement
         late = None
-        try:                                                     # GitHub first: no row lock is held over the network read
+        try:                                                     # GitHub first: no row lock is held over this read
             facts_now = facts_fn(number)
         except Exception as exc:  # noqa: BLE001 - known here: no call was made, so the attempt settles NOT_MERGED
             db.rollback()
@@ -897,10 +991,10 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         try:
             if late is None:
                 # The last re-check, under the TASK row lock (re-read from the database), then the grant lock; nothing is
-                # committed until the call returns, so neither the task's approval and delivery evidence nor the grant
-                # can change between this decision and the call.
+                # committed until the call returns, so a change of the task's approval and delivery evidence or of the grant
+                # waits for the call.
                 _bound_locks(db)
-                locked = db.scalar(select(models.Task).where(models.Task.id == task.id).with_for_update()
+                locked = db.scalar(select(models.Task).where(models.Task.id == task_id).with_for_update()
                                    .execution_options(populate_existing=True))
                 imp = ((locked.context or {}).get("improvement") or {}) if locked is not None else {}
                 if locked is None or locked.status != enums.TaskStatus.REVIEW or imp.get("stage") != "READY_TO_MERGE" \
@@ -910,12 +1004,13 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
                     try:
                         again = gate.authorize(db, locked, number, head, facts_now, via=ACTOR, commit=False)
                         late = ("authorization changed" if again["authorization_id"] != receipt["authorization_id"]
-                                else merge_review.denial(locked, number, head) or _moved(task.key, number, head, app_token, base_fn))
+                                else merge_review.denial(locked, number, head) or _moved(key, number, head, app_token, base_fn))
                     except ValueError as exc:
                         late = str(exc)[:300]
-            # Last: the grant itself, under its row lock; both locks are then held through the call. A withdrawal is in the
-            # ledger before it waits for them, so it is seen here or it waits until the call returned.
-            granted = _grant_row(db, task.key, lock=True).value
+            # Last: the grant itself, under its row lock (gone or replaced: refused); the locks are then held through the
+            # call. A withdrawal is in the ledger before it waits for them, so it is seen here or it waits until the call
+            # returned.
+            granted = _value(_grant_row(db, key, lock=True))
             late = late or _late_denial(granted, number, head, now, spend_id)
         except OperationalError:
             db.rollback()
@@ -923,32 +1018,35 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         if late is None:
             try:
                 merge_authority.record_call(number, head)               # both durable before the call
-                merge_authority.record(task.key, spent, "called")
+                merge_authority.record(key, spent, "called")
             except merge_authority.Unavailable as exc:
                 late = str(exc)
         if late is not None:                                     # no call was made: settled, not merged
             with contextlib.suppress(merge_authority.Unavailable):   # spent without a call: never usable again either
-                merge_authority.record(task.key, spent, "void")
+                merge_authority.record(key, spent, "void")
             try:
-                row = _grant_row(db, task.key, lock=True)
-            except OperationalError:                             # still locked: the attempt stays open and shown
-                db.rollback()
-                return {"outcome": "REFUSED", "reason": late, "grant_spent": True}
-            mine = ((row.value or {}).get("attempt") or {}).get("spend_id") == spend_id
-            if mine and ((row.value or {}).get("attempt") or {}).get("state") == "IN_FLIGHT":   # never another grant's
-                _set_attempt(db, row, task, state="NOT_MERGED", no_call=True, settled_at=_now(now).isoformat(),
-                             reason="no call: " + late)
-            db.commit()
+                row = _grant_row(db, key, lock=True)
+                a = _value(row).get("attempt")
+                if isinstance(a, dict) and a.get("spend_id") == spend_id and a.get("state") == "IN_FLIGHT":   # only this pass's
+                    _set_attempt(db, row, task, state="NOT_MERGED", no_call=True, settled_at=_now(now).isoformat(),
+                                 reason="no call: " + late)
+                db.commit()
+            except OperationalError:                             # the attempt stays open; _settle_uncalled finds it
+                _rollback(db)
             return {"outcome": "REFUSED", "reason": late, "grant_spent": True}
-        called = True
+        called = notes["called"] = True
         rc, _ = (merge_fn or gh_merge)(number, head, app_token)
-        _set_attempt(db, _grant_row(db, task.key), task, call_returned_at=_now(now).isoformat(), rc=rc)
-        db.commit()                                              # releases the row lock
-    finally:
+        try:
+            row = _grant_row(db, key)
+            if _value(row).get("spend_id") == spend_id:
+                _set_attempt(db, row, task, call_returned_at=_now(now).isoformat(), rc=rc)
+            db.commit()                                          # releases the row locks
+        except SQLAlchemyError:                                  # a note only: the ledger holds the call
+            _rollback(db)
+    finally:                                                     # GitHub and the ledger first: neither needs the database
         authority.close()
-        _revoke(db, task, app_token, expires, revoke_fn, sleep, notes)   # a failure writes its own warning (to expiry)
-        _token_done(db, intent)                                          # same transaction as that outcome
-        db.commit()
+        _rollback(db)                                            # whatever was to be kept is committed
+        _revoke(db, key, task_id, app_token, expires, intent, revoke_fn, sleep, notes)
     if not called:
         return {"outcome": "REFUSED"}
     facts, tries = _read(facts_fn, number), 0
@@ -961,14 +1059,14 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
                      task_id=task.id, reason="merge call timed out or the PR could not be read; reconciled by the host",
                      after={"pr_number": number, "head_sha": head, "rc": rc})
         db.commit()
-    return {**out, "rc": rc, "called": True}
+    return {**out, "rc": rc}
 
 
 def _note_refusal(db: Session, task_key: str, outcome: str, reason: str, now: datetime | None) -> None:
-    """Why a live grant was not used, kept on it for the Desk. A row someone else holds never ends the pass."""
+    """Why a live grant was not used, kept on it for the Desk. A row someone else holds does not end the pass."""
     try:
         g = _grant_row(db, task_key, lock=True)
-        if g is not None and isinstance(g.value, dict) and g.value.get("consumed_at") is None:
+        if _value(g) and g.value.get("consumed_at") is None:
             g.value = {**g.value, "last_refusal": {"outcome": outcome, "reason": reason, "at": _now(now).isoformat()}}
         db.commit()
     except OperationalError:
@@ -976,25 +1074,49 @@ def _note_refusal(db: Session, task_key: str, outcome: str, reason: str, now: da
 
 
 def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = None) -> list[dict]:
-    """One pass of the merge host (app/stage_c_merge_host.py, the only process holding the App key). Nothing unless enabled.
-    The heartbeat (host_state) is written every pass, saying whether it is paused, cooling down or unable to read GitHub.
-    1. Reconcile every open attempt (IN_FLIGHT or UNRESOLVED, retired ones too) from GitHub: record a merge GitHub shows;
-       nothing else settles one. A spent grant never authorizes a new call. Reconciliation survives restarts: it is all in the database.
+    """One pass of the merge host (app/stage_c_merge_host.py, the only process holding the App key).
+    The heartbeat (host_view) is written every pass, saying whether it is enabled, paused, cooling down or unable to read
+    GitHub, and which rows it could not handle. Disabled, it otherwise only proves its GitHub read token (READ_CHECK).
+    1. Reconcile every open attempt (IN_FLIGHT or UNRESOLVED, retired ones too): record a merge GitHub shows, or settle a
+       spend the ledger shows without a call. A spent grant authorizes no new call.
     2. Merge: live grants for the task's ready head, in order, until one merge call was made (MAX_PER_TICK). Only a pass
-       that reached the merge call uses the slot, so a refused or unreadable grant never holds up a valid one.
-       An App auth failure stops minting for APP_COOLDOWN (it is App-wide, not one grant's).
-    Paused agents: nothing runs, reconciliation included (the Desk says so)."""
-    if not enabled():
-        return []
+       that reached the merge call uses the slot, so a refused or unreadable grant does not hold up a valid one.
+       An App auth failure stops minting merge tokens for APP_COOLDOWN (it is App-wide, not one grant's).
+    Paused agents: neither runs (the Desk says so)."""
     from app import control
-    paused = control.agents_paused(db)
-    _heartbeat(db, now, paused=paused)
-    db.commit()
+    on = enabled()
+    paused = on and control.agents_paused(db)
+    hb = _heartbeat(now, enabled=on, paused=paused, **({} if on and not paused else {"problems": []}))
     if paused:
         return []
     reads = {"ok": 0, "failed": 0}
-    unrevoked = []
-    base = facts_fn or (lambda number: read_facts(number, on_unrevoked=lambda *a: unrevoked.append(a)))
+    unrevoked: list = []
+    out, problems = _pass(db, hb, reads, unrevoked, facts_fn, merge_fn, now) if on else ([], [])
+    if (stage_c_merge_app.configured() or on) and not (reads["ok"] or reads["failed"]) and facts_fn is None and (
+            _now(now) - (_utc(hb.get("github_read_at")) or datetime.min.replace(tzinfo=timezone.utc)) > READ_CHECK):
+        started, left_valid = _now(None), _collect(unrevoked)
+        try:                                                      # idle: prove the read path still works
+            token, expires = read_token_check()
+            reads["ok"] += 1
+            if (failure := stage_c_merge_app.revoke_installation_token(token)) is not None:
+                left_valid((expires + stage_c_merge_app.VISIBILITY_MARGIN).isoformat(), failure, True)
+        except stage_c_merge_app.AppAuthError as exc:
+            reads["failed"] += 1
+            if left := _left_behind(exc, started):
+                left_valid(*left)
+        except Exception:  # noqa: BLE001 - only the outcome is kept
+            reads["failed"] += 1
+    _heartbeat(now, enabled=on, problems=_named(problems), **({
+        "github_read": "failed" if reads["failed"] and not reads["ok"] else "ok",
+        "github_read_at": _now(now).isoformat()} if reads["ok"] or reads["failed"] else {}))
+    _audit_read_tokens(db, unrevoked)
+    return out
+
+
+def _pass(db: Session, hb: dict, reads: dict, unrevoked: list, facts_fn, merge_fn, now) -> tuple[list[dict], list[dict]]:
+    """(results, rows that could not be handled). Each row is read and handled inside its own try: a malformed one stops
+    neither the others nor the pass."""
+    base = facts_fn or (lambda number: read_facts(number, on_unrevoked=_collect(unrevoked)))
 
     def counted(number):
         try:
@@ -1007,65 +1129,67 @@ def tick(db: Session, *, facts_fn=None, merge_fn=None, now: datetime | None = No
             raise
         reads["ok"] += 1
         return facts
-    out, calls = [], 0
-    hb = db.get(models.ControlState, HOST_HEARTBEAT).value or {}
+    out, problems, calls = [], [], 0
     cooling = (_utc(hb.get("app_cooldown_until")) or _now(now)) > _now(now)
-    for row in db.scalars(select(models.ControlState).where(models.ControlState.key.like(KEY_PREFIX + "%"))
-                          .order_by(models.ControlState.key)).all():
-        v = row.value if isinstance(row.value, dict) else {}
-        task = db.scalar(select(models.Task).where(models.Task.key == v.get("task_key")))
-        if task is None:
-            continue
-        a = v.get("attempt") if isinstance(v.get("attempt"), dict) and v.get("consumed_at") is not None else None
-        if a is not None:
-            if a.get("state") not in ATTEMPT_OPEN:
-                continue                                          # settled
-        elif v.get("consumed_at") is not None or v.get("revoked_at") or task.status != enums.TaskStatus.REVIEW:
-            continue
-        else:
-            head = ready_head(task)
-            denial = grant_denial(db, task, head, now) if head is not None else "merge_grant_head_mismatch"
-            if denial in UNTRUSTED and (v.get("last_refusal") or {}).get("outcome") != denial:
-                _note_refusal(db, task.key, denial, UNTRUSTED[denial], now)   # never merged under, never skipped silently
-            if cooling or calls >= MAX_PER_TICK or denial is not None:
-                continue
+    try:
+        keys = list(db.scalars(select(models.ControlState.key).where(models.ControlState.key.like(KEY_PREFIX + "%"))
+                               .order_by(models.ControlState.key)))
+    except Exception as exc:  # noqa: BLE001 - said in the Desk, tried again next pass
+        _rollback(db)
+        return [], [_problem(KEY_PREFIX + "rows", exc)]
+    for key in keys:
         try:
-            result = execute(db, task, facts_fn=counted, merge_fn=merge_fn, now=now)
-        except Exception as exc:  # noqa: BLE001 - one task's failure never stops the pass; only the type is logged
-            db.rollback()
-            log.error("merge executor failed for %s (%s)", task.key, type(exc).__name__)
-            after = (attempt_of(db, task.key) or {}) if a is None else {}
-            # Unknown whether the call was reached: counted as made if this pass spent the grant (conservative).
-            result = {"outcome": "ERROR", "called": after.get("state") in ATTEMPT_OPEN}
-        out.append({"task": task.key, **result})
-        if a is None and not result.get("called") and result["outcome"] not in ("MERGED", "MERGED_ELSEWHERE"):
-            # A live grant the host could not use this pass: kept on the grant, so the Desk says why nothing merged.
-            _note_refusal(db, task.key, result["outcome"], str(result.get("reason") or "")[:200], now)
-        if a is None and result.get("called"):
+            result, new = _one(db, key, now, counted, merge_fn, may_merge=not cooling and calls < MAX_PER_TICK)
+        except Exception as exc:  # noqa: BLE001 - this row only; the type is logged and shown
+            _rollback(db)
+            log.error("merge host cannot handle %s (%s)", key, type(exc).__name__)
+            problems.append(_problem(key, exc))
+            continue
+        if result is None:
+            continue
+        out.append(result)
+        if (failed := result.pop("error", None)) is not None:
+            problems.append(_problem(key, failed))
+        if new and result.get("called"):
             calls += 1
         if result["outcome"] == "APP_AUTH_FAILED":
             cooling = True
-    if not (reads["ok"] or reads["failed"]) and facts_fn is None and (
-            _now(now) - (_utc(hb.get("github_read_at")) or datetime.min.replace(tzinfo=timezone.utc)) > READ_CHECK):
-        started = _now(None)
-        try:                                                      # idle: prove the read path still works
-            token, expires = read_token_check()
-            reads["ok"] += 1
-            if (failure := stage_c_merge_app.revoke_installation_token(token)) is not None:
-                unrevoked.append(((expires + stage_c_merge_app.VISIBILITY_MARGIN).isoformat(), failure, True))
-        except stage_c_merge_app.AppAuthError as exc:
-            reads["failed"] += 1
-            if left := _left_behind(exc, started):
-                unrevoked.append(left)
-        except Exception:  # noqa: BLE001 - only the outcome is kept
-            reads["failed"] += 1
-    for warning in unrevoked:
-        _warn_read_token(db, *warning)
-    if reads["ok"] or reads["failed"]:
-        _heartbeat(db, now, github_read="failed" if reads["failed"] and not reads["ok"] else "ok",
-                   github_read_at=_now(now).isoformat())
-    db.commit()
-    return out
+    return out, problems
+
+
+def _one(db: Session, key: str, now, facts_fn, merge_fn, *, may_merge: bool) -> tuple[dict | None, bool]:
+    """(result or None, whether it was a live grant rather than an earlier attempt) of one grant row."""
+    v = _value(db.scalar(select(models.ControlState).where(models.ControlState.key == key)
+                         .execution_options(populate_existing=True)))
+    task = db.scalar(select(models.Task).where(models.Task.key == v.get("task_key")))
+    if task is None:
+        return None, False
+    task_key = task.key
+    a = v.get("attempt") if isinstance(v.get("attempt"), dict) and v.get("consumed_at") is not None else None
+    if a is not None:
+        if a.get("state") not in ATTEMPT_OPEN:
+            return None, False                                    # settled
+    elif v.get("consumed_at") is not None or v.get("revoked_at") or task.status != enums.TaskStatus.REVIEW:
+        return None, False
+    else:
+        head = ready_head(task)
+        denial = grant_denial(db, task, head, now) if head is not None else "merge_grant_head_mismatch"
+        if denial in UNTRUSTED and (v.get("last_refusal") or {}).get("outcome") != denial:
+            _note_refusal(db, task_key, denial, UNTRUSTED[denial], now)   # not merged under, and the Desk says why
+        if not may_merge or denial is not None:
+            return None, False
+    try:
+        result = execute(db, task, facts_fn=facts_fn, merge_fn=merge_fn, now=now)
+    except Exception as exc:  # noqa: BLE001 - only the type is logged and shown
+        _rollback(db)
+        log.error("merge executor failed for %s (%s)", task_key, type(exc).__name__)
+        # Unknown whether the call was reached: counted as made if this pass spent the grant (conservative).
+        opened = a is None and (attempt_of(db, task_key) or {}).get("state") in ATTEMPT_OPEN
+        result = {"outcome": "ERROR", "called": opened, "error": exc}
+    if a is None and not result.get("called") and result["outcome"] not in ("MERGED", "MERGED_ELSEWHERE"):
+        # A live grant the host could not use this pass: kept on the grant, so the Desk says why nothing merged.
+        _note_refusal(db, task_key, result["outcome"], str(result.get("reason") or "")[:200], now)
+    return {"task": task_key, **result}, a is None
 
 
 def read_diff(number: int, head: str, *, mint_fn=None, revoke_fn=None, run=subprocess.run, on_unrevoked=None) -> tuple[str, str]:
@@ -1122,43 +1246,61 @@ def watch_pass(*, now: datetime | None = None, mint_fn=None, revoke_fn=None, run
         return main_watch.run(fetch, login[0], _now(now))
     try:
         return _with_read_token(ask, stage_c_merge_app.DIFF_PERMISSIONS, mint, revoke_fn, run, on_unrevoked)
-    except RuntimeError as exc:                                  # no token: said in the ledger, never silent
+    except RuntimeError as exc:                                  # no token: said in the ledger
         return main_watch.failed(exc, _now(now))
 
 
 def review_pass(db: Session, reviewers: dict, *, diff_fn=None, now: datetime | None = None) -> dict | None:
     """The merge host's own review (merge_review) of ready heads that lack one, the longest untried first, until one got a
-    verdict: a head that cannot be reviewed never holds up the others. Why a head got none is kept in the ledger for the
-    Desk. None when no head lacks a review; otherwise the last one tried."""
+    verdict: a head that cannot be reviewed does not hold up the others. Why a head got none, and which rows could not be
+    handled, is kept in the ledger for the Desk. None when no head was tried; otherwise the last one."""
     from app import control
-    if not enabled() or control.agents_paused(db):
-        return None
-    unrevoked = []
-    diff_fn = diff_fn or (lambda number, head: read_diff(number, head, on_unrevoked=lambda *a: unrevoked.append(a)))
+    problems: list = []
+    unrevoked: list = []
     last = None
+    if enabled() and not control.agents_paused(db):
+        diff_fn = diff_fn or (lambda number, head: read_diff(number, head, on_unrevoked=_collect(unrevoked)))
+        last = _review_waiting(db, reviewers, diff_fn, now, problems)
     try:
-        waiting = []
-        for task in db.scalars(select(models.Task).where(models.Task.status == enums.TaskStatus.REVIEW)
-                               .order_by(models.Task.id)).all():
+        merge_authority.write_state({"at": _now(now).isoformat(), "problems": _named(problems)}, merge_authority.REVIEWS_STATE)
+    except merge_authority.Unavailable as exc:
+        log.error("the review pass is not recorded (%s)", exc)
+    _audit_read_tokens(db, unrevoked)
+    return last
+
+
+def _review_waiting(db: Session, reviewers: dict, diff_fn, now, problems: list) -> dict | None:
+    def unusable(key: str, exc: Exception) -> None:
+        _rollback(db)
+        log.warning("no review for %s (%s)", key, type(exc).__name__)
+        problems.append(_problem(key, exc))
+    waiting, last = [], None
+    for task_id, key in db.execute(select(models.Task.id, models.Task.key).where(
+            models.Task.status == enums.TaskStatus.REVIEW).order_by(models.Task.id)).all():
+        try:
+            task = db.get(models.Task, task_id, populate_existing=True)
             head, number = ready_head(task), _number(task)
             if head is not None and number is not None and merge_review.denial(task, number, head) == "merge_review_missing":
-                waiting.append((str((merge_authority.read_try(task.key, head) or {}).get("at") or ""), task.id, task, head, number))
-        for _, _, task, head, number in sorted(waiting, key=lambda w: w[:2]):
-            checks = "CI success is verified on GitHub for this exact commit before any merge."
+                waiting.append((str((merge_authority.read_try(key, head) or {}).get("at") or ""), task_id, key, head, number))
+        except Exception as exc:  # noqa: BLE001 - this row only
+            unusable(key, exc)
+    for _, task_id, key, head, number in sorted(waiting, key=lambda w: w[:2]):
+        checks = "CI success is verified on GitHub for this exact commit before any merge."
+        try:
+            task = db.get(models.Task, task_id)
             try:
                 out = merge_review.obtain(task, number, head, checks, diff_fn, reviewers, _now(now))
             except Exception as exc:  # noqa: BLE001 - this head has no review yet; the next one is still tried
-                log.warning("no review for %s (%s)", task.key, type(exc).__name__)
+                log.warning("no review for %s (%s)", key, type(exc).__name__)
                 out = {p: f"NO_VERDICT (the change could not be read or recorded: {type(exc).__name__})" for p in merge_review.PROVIDERS}
-            merge_authority.write_try(task.key, head, {"at": _now(now).isoformat(), "out": out})
-            last = {"task": task.key, "head": head, **out}
-            if any(v in ("APPROVE", "REJECT") for v in out.values()):
-                break
-        return last
-    finally:
-        for warning in unrevoked:
-            _warn_read_token(db, *warning)
-        db.commit()
+            last = {"task": key, "head": head, **out}
+            merge_authority.write_try(key, head, {"at": _now(now).isoformat(), "out": out})
+        except Exception as exc:  # noqa: BLE001 - this head only
+            unusable(key, exc)
+            continue
+        if any(v in ("APPROVE", "REJECT") for v in out.values()):
+            break
+    return last
 
 
 def read_token_check() -> tuple[str, datetime]:

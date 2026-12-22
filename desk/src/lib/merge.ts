@@ -31,6 +31,8 @@ export const canAuthorize = (head: string | null, typed: string): boolean => hea
 export interface MergeReview { provider: string; verdict: "APPROVE" | "REJECT" | null; findings?: string[] | null; why?: string | null; base?: string; at?: string
   contract?: { objective: string | null; success_criteria: string | null } }
 export interface MergeEvidence { pr: number | null; head: string | null; reviews: MergeReview[]; denial: string | null
+  /** Verdicts against this head recorded under other tasks: they count here too. */
+  rejected_elsewhere: { task: string; provider: string; verdict: string | null; findings?: string[] | null }[]
   calls: { head: string; state: string; by?: string | null; commit?: string | null }[] }
 
 /** Why the merge host's own reviews (kept where the worker cannot write) do not yet allow a merge; null when they do. */
@@ -53,6 +55,21 @@ export const mainChange = (evidence: unknown): string | null =>
 export const mainBaseline = (evidence: unknown): { checked: string; head: string } | null => {
   const m = typeof evidence === "string" ? /^main_baseline ([0-9a-f]{40}) ([0-9a-f]{40})$/.exec(evidence) : null
   return m ? { checked: m[1], head: m[2] } : null
+}
+
+export type MergeHostView = { state: MergeHostState | "UNKNOWN"; running: boolean | null; github_read: "ok" | "failed" | null }
+
+/** The merge host's own heartbeat in one line. "disabled" and still running is what the setup check expects before enabling. */
+export const hostLabel = (h: MergeHostView): string => {
+  switch (h.state) {
+    case "enabled": return h.github_read === "ok" ? "Enabled" : "Enabled; GitHub not read yet"
+    case "paused": return "Paused with the agents"
+    case "cooling": return "Waiting after a failed App authentication"
+    case "github_unreadable": return "Cannot read GitHub"
+    case "disabled": return h.running !== true ? "Not running" : h.github_read === "ok" ? "Running, disabled; reads GitHub"
+      : h.github_read === "failed" ? "Running, disabled; cannot read GitHub" : "Running, disabled; GitHub not read yet"
+    default: return "Not reported"
+  }
 }
 
 export const mergeBody = (head: string, typed: string, minutes = 15) => ({ head_sha: head, typed_head: typed.trim(), minutes })

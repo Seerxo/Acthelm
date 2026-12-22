@@ -7,13 +7,13 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
 
 0. beforehand, the merge host's OWN review (`app/merge_review.py`): it reads the complete change from GitHub by base and
    head commit, asks Claude and Codex over a network the worker is not on, and records each verdict in the ledger. Both
-   must approve; a rejection is final for that task and head. Without it no grant is issued and no merge is made. A change
+   must approve; a rejection of a head counts under every task that names that head, so it needs a new commit. Without it no grant is issued and no merge is made. A change
    the reviewers cannot see completely is never reviewed: a merge commit in the branch, a binary or non-UTF-8 file, a bare
    carriage return, or one that is too large. The Merge panel says why a head has no verdict yet;
 1. grant: present, for this head, not expired, not revoked, not spent, and its issuer matches the audited founder grant;
 2. `stage_c_merge_gate.authorize` on live GitHub facts: independent review APPROVE for that head, reviewer not the coder,
    CI success on the exact head, delivery evidence for that commit;
-3. mint one installation token (below); spend the grant; authorize again (same authorization id);
+3. mint one installation token (below); spend the grant (in the ledger, then in the database); authorize again (same authorization id);
    Then, holding the ledger lock and the row locks, read from GitHub that the PR is still open at that head against `main` and
    that the branch still leaves `main` at the reviewed base. If `main` has taken part of the branch since, the reviewed diff is
    not what a merge brings: refused, and it needs a new head. Do not merge anything else into `main` while a merge runs: a
@@ -25,19 +25,25 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
 
 ## What is and is not guaranteed (no atomicity across GitHub and the database)
 
-- Before the call, the grant is spent and a merge ATTEMPT (head, App login, authorization id) is committed, under the
-  task row lock and then the grant row lock. The Stage C worker judges a PR only under the same task lock and leaves a
+- Before the call, the grant is recorded as spent in the ledger and then a merge ATTEMPT (head, App login, authorization
+  id) is committed, under the task row lock and then the grant row lock. The Stage C worker judges a PR only under the same task lock and leaves a
   PR with an open attempt to the executor, so both never judge one merge.
 - Revocation: the final grant re-read takes the grant row lock and holds it through the call. A revocation before it
   prevents the call; one during it waits for the bounded call, then lands. The call's outcome is GitHub's.
-- Settling: once the merge call may have been made, only GitHub showing the PR merged settles the attempt (recorded once;
+- Settling: once the merge call may have been made (the ledger holds its record, written before it), only GitHub showing the PR merged settles the attempt (recorded once;
   if another path such as scripts/merge-pr recorded it, only the attempt is settled). An open PR, a moved or restored
   head, a closed PR (it can be reopened), an exit code and elapsed time settle nothing. The attempt stays IN_FLIGHT, then
   UNRESOLVED after 24 h; both are shown in the Desk's Needs you, and the host keeps reading GitHub for both. A merge
   GitHub shows that cannot be recorded stays open with the refusal shown, and is never merged again.
-- NOT_MERGED means only that the host knows it made no call (GitHub unreadable, or the gate, task or grant refusing,
-  after the spend and before the call). It is the only spent attempt after which a new grant is accepted for the task.
-- The Desk reports the merge host's own heartbeat: enabled, disabled (no fresh heartbeat), paused (agents paused:
+- NOT_MERGED means that the host knows it made no call: GitHub was unreadable, or the gate, task or grant refused, after
+  the spend and before the call; or the host stopped in between, and on a later pass found the spend in the ledger without
+  a call record. A new grant is then accepted for the task, with one exception: if writing the call's record itself
+  failed half way, the ledger may already name the PR and head, and the Desk answers "a merge call may already have been
+  made for this PR at this head". Push a new head to the PR and have it reviewed, or continue in a new task.
+- A host that stops after the ledger's spend and before the database commit leaves a grant that looks live and is refused
+  (shown in Needs you): authorize the merge again.
+- The Desk shows the merge host's own heartbeat, from the ledger, on the Stage C page ("Merge host") without any grant:
+  enabled, disabled (not enabled, or no heartbeat for 3 minutes; the line says whether it runs), paused (agents paused:
   nothing runs, reconciliation included), cooling (an App auth failure: no MERGE token is minted for 5 minutes; reads of open attempts go on) or
   github_unreadable (its last reads failed).
 
@@ -59,9 +65,10 @@ recorded as authorized: `stage_c_merge_gate.complete` accepts the App's login on
 | Commit statuses | read | the exact-head required statuses (read token only) |
 | Metadata | read | implicit |
 
-Nothing else. Three token shapes, each limited to `repositories: ["Acthelm"]` and exactly its permissions, a broader answer
-refused: the MERGE token (Contents write, Pull requests write) for one merge call, and a READ token (Pull requests,
-Actions, Commit statuses: read) and a DIFF token (Contents, Pull requests: read), each minted for one GitHub read and revoked after it. The merge host has no other GitHub
+Three token shapes, each limited to `repositories: ["Acthelm"]` and exactly its permissions, a broader answer
+refused: the MERGE token (Contents write, Pull requests write) for one merge (two reads right before the call, and the
+call), a READ token (Pull requests, Actions, Commit statuses: read) for one PR's state, and a DIFF token (Contents, Pull
+requests: read) for one diff or one check of main. Each is revoked after that use. The merge host has no other GitHub
 credential (no `GH_TOKEN`; `tests/test_c6_merge.py::test_merge_service_has_no_github_token`).
 
 ## Who can read the key
@@ -71,7 +78,7 @@ credential (no `GH_TOKEN`; `tests/test_c6_merge.py::test_merge_service_has_no_gi
 | Only the merge host gets the key | the `/run/secrets/stage-c-merge-app.pem:ro` mount, `group_add` and every `STAGE_C_MERGE_APP_*` setting exist on `company-stage-c-merge` only (`tests/test_stage_c_merge_isolation.py`) |
 | The worker, coder and reasoner never see it | none of them mounts it or gets the group; the coder is a separate `docker run` with only its job copy and ack dir; the reasoner has no mount; no service mounts `docker.sock` |
 | Not readable through another service's uid | the key is `root:<dedicated gid> 0440`; `read_key` refuses a key owned by its own uid, group- or world-writable modes, symlinks and the process's primary group |
-| The merge host runs no repository or model content | it runs only the tick; `gh` children get PATH/HOME/LANG and the short-lived token, not the database URL or key path |
+| The merge host executes no repository or model content | it reads diffs and sends them to the reviewers as text; `gh` children get PATH/HOME/LANG and the short-lived token, not the database URL or key path |
 | The key is in no image and no shared path | Dockerfile has no key; host path `/etc/acthelm/`, outside `/srv/company-coder` |
 | Profile-gated, off by default | the service has `profiles: ["stage-c-merge"]`; `ENABLE_STAGE_C_MERGE_EXECUTOR` defaults to false and is ignored without App id, installation id and key |
 
@@ -79,16 +86,20 @@ Residual: root on the host, and any host process in the dedicated group, can rea
 
 The database is NOT a boundary: the API, the worker and the merge host share one database credential (a superuser). So the
 founder's authority is kept outside it, in the merge authority ledger (`app/merge_authority.py`): a host directory mounted
-into the API and the merge host only, holding one create-once file per grant issued, withdrawn or used. A compromised
+into the API and the merge host only, holding a file for each grant issued, withdrawn, spent or called, the reviews, the
+tokens that may still be valid and the merge host's own state. A compromised
 worker holding the database credential:
 
 | Attempt | Result |
 |---|---|
 | Write a merge grant, or change the PR, head, expiry or issuer of a real one | refused: the API signs each grant (`STAGE_C_MERGE_GRANT_KEY`, API and merge host only) and records it as issued |
 | Restore an older grant the founder replaced | refused: a new grant withdraws every older one of the task |
-| Undo a spend or a revocation, or swap the row while the founder revokes | refused: the ledger decides; a revocation voids every grant issued for the task, whatever the database says |
+| Undo a spend or a revocation, delete the row in between, or swap it while the founder revokes | refused: the spend is in the ledger before the database commit, and the ledger decides; a revocation voids every grant issued for the task, whatever the database says |
 | Erase an unresolved attempt, or move it to another task, to obtain a second grant | refused: a task, or a PR at a head, with a recorded merge call never gets another grant or call |
-| Hold the task's or grant's row lock while the founder revokes | the withdrawal is already in the ledger, where the merge host reads it last; every row lock wait ends after 5 seconds |
+| Hold the task's or grant's row lock while the founder revokes | the withdrawal is already in the ledger, where the merge host reads it last; the merge host's lock waits, and those of issuing and revoking in the API, end after 5 seconds and are tried again |
+| Relabel a rejected PR and head to another task | refused: a rejection counts for the head under every task |
+| Write a malformed task or grant row | that row is shown in Needs you and the others are handled. While a task's publication record is unreadable, the merge gate refuses every merge and names that task: it could be the same PR |
+| Erase the warning about a token that may still be valid, or fake the merge host's heartbeat | shown anyway: both are in the ledger |
 | Write a spent grant and an open attempt, so that a merge by the App is recorded as authorized | refused by the merge host: the App counts as the merger only if the ledger recorded the call for that signed grant, under the login the merge host itself signed; shown in Needs you |
 | Break the database lock held through the merge call | a revocation still waits: it takes the ledger's own lock |
 | Forge the recorded review or delivery evidence | no merge follows: the merge host relies on its own two reviews of that head, kept in the ledger (`tests/test_merge_review.py`) |
@@ -113,8 +124,8 @@ Recovery for an unsettled attempt (no new grant is ever accepted for that task);
    the task in the Desk. The task becomes ABANDONED; continue in a new task (an abandoned task cannot publish again).
    This needs a merge host that can read GitHub: while it is paused, stopped or `github_unreadable`, restore that first,
    then press revoke again. Do not reopen the old PR. The host keeps watching it: a reopened PR or a late merge is shown in Needs you.
-A merge-token INTENT record is committed before each mint and removed only when GitHub confirms the revocation (or
-nothing was minted). A host that stops anywhere in between leaves it, and the Desk shows "merge token may be unrevoked"
+A merge-token INTENT record is written to the ledger before each mint (without it nothing is minted) and removed when
+GitHub confirms the revocation or nothing was minted. It holds no token material. A host that stops anywhere in between leaves it, and the Desk shows "merge token may be unrevoked"
 until the latest expiry such a token can have, whatever happens to the attempt or the grant afterwards; this covers a
 token request that timed out after GitHub minted one. (Read tokens are revoked after each read. One whose
 revocation fails is shown the same way: as read-only only if GitHub's answer passed every check, otherwise as a token of
@@ -123,19 +134,19 @@ unverified permissions, which may be able to write.)
 | What can go wrong | Merge token | Read token |
 |---|---|---|
 | Request not answered, or answered unusably (GitHub may have minted one) | shown (the kept INTENT) | shown, unverified permissions |
-| Refused by the checks, revocation failed | shown, unverified permissions, own row | the same |
+| Refused by the checks, revocation failed | shown, unverified permissions | the same |
 | Accepted, revocation failed | shown | shown, read-only |
 | GitHub definitely refused, or confirmed the revocation | nothing to show | the same |
 | Host stops while it holds one | shown (the kept INTENT) | not shown: it was requested read-only and expires within the hour |
 
-Every row is shown until the latest expiry the token can have (GitHub's, plus a clock margin; for a
-refused token also when GitHub stated more than an hour, and its documented hour when no expiry was readable), and a later warning never
-shortens it. Only a token whose permissions, repository and expiry GitHub confirmed as requested is ever used.
+What the table calls shown is in Needs you, from the ledger, until the latest expiry the token can have (GitHub's, plus a
+clock margin; for a refused token also when GitHub stated more than an hour, and its documented hour when no expiry was
+readable). Per task and kind of token the longest-lived one is listed. Only a token whose permissions, repository and expiry GitHub confirmed as requested is ever used.
 
 ## Tokens and revocation
 
 Each merge mints a fresh token (never cached) and revokes it right after (`DELETE /installation/token`, also on error or
-timeout; 3 retries, failure class only in the audit). To shut the App off: delete its private key in GitHub AND suspend
+timeout; three attempts in all, failure class only in the audit). To shut the App off: delete its private key in GitHub AND suspend
 the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing one grant: Desk or
 `POST /tasks/{key}/merge/revoke`.
 
@@ -164,9 +175,9 @@ the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false`. Withdrawing on
    worker, accepts only the founder as merger and would report every App merge. The merge host's own check replaces it,
    enabled or not, but it reports in the Desk only, without the Telegram alert. If the merge host is stopped, the old
    check resumes from its last checkpoint and reports the App merges made since.
-4. Verify before enabling: a merge attempt without the grant does nothing; with the key absent the executor refuses
-   (the read token cannot be minted first: the grant stays unspent and the Desk shows the merge host
-   `github_unreadable`); a revoked token is rejected by GitHub; with the executor enabled and no grant, the Desk shows
-   `enabled` within 10 minutes (an idle host proves its read token that often), not `github_unreadable`; if GitHub answers a token request with other permissions than the table, it is refused (fix
-   the App's permissions, never the check). Then set
-   `ENABLE_STAGE_C_MERGE_EXECUTOR=true` and restart only `company-stage-c-merge`.
+4. Verify before enabling, with the merge host running and `ENABLE_STAGE_C_MERGE_EXECUTOR=false`: the Desk's Stage C page
+   shows "Merge host: Running, disabled; reads GitHub" with a fresh heartbeat within a minute or two, and Needs you does not
+   say "main is not being checked". Both need the App id, installation, key and read permissions to be right; "cannot read
+   GitHub" means one of them is not (if GitHub answers a token request with other permissions than the table, it is
+   refused: fix the App's permissions, not the check). Then set `ENABLE_STAGE_C_MERGE_EXECUTOR=true` and restart only
+   `company-stage-c-merge`; the page then shows "Enabled". Without a grant nothing is merged.

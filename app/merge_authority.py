@@ -1,19 +1,23 @@
 """The merge authority ledger: which founder merge grants were issued, withdrawn or used, kept where the worker cannot write.
 
 Every service shares one database credential, so a database row can be edited or erased by a compromised worker. This is a
-host directory mounted into the API and the merge host only (docker-compose.yml). A record is a file that is created once
-and never changed or removed by this code; its existence is the whole statement:
+host directory mounted into the API and the merge host only (docker-compose.yml). These files are empty, are created once and
+are not changed or removed by this code; that one exists is the statement:
   <task>.<grant signature>.issued   the API issued this grant
   <task>.<grant signature>.void     withdrawn (API), or refused after the spend without a call (merge host)
+  <task>.<grant signature>.spent    the merge host used the grant up; written before the database says so
   <task>.<grant signature>.called   written before the merge call: a merge of this task may have been requested
-  pr-<number>.<head>.called         written with it: the PR and head that call names
+  pr-<number>.<head>.called         written before it: the PR and head that call names
   main.<commit>.acknowledged        the founder reviewed that commit on main (API)
   main.<checked>.<head>.baseline    the founder accepted <head> as main after the checked commit <checked> (API)
-  main.state                        JSON, replaced each check: main as the merge host saw it (app/main_watch.py)
-  <task>.<head>.<provider>.review   JSON: the verdict the merge host itself obtained for that head (app/merge_review.py)
-  <task>.<head>.review-try          JSON, replaced each try: why that head has no verdict yet
-The directory is 10004:10004 0700 (the merge host's own uid); the API writes it as root. Only the merge host writes
-reviews and the API (root) reads them; of the API's root-owned records only the existence is read.
+These are JSON written by the merge host, and their content counts:
+  <task>.<head>.<provider>.review   the verdict the merge host itself obtained for that head (app/merge_review.py); not replaced
+  <task>.<head>.review-try          replaced each try: why that head has no verdict yet
+  token.<id>                        a GitHub token that may still be valid (no token material); replaced, removed on revocation
+  main.state                        replaced each check: main as the merge host saw it (app/main_watch.py)
+  host.state, reviews.state         replaced each pass: the merge loop's heartbeat, and the rows each loop could not handle
+The directory is 10004:10004 0700 (the merge host's own uid); the API writes it as root. Only the merge host writes the JSON
+files and the API (root) reads them; of the API's root-owned records only the existence is read.
 No directory, or any error: no grant is issued and no merge call is made."""
 import contextlib
 import fcntl
@@ -26,14 +30,13 @@ import time
 
 DIR_ENV = "STAGE_C_MERGE_AUTHORITY_DIR"
 LOCK_WAIT = 120                                   # longer than the bounded merge call the merge host holds the lock for
-_NAME = re.compile(r"^(TASK-\d{1,6})\.([0-9a-f]{64})\.(issued|void|called)$")
-
-
+_NAME = re.compile(r"^(TASK-\d{1,6})\.([0-9a-f]{64})\.(issued|void|spent|called)$")
 _REVIEW = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.(claude|codex)\.review$")
 _TRY = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.review-try$")
 MAX_REVIEW = 256 * 1024
 _CALL = re.compile(r"^pr-(\d{1,9})\.([0-9a-f]{40})\.called$")
-STATE = "main.state"
+STATE, HOST_STATE, REVIEWS_STATE = "main.state", "host.state", "reviews.state"
+_TOKEN = re.compile(r"^token\.([0-9a-f]{16})$")
 _ACK = re.compile(r"^main\.([0-9a-f]{12})\.acknowledged$")
 _BASELINE = re.compile(r"^main\.([0-9a-f]{40})\.([0-9a-f]{40})\.baseline$")
 
@@ -135,9 +138,10 @@ def _create(name: str, form) -> None:
         os.close(fd)
 
 
-def denial(task_key: str, signature, number: int | None, head: str | None) -> str | None:
-    """None only for a grant the API issued, that was not withdrawn, when no merge call was ever made for the task, nor
-    for this PR and head under any other task."""
+def denial(task_key: str, signature, number: int | None, head: str | None, *, spent: bool = False) -> str | None:
+    """None only for a grant the API issued, that was neither withdrawn nor spent, when no merge call is on record for the
+    task, nor for this PR and head under any other task. `spent`: asked by the pass that spent this grant, whose record of
+    the spend must then be there."""
     try:
         seen, made = records(task_key), calls()
     except Unavailable:
@@ -146,7 +150,9 @@ def denial(task_key: str, signature, number: int | None, head: str | None) -> st
         return "merge_grant_consumed"
     if (signature, "issued") not in seen:
         return "merge_grant_not_issued"
-    return "merge_grant_revoked" if (signature, "void") in seen else None
+    if (signature, "void") in seen:
+        return "merge_grant_revoked"
+    return "merge_grant_consumed" if ((signature, "spent") in seen) != spent else None
 
 
 @contextlib.contextmanager
@@ -240,6 +246,57 @@ def read_review(task_key: str, head: str, provider: str) -> dict | None:
     return _read(_review(task_key, head, provider))
 
 
+def head_reviews(head: str) -> list[tuple[str, str, dict]]:
+    """(task, provider, record) of every verdict on this head, under whichever task it was asked for."""
+    fd = _open()
+    try:
+        names = sorted(n for n in os.listdir(fd) if _REVIEW.fullmatch(n) and n.split(".")[1] == head)
+    except OSError as exc:
+        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+    return [(n.split(".")[0], n.split(".")[2], _read(n) or {}) for n in names]
+
+
+def write_token(token_id: str, body: dict) -> None:
+    if not _TOKEN.fullmatch(name := f"token.{token_id}"):
+        raise Unavailable("not a token record")
+    _write(name, body, replace=True)
+
+
+def drop_token(token_id: str) -> None:
+    if not _TOKEN.fullmatch(name := f"token.{token_id}"):
+        raise Unavailable("not a token record")
+    fd = _open()
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=fd)
+        os.fsync(fd)
+    except OSError as exc:
+        raise Unavailable(f"the token record was not removed ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+
+
+def tokens() -> dict[str, dict | None]:
+    """Every token record by id; None for one that cannot be read, so that it hides no other."""
+    fd = _open()
+    try:
+        ids = sorted(m[1] for m in map(_TOKEN.fullmatch, os.listdir(fd)) if m)
+    except OSError as exc:
+        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+    out: dict[str, dict | None] = {}
+    for token_id in ids:
+        try:
+            if (body := _read(f"token.{token_id}")) is not None:            # None: revoked while this was read
+                out[token_id] = body
+        except Unavailable:
+            out[token_id] = None
+    return out
+
+
 def write_try(task_key: str, head: str, body: dict) -> None:
     if not _TRY.fullmatch(name := f"{task_key}.{head}.review-try"):
         raise Unavailable("not a review record")
@@ -252,9 +309,9 @@ def read_try(task_key: str, head: str) -> dict | None:
     return _read(name)
 
 
-def write_state(body: dict) -> None:
-    _write(STATE, body, replace=True)
+def write_state(body: dict, name: str = STATE) -> None:
+    _write(name, body, replace=True)
 
 
-def read_state() -> dict | None:
-    return _read(STATE)
+def read_state(name: str = STATE) -> dict | None:
+    return _read(name)

@@ -163,9 +163,10 @@ def test_jwt_short_lived_rs256_app(key_file):
 def test_no_fallback_another_cred(key_file, monkeypatch):
     for k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_PR_TOKEN"):
         monkeypatch.setenv(k, "other-token")
+    fake = Fake(status=401)
     with pytest.raises(app.AppAuthError):
-        mint(Fake(status=401))
-    assert all("other-token" not in r.headers.get("authorization", "") for r in Fake().requests)
+        mint(fake)
+    assert fake.requests and all("other-token" not in r.headers.get("authorization", "") for r in fake.requests)
 
 
 def test_revocation_deletes_token_reports_class():

@@ -29,7 +29,7 @@ def test_key_mounted_ro_only_in_merge_host():
     assert host.startswith("${STAGE_C_MERGE_APP_KEY_HOST") and "/dev/null" in host            # absent key = a refused device
 
 
-def test_only_worker_gets_key_group():
+def test_only_host_gets_key_group():
     holders = [n for n, svc in COMPOSE["services"].items() if svc.get("group_add")]
     assert holders == ["company-stage-c-merge"] and "STAGE_C_MERGE_APP_KEY_GID" in COMPOSE["services"]["company-stage-c-merge"]["group_add"][0]
 

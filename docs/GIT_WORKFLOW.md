@@ -86,7 +86,7 @@ private self-hosted CI as the normal engineering path.
    (`POST /tasks/{key}/merge`, at most 30 minutes, audited, spent once; revocable by the founder or a host operator).
    `app/stage_c_merge_executor.py` then runs the same merge gate as `merge-pr` (independent review of that head,
    reviewer not the coder, CI on the exact head, delivery evidence), spends the grant, re-checks, and merges with
-   `gh pr merge --match-head-commit` using a GitHub App installation token minted for that one call (one repository,
+   `gh pr merge --match-head-commit` using a GitHub App installation token minted for that one merge (one repository,
    Contents and Pull requests write) and revoked right after. Only `app/stage_c_merge_host.py` runs it and only that
    process is given the App key; the worker, coder and reasoner never see it. The completion audit accepts the App's
    login as merger only on this path; every other path still requires the founder's own merge.

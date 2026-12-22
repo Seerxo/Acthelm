@@ -190,24 +190,28 @@ def test_unacknowledged_changes_are_never_dropped(ledger, monkeypatch):
     assert [p["commit"] for p in merge_authority.read_state()["problems"]] == [chain[1][:12], chain[0][:12]]
 
 
-def test_a_database_error_never_ends_the_watch(monkeypatch):
+def test_a_database_error_never_ends_a_loop(ledger, monkeypatch):
+    """Nor does it lose an unrevoked token: that is in the ledger, not the database."""
     from app import stage_c_merge_host as host
     passes = []
 
     def watch(on_unrevoked):
-        passes.append(1)
-        on_unrevoked("2026-12-22T00:00:00+00:00", "HTTP 500", True)
+        on_unrevoked("2126-12-22T00:00:00+00:00", "HTTP 500", True)
         return {}
 
     def down():
         raise RuntimeError("database down")
 
     def sleep(seconds):
-        if len(passes) == 2:
+        passes.append(1)
+        if len(passes) % 2 == 0:
             raise KeyboardInterrupt
     monkeypatch.setattr(ex, "watch_pass", watch)
     monkeypatch.setattr(host, "SessionLocal", down)
     monkeypatch.setattr(host.time, "sleep", sleep)
-    with pytest.raises(KeyboardInterrupt):
-        host._watch()
-    assert len(passes) == 2
+    monkeypatch.setattr(host.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: None))
+    monkeypatch.setattr(host, "bound_lock_waits", lambda engine: None)
+    for loop in (host._watch, host._reviews, host.main):
+        with pytest.raises(KeyboardInterrupt):
+            loop()
+    assert len(passes) == 6 and "merge host: read-only token may be unrevoked" in _titles()
