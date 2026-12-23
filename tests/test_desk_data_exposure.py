@@ -229,7 +229,7 @@ class _Scripts(HTMLParser):
 
 def test_desk_csp_allows_exactly_its_inline_scripts_and_no_inline_handlers():
     page = _Scripts()
-    page.feed(main._DESK.read_text())
+    page.feed(main._DESK_PAGE)
     assert page.scripts and not page.handlers
     csp = TestClient(main.app, client=("172.18.0.5", 5000)).get("/").headers["content-security-policy"]
     script_src = re.search(r"script-src ([^;]+)", csp).group(1).split()
@@ -247,7 +247,7 @@ def test_csp_hashes_follow_html_parsing_not_a_tag_regex():
     assert page.scripts == ["a()", "b()", 'c("</scr" + "ipt>")']
     # The parser does not model script-data escape states; the built Desk must never need them.
     built = main._InlineScripts()
-    built.feed(main._DESK.read_text())
+    built.feed(main._DESK_PAGE)
     built.close()
     assert built.scripts and not any("<!--" in js for js in built.scripts)
 

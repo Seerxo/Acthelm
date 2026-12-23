@@ -84,7 +84,22 @@ app = FastAPI(
 )
 app.middleware("http")(api_auth.middleware)
 
-_DESK = Path(__file__).resolve().parent / "static" / "desk.html"
+_STATIC = Path(__file__).resolve().parent / "static"
+
+
+def _desk_page(parts: Path = _STATIC / "desk") -> str:
+    """The Founder Desk as one self-contained page, put together from the parts that `npm run build` in desk/ writes
+    (desk/build.mjs): the styles into the head, then the scripts inline in the order they need each other."""
+    page = (parts / "page.html").read_text()
+    for place, tag, names in (("<!--desk:styles-->", "style", ("fonts.css", "app.css")),
+                              ("<!--desk:scripts-->", "script", ("libs.js", "charts.js", "app.js"))):
+        if page.count(place) != 1:
+            raise RuntimeError(f"page.html must contain {place} once")
+        page = page.replace(place, "\n".join(f"<{tag}>{(parts / name).read_text()}</{tag}>" for name in names))
+    return page
+
+
+_DESK_PAGE = _desk_page()      # read once: the text served and the text the policy's hashes come from are the same
 
 
 class _InlineScripts(HTMLParser):
@@ -112,11 +127,11 @@ class _InlineScripts(HTMLParser):
 
 
 def _desk_csp() -> str:
-    """The Desk's policy: only its own inline scripts, by hash of the text served (read_text, as desk() reads it),
+    """The Desk's policy: only its own inline scripts, by hash of the text served (_DESK_PAGE),
     so a rebuild needs no hand-edited hash. Fonts are inline data: URLs; style-src needs 'unsafe-inline' (chart and
     toast components inject <style>)."""
     page = _InlineScripts()
-    page.feed(_DESK.read_text())
+    page.feed(_DESK_PAGE)
     page.close()
     scripts = page.scripts
     hashes = " ".join(f"'sha256-{base64.b64encode(hashlib.sha256(js.encode()).digest()).decode()}'" for js in scripts)
@@ -204,11 +219,11 @@ def desk() -> HTMLResponse:
     Served from the same internal API (§109), via SSH or an Access-protected Tunnel.
     Access assertions authorize only the Desk routes; the browser has no API token.
 
-    Still one self-contained file with no CDN, so serving needs no pipeline (§104). Its
+    Still one self-contained page with no CDN, so serving needs no pipeline (§104). Its
     source is `desk/` (React + shadcn/ui, founder request 2026-10-05); `npm run build` there
-    rewrites this file and CI fails if the committed file does not match the source.
+    rewrites its parts (app/static/desk/) and CI fails if a committed part does not match the source.
     """
-    return HTMLResponse(_DESK.read_text(), headers={"cache-control": "no-store"})
+    return HTMLResponse(_DESK_PAGE, headers={"cache-control": "no-store"})
 
 
 @app.get("/manifest.webmanifest", include_in_schema=False)
@@ -223,7 +238,7 @@ def pwa_asset(request: Request) -> FileResponse:
     headers = {"cache-control": "no-store", "x-content-type-options": "nosniff"}
     if asset_path == "sw.js":
         headers["service-worker-allowed"] = "/"
-    return FileResponse(_DESK.parent / asset_path, media_type=media_type, headers=headers)
+    return FileResponse(_STATIC / asset_path, media_type=media_type, headers=headers)
 
 
 # --------------------------------------------------------------------------- health
