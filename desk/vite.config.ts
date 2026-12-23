@@ -6,8 +6,8 @@ import react from "@vitejs/plugin-react"
 import { defineConfig, type Plugin } from "vite"
 import { viteSingleFile } from "vite-plugin-singlefile"
 
-// Build id = hash of the sources, not a timestamp: CI rebuilds desk.html and requires the
-// committed file to match, so the id must be reproducible. An open Desk compares its own
+// Build id = hash of the sources, not a timestamp: the same sources give the same id wherever they are
+// built (the image builds desk.html itself). An open Desk compares its own
 // <meta name="desk-build"> with the deployed page's and offers a reload (App.tsx Banners).
 const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true })
   .flatMap(e => (e.isDirectory() ? files(path.join(dir, e.name)) : [path.join(dir, e.name)])).sort()
@@ -22,7 +22,7 @@ const buildMeta = (): Plugin => ({
 })
 
 // One self-contained HTML file (no CDN, no extra requests): company-api serves
-// app/static/desk.html. `npm run build` writes it; CI checks it matches the source.
+// app/static/desk.html. `npm run build` writes it; the image runs that build (Dockerfile, stage desk).
 export default defineConfig({
   plugins: [react(), tailwindcss(), viteSingleFile(), buildMeta()],
   resolve: { alias: { "@": path.resolve(__dirname, "./src") } },

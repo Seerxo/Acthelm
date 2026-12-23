@@ -33,12 +33,27 @@ jobs:
           cache-dependency-path: desk/package-lock.json
       - name: Install frontend dependencies
         run: npm ci --prefix desk
+      # The Desk that ships is built inside the image from desk/ (Dockerfile, stage desk), and that build fails unless the result is
+      # exactly the one recorded with the source in desk/bundle.sha256. This job makes the same check on the PR and keeps the built
+      # file for inspection. app/static in git is an old copy that no image contains (.dockerignore): it was already older than
+      # desk/ (its desk-build id is 06d21cafbf06, release b5b39f5's sources give 4138219dd16d), so the former comparison with it could
+      # not pass and said nothing about the file that ships. It stays unchanged.
+      # After a change of desk/: npm run build --prefix desk; sha256sum app/static/desk.html > desk/bundle.sha256
       - name: Build Founder Desk
-        run: npm run build --prefix desk
-      - name: Verify committed production assets
         run: |
-          git diff --exit-code -- app/static
+          test "$(git rev-parse HEAD:app/static)" = fb4c8fb9bf3e7e14ba3ea2cfcd893606dab60f91
+          rm app/static/desk.html
+          npm run build --prefix desk
+          sha256sum --check --strict desk/bundle.sha256
+          git diff --exit-code -- app/static ':(exclude)app/static/desk.html'
           test -z "$(git ls-files --others --exclude-standard -- app/static)"
+      - name: Keep the built Desk for inspection
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desk-build
+          path: app/static/desk.html
+          retention-days: 90
+          if-no-files-found: error
       - name: Founder Desk unit tests
         run: npm test --prefix desk
       - name: Founder Desk lint
