@@ -254,7 +254,7 @@ def test_understating_the_changed_paths_cannot_hide_a_high_risk_change(keys, pol
                                   ".github/workflows/ci.yml", "agents/release_policy.json", "scripts/deploy-company-os.sh",
                                   "app/release_gateway.py", "app/stage_c_worker.py", "migrations/versions/x.py",
                                   "docker-compose.yml", "requirements.txt", "CLAUDE.md", "app/api_auth.py"])
-def test_the_gateway_cannot_release_a_high_risk_path(keys, policy, path):
+def test_gateway_refuses_high_risk_path(keys, policy, path):
     paths = [*LOW, path]
     m = manifest(changed_paths=paths)
     refused("founder", rg.gateway_approve, m, policy, now=NOW, diff=DIFF)

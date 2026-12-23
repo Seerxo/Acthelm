@@ -6,8 +6,22 @@ import type { TaskDetail } from "./api"
 
 const FROM = ["BACKLOG", "IDEA", "BLOCKED", "FAILED", "WAITING_EXTERNAL"]
 
-export function canOfferReady(t: Pick<TaskDetail, "status" | "runs">): boolean {
-  return FROM.includes(t.status) && !t.runs.some(r => r.status === "STARTED")
+/** A stopped code task whose PR is published: the API never makes it READY again (worker.ready_refusal). */
+export const stoppedWithPr = (t: Pick<TaskDetail, "status"> & { context?: unknown }): boolean =>
+  t.status === "BLOCKED" && ["PR_OPEN", "CI", "READY_TO_MERGE"].includes(improvementStage(t.context) ?? "")
+
+export const improvementStage = (context: unknown): string | null => {
+  const stage = (context as { improvement?: { stage?: unknown } } | null | undefined)?.improvement?.stage
+  return typeof stage === "string" ? stage : null
+}
+
+/** How the PR of a stopped task ended, from the markers the API writes into its error (stage_c_worker.PR_CLOSED,
+ *  stage_c_ci.MERGE_NOT_RECORDED). It is never made READY after either. */
+export const prEnded = (t: Pick<TaskDetail, "status"> & { error?: string | null }): "closed" | "merged" | null =>
+  t.status !== "BLOCKED" ? null : t.error?.startsWith("PR closed without merge") ? "closed" : t.error?.startsWith("Merge not recorded: ") ? "merged" : null
+
+export function canOfferReady(t: Pick<TaskDetail, "status" | "runs"> & { context?: unknown; error?: string | null }): boolean {
+  return FROM.includes(t.status) && !stoppedWithPr(t) && prEnded(t) === null && !t.runs.some(r => r.status === "STARTED")
 }
 
 /** What READY will not change, said before the founder confirms: the worker skips a task whose attempts are used up

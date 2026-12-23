@@ -116,3 +116,10 @@ def current_executor(policy: dict, repository: str, execution_profile: str) -> d
             or execution_profile not in EXECUTION_PROFILES):
         return None
     return profile
+
+
+def code_files(project_key: str) -> list[str] | None:
+    """The files a code task of this project may name, or None when it has not exactly one writable repository."""
+    project = for_project(load(), project_key)
+    writable = [r for r in (project or {}).get("repositories", {}).values() if r["write_authorized"]]
+    return sorted(writable[0]["allowed_paths"]) if len(writable) == 1 else None

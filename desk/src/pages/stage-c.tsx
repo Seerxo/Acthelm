@@ -1,6 +1,6 @@
 // Stage C: the autonomous coding loop as GET /stage-c/state reports it (app/stage_c_state.py). The backend owns the
-// lifecycle; this page parses and shows it (lib/stage-c.ts) and never upgrades missing evidence to success. Its one
-// action is the emergency revoke of the standing grant. Green CI here is a PR check, not a production deploy.
+// lifecycle; this page parses and shows it (lib/stage-c.ts) and never upgrades missing evidence to success. Its
+// actions are accepting the host and the emergency revoke of the standing grant. Green CI here is a PR check, not a production deploy.
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { ExternalLink, RefreshCw } from "lucide-react"
 import { api } from "@/lib/api"
@@ -11,6 +11,7 @@ import {
   nextAction, offerRevokeOnFailure, parseStageC, preflightView, privacyGateLabel, prHref, readFreshness, reviewView, short, steps, testView, workerReadyView,
   type LoadError, type StageCState, type StepState, type Task, type View,
 } from "@/lib/stage-c"
+import { hostLabel, hostTone } from "@/lib/merge"
 import { cn } from "@/lib/utils"
 import { useDesk, useNow } from "@/state"
 import { EmptyState, Facts, FigureStrip, Muted, PageHeader, Panel, PanelEmpty, Section, Status, TaskKey } from "@/components/desk"
@@ -142,6 +143,8 @@ function Overview({ s, onChanged }: { s: StageCState; onChanged: () => void }) {
             <AcceptHost rt={rt} onDone={onChanged} /></span>],
           ["Preflight", <span key="p" className="flex flex-wrap items-center gap-2"><Badge v={preflightView(rt.preflight)} />
             {rt.preflight.checked_at && <Muted>checked {ago(rt.preflight.checked_at)} ago</Muted>}<Sha s={rt.preflight.source_sha} /></span>],
+          ["Merge host", <span key="mh" className="flex flex-wrap items-center gap-2"><Status value={s.merge_host.state} label={hostLabel(s.merge_host)} tone={hostTone(s.merge_host)} className="whitespace-normal" />
+            <Muted>{s.merge_host.heartbeat_at ? `heartbeat ${ago(s.merge_host.heartbeat_at)} ago` : "no heartbeat"}</Muted></span>],
           ["Host facts", <Badge key="hf" v={{ badge: "NOT_VERIFIED", label: "Not verified by the API" }} />],
         ]} />
       </div>

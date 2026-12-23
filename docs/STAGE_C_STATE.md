@@ -2,7 +2,7 @@
 
 `GET /stage-c/state` belongs to DESK scope and additionally requires the verified
 founder principal in the handler, including in log auth mode. It only reads the
-database and the API source SHA environment variable. It calls no model, GitHub,
+database, the merge host's heartbeat in the merge ledger and the API source SHA environment variable. It calls no model, GitHub,
 Git, launcher, or authorization writer. The reported write flag changes nothing.
 
 The exact response shape follows. `?` means nullable; objects marked `?` are null
@@ -26,6 +26,8 @@ paths from `stage_c_worker.SAFE_FILES`. There are no PR URLs or issuer identitie
     host_facts: {host_checks: NOT_VERIFIED, reasoner_sha: NOT_VERIFIED,
                  api_sha: RECORDED|NOT_VERIFIED, worker_sha: RECORDED|NOT_VERIFIED}
   },
+  merge_host: {state: string, running: boolean, heartbeat_at: timestamp?, github_read: ok|failed|null,
+               github_read_at: timestamp?},
   authorizations: {
     one_task: {task_key: key?, source_sha: SHA?, expires_at: timestamp?,
                revoked: boolean, issuer: founder|operator|unknown, status: grant_status}?,
