@@ -89,3 +89,5 @@ def test_the_image_serves_the_desk_stage_build_not_the_git_copy(tmp_path):
     assert SERVED <= set(built) and any(name.startswith("icons/") for name in built), json.dumps(sorted(built))
     assert served == built                           # every served file is the desk stage's, nothing else
     assert served["desk.html"] != bad                # the altered git copy never reached the image
+    parts = {f"desk/{p.name}": hashlib.sha256(p.read_bytes()).hexdigest() for p in (ROOT / "app/static/desk").iterdir()}
+    assert parts and parts == {name: h for name, h in built.items() if name.startswith("desk/")}   # the committed parts are this build

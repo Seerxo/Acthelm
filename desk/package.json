@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build && cp dist/index.html ../app/static/desk.html && cp dist/manifest.webmanifest dist/sw.js ../app/static/ && cp -R dist/icons ../app/static/",
+    "build": "tsc -b && vite build && cp dist/index.html ../app/static/desk.html && cp dist/manifest.webmanifest dist/sw.js ../app/static/ && cp -R dist/icons ../app/static/ && node build.mjs",
     "lint": "oxlint",
     "preview": "vite preview",
     "test": "node --test src/lib/*.test.ts"
@@ -32,7 +32,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "oxlint": "^1.81.0",
     "typescript": "~6.0.2",
-    "vite": "^8.3.0",
+    "vite": "^8.3.7",
     "vite-plugin-singlefile": "^2.3.3"
   }
 }
