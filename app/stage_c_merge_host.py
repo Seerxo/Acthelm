@@ -1,4 +1,4 @@
-"""The C6 merge executor's own process (compose service `stage-c-merge`, profile `stage-c-merge`, off by default).
+"""The C6 merge executor's own process (compose service `company-stage-c-merge`, profile `stage-c-merge`, off by default).
 
 It is the only process that receives the GitHub App key (/run/secrets/stage-c-merge-app.pem, group-read only). Three loops:
 the executor's tick (merges, only under a live founder merge grant and through the existing merge gate), the check of main

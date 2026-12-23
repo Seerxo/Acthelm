@@ -119,8 +119,8 @@ The merge host cannot issue a grant, undo a revocation or answer a warning for t
 trusted with the merge itself: it holds the App key, which can merge a pull request without any grant, and it writes the
 records of its own work, so a compromised one could merge, and its own check of main (`app/main_watch.py`) would then prove
 nothing. What remains against it is outside it: the rules GitHub enforces on `main` for the App, `app/main_guard.py` in the
-worker (a Telegram message for every merge the founder did not make), and the release gateway and the founder's signature
-before anything reaches production. That is why it runs no repository or model content and shares its uid and App key with no
+worker (a Telegram message for every merge the founder did not make), and before anything reaches production the
+release gateway, with the founder's signature for all but documentation. That is why it runs no repository or model content and shares its uid and App key with no
 other service, and the ledger directory only with the API.
 
 The directory is root:10004 0750 and holds the API's records: grants issued and withdrawn, and the founder's answers. The API
@@ -218,7 +218,7 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    say "The merge host is not checking main". Both need the App id, installation, key and read permissions to be right; "cannot read
    GitHub" means one of them is not (if GitHub answers a token request with other permissions than the table, it is
    refused: fix the App's permissions, not the check). Then set `ENABLE_STAGE_C_MERGE_EXECUTOR=true` in the host `.env` and recreate
-   only the merge host (a restart keeps the old environment), from the release directory:
+   only the merge host (a restart keeps the old environment), from `/opt/company-os`:
    `sudo env COMPANY_OS_GIT_SHA=<deployed sha> scripts/compose-bound.sh --profile stage-c-merge up -d --no-deps company-stage-c-merge`
    The page then shows "Enabled". Without a grant nothing is merged.
 6. After EVERY release, run the same command with the new deployed sha (pause agents first and wait for a running review, see
@@ -254,15 +254,17 @@ GitHub. The ledger directory and `STAGE_C_MERGE_GRANT_KEY` stay: `company-api` n
 - An administrator can change or disable the ruleset, or add a bypass actor. The merge host refuses when the
   rule is missing or not strict or the App itself may bypass it; it does not see that somebody else may.
 - While GitHub shows a merge that cannot be recorded, each pass may write the same audit rows again.
-- A reviewer that gave no usable verdict for a head (no quota, no login, an outage, a wrong answer) is asked again after 5, 10,
+- A reviewer that gave no verdict for a head (no quota, no login, an outage or a timeout without an answer, a complete
+  answer that is no verdict on this change) is asked again after 5, 10,
   20, 40, 80 and 160 minutes, then every 4 hours. So after a long outage a review can take up to 4 hours to come.
 - Do not start a release while a merge is under way: the new API is healthy only after it ended, and the release rolls back if
   that takes longer than about a minute. The same happens when the database stalls while the merge host works.
 - A reviewer's answer counts once it is in the ledger. While the ledger cannot be written, the merge host keeps a rejection in memory
-  and asks for no review until it is written. When the merge host or the reasoner stops during a review, or the answer is
-  lost between them, it may have been a rejection: that commit is never reviewed again and cannot be merged. Cancel the task and
-  create it anew. So before a release, a reboot or recreating either of them: pause agents in the Desk (no new review starts), then
-  wait until this lists nothing, and resume afterwards. A review ends within 12 minutes; a name listed longer is a lost answer:
+  and asks for no review until it is written. When the merge host or the reasoner stops during a review, or an
+  answer that was or may have been given does not arrive (a lost connection, an error after it), it may have been a rejection:
+  that commit is never reviewed again and cannot be merged. Close the PR and continue in a new task. So before a release, a reboot or recreating either of them: pause agents in the Desk (no new review starts), wait
+  a minute, then wait until this lists nothing but names you know as lost, and resume afterwards. A reviewer answers within 6 minutes; a name listed longer
+  is a lost answer, unless the Desk shows that reviewer's verdict for the commit:
   `sudo grep -rlE '"open": ?true' /var/lib/acthelm-merge-authority/host --include='*.review-try'`
 - While the merge host or the API waits for a stalled database it can hold the ledger's lock. A revocation then answers after 2
   minutes that it is not durable yet: the grants of the task are already withdrawn in the ledger, and an authorization that

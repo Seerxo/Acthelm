@@ -15,7 +15,7 @@ are not changed or removed by this code; that one exists is the statement:
                                     rewrite found at <found> (API)
 These are JSON written by the merge host, and their content counts:
   <task>.<head>.<provider>.review   the verdict the merge host itself obtained for that head (app/merge_review.py); not replaced
-  <task>.<head>.review-try          replaced each try: why that head has no verdict yet, how often and when each provider was asked, and whether that ask ended
+  <task>.<head>.review-try          replaced each try: why that head has no verdict yet, how often and when each provider was asked, and whether that ask is still open (no verdict, and no known end without one)
   token.<id>                        a GitHub token that may still be valid (no token material); replaced, removed on revocation.
                                     Written before a merge token is minted, but for a read token only when its revocation
                                     fails or its request got no usable answer: a host killed while it holds one leaves no

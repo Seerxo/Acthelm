@@ -392,7 +392,7 @@ UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify:
              "or close the PR and continue in a new task",
              "merge_review_rejected": "a reviewer of the merge host rejected this head. Close the PR and continue in a new task",
              "merge_review_interrupted": "a review of this commit under another task is under way, or its answer was lost and may have "
-                                         "been a rejection. If this stays for 15 minutes, cancel the task and create it anew",
+                                         "been a rejection. If this stays for 15 minutes, close the PR and continue in a new task",
              "merge_review_missing": "the merge host has no approval of this head by both reviewers on record"}
 INVALID = "merge_grant_invalid"                        # not shown by attention(): nothing such a row says can be relied on
 REJECTED = "merge_review_rejected"
@@ -1459,7 +1459,7 @@ def _review_waiting(db: Session, reviewers: dict, diff_fn, now, problems: list) 
             had = set()
             try:
                 had = {p for p in merge_review.PROVIDERS if merge_authority.read_review(key, head, p)}
-                out = merge_review.obtain(task, number, head, checks, diff_fn, reviewers, _now(now))
+                out = merge_review.obtain(task, number, head, checks, diff_fn, reviewers, _now(now), lambda: control.agents_paused(db))
             except Exception as exc:  # noqa: BLE001 - this head has no review yet; the next one is still tried
                 log.warning("no review for %s (%s)", key, type(exc).__name__)
                 out = {p: f"NO_VERDICT (the change could not be read or recorded: {type(exc).__name__})" for p in merge_review.PROVIDERS}

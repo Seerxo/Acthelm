@@ -42,7 +42,7 @@ function Pick({ label, value, onChange, options, none }: {
 const CHECK = "size-4 shrink-0 rounded accent-primary outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
 
 /** The one create flow. By default a brief for the CEO (one field); "More options" makes it a full work contract (§35).
- *  Either way it is POST /desk/command: 201 means a READY task was recorded, nothing ran. The backend validates every
+ *  Either way it is POST /desk/command: 201 means the task was recorded, nothing ran. The backend validates every
  *  reference. "This task changes code" names the files instead: that task waits in BACKLOG (lib/code-task.ts). */
 export function CreateTask({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const returnFocus = useReturnFocus()

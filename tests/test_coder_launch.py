@@ -667,8 +667,8 @@ def test_checks_budget_fits_the_full_suite_and_the_stage_c_stale_window():
     coder = inspect.signature(stage_c_runner.launcher_coder).parameters["timeout_s"].default
     assert checks >= 1.5 * 1102 and default == checks
     assert coder <= mod.LIMITS["code"]
-    # Each launcher call waits up to 120 s more than its limit (start, pause authority, polling); two reviews of 300 s.
-    longest = (coder + 120) + (default + 120) + 2 * inspect.signature(stage_c_runner.provider_reviewer).parameters["timeout_s"].default
+    # Each launcher call waits up to 120 s more than its limit (start, pause authority, polling); two reviews of 300 s, 60 s more each (RemoteProvider).
+    longest = (coder + 120) + (default + 120) + 2 * (inspect.signature(stage_c_runner.provider_reviewer).parameters["timeout_s"].default + 60)
     from app import stage_c_worker, worker
     assert longest + 600 < stage_c_worker.RUN_WINDOW.total_seconds() < worker.HANG_EXIT_S
 

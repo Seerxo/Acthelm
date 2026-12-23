@@ -7,11 +7,11 @@ company-reasoner, and keeps each verdict in the merge authority ledger, which th
 Both providers must approve. Which provider wrote the code is a database claim too; two approvals mean one of them is
 independent of the coder whoever that was. The objective and criteria also come from the database: the record keeps the
 text that was reviewed, while the task's text differs the record does not count, and the Desk shows the founder the recorded text.
-A recorded verdict is not asked for again, and a rejection of a head counts under every task that names that head. No
-verdict records nothing and is asked again, each time after a longer wait (_wait): whatever the cause was, a provider that is
+A recorded verdict is not asked for again, and a rejection of a head counts under every task that names that head. A run with
+no sign of an answer (quota, login, a timeout), or a complete answer that is no verdict on this change, records nothing and is asked again, each time after a longer wait (_wait): whatever the cause was, a provider that is
 back is asked again, and one that never answers usably is not asked on every pass. An ask whose end is not known is the exception:
-it is in the ledger before the call, and when the host stopped before it ended or the answer was lost on its way (AnswerLost), a
-rejection may be lost, so that head is not asked again and cannot be merged (interrupted).
+it is in the ledger before the call, and when the host stopped before it ended or the model's answer did not arrive here
+(AnswerLost), a rejection may be lost, so that head is not asked again and cannot be merged (interrupted).
 What a merge brings equals the reviewed diff only while the branch still leaves main at the reviewed base: the executor reads
 that again right before the call, and a branch containing a merge commit is not reviewed at all (its base is ambiguous)."""
 import hashlib
@@ -51,6 +51,13 @@ def write_kept() -> None:
     for kept, body in list(_UNWRITTEN.items()):
         merge_authority.write_review(*kept, body)
         _UNWRITTEN.pop(kept, None)
+        task, head, provider = kept
+        try:                                                     # for the runbook's list only: interrupted() reads the verdict
+            tried = merge_authority.read_try(task, head) or {}
+            if provider in (asks := tried.get("asks") or {}):
+                merge_authority.write_try(task, head, {**tried, "asks": {**asks, provider: {**asks[provider], "open": False}}})
+        except merge_authority.Unavailable:
+            pass
 
 
 def rejections(head: str) -> list[tuple[str, str, dict]]:
@@ -71,7 +78,7 @@ def interrupted(head: str) -> list[tuple[str, str]]:
 
 def _lost(task: str, provider: str) -> str:
     return (f"NOT_ASKED (the answer of {provider} under {task} was lost, so a rejection may be: this commit is not reviewed again. "
-            "Cancel the task and create it anew)")
+            "Close the PR and continue in a new task)")
 
 
 def rejected_heads(number: int, head: str | None) -> list[tuple[str, str, str, dict]]:
@@ -129,7 +136,7 @@ def _wait(asked: int) -> timedelta:
     return min(FIRST_WAIT * 2 ** min(asked - 1, 10), LONGEST_WAIT)
 
 
-def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict, now) -> dict:
+def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict, now, paused=lambda: False) -> dict:
     """Ask every provider that has no recorded verdict for this task and head, unless the head is already rejected.
     {provider: verdict, or why there is none}."""
     write_kept()                                      # first: until the ledger takes a rejection, nothing is asked
@@ -166,6 +173,9 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
         return {**out, **{p: f"UNREVIEWABLE ({why})" for p in todo}}
     for provider in todo:
         this = (task.key, head, provider)
+        if paused():
+            out[provider] = "NOT_ASKED (agents are paused)"
+            continue
 
         def note(is_open: bool) -> None:
             asks[provider] = {**asks[provider], "open": is_open}
@@ -206,4 +216,8 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
         merge_authority.write_review(task.key, head, provider, body)
         _UNWRITTEN.pop((task.key, head, provider), None)
         out[provider] = answer["verdict"]
+        try:
+            note(False)                                          # for the runbook's list only: interrupted() reads the verdict
+        except merge_authority.Unavailable:
+            pass
     return out

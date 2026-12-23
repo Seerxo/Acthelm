@@ -155,6 +155,22 @@ def test_a_pause_during_a_review_starts_no_other_one(ready, tmp_path, monkeypatc
     assert len(read) == 1 and ex.review_pass(db, {}, diff_fn=unreviewable) is None
 
 
+def test_a_pause_between_the_two_reviewers_of_a_pass_stops_the_second(ready, tmp_path, monkeypatch):
+    from app import control
+    db, _, _ = ready
+    _drop_reviews(tmp_path)
+    monkeypatch.setattr(stage_c_merge_app, "configured", lambda: True)
+    monkeypatch.setenv(ex.FLAG, "true")
+    first, second = merge_review.PROVIDERS
+
+    def approve_and_pause(packet):
+        with db.get_bind().begin() as other:
+            other.execute(models.ControlState.__table__.insert().values(key=control._PAUSE_KEY, value={"paused": True}, updated_by="founder"))
+        return {"verdict": "APPROVE", "fingerprint": packet["fingerprint"]}
+    out = ex.review_pass(db, {first: approve_and_pause}, diff_fn=lambda n, h: ("e" * 40, "diff"))
+    assert out[first] == "APPROVE" and out[second] == "NOT_ASKED (agents are paused)"
+
+
 def test_the_longest_untried_head_is_reviewed_first(ready, tmp_path, monkeypatch):
     db, task, _ = ready
     _drop_reviews(tmp_path)

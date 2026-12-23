@@ -487,7 +487,7 @@ def test_codex_error_is_redacted_before_its_head_or_tail_is_truncated(source):
     raw = "failure " + _boundary_url(providers.MAX_ERROR_CHARS)
     provider = providers.CodexProvider(environ={})
     out = json.dumps({"type": "error", "message": raw}) if source == "event" else ""
-    result = provider._result(1, out, raw if source == "stderr" else "", 5)
+    result = provider._result(1, out, raw if source == "stderr" else "", 5, {})
     assert result.error and "***" in result.error and len(result.error) <= providers.MAX_ERROR_CHARS
     assert PASSWORD[:8] not in result.error
     _no_leak(result.error)

@@ -336,10 +336,10 @@
    "pr": 8
   },
   "not_ready": {
-   "detail": "TASK-0003 has the same request as TASK-0004, which is still active; finish or cancel that one first, or close its pull request and try again in a few minutes (agents must be running)"
+   "detail": "TASK-0003 has the same request as TASK-0004, which is still active; wait until it ends, or close its pull request and try again in a few minutes (agents must be running)"
   },
   "not_created": {
-   "detail": "equivalent open task exists: TASK-0004, which is still active; finish or cancel that one first, or close its pull request and try again in a few minutes (agents must be running)"
+   "detail": "equivalent open task exists: TASK-0004, which is still active; wait until it ends, or close its pull request and try again in a few minutes (agents must be running)"
   }
  }
 }

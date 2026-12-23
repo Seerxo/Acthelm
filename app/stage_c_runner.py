@@ -414,7 +414,7 @@ def review(db: Session, task: models.Task, diff: bytes, reviewer: Reviewer,
 
 
 class AnswerLost(RuntimeError):
-    """The reviewer was asked and its answer did not arrive: it may have been a rejection."""
+    """The reviewer gave an answer, or may have, that did not arrive here: it may have been a rejection."""
 
 
 def provider_reviewer(provider: providers.Provider, timeout_s: int = 300) -> Reviewer:

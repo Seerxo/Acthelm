@@ -734,7 +734,7 @@ def _active_twin(db: Session, dedupe_key: str | None, besides: str | None = None
         models.Task.key != (besides or ""))) if dedupe_key else None
 
 
-STILL_ACTIVE = "which is still active; finish or cancel that one first, or close its pull request and try again in a few minutes (agents must be running)"
+STILL_ACTIVE = "which is still active; wait until it ends, or close its pull request and try again in a few minutes (agents must be running)"
 
 
 @app.post("/tasks", response_model=schemas.TaskOut, status_code=201)

@@ -214,8 +214,9 @@ def test_an_answer_lost_on_its_way_is_not_asked_again(task, monkeypatch):
 
 
 @pytest.mark.parametrize("error,lost", [("ConnectError", False), ("ConnectTimeout", False), ("ReadTimeout", True),
-                                        ("RemoteProtocolError", True), ("ReadError", True)])
-def test_only_a_request_that_never_left_counts_as_not_answered(error, lost):
+                                        ("RemoteProtocolError", True), ("ReadError", True),
+                                        (400, False), (404, False), (413, False), (500, True), (502, True)])
+def test_only_a_request_that_reached_no_model_counts_as_not_answered(error, lost):
     import httpx
     from app import providers, stage_c_runner
 
@@ -224,11 +225,70 @@ def test_only_a_request_that_never_left_counts_as_not_answered(error, lost):
             return httpx.Response(200, json={"codex": {"health": "AVAILABLE"}}, request=httpx.Request("GET", url))
 
         def post(self, url, json, timeout):
+            if isinstance(error, int):
+                return httpx.Response(error, json={}, request=httpx.Request("POST", url))
             raise getattr(httpx, error)("gone")
     ask = stage_c_runner.provider_reviewer(providers.RemoteProvider("codex", "http://reasoner:8100", client=Client(), environ={}))
     with pytest.raises(RuntimeError) as failed:
         ask({"diff": "x"})
     assert isinstance(failed.value, stage_c_runner.AnswerLost) is lost
+
+
+def _listed(tmp_path):
+    """The runbook's command, on this ledger."""
+    import re
+    import subprocess
+    from pathlib import Path
+    runbook = (Path(__file__).resolve().parents[1] / "docs/runbooks/stage-c-merge-app.md").read_text()
+    command = re.search(r"`sudo (grep -rlE [^`]*)`", runbook)[1].replace("/var/lib/acthelm-merge-authority", str(tmp_path))
+    return subprocess.run(command, shell=True, capture_output=True, text=True).stdout.split()
+
+
+@pytest.mark.parametrize("claude,codex", [("APPROVE", "APPROVE"), ("REJECT", "APPROVE"), ("APPROVE", "REJECT")])
+def test_the_runbooks_list_names_a_review_only_while_it_runs(task, tmp_path, monkeypatch, claude, codex):
+    _restart(monkeypatch)
+    during = []
+
+    def ask(verdict):
+        return lambda p: during.append(_listed(tmp_path)) or {"verdict": verdict, "fingerprint": p["fingerprint"]}
+    _obtain(task, ask(claude), ask(codex))
+    assert all(len(names) == 1 for names in during) and during and _listed(tmp_path) == []
+
+
+def test_the_runbooks_list_is_empty_again_after_a_kept_rejection_is_written(task, tmp_path, monkeypatch):
+    _restart(monkeypatch)
+    with monkeypatch.context() as m, pytest.raises(merge_authority.Unavailable):
+        m.setattr(merge_authority, "write_review", lambda *a: (_ for _ in ()).throw(merge_authority.Unavailable("disk full")))
+        _obtain(task, _says("REJECT"), _says("APPROVE"))
+    assert len(_listed(tmp_path)) == 1
+    merge_review.write_kept()
+    assert _listed(tmp_path) == [] and merge_review.denial(task, 7, HEAD) == "merge_review_rejected"
+
+
+def test_a_verdict_counts_when_only_its_closing_note_fails(task, monkeypatch):
+    _restart(monkeypatch)
+    real, writes = merge_authority.write_try, []
+
+    def no_close(key, head, body):
+        writes.append(body)
+        if len(writes) == 2:
+            raise merge_authority.Unavailable("disk full")
+        real(key, head, body)
+    monkeypatch.setattr(merge_authority, "write_try", no_close)
+    assert _obtain(task, _says("REJECT"), _says("APPROVE")) == {"claude": "REJECT", "codex": "APPROVE"}
+    _restart(monkeypatch)
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_rejected"
+
+
+def test_a_pause_between_the_two_reviewers_stops_the_second(task):
+    paused, asked = [], []
+
+    def claude(packet):
+        paused.append(1)
+        return _says("APPROVE")(packet)
+    out = merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: ("c" * 40, DIFF), {"claude": claude, "codex": _says("APPROVE", asked)},
+                              NOW, lambda: bool(paused))
+    assert out == {"claude": "APPROVE", "codex": "NOT_ASKED (agents are paused)"} and asked == []
 
 
 def test_a_rejection_under_another_task_that_arrives_during_the_check_is_seen(task, monkeypatch):
