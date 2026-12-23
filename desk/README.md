@@ -7,7 +7,9 @@ builds that file itself; the copy in git is an old build, so do not commit a new
 ```bash
 npm ci
 npm run dev     # http://localhost:5173, proxies the API to localhost:8765
-npm run build   # rewrites ../app/static/desk.html (local use); CI requires that it succeeds
+npm run build   # rewrites ../app/static/desk.html (local use)
+# After any change here record the new build; CI and the image test compare theirs with it (run in the repository root):
+# sha256sum app/static/desk.html > desk/bundle.sha256
 ```
 
 Add components with `npx shadcn@latest add <name>`. Data contract: `src/lib/api.ts`

@@ -125,8 +125,9 @@ other service, and the ledger directory only with the API.
 
 The directory is root:10004 1770 (sticky). The API container runs as root with default capabilities; the merge host is uid
 10004 and writes through the group. The kernel therefore separates them: the merge host can add its own records, but not
-remove, rename or change what the API recorded (grants issued and withdrawn, the founder's answers), and a record of the API's
-kinds that root did not make is not counted. `tests/test_merge_ledger_ownership.py` proves it with both real users in CI.
+remove, rename or change what the API recorded (grants issued and withdrawn, the founder's answers), and a grant or a founder's answer
+that root did not make is not counted. A withdrawal always leaves the API's own record, also where the merge host had put a
+file of that name first. The API refuses a directory it does not own or that is not sticky: `/health` then fails. `tests/test_merge_ledger_ownership.py` proves it with both real users in CI.
 Issuing, revoking and the merge call each hold the ledger's lock, taken before any row lock, until their database half is committed; a revocation is written to the ledger
 once before it waits for that lock, and again under it.
 No directory, or any error: no grant is issued, no call is made; a revocation is applied to the database and reported as

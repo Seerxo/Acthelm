@@ -21,9 +21,10 @@ These are JSON written by the merge host, and their content counts:
   main.state                        replaced each check: main as the merge host saw it (app/main_watch.py)
   host.state, reviews.state         replaced each pass: the merge loop's heartbeat, and the rows each loop could not handle
 The directory is root:10004 1770 (sticky). The API writes it as root, the merge host as uid 10004 through the group. So the
-kernel lets the merge host add records and replace its own, but not remove, rename or change one the API made (issued, void,
-seen, acknowledged, baseline), and one of those kinds that root did not make counts for nothing (_found). Any other owner of
-the directory leaves no valid grant. Only the merge host writes the JSON files; the API reads them.
+kernel lets the merge host add records and replace its own, but not remove, rename or change one the API made. An issued,
+seen, acknowledged or baseline record that root did not make counts for nothing (_found). A void counts whoever made it, and
+the API always leaves its own: it takes over a file the merge host had put there first (_create). The API refuses a directory
+it does not own, or one others could empty (_open). Only the merge host writes the JSON files; the API reads them.
 No directory, or any error: no grant is issued and no merge call is made."""
 import contextlib
 import fcntl
@@ -54,9 +55,14 @@ class Unavailable(RuntimeError):
 
 def _open() -> int:
     try:
-        return os.open(os.environ.get(DIR_ENV) or "/nonexistent", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open(os.environ.get(DIR_ENV) or "/nonexistent", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
         raise Unavailable(f"the merge authority directory is not available ({type(exc).__name__})") from None
+    st = os.fstat(fd)
+    if st.st_uid not in (0, os.geteuid()) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+        os.close(fd)
+        raise Unavailable("the merge authority directory must belong to root and be sticky (root:10004 1770)")
+    return fd
 
 
 def provisioned() -> bool:
@@ -69,6 +75,13 @@ def provisioned() -> bool:
         return True                                   # configured but broken: every use of it raises Unavailable
 
 
+def _owner(name: str, fd: int) -> int | None:
+    try:
+        return os.stat(name, dir_fd=fd, follow_symlinks=False).st_uid
+    except FileNotFoundError:                          # removed meanwhile
+        return None
+
+
 def _found(form) -> list[re.Match]:
     """The records of this form. One that only the API writes counts only if the directory's owner (root, the API) made it:
     the merge host can create a file of that name, but not as root."""
@@ -77,7 +90,7 @@ def _found(form) -> list[re.Match]:
         owner = os.fstat(fd).st_uid
         return [m for m in map(form.fullmatch, os.listdir(fd)) if m and (
             not (form in (_SEEN, _ACK, _BASELINE) or form is _NAME and m[3] == "issued")
-            or os.stat(m[0], dir_fd=fd, follow_symlinks=False).st_uid == owner)]
+            or _owner(m[0], fd) == owner)]
     except OSError as exc:
         raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
     finally:
@@ -130,12 +143,19 @@ def baselines() -> set[tuple[str, str, int]]:
 
 
 def _create(name: str, form) -> None:
+    """There when this returns, and when the directory's owner (the API) asks, as its own file: one that another user had put
+    there could be removed by that user again."""
     if not form.fullmatch(name):
         raise Unavailable("not a merge authority record")
     fd = _open()
     try:
-        with contextlib.suppress(FileExistsError):
-            os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd))
+        flags, owner = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, os.fstat(fd).st_uid
+        try:
+            os.close(os.open(name, flags, 0o600, dir_fd=fd))
+        except FileExistsError:
+            if owner == os.geteuid() != _owner(name, fd):
+                os.close(os.open(tmp := f".tmp-{secrets.token_hex(8)}", flags, 0o600, dir_fd=fd))
+                os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
         os.fsync(fd)
     except OSError as exc:
         raise Unavailable(f"the merge authority record was not written ({type(exc).__name__})") from None
@@ -184,10 +204,10 @@ def withdraw(task_key: str) -> bool:
     """Void EVERY grant issued for the task, whatever the database says about them. True if one was still live. Only
     under lock() is it complete: without it a grant issued meanwhile is missed."""
     seen = records(task_key)
-    live = [s for s, kind in seen if kind == "issued" and (s, "void") not in seen]
-    for signature in live:
+    issued = [s for s, kind in seen if kind == "issued"]
+    for signature in issued:                          # also one that has a void: the merge host could remove its own again
         record(task_key, signature, "void")
-    return bool(live) and not any(kind == "called" for _, kind in seen)
+    return any((s, "void") not in seen for s in issued) and not any(kind == "called" for _, kind in seen)
 
 
 def withdraw_unused() -> int:
@@ -202,10 +222,10 @@ def withdraw_unused() -> int:
 
 def _void_unused() -> int:
     seen = {(m[1], m[2], m[3]) for m in _found(_NAME)}
-    unused = [(t, s) for t, s, kind in sorted(seen) if kind == "issued" and not {(t, s, "void"), (t, s, "called")} & seen]
-    for task_key, signature in unused:
-        record(task_key, signature, "void")
-    return len(unused)
+    issued = [(t, s) for t, s, kind in sorted(seen) if kind == "issued"]
+    for task_key, signature in issued:                # the record that ends this grant is the API's own from here on
+        record(task_key, signature, "called" if (task_key, signature, "called") in seen else "void")
+    return sum(not {(t, s, "void"), (t, s, "called")} & seen for t, s in issued)
 
 
 def _write(name: str, body: dict, *, replace: bool) -> None:
