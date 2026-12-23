@@ -53,6 +53,9 @@ ACCEPTANCE_CHECKS = {"image_build", "egress", "launcher", "permissions", "direct
 RUNTIME_READINESS_KEY = "stage-c-runtime-readiness"
 RUNTIME_READINESS_MAX_AGE = timedelta(minutes=15)
 PUBLICATION_PROBES = 3
+# How long one Stage C attempt can take: the coder, the checks and the reviews at their ceilings with every wait between them
+# (tests/test_coder_launch.py adds them up). Its lease lasts this long, and a run older than this was lost (worker.recover_stale).
+RUN_WINDOW = timedelta(minutes=75)
 PUBLICATION_COOLDOWN = timedelta(minutes=5)
 
 
@@ -357,7 +360,7 @@ def execute(db, task, spec, usable):
                     sleep=wait, before_enqueue=before_coder_enqueue, after_start=after_coder_start)
                 out = stage_c_runner.run(db, task, job, coder_call,
                                         stage_c_runner.launcher_checks("sez-company", sleep=wait), jobs_root(),
-                                        ttl=timedelta(hours=1), before_write=before_task_write)
+                                        ttl=RUN_WINDOW, before_write=before_task_write)
                 if out["outcome"] == "OWNER_CHANGED":
                     raise PublishedPRRefused(out["detail"])
             if (out["outcome"] == "READY_FOR_REVIEW" and reviewer is None

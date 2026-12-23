@@ -153,6 +153,74 @@ def test_a_rejection_the_ledger_did_not_take_is_not_forgotten(task, monkeypatch)
     assert merge_review.denial(task, 7, HEAD) == "merge_review_rejected"
 
 
+def _restart(monkeypatch):
+    monkeypatch.setattr(merge_review, "_UNWRITTEN", {})
+    monkeypatch.setattr(merge_review, "_ENDED", set())
+
+
+@pytest.mark.parametrize("lost", ["answer", "write"])
+def test_a_head_whose_review_the_host_did_not_survive_is_never_merged(task, monkeypatch, lost):
+    """A rejection the host took with it must not be followed by an approval, under this task or another one."""
+    _restart(monkeypatch)
+    approve_all = {p: _says("APPROVE") for p in merge_review.PROVIDERS}
+
+    class Killed(BaseException):
+        pass
+
+    def die(*a):
+        raise Killed
+    with monkeypatch.context() as m, pytest.raises((Killed, merge_authority.Unavailable)):
+        if lost == "write":
+            m.setattr(merge_authority, "write_review", lambda *a: (_ for _ in ()).throw(merge_authority.Unavailable("disk full")))
+        _obtain(task, die if lost == "answer" else _says("REJECT"), approve_all["codex"])
+    _restart(monkeypatch)
+    later, asked = NOW + timedelta(days=30), []
+    other = SimpleNamespace(**{**vars(task), "key": "TASK-0071"})
+    for t in (task, other):
+        out = merge_review.obtain(t, 7, HEAD, "CI green", lambda n, h: ("c" * 40, DIFF),
+                                  {p: _says("APPROVE", asked) for p in merge_review.PROVIDERS}, later)
+        assert all("a rejection may be lost" in out[p] for p in merge_review.PROVIDERS) and asked == []
+        assert merge_review.denial(t, 7, HEAD) == "merge_review_missing"
+    for p in merge_review.PROVIDERS:                                       # approvals the other task had already
+        merge_authority.write_review(other.key, HEAD, p, {"pr": 7, "base": "c" * 40, "head": HEAD, "verdict": "APPROVE",
+                                                          "contract": merge_review.contract(other)})
+    assert merge_review.denial(other, 7, HEAD) == "merge_review_interrupted"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_an_ask_that_ended_without_a_verdict_is_asked_again(task, monkeypatch, restart):
+    _restart(monkeypatch)
+
+    def down(packet):
+        raise OSError("outage")
+    assert "OSError" in _obtain(task, down, lambda p: {"verdict": "Maybe"})["claude"]
+    if restart:
+        _restart(monkeypatch)
+    out = merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: ("c" * 40, DIFF),
+                              {p: _says("APPROVE") for p in merge_review.PROVIDERS}, NOW + timedelta(hours=1))
+    assert out == {"claude": "APPROVE", "codex": "APPROVE"} and merge_review.denial(task, 7, HEAD) is None
+
+
+def test_an_outage_that_the_ledger_did_not_take_blocks_only_after_a_restart(task, monkeypatch):
+    _restart(monkeypatch)
+    real, writes = merge_authority.write_try, []
+
+    def once(*a):
+        writes.append(a)
+        if len(writes) == 2:                                               # the note that the ask ended
+            raise merge_authority.Unavailable("disk full")
+        real(*a)
+
+    def down(packet):
+        raise OSError("outage")
+    monkeypatch.setattr(merge_authority, "write_try", once)
+    with pytest.raises(merge_authority.Unavailable):
+        _obtain(task, down, _says("APPROVE"))
+    assert merge_review.interrupted(HEAD) == []
+    _restart(monkeypatch)
+    assert merge_review.interrupted(HEAD) == [(task.key, "claude")]
+
+
 def test_a_rejection_written_while_it_is_looked_for_is_seen(task, monkeypatch):
     """The review thread writes it and drops it from memory between the two reads of the merge thread."""
     body = {"verdict": "REJECT", "head": HEAD}
@@ -209,13 +277,14 @@ def test_nothing_is_read_while_nobody_is_due(task):
     assert reads == [1]
 
 
-def test_an_ask_the_host_died_in_counts(task):
+def test_an_ask_the_host_died_in_is_not_repeated_however_long_after(task):
     def die(packet):
         raise SystemExit
     with pytest.raises(SystemExit):
         _at(task, 0, die)
-    assert "asked 1 times" in _at(task, 1, _says("APPROVE"))
-    assert _at(task, 5, _says("APPROVE")) == "APPROVE"
+    for minutes in (1, 5, 60 * 24 * 30):
+        assert "a rejection may be lost" in _at(task, minutes, _says("APPROVE"))
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_missing"
 
 
 def test_the_wait_is_bounded_however_often_it_was_asked():

@@ -391,6 +391,8 @@ UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify:
              "merge_review_changed": "the task's objective, criteria or PR changed after the merge host's review. Restore them, "
              "or close the PR and continue in a new task",
              "merge_review_rejected": "a reviewer of the merge host rejected this head. Close the PR and continue in a new task",
+             "merge_review_interrupted": "the merge host stopped during a review of this commit under another task, so a rejection may be "
+                                         "lost. Cancel the task and create it anew",
              "merge_review_missing": "the merge host has no approval of this head by both reviewers on record"}
 INVALID = "merge_grant_invalid"                        # not shown by attention(): nothing such a row says can be relied on
 REJECTED = "merge_review_rejected"
@@ -571,15 +573,18 @@ def gh_merge(number: int, head: str, token: str, run=subprocess.run) -> tuple[in
         return 124, "merge call did not finish"
 
 
+REQUIRED_CHECKS = {"python-tests", "frontend-tests", "trufflehog"}    # the job of each workflow agents/repository_guardian.yaml requires
+
+
 def _strict_ruleset(rules) -> int | None:
-    """The id of the ruleset behind the first strict rule: one of the active rules GitHub lists for main requires at least one status check on a branch that is up to date
-    (strict). Without a check GitHub ignores strict. The rule that lets only the App update main is another ruleset: neither
+    """The id of the ruleset behind the first strict rule that names every one of REQUIRED_CHECKS: GitHub then holds them at the merge
+    itself, on a branch that is up to date (strict), also when one turns red after the last read here. The rule that lets only the App update main is another ruleset: neither
     needed here nor enough. None: there is no such rule."""
     for rule in rules if isinstance(rules, list) else ():
         p = rule.get("parameters") if isinstance(rule, dict) and rule.get("type") == "required_status_checks" else None
         if (isinstance(p, dict) and p.get("strict_required_status_checks_policy") is True and type(rule.get("ruleset_id")) is int):
             checks = p.get("required_status_checks")
-            if isinstance(checks, list) and any(isinstance(c, dict) and c.get("context") for c in checks):
+            if isinstance(checks, list) and REQUIRED_CHECKS <= {c.get("context") for c in checks if isinstance(c, dict)}:
                 return rule["ruleset_id"]
     return None
 

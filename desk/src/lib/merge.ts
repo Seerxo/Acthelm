@@ -56,10 +56,12 @@ export const reviewProblem = (e: MergeEvidence | null | undefined, head: string 
     case null: return null
     case "merge_review_missing":
       if (e.reviews.some(r => r.why?.startsWith("UNREVIEWABLE"))) return "This change cannot be reviewed: close the PR and continue in a new task."
+      if (e.reviews.some(r => r.why?.startsWith("NOT_ASKED (the merge host stopped"))) return "The merge host stopped during a review of this commit, so a rejection may be lost: cancel the task and create it anew."
       if (e.host === "disabled") return "The merge host is not enabled or not running, so it reviews nothing: enable it, or merge the PR yourself (scripts/merge-pr)."
       if (e.host === "paused") return "Agents are paused: the merge host reviews this head when they are resumed."
       return "Waiting for the merge host's own reviews of this head."
     case "merge_review_rejected": return "A reviewer rejected this head: it cannot be merged. Close the PR and continue in a new task."
+    case "merge_review_interrupted": return "The merge host stopped during a review of this commit under another task, so a rejection may be lost: cancel the task and create it anew."
     case "merge_review_changed": return "The task's objective, criteria or PR changed after the review: restore them, or close the PR and continue in a new task."
     default: return "The merge authority records cannot be read."
   }

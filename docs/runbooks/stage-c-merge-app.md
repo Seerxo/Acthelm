@@ -15,7 +15,7 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
 2. `stage_c_merge_gate.authorize` on live GitHub facts: independent review APPROVE for that head, reviewer not the coder,
    CI success on the exact head, delivery evidence for that commit;
 3. mint one installation token (below) and read from GitHub that
-   - `main` has an active ruleset that requires at least one status check on an up-to-date branch (strict),
+   - `main` has an active ruleset that requires the three checks named in step 4 on an up-to-date branch (strict),
    - GitHub says that the App may not bypass that ruleset (`current_user_can_bypass` is `never`),
    - the PR is still open at that head against `main`, and
    - `main`'s tip is the reviewed base and the branch contains it.
@@ -208,8 +208,8 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    up to date before merging" and has an EMPTY bypass list. GitHub, not this code, refuses a merge once `main` has moved;
    without the rule the merge host merges nothing. Check it:
    `gh api repos/Seerxo/Acthelm/rules/branches/main --jq '.[] | select(.type == "required_status_checks")'` must show
-   `strict_required_status_checks_policy: true` and all three checks `python-tests`, `frontend-tests` and `trufflehog` (the host itself
-   refuses only a rule without any check; GitHub enforces the ones named here at the moment of the merge), and for its `ruleset_id`
+   `strict_required_status_checks_policy: true` and all three checks `python-tests`, `frontend-tests` and `trufflehog` (the host
+   refuses a rule that lacks one; GitHub enforces them at the moment of the merge), and for its `ruleset_id`
    `gh api repos/Seerxo/Acthelm/rulesets/<id> --jq '[.enforcement, .bypass_actors, .current_user_can_bypass]'` must show
    `active`, `[]` and `never`. The App must never be a bypass actor of THAT ruleset: the merge host then merges nothing.
    GitHub shows the list itself only to an administrator. A separate ruleset may let only the App update `main`.
@@ -258,8 +258,9 @@ GitHub. The ledger directory and `STAGE_C_MERGE_GRANT_KEY` stay: `company-api` n
 - Do not start a release while a merge is under way: the new API is healthy only after it ended, and the release rolls back if
   that takes longer than about a minute. The same happens when the database stalls while the merge host works.
 - A reviewer's answer counts once it is in the ledger. While the ledger cannot be written, the merge host keeps a rejection in memory
-  and asks for no review until it is written. If the merge host stops before that, the head is asked again: a rejection lost that
-  way can be followed by an approval.
+  and asks for no review until it is written. When the merge host stops during a review, a rejection may be lost: that commit is
+  never reviewed again and cannot be merged. Cancel the task and create it anew. So do not restart the merge host while a review
+  runs (up to about 12 minutes after a PR's checks turned green).
 - While the merge host or the API waits for a stalled database it can hold the ledger's lock. A revocation then answers after 2
   minutes that it is not durable yet: the grants of the task are already withdrawn in the ledger, and an authorization that
   still waits is refused by the API. Try it again until the Desk confirms it.

@@ -15,7 +15,7 @@ are not changed or removed by this code; that one exists is the statement:
                                     rewrite found at <found> (API)
 These are JSON written by the merge host, and their content counts:
   <task>.<head>.<provider>.review   the verdict the merge host itself obtained for that head (app/merge_review.py); not replaced
-  <task>.<head>.review-try          replaced each try: why that head has no verdict yet, and how often and when each provider was asked
+  <task>.<head>.review-try          replaced each try: why that head has no verdict yet, how often and when each provider was asked, and whether that ask ended
   token.<id>                        a GitHub token that may still be valid (no token material); replaced, removed on revocation.
                                     Written before a merge token is minted, but for a read token only when its revocation
                                     fails or its request got no usable answer: a host killed while it holds one leaves no
@@ -361,6 +361,11 @@ def read_try(task_key: str, head: str) -> dict | None:
     if not _TRY.fullmatch(name := f"{task_key}.{head}.review-try"):
         raise Unavailable("not a review record")
     return _read(name)
+
+
+def head_tries(head: str) -> list[tuple[str, dict]]:
+    """(task, record) of every review try on this head, under whichever task."""
+    return [(n.split(".")[0], _read(n) or {}) for n in sorted(_names(True)) if _TRY.fullmatch(n) and n.split(".")[1] == head]
 
 
 def write_state(body: dict, name: str = STATE) -> None:

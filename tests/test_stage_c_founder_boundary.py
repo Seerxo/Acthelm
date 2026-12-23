@@ -23,7 +23,7 @@ MERGE_CAPABLE = re.compile(
 # The files that may merge: the founder-run gate, and the C6 merge executor, which merges only a head the verified founder
 # granted (POST /tasks/{key}/merge), through the same merge gate, with an App token minted per merge by the merge host
 # (app/stage_c_merge_host.py, the only process given the App key). Tests and docs describe forbidden calls.
-ALLOWED = {"scripts/merge-pr", "app/stage_c_merge_app.py", "app/stage_c_merge_executor.py"}
+ALLOWED = {"scripts/merge-pr", "app/stage_c_merge_executor.py"}
 
 
 def _tracked(*roots):

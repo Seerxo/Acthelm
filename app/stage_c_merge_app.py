@@ -6,8 +6,8 @@ then refuses before spending the founder's grant).
 
   repository permissions: Contents: write + Pull requests: write, Actions: read + Commit statuses: read (+ the implicit
   Metadata: read), nothing else.
-  Why both: `gh pr merge` calls GraphQL mergePullRequest (Pull requests: write); GitHub's REST permissions table lists
-  Contents: write for PUT /pulls/{n}/merge. If the founder's verification (c) shows Contents alone suffices, drop
+  Why both: the executor's merge command calls a GraphQL mutation (Pull requests: write); GitHub's REST permissions table lists
+  Contents: write for the same action. If the founder's verification (c) shows Contents alone suffices, drop
   pull_requests from MERGE_PERMISSIONS (one line): the token request and its response check follow it.
   Reads (the merge host has no other GitHub credential) use READ-ONLY tokens of two shapes, each revoked after its use:
   READ_PERMISSIONS (Pull requests, Actions, Commit statuses: read) for a PR, its exact-head workflow runs and its commit
