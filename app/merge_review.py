@@ -10,8 +10,8 @@ text that was reviewed, while the task's text differs the record does not count,
 A recorded verdict is not asked for again, and a rejection of a head counts under every task that names that head. No
 verdict records nothing and is asked again, each time after a longer wait (_wait): whatever the cause was, a provider that is
 back is asked again, and one that never answers usably is not asked on every pass. An ask whose end is not known is the exception:
-it is in the ledger before the call, and when the host stopped before it ended, a rejection may be lost, so that head is not asked
-again and cannot be merged (interrupted).
+it is in the ledger before the call, and when the host stopped before it ended or the answer was lost on its way (AnswerLost), a
+rejection may be lost, so that head is not asked again and cannot be merged (interrupted).
 What a merge brings equals the reviewed diff only while the branch still leaves main at the reviewed base: the executor reads
 that again right before the call, and a branch containing a merge commit is not reviewed at all (its base is ambiguous)."""
 import hashlib
@@ -69,6 +69,11 @@ def interrupted(head: str) -> list[tuple[str, str]]:
             and merge_authority.read_review(task, head, provider) is None]
 
 
+def _lost(task: str, provider: str) -> str:
+    return (f"NOT_ASKED (the answer of {provider} under {task} was lost, so a rejection may be: this commit is not reviewed again. "
+            "Cancel the task and create it anew)")
+
+
 def rejected_heads(number: int, head: str | None) -> list[tuple[str, str, str, dict]]:
     """(task, provider, head, record) of the verdicts on this PR's other heads that are not approvals. For display only: an
     amended commit is a new head and is reviewed anew."""
@@ -94,6 +99,8 @@ def denial(task, number: int | None, head: str) -> str | None:
                 return "merge_review_changed"
         if interrupted(head):                                # under another task: this task's own verdicts are complete here
             return "merge_review_interrupted"
+        if rejections(head):                                 # again, after interrupted(): one that ended meanwhile is on record now
+            return "merge_review_rejected"
     except merge_authority.Unavailable:
         return "merge_authority_unavailable"
     return None
@@ -137,8 +144,7 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
     if rejected := rejections(head):
         return {**out, **{p: f"NOT_ASKED (this head was rejected under {rejected[0][0]})" for p in todo}}
     if lost := interrupted(head):
-        return {**out, **{p: f"NOT_ASKED (the merge host stopped during the review by {lost[0][1]} under {lost[0][0]}, so a rejection "
-                          "may be lost: this commit is not reviewed again. Cancel the task and create it anew)" for p in todo}}
+        return {**out, **{p: _lost(*lost[0]) for p in todo}}
     asks = dict((merge_authority.read_try(task.key, head) or {}).get("asks") or {})
     for provider in [p for p in todo if p in asks]:
         due = datetime.fromisoformat(asks[provider]["last"]) + _wait(asks[provider]["n"])
@@ -169,10 +175,14 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
             _ENDED.add(this)                                     # first: true also when the ledger does not take it
             note(False)
         asks[provider] = {"n": asks.get(provider, {}).get("n", 0) + 1, "last": now.isoformat()}
+        _ENDED.add(this)                                         # nobody is asked if note() raises
         note(True)                                               # before the call: a host that dies in it has asked
         _ENDED.discard(this)
         try:
             answer = reviewers[provider](packet)
+        except stage_c_runner.AnswerLost:                        # the ask stays open
+            out[provider] = _lost(task.key, provider)
+            continue
         except Exception as exc:  # noqa: BLE001 - no verdict; asked again on a later pass
             out[provider] = f"NO_VERDICT ({type(exc).__name__})"
             ended()

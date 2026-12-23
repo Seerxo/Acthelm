@@ -391,8 +391,8 @@ UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify:
              "merge_review_changed": "the task's objective, criteria or PR changed after the merge host's review. Restore them, "
              "or close the PR and continue in a new task",
              "merge_review_rejected": "a reviewer of the merge host rejected this head. Close the PR and continue in a new task",
-             "merge_review_interrupted": "the merge host stopped during a review of this commit under another task, so a rejection may be "
-                                         "lost. Cancel the task and create it anew",
+             "merge_review_interrupted": "a review of this commit under another task is under way, or its answer was lost and may have "
+                                         "been a rejection. If this stays for 15 minutes, cancel the task and create it anew",
              "merge_review_missing": "the merge host has no approval of this head by both reviewers on record"}
 INVALID = "merge_grant_invalid"                        # not shown by attention(): nothing such a row says can be relied on
 REJECTED = "merge_review_rejected"
@@ -1432,6 +1432,8 @@ def _reviewed(now: datetime | None, problems: list) -> None:
 
 
 def _review_waiting(db: Session, reviewers: dict, diff_fn, now, problems: list) -> dict | None:
+    from app import control
+
     def unusable(key: str, exc: Exception) -> None:
         _rollback(db)
         log.warning("no review for %s (%s)", key, type(exc).__name__)
@@ -1447,6 +1449,8 @@ def _review_waiting(db: Session, reviewers: dict, diff_fn, now, problems: list) 
         except Exception as exc:  # noqa: BLE001 - this row only
             unusable(key, exc)
     for _, task_id, key, head, number in sorted(waiting, key=lambda w: w[:2]):
+        if control.agents_paused(db):                            # an earlier review took minutes: a pause starts no other one
+            break
         checks = "CI success is verified on GitHub for this exact commit before any merge."
         try:
             task = db.get(models.Task, task_id, populate_existing=True)     # an earlier review took minutes: review what it says now

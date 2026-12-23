@@ -179,12 +179,70 @@ def test_a_head_whose_review_the_host_did_not_survive_is_never_merged(task, monk
     for t in (task, other):
         out = merge_review.obtain(t, 7, HEAD, "CI green", lambda n, h: ("c" * 40, DIFF),
                                   {p: _says("APPROVE", asked) for p in merge_review.PROVIDERS}, later)
-        assert all("a rejection may be lost" in out[p] for p in merge_review.PROVIDERS) and asked == []
+        assert all("a rejection may be" in out[p] for p in merge_review.PROVIDERS) and asked == []
         assert merge_review.denial(t, 7, HEAD) == "merge_review_missing"
     for p in merge_review.PROVIDERS:                                       # approvals the other task had already
         merge_authority.write_review(other.key, HEAD, p, {"pr": 7, "base": "c" * 40, "head": HEAD, "verdict": "APPROVE",
                                                           "contract": merge_review.contract(other)})
     assert merge_review.denial(other, 7, HEAD) == "merge_review_interrupted"
+
+
+def test_a_head_is_not_lost_when_the_ask_could_not_be_noted(task, monkeypatch):
+    """The file is replaced and only its directory sync fails: the ledger says open, and nobody was asked."""
+    _restart(monkeypatch)
+    real, asked = merge_authority.write_try, []
+
+    def written_but_unsure(*a):
+        real(*a)
+        raise merge_authority.Unavailable("EIO")
+    with monkeypatch.context() as m, pytest.raises(merge_authority.Unavailable):
+        m.setattr(merge_authority, "write_try", written_but_unsure)
+        _obtain(task, _says("APPROVE", asked), _says("APPROVE", asked))
+    assert asked == [] and merge_review.interrupted(HEAD) == []
+    assert _at(task, 60, _says("APPROVE")) == "APPROVE" and merge_review.denial(task, 7, HEAD) is None
+
+
+def test_an_answer_lost_on_its_way_is_not_asked_again(task, monkeypatch):
+    from app import stage_c_runner
+    _restart(monkeypatch)
+
+    def lost(packet):
+        raise stage_c_runner.AnswerLost("codex: BROKEN: reasoner: ReadTimeout")
+    assert "a rejection may be" in _at(task, 0, lost)
+    assert "a rejection may be" in _at(task, 60 * 24 * 30, _says("APPROVE"))
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_missing"
+
+
+@pytest.mark.parametrize("error,lost", [("ConnectError", False), ("ConnectTimeout", False), ("ReadTimeout", True),
+                                        ("RemoteProtocolError", True), ("ReadError", True)])
+def test_only_a_request_that_never_left_counts_as_not_answered(error, lost):
+    import httpx
+    from app import providers, stage_c_runner
+
+    class Client:
+        def get(self, url, timeout):
+            return httpx.Response(200, json={"codex": {"health": "AVAILABLE"}}, request=httpx.Request("GET", url))
+
+        def post(self, url, json, timeout):
+            raise getattr(httpx, error)("gone")
+    ask = stage_c_runner.provider_reviewer(providers.RemoteProvider("codex", "http://reasoner:8100", client=Client(), environ={}))
+    with pytest.raises(RuntimeError) as failed:
+        ask({"diff": "x"})
+    assert isinstance(failed.value, stage_c_runner.AnswerLost) is lost
+
+
+def test_a_rejection_under_another_task_that_arrives_during_the_check_is_seen(task, monkeypatch):
+    _restart(monkeypatch)
+    _obtain(task, _says("APPROVE"), _says("APPROVE"))
+    merge_authority.write_try("TASK-0071", HEAD, {"asks": {"codex": {"n": 1, "last": NOW.isoformat(), "open": True}}})
+    read, calls = merge_review.interrupted, []
+
+    def arrives(head):
+        merge_authority.write_review("TASK-0071", HEAD, "codex", {"verdict": "REJECT"})
+        calls.append(head)
+        return read(head)
+    monkeypatch.setattr(merge_review, "interrupted", arrives)
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_rejected" and calls
 
 
 @pytest.mark.parametrize("restart", [False, True])
@@ -283,7 +341,7 @@ def test_an_ask_the_host_died_in_is_not_repeated_however_long_after(task):
     with pytest.raises(SystemExit):
         _at(task, 0, die)
     for minutes in (1, 5, 60 * 24 * 30):
-        assert "a rejection may be lost" in _at(task, minutes, _says("APPROVE"))
+        assert "a rejection may be" in _at(task, minutes, _says("APPROVE"))
     assert merge_review.denial(task, 7, HEAD) == "merge_review_missing"
 
 

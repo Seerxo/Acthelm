@@ -992,7 +992,7 @@ def interrupted(db, stage, *, jobs=None):
     run = models.AgentRun(task_id=task.id, agent_id=task.assigned_agent_id,
                           provider="claude", status=enums.AgentRunStatus.STARTED,
                           tool_calls={"stage_c": True},
-                          started_at=worker._now() - timedelta(hours=1, minutes=1))
+                          started_at=worker._now() - stage_c_worker.RUN_WINDOW - timedelta(minutes=1))
     db.add(run)
     db.add(models.ControlState(key=stage_c.lease_key(stage_stage_c_repo()), updated_by=f"stage-c-runner:{task.key}",
                                value={"token": 7, "holder": f"stage-c-runner:{task.key}",

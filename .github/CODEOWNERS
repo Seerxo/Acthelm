@@ -10,7 +10,11 @@
 /app/approval_identity.py    @semihbugrasezer
 /app/stage_c_credential_boundary.py @semihbugrasezer
 /app/merge_authority.py @semihbugrasezer
+/app/stage_c_ci.py @semihbugrasezer
+/app/main_guard.py @semihbugrasezer
+/app/merge_authorization.py @semihbugrasezer
 /app/merge_review.py @semihbugrasezer
+/app/main_watch.py @semihbugrasezer
 /app/stage_c_merge_executor.py @semihbugrasezer
 /app/stage_c_merge_app.py @semihbugrasezer
 /app/stage_c_merge_gate.py @semihbugrasezer

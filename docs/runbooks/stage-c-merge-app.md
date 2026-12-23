@@ -221,7 +221,8 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    only the merge host (a restart keeps the old environment), from the release directory:
    `sudo env COMPANY_OS_GIT_SHA=<deployed sha> scripts/compose-bound.sh --profile stage-c-merge up -d --no-deps company-stage-c-merge`
    The page then shows "Enabled". Without a grant nothing is merged.
-6. After EVERY release, run the same command with the new deployed sha: a release does not recreate the merge host. Until
+6. After EVERY release, run the same command with the new deployed sha (pause agents first and wait for a running review, see
+   the known limits): a release does not recreate the merge host. Until
    you do, it merges nothing the new release authorizes: each authorization is signed with the API's release, the host refuses
    another than its own, and the Desk says so (`merge_host_other_release`). It still records merges already made and checks
    `main`. An authorization given before the release is withdrawn in the ledger when the new API starts, so the old host cannot
@@ -258,9 +259,11 @@ GitHub. The ledger directory and `STAGE_C_MERGE_GRANT_KEY` stay: `company-api` n
 - Do not start a release while a merge is under way: the new API is healthy only after it ended, and the release rolls back if
   that takes longer than about a minute. The same happens when the database stalls while the merge host works.
 - A reviewer's answer counts once it is in the ledger. While the ledger cannot be written, the merge host keeps a rejection in memory
-  and asks for no review until it is written. When the merge host stops during a review, a rejection may be lost: that commit is
-  never reviewed again and cannot be merged. Cancel the task and create it anew. So do not restart the merge host while a review
-  runs (up to about 12 minutes after a PR's checks turned green).
+  and asks for no review until it is written. When the merge host or the reasoner stops during a review, or the answer is
+  lost between them, it may have been a rejection: that commit is never reviewed again and cannot be merged. Cancel the task and
+  create it anew. So before a release, a reboot or recreating either of them: pause agents in the Desk (no new review starts), then
+  wait until this lists nothing, and resume afterwards. A review ends within 12 minutes; a name listed longer is a lost answer:
+  `sudo grep -rlE '"open": ?true' /var/lib/acthelm-merge-authority/host --include='*.review-try'`
 - While the merge host or the API waits for a stalled database it can hold the ledger's lock. A revocation then answers after 2
   minutes that it is not durable yet: the grants of the task are already withdrawn in the ledger, and an authorization that
   still waits is refused by the API. Try it again until the Desk confirms it.

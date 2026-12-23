@@ -413,6 +413,10 @@ def review(db: Session, task: models.Task, diff: bytes, reviewer: Reviewer,
     return {"outcome": "APPROVED", "fingerprint": fingerprint, "findings": findings}
 
 
+class AnswerLost(RuntimeError):
+    """The reviewer was asked and its answer did not arrive: it may have been a rejection."""
+
+
 def provider_reviewer(provider: providers.Provider, timeout_s: int = 300) -> Reviewer:
     """A Stage B provider as reviewer: no tools, an empty scratch directory, structured output."""
     def call(packet: dict) -> dict:
@@ -420,7 +424,7 @@ def provider_reviewer(provider: providers.Provider, timeout_s: int = 300) -> Rev
             result = provider.run(REVIEW_PROMPT + json.dumps(packet), REVIEW_SCHEMA, cwd=scratch,
                                   timeout_s=timeout_s, max_turns=1)
         if not result.ok:
-            raise RuntimeError(f"{result.provider}: {result.health.value}: {result.error or ''}")
+            raise (AnswerLost if result.answer_lost else RuntimeError)(f"{result.provider}: {result.health.value}: {result.error or ''}")
         return result.output
     return call
 

@@ -70,6 +70,7 @@ class ProviderResult:
     list_cost_usd: float | None = None
     duration_s: float = 0.0
     exit_code: int | None = None
+    answer_lost: bool = False         # asked, and the answer did not arrive (RemoteProvider)
 
     @property
     def ok(self) -> bool:
@@ -712,7 +713,12 @@ class RemoteProvider(Provider):
             known = {f.name for f in fields(ProviderResult)}   # a newer reasoner may add provenance fields
             return ProviderResult(**{k: v for k, v in data.items() if k in known} | {"health": Health(data["health"])})
         except Exception as e:  # noqa: BLE001
-            return ProviderResult(self.name, Health.BROKEN, error=provider_error(f"reasoner: {type(e).__name__}: {e}"))
+            import httpx
+            # Never sent, or refused with a status: no model answered. After anything else the reasoner may have had an answer.
+            unasked = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol,
+                                     httpx.HTTPStatusError))
+            return ProviderResult(self.name, Health.BROKEN, error=provider_error(f"reasoner: {type(e).__name__}: {e}"),
+                                  answer_lost=not unasked)
 
 
 def default_providers(environ: dict | None = None) -> dict[str, Provider]:

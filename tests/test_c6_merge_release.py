@@ -135,6 +135,26 @@ def test_a_contract_edited_during_an_earlier_review_is_reviewed_as_it_is_now(rea
     assert later.objective == "fix more" and merge_review.denial(later, 7, SHA) is None
 
 
+def test_a_pause_during_a_review_starts_no_other_one(ready, tmp_path, monkeypatch):
+    from app import control
+    db, task, _ = ready
+    _drop_reviews(tmp_path)
+    db.add(models.Task(key="TASK-0071", title="later", objective="fix", success_criteria="reviewed CI",
+                       context={**task.context}, status=enums.TaskStatus.REVIEW, priority=enums.Priority.P1))
+    db.commit()
+    monkeypatch.setattr(stage_c_merge_app, "configured", lambda: True)
+    monkeypatch.setenv(ex.FLAG, "true")
+    read = []
+
+    def unreviewable(number, head):                        # so the pass would go on to the next head
+        read.append(head)
+        with db.get_bind().begin() as other:
+            other.execute(models.ControlState.__table__.insert().values(key=control._PAUSE_KEY, value={"paused": True}, updated_by="founder"))
+        return "e" * 40, "Binary files a/x and b/x differ\n"
+    assert ex.review_pass(db, dict.fromkeys(merge_review.PROVIDERS), diff_fn=unreviewable)["task"] == "TASK-0070"
+    assert len(read) == 1 and ex.review_pass(db, {}, diff_fn=unreviewable) is None
+
+
 def test_the_longest_untried_head_is_reviewed_first(ready, tmp_path, monkeypatch):
     db, task, _ = ready
     _drop_reviews(tmp_path)

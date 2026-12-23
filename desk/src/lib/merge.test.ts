@@ -61,7 +61,7 @@ test("a merge is offered only with the merge host's reviews of this very head", 
   assert.match(reviewProblem({ ...e, head: "b".repeat(40) }, H) ?? "", /could not be read/)
   for (const d of ["merge_review_missing", "merge_review_rejected", "merge_review_changed", "merge_review_interrupted", "anything_else"])
     assert.notEqual(reviewProblem({ ...e, denial: d }, H), null)
-  assert.match(reviewProblem({ ...e, denial: "merge_review_missing", reviews: [{ provider: "claude", verdict: null, why: "NOT_ASKED (the merge host stopped during the review by codex under TASK-0001, so a rejection may be lost)" }] }, H) ?? "", /may be lost/)
+  assert.match(reviewProblem({ ...e, denial: "merge_review_missing", reviews: [{ provider: "claude", verdict: null, why: "NOT_ASKED (the answer of codex under TASK-0001 was lost, so a rejection may be: this commit is not reviewed again.)" }] }, H) ?? "", /may have been a rejection/)
   assert.match(reviewProblem({ ...e, calls: [{ head: H, state: "NOT_READ_YET" }] }, H) ?? "", /already on record/)
   assert.equal(reviewProblem({ ...e, calls: [{ head: "b".repeat(40), state: "CLOSED" }] }, H), null)
 })
