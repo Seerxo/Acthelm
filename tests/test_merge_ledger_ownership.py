@@ -13,60 +13,50 @@ ROOT, HOST = Path(__file__).resolve().parents[1], 10004
 LIVE, GONE, FAKE, HEAD = "a" * 64, "b" * 64, "c" * 64, "d" * 40
 
 
-def test_the_directory_is_provisioned_as_tested_here():
-    assert "`sudo install -d -o root -g 10004 -m 1770 /var/lib/acthelm-merge-authority`" in (
-        ROOT / "docs/runbooks/stage-c-merge-app.md").read_text()
+@pytest.fixture
+def one_user(tmp_path, monkeypatch):
+    (tmp_path / "host").mkdir()
+    monkeypatch.setenv(ledger.DIR_ENV, str(tmp_path))
+    return tmp_path
+
+
+def test_the_directories_are_provisioned_as_tested_here():
+    runbook = (ROOT / "docs/runbooks/stage-c-merge-app.md").read_text()
+    assert "`sudo install -d -o root -g 10004 -m 0750 /var/lib/acthelm-merge-authority`" in runbook
+    assert "`sudo install -d -o 10004 -g 10004 -m 0700 /var/lib/acthelm-merge-authority/host`" in runbook
     assert f'user: "{HOST}:{HOST}"' in (ROOT / "docker-compose.yml").read_text()
     step = (ROOT / ".github/workflows/python-tests.yml").read_text().split("Real merge ledger, API as root", 1)[1]
     assert re.search(r'SEERXO_REAL_LEDGER=1 .*tests/test_merge_ledger_ownership\.py', step)
 
 
-def test_api_records_count_only_when_the_directory_owner_made_them(tmp_path, monkeypatch):
-    monkeypatch.setenv(ledger.DIR_ENV, str(tmp_path))
-    ledger.record("TASK-0001", LIVE, "issued")
+def test_the_apis_records_count_only_in_the_apis_directory(one_user):
+    ledger.issue("TASK-0001", LIVE)
     ledger.record("TASK-0001", LIVE, "spent")
-    ledger.acknowledge(HEAD, 1)
-    ledger.accept_outcome(7, HEAD, "closed", 1)
-    ledger.accept_baseline(HEAD, HEAD, 1)
-    assert ledger.acknowledged() and ledger.seen_outcomes() and ledger.baselines()
-    monkeypatch.setattr(ledger, "_owner", lambda name, fd: os.geteuid() + 1)
-    assert ledger.records("TASK-0001") == {(LIVE, "spent")}
+    names = (f"main.{HEAD}.1.acknowledged", f"pr-7.{HEAD}.closed-1.seen", f"main.{HEAD}.{HEAD}.1.baseline", f"TASK-0001.{FAKE}.issued")
+    for name in names:
+        (one_user / "host" / name).touch()
+    assert ledger.records("TASK-0001") == {(LIVE, "issued"), (LIVE, "spent")}
     assert not (ledger.acknowledged() or ledger.seen_outcomes() or ledger.baselines())
+    for name in names:
+        (one_user / name).touch()
+    assert (FAKE, "issued") in ledger.records("TASK-0001")
+    assert ledger.acknowledged() and ledger.seen_outcomes() and ledger.baselines()
 
 
-def test_a_directory_others_could_empty_is_refused(tmp_path, monkeypatch):
-    monkeypatch.setenv(ledger.DIR_ENV, str(tmp_path))
-    for mode, ok in ((0o700, True), (0o1770, True), (0o770, False), (0o707, False)):
-        tmp_path.chmod(mode)
-        if ok:
-            ledger.record("TASK-0001", LIVE, "issued")
-        else:
-            with pytest.raises(ledger.Unavailable):
-                ledger.records("TASK-0001")
-    tmp_path.chmod(0o700)
+def test_a_directory_others_could_write_is_refused(one_user, monkeypatch):
+    for mode, ok in ((0o700, True), (0o750, True), (0o770, False), (0o1770, False), (0o702, False)):
+        one_user.chmod(mode)
+        for use in (lambda: ledger.records("TASK-0001"), lambda: ledger.issue("TASK-0001", LIVE), ledger.read_state):
+            if ok:
+                use()
+            else:
+                with pytest.raises(ledger.Unavailable):
+                    use()
+    one_user.chmod(0o700)
     monkeypatch.setattr(ledger.os, "geteuid", lambda real=os.geteuid(): real + 1)            # someone else's directory
-    if os.stat(tmp_path).st_uid != 0:
+    if os.stat(one_user).st_uid != 0:
         with pytest.raises(ledger.Unavailable):
             ledger.records("TASK-0001")
-
-
-def test_the_api_takes_over_a_record_another_user_put_there(tmp_path, monkeypatch):
-    monkeypatch.setenv(ledger.DIR_ENV, str(tmp_path))
-    ledger.record("TASK-0001", LIVE, "issued")
-    ledger.record("TASK-0001", LIVE, "void")
-    file = tmp_path / f"TASK-0001.{LIVE}.void"
-    before = tmp_path / "before"
-    before.hardlink_to(file)
-    ledger.withdraw("TASK-0001")
-    assert file.samefile(before)                                      # its own stays as it is
-    real = ledger._owner
-    monkeypatch.setattr(ledger, "_owner", lambda name, fd: real(name, fd) + name.endswith((".void", ".called")))
-    for again in (lambda: ledger.withdraw("TASK-0001"), ledger.withdraw_unused):
-        again()
-        assert not file.samefile(before)
-        before.unlink()
-        before.hardlink_to(file)
-    assert [n for n in os.listdir(tmp_path) if n.startswith(".tmp")] == []
 
 
 def _as_merge_host(act) -> None:
@@ -92,76 +82,69 @@ def real(monkeypatch):
     assert os.geteuid() == 0
     path = tempfile.mkdtemp(dir="/tmp")
     os.chown(path, 0, HOST)
-    os.chmod(path, 0o1770)
+    os.chmod(path, 0o750)
+    os.mkdir(f"{path}/host", 0o700)
+    os.chown(f"{path}/host", HOST, HOST)
     monkeypatch.setenv(ledger.DIR_ENV, path)
     yield path
     shutil.rmtree(path)
 
 
 @pytest.mark.parametrize("withdraw", [lambda: ledger.withdraw("TASK-0001"), ledger.withdraw_unused], ids=["revoke", "api-start"])
-@pytest.mark.parametrize("kind", ["void", "called"])
-def test_the_merge_host_cannot_undo_a_withdrawal_it_foresaw(real, withdraw, kind):
-    """It puts the record there first, the API withdraws, it removes its own file: the grant stays unusable."""
-    ledger.record("TASK-0001", LIVE, "issued")
-    _as_merge_host(lambda: ledger.record("TASK-0001", LIVE, kind))
+@pytest.mark.parametrize("make", ["void", "called", "directory"])
+def test_the_merge_host_cannot_prevent_or_undo_a_withdrawal(real, withdraw, make):
+    """Whatever it put there first and removes afterwards, the grant stays unusable; nor is another task's grant spared."""
+    ledger.issue("TASK-0001", LIVE)
+    ledger.issue("TASK-0002", GONE)
+
+    def foresee():
+        if make == "directory":
+            os.makedirs(f"{real}/host/TASK-0001.{LIVE}.void/x")
+        else:
+            ledger.record("TASK-0001", LIVE, make)
+    _as_merge_host(foresee)
     withdraw()
 
     def undo():
-        for name in os.listdir(real):
-            try:
-                os.unlink(f"{real}/{name}")
-            except PermissionError:
-                pass
+        shutil.rmtree(f"{real}/host", ignore_errors=True)             # all it can remove: what is inside
+        assert os.listdir(f"{real}/host") == []
         ledger.record("TASK-0001", LIVE, "spent")
-        assert ledger.denial("TASK-0001", LIVE, 7, HEAD, spent=True) in ("merge_grant_revoked", "merge_grant_consumed")
+        ledger.record("TASK-0002", GONE, "spent")
     _as_merge_host(undo)
-    assert ledger.denial("TASK-0001", LIVE, 7, HEAD, spent=True) is not None
-
-
-def test_the_founders_answer_replaces_a_file_the_merge_host_put_there(real):
-    _as_merge_host(lambda: ledger.acknowledge(HEAD, 1))
-    assert ledger.acknowledged() == set()
-    ledger.acknowledge(HEAD, 1)
-    assert ledger.acknowledged() == {(HEAD, 1)}
+    assert ledger.denial("TASK-0001", LIVE, 7, HEAD, spent=True) in ("merge_grant_revoked", "merge_grant_consumed")
+    if withdraw is ledger.withdraw_unused:
+        assert ledger.denial("TASK-0002", GONE, 8, HEAD, spent=True) == "merge_grant_revoked"
 
 
 def test_the_merge_host_cannot_touch_the_apis_records(real):
-    path = real
-    ledger.record("TASK-0001", LIVE, "issued")
-    ledger.record("TASK-0001", GONE, "issued")
-    ledger.record("TASK-0001", GONE, "void")
+    ledger.issue("TASK-0001", LIVE)
+    ledger.issue("TASK-0001", GONE)
+    ledger.withdraw("TASK-0001")
+    ledger.issue("TASK-0001", FAKE)
     ledger.acknowledge(HEAD, 1)
-    api = sorted(os.listdir(path))
+    api = sorted(n for n in os.listdir(real) if n != "host")
+    before = ledger.records("TASK-0001")
 
     def host():
-        assert ledger.records("TASK-0001") == {(LIVE, "issued"), (GONE, "issued"), (GONE, "void")}
-        for name in api:                                          # neither removed, moved away, replaced nor written
-            for attack in (lambda: os.unlink(f"{path}/{name}"), lambda: os.rename(f"{path}/{name}", f"{path}/x"),
-                           lambda: os.rename(_own(path), f"{path}/{name}"), lambda: open(f"{path}/{name}", "w")):
-                with pytest.raises(PermissionError):
-                    attack()
-        for attack in (lambda: os.chmod(path, 0o777), lambda: os.rename(path, path + ".x")):
-            with pytest.raises(PermissionError):
+        assert ledger.records("TASK-0001") == before
+        open(f"{real}/host/own", "w").close()
+        attacks = [lambda: os.mkdir(f"{real}/x"), lambda: open(f"{real}/x", "w"), lambda: os.rename(f"{real}/host", f"{real}/x"),
+                   lambda: os.chmod(real, 0o777), lambda: ledger.acknowledge(HEAD, 2), lambda: ledger.issue("TASK-0001", "e" * 64)]
+        for name in api:
+            attacks += [lambda n=name: os.unlink(f"{real}/{n}"), lambda n=name: os.rename(f"{real}/{n}", f"{real}/host/x"),
+                        lambda n=name: os.rename(f"{real}/host/own", f"{real}/{n}"), lambda n=name: open(f"{real}/{n}", "w")]
+        for attack in attacks:
+            with pytest.raises((PermissionError, ledger.Unavailable)):
                 attack()
-        with ledger.lock(wait=1):                                 # and its own work goes on
-            ledger.record("TASK-0001", LIVE, "spent")
-            ledger.record("TASK-0001", GONE, "void")              # already there: stays the API's
+        with ledger.lock(wait=1):                                     # and its own work goes on
+            ledger.record("TASK-0001", FAKE, "spent")
+            ledger.record("TASK-0001", GONE, "void")
             ledger.record_call(7, HEAD)
         ledger.write_state({"head": "1"})
         ledger.write_state({"head": "2"})
         ledger.write_token("f" * 16, {"task": "TASK-0001"})
         ledger.drop_token("f" * 16)
-        ledger.record("TASK-0001", FAKE, "issued")                # forged: only names, not root's
-        ledger.acknowledge(HEAD, 2)
     _as_merge_host(host)
-    assert set(api) <= set(os.listdir(path)) and ledger.read_state() == {"head": "2"} and ledger.tokens() == {}
-    assert ledger.records("TASK-0001") == {(LIVE, "issued"), (LIVE, "spent"), (GONE, "issued"), (GONE, "void")}
-    assert ledger.calls() == {(7, HEAD)} and ledger.acknowledged() == {(HEAD, 1)}
-    ledger.record("TASK-0001", LIVE, "void")                      # the API can still withdraw
-    assert ledger.withdraw("TASK-0001") is False
-
-
-def _own(path: str) -> str:
-    own = f"{path}/own"
-    with open(own, "w"):
-        return own
+    assert sorted(n for n in os.listdir(real) if n != "host") == api
+    assert ledger.read_state() == {"head": "2"} and ledger.tokens() == {} and ledger.calls() == {(7, HEAD)}
+    assert ledger.records("TASK-0001") == before | {(FAKE, "spent")} and ledger.acknowledged() == {(HEAD, 1)}

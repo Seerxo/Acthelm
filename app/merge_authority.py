@@ -6,7 +6,8 @@ are not changed or removed by this code; that one exists is the statement:
   <task>.<grant signature>.issued   the API issued this grant
   <task>.<grant signature>.void     withdrawn (API), or refused after the spend without a call (merge host)
   <task>.<grant signature>.spent    the merge host used the grant up; written before the database says so
-  <task>.<grant signature>.called   written before the merge call: a merge of this task may have been requested
+  <task>.<grant signature>.called   written before the merge call: a merge of this task may have been requested (merge host;
+                                    the API copies it when it starts)
   pr-<number>.<head>.called         written before it: the PR and head that call names
   pr-<number>.<head>.<outcome>-<found>.seen   the founder has seen that outcome of this call: closed, other_base, late (API)
   main.<commit>.<found>.acknowledged          the founder reviewed that commit on main (API). <found>: when it was found
@@ -20,11 +21,11 @@ These are JSON written by the merge host, and their content counts:
                                     fails: a host killed between the two leaves no record of it (read-only, up to one hour)
   main.state                        replaced each check: main as the merge host saw it (app/main_watch.py)
   host.state, reviews.state         replaced each pass: the merge loop's heartbeat, and the rows each loop could not handle
-The directory is root:10004 1770 (sticky). The API writes it as root, the merge host as uid 10004 through the group. So the
-kernel lets the merge host add records and replace its own, but not remove, rename or change one the API made. An issued,
-seen, acknowledged or baseline record that root did not make counts for nothing (_found). A void counts whoever made it, and
-the API always leaves its own: it takes over a file the merge host had put there first (_create). The API refuses a directory
-it does not own, or one others could empty (_open). Only the merge host writes the JSON files; the API reads them.
+Two directories, so that the kernel separates who may write what (docs/runbooks/stage-c-merge-app.md):
+  .      root:10004 0750   the API's records; the merge host (uid 10004) can only read them, and cannot occupy a name there
+  host/  10004:10004 0700  the merge host's records and JSON files; the API (root) only reads them
+Issued, seen, acknowledged and baseline count only in the API's directory, the others in either. A withdrawal is therefore the
+API's own record, whatever the merge host wrote. _open refuses a directory with another owner or that others can write.
 No directory, or any error: no grant is issued and no merge call is made."""
 import contextlib
 import fcntl
@@ -53,16 +54,24 @@ class Unavailable(RuntimeError):
     """The ledger cannot be read or written: nothing is authorized."""
 
 
-def _open() -> int:
+def _open(host: bool = False) -> int:
+    """The API's directory, or the merge host's (`host`) inside it."""
+    flags, top = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, None
     try:
-        fd = os.open(os.environ.get(DIR_ENV) or "/nonexistent", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = top = os.open(os.environ.get(DIR_ENV) or "/nonexistent", flags)
+        st = os.fstat(top)
+        if st.st_uid not in (0, os.geteuid()) or st.st_mode & 0o022:
+            raise PermissionError("not the API's own directory")
+        if host:
+            fd = os.open("host", flags, dir_fd=top)
+        else:
+            top = None
+        return fd
     except OSError as exc:
         raise Unavailable(f"the merge authority directory is not available ({type(exc).__name__})") from None
-    st = os.fstat(fd)
-    if st.st_uid not in (0, os.geteuid()) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
-        os.close(fd)
-        raise Unavailable("the merge authority directory must belong to root and be sticky (root:10004 1770)")
-    return fd
+    finally:
+        if top is not None:
+            os.close(top)
 
 
 def provisioned() -> bool:
@@ -75,40 +84,44 @@ def provisioned() -> bool:
         return True                                   # configured but broken: every use of it raises Unavailable
 
 
-def _owner(name: str, fd: int) -> int | None:
+def _names(host: bool) -> list[str]:
+    fd = _open(host)
     try:
-        return os.stat(name, dir_fd=fd, follow_symlinks=False).st_uid
-    except FileNotFoundError:                          # removed meanwhile
-        return None
-
-
-def _found(form) -> list[re.Match]:
-    """The records of this form. One that only the API writes counts only if the directory's owner (root, the API) made it:
-    the merge host can create a file of that name, but not as root."""
-    fd = _open()
-    try:
-        owner = os.fstat(fd).st_uid
-        return [m for m in map(form.fullmatch, os.listdir(fd)) if m and (
-            not (form in (_SEEN, _ACK, _BASELINE) or form is _NAME and m[3] == "issued")
-            or _owner(m[0], fd) == owner)]
+        return os.listdir(fd)
     except OSError as exc:
         raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
     finally:
         os.close(fd)
 
 
+def _found(form, api_only: bool = False) -> list[re.Match]:
+    """The records of this form: the API's, and unless `api_only` the merge host's."""
+    return [m for m in map(form.fullmatch, _names(False) + ([] if api_only else _names(True))) if m]
+
+
+def _grants() -> set[tuple[str, str, str]]:
+    """(task, signature, kind) of every record of a grant. Only the API issues one."""
+    return ({(m[1], m[2], m[3]) for m in _found(_NAME, api_only=True)}
+            | {(m[1], m[2], m[3]) for m in map(_NAME.fullmatch, _names(True)) if m and m[3] != "issued"})
+
+
 def records(task_key: str) -> set[tuple[str, str]]:
     """(signature, kind) of every record of this task."""
-    return {(m[2], m[3]) for m in _found(_NAME) if m[1] == task_key}
+    return {(signature, kind) for task, signature, kind in _grants() if task == task_key}
 
 
 def record(task_key: str, signature: str, kind: str) -> None:
-    """Durable when this returns. A record that is already there stays as it is."""
-    _create(f"{task_key}.{signature}.{kind}", _NAME)
+    """By the merge host. Durable when this returns. A record that is already there stays as it is."""
+    _create(f"{task_key}.{signature}.{kind}", _NAME, host=True)
+
+
+def issue(task_key: str, signature: str) -> None:
+    """By the API."""
+    _create(f"{task_key}.{signature}.issued", _NAME)
 
 
 def record_call(number: int, head: str) -> None:
-    _create(f"pr-{number}.{head}.called", _CALL)
+    _create(f"pr-{number}.{head}.called", _CALL, host=True)
 
 
 def calls() -> set[tuple[int, str]]:
@@ -122,7 +135,7 @@ def accept_outcome(number: int, head: str, outcome: str, found: int) -> None:
 
 def seen_outcomes() -> set[tuple[int, str, str, int]]:
     """The (PR, head, outcome, found) of merge calls the founder has seen. It proves nothing about a merge."""
-    return {(int(m[1]), m[2], m[3], int(m[4])) for m in _found(_SEEN)}
+    return {(int(m[1]), m[2], m[3], int(m[4])) for m in _found(_SEEN, api_only=True)}
 
 
 def acknowledge(commit: str, found: int) -> None:
@@ -130,7 +143,7 @@ def acknowledge(commit: str, found: int) -> None:
 
 
 def acknowledged() -> set[tuple[str, int]]:
-    return {(m[1], int(m[2])) for m in _found(_ACK)}
+    return {(m[1], int(m[2])) for m in _found(_ACK, api_only=True)}
 
 
 def accept_baseline(checked: str, head: str, found: int) -> None:
@@ -139,23 +152,16 @@ def accept_baseline(checked: str, head: str, found: int) -> None:
 
 def baselines() -> set[tuple[str, str, int]]:
     """The rewrites of main the founder accepted: (last checked head, accepted head, when it was found)."""
-    return {(m[1], m[2], int(m[3])) for m in _found(_BASELINE)}
+    return {(m[1], m[2], int(m[3])) for m in _found(_BASELINE, api_only=True)}
 
 
-def _create(name: str, form) -> None:
-    """There when this returns, and when the directory's owner (the API) asks, as its own file: one that another user had put
-    there could be removed by that user again."""
+def _create(name: str, form, host: bool = False) -> None:
     if not form.fullmatch(name):
         raise Unavailable("not a merge authority record")
-    fd = _open()
+    fd = _open(host)
     try:
-        flags, owner = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, os.fstat(fd).st_uid
-        try:
-            os.close(os.open(name, flags, 0o600, dir_fd=fd))
-        except FileExistsError:
-            if owner == os.geteuid() != _owner(name, fd):
-                os.close(os.open(tmp := f".tmp-{secrets.token_hex(8)}", flags, 0o600, dir_fd=fd))
-                os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        with contextlib.suppress(FileExistsError):
+            os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd))
         os.fsync(fd)
     except OSError as exc:
         raise Unavailable(f"the merge authority record was not written ({type(exc).__name__})") from None
@@ -205,8 +211,8 @@ def withdraw(task_key: str) -> bool:
     under lock() is it complete: without it a grant issued meanwhile is missed."""
     seen = records(task_key)
     issued = [s for s, kind in seen if kind == "issued"]
-    for signature in issued:                          # also one that has a void: the merge host could remove its own again
-        record(task_key, signature, "void")
+    for signature in issued:                          # also one the merge host voided: it could remove its own record again
+        _create(f"{task_key}.{signature}.void", _NAME)
     return any((s, "void") not in seen for s in issued) and not any(kind == "called" for _, kind in seen)
 
 
@@ -221,10 +227,10 @@ def withdraw_unused() -> int:
 
 
 def _void_unused() -> int:
-    seen = {(m[1], m[2], m[3]) for m in _found(_NAME)}
+    seen = _grants()
     issued = [(t, s) for t, s, kind in sorted(seen) if kind == "issued"]
     for task_key, signature in issued:                # the record that ends this grant is the API's own from here on
-        record(task_key, signature, "called" if (task_key, signature, "called") in seen else "void")
+        _create(f"{task_key}.{signature}.{'called' if (task_key, signature, 'called') in seen else 'void'}", _NAME)
     return sum(not {(t, s, "void"), (t, s, "called")} & seen for t, s in issued)
 
 
@@ -233,7 +239,7 @@ def _write(name: str, body: dict, *, replace: bool) -> None:
     data = json.dumps(body, sort_keys=True).encode()
     if len(data) > MAX_REVIEW:
         raise Unavailable("the record is too large")
-    fd, tmp = _open(), f".tmp-{secrets.token_hex(8)}"
+    fd, tmp = _open(host=True), f".tmp-{secrets.token_hex(8)}"
     try:
         out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
         try:
@@ -258,7 +264,7 @@ def _write(name: str, body: dict, *, replace: bool) -> None:
 
 def _read(name: str) -> dict | None:
     """None when it does not exist. An unreadable or malformed record is Unavailable, never "none"."""
-    fd = _open()
+    fd = _open(host=True)
     try:
         with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as handle:
             body = json.loads(handle.read(MAX_REVIEW + 1))
@@ -291,13 +297,7 @@ def read_review(task_key: str, head: str, provider: str) -> dict | None:
 
 def _review_names() -> list[list[str]]:
     """[task, head, provider, "review"] of every verdict."""
-    fd = _open()
-    try:
-        return sorted(n.split(".") for n in os.listdir(fd) if _REVIEW.fullmatch(n))
-    except OSError as exc:
-        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
-    finally:
-        os.close(fd)
+    return sorted(n.split(".") for n in _names(True) if _REVIEW.fullmatch(n))
 
 
 def head_reviews(head: str) -> list[tuple[str, str, dict]]:
@@ -324,7 +324,7 @@ def write_token(token_id: str, body: dict) -> None:
 def drop_token(token_id: str) -> None:
     if not _TOKEN.fullmatch(name := f"token.{token_id}"):
         raise Unavailable("not a token record")
-    fd = _open()
+    fd = _open(host=True)
     try:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(name, dir_fd=fd)
@@ -337,13 +337,7 @@ def drop_token(token_id: str) -> None:
 
 def tokens() -> dict[str, dict | None]:
     """Every token record by id; None for one that cannot be read, so that it hides no other."""
-    fd = _open()
-    try:
-        ids = sorted(m[1] for m in map(_TOKEN.fullmatch, os.listdir(fd)) if m)
-    except OSError as exc:
-        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
-    finally:
-        os.close(fd)
+    ids = sorted(m[1] for m in map(_TOKEN.fullmatch, _names(True)) if m)
     out: dict[str, dict | None] = {}
     for token_id in ids:
         try:

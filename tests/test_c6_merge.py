@@ -22,7 +22,7 @@ RELEASE = "7" * 40
 def _grant_key(monkeypatch, tmp_path):
     monkeypatch.setenv("STAGE_C_MERGE_GRANT_KEY", "k" * 48)
     monkeypatch.setenv("COMPANY_OS_GIT_SHA", RELEASE)
-    (tmp_path / "authority").mkdir(mode=0o700)
+    (tmp_path / "authority/host").mkdir(mode=0o700, parents=True)
     monkeypatch.setattr(ex, "read_base", lambda number, head, token: "e" * 40)     # main's tip, as reviewed
     monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "authority"))
     _reviewed()
@@ -178,7 +178,7 @@ def test_timeout_is_unknown(ready):
     def broken(*a):
         raise RuntimeError("no answer")
     gh.merge = broken
-    for path in merge_authority.os.scandir(merge_authority.os.environ[merge_authority.DIR_ENV]):
+    for path in merge_authority.os.scandir(merge_authority.os.environ[merge_authority.DIR_ENV] + "/host"):
         if path.name.endswith(".called"):
             merge_authority.os.unlink(path)
     _grant(db, task)
@@ -938,7 +938,7 @@ def test_crash_left_token_is_shown(ready, tmp_path):
     assert len(_intents(db)) == 1                                         # nothing revoked it: shown until expiry
     db.query(models.ControlState).delete()
     assert "merge_token" in [i["kind"] for i in _shown(db, now=later)]
-    assert not any(b"ghs_" in f.read_bytes() for f in (tmp_path / "authority").iterdir())
+    assert not any(b"ghs_" in f.read_bytes() for f in (tmp_path / "authority/host").iterdir())
 
 
 def test_revoked_token_not_shown(ready):
@@ -1140,7 +1140,7 @@ def test_crash_token_survives_settlement(ready, tmp_path):
     later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=5)
     ex._set_attempt(db, ex._grant_row(db, task.key, lock=True), task, state="NOT_MERGED", no_call=True, reason="x")
     db.commit()
-    for record in (tmp_path / "authority").glob("*.called"):                                 # as if no call had been made
+    for record in (tmp_path / "authority/host").glob("*.called"):                                 # as if no call had been made
         record.unlink()
     assert [i["kind"] for i in _shown(db, now=later)] == ["merge_token", "merge_refused"]   # still shown after settling, with the used-up grant
     _grant(db, task, now=later)                                                          # a new grant replaces the attempt
@@ -1430,7 +1430,7 @@ def test_crash_points(monkeypatch, tmp_path):
     monkeypatch.setattr(ex, "enabled", lambda: True)
     for step in ("spent", "read", "pr", "called", "half", "task"):
         monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / step))
-        (tmp_path / step).mkdir()
+        (tmp_path / step / "host").mkdir(parents=True)
         _reviewed()
         db, task, facts = _ready()
         db.commit()
@@ -1807,7 +1807,7 @@ def test_database_cannot_undo_authority(host, monkeypatch, tmp_path):
     for _ in range(2):                                           # a retry never reads as "nothing left to revoke"
         with pytest.raises(ex.merge_authority.Unavailable):
             ex.revoke_grant(db, task.key, actor=FID)
-    (tmp_path / "new").mkdir()
+    (tmp_path / "new/host").mkdir(parents=True)
     monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "new"))   # lost and recreated empty
     _reviewed()
     restore(live)
@@ -1897,7 +1897,7 @@ def test_app_merge_needs_recorded_call(host, tmp_path):
     _grant(db, task)
     gh.completes = False
     assert _run(db, task, gh)["outcome"] == "UNKNOWN"
-    called = next((tmp_path / "authority").glob("TASK-*.called"))
+    called = next((tmp_path / "authority/host").glob("TASK-*.called"))
     called.unlink()
     gh.completes = True
     gh.merge(7, SHA, "someone else holding an App token")
@@ -1916,7 +1916,7 @@ def test_app_merge_needs_recorded_call(host, tmp_path):
 
 
 def _drop_reviews(tmp_path):
-    for f in (tmp_path / "authority").glob("*.review"):
+    for f in (tmp_path / "authority/host").glob("*.review"):
         f.unlink()
 
 
@@ -1995,7 +1995,7 @@ def test_merge_evidence_and_acknowledge_are_the_founders(env, tmp_path):   # noq
         assert _c(host=host).get("/tasks/TASK-0045/merge", headers=headers).status_code in (401, 403), label
         r = _c(host=host).post("/main-watch/acknowledge", json={"commit": "a" * 40, "found": 5}, headers=headers)
         assert r.status_code in (401, 403), label
-    assert not list((tmp_path / "authority").glob("main.*"))
+    assert not list((tmp_path / "authority/host").glob("main.*"))
     r = _founder().get("/tasks/TASK-0045/merge", headers=ASSERT)
     assert r.status_code == 200 and r.json()["reviews"] == [] and r.json()["calls"] == []
     assert _founder().post("/main-watch/acknowledge", json={"commit": "a" * 40, "found": 5}, headers=ASSERT).status_code == 409   # not reported
@@ -2466,7 +2466,7 @@ def test_two_unnamed_releases_are_not_the_same_release(ready, monkeypatch):
     row = ex._grant_row(db, task.key)
     unnamed = {**row.value, "release": None}
     row.value = {**unnamed, "signature": ex._signature(unnamed)}                      # even signed and issued
-    merge_authority.record(task.key, row.value["signature"], "issued")
+    merge_authority.issue(task.key, row.value["signature"])
     db.commit()
     monkeypatch.setenv("COMPANY_OS_GIT_SHA", "")
     assert ex.grant_denial(db, task, SHA) == "merge_host_other_release"
@@ -2479,8 +2479,9 @@ def test_an_api_start_withdraws_every_unused_grant(host, tmp_path):
     db, task, gh = host
     _grant(db, task)
     used, ledger = "a" * 64, tmp_path / "authority"
-    for kind in ("issued", "spent", "called"):
-        (ledger / f"TASK-0999.{used}.{kind}").touch()
+    for kind in ("issued", "host/spent", "host/called"):
+        where, _, kind = kind.rpartition("/")
+        (ledger / where / f"TASK-0999.{used}.{kind}").touch()
     with TestClient(main.app):
         for _ in range(200):
             if not main._withdrawing.is_set():
@@ -2551,7 +2552,7 @@ def test_the_withdrawal_at_start_waits_for_a_merge_call_under_way(ready):
 
 def test_the_review_pass_keeps_the_count_of_asks(host, tmp_path):
     db, task, _ = host
-    for f in (tmp_path / "authority").glob("*.review"):
+    for f in (tmp_path / "authority/host").glob("*.review"):
         f.unlink()
     asked = []
     def bad(packet):

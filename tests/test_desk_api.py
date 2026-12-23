@@ -38,7 +38,7 @@ def _call(path, body=None):
 def test_contract(env, monkeypatch, tmp_path):  # noqa: F811
     engine = env[0]
     _seed(engine, monkeypatch)
-    (tmp_path / "ledger").mkdir(mode=0o700)
+    (tmp_path / "ledger/host").mkdir(mode=0o700, parents=True)
     monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "ledger"))
     monkeypatch.setenv("STAGE_C_MERGE_GRANT_KEY", "k" * 48)
     db, _, _ = _ready(engine)

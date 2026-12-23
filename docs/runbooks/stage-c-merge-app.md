@@ -123,11 +123,11 @@ worker (a Telegram message for every merge the founder did not make), and the re
 before anything reaches production. That is why it runs no repository or model content and shares its uid and App key with no
 other service, and the ledger directory only with the API.
 
-The directory is root:10004 1770 (sticky). The API container runs as root with default capabilities; the merge host is uid
-10004 and writes through the group. The kernel therefore separates them: the merge host can add its own records, but not
-remove, rename or change what the API recorded (grants issued and withdrawn, the founder's answers), and a grant or a founder's answer
-that root did not make is not counted. A withdrawal always leaves the API's own record, also where the merge host had put a
-file of that name first. The API refuses a directory it does not own or that is not sticky: `/health` then fails. `tests/test_merge_ledger_ownership.py` proves it with both real users in CI.
+The directory is root:10004 0750 and holds the API's records: grants issued and withdrawn, and the founder's answers. The API
+container runs as root with default capabilities; the merge host is uid 10004 and can only read there, so it can neither
+change such a record nor occupy its name. Its own records and state are in `host/` (10004:10004 0700) inside it, where a grant
+or an answer does not count. A directory with another owner, or one others can write, is refused: `/health` then fails.
+`tests/test_merge_ledger_ownership.py` proves this with both real users in CI.
 Issuing, revoking and the merge call each hold the ledger's lock, taken before any row lock, until their database half is committed; a revocation is written to the ledger
 once before it waits for that lock, and again under it.
 No directory, or any error: no grant is issued, no call is made; a revocation is applied to the database and reported as
@@ -180,7 +180,8 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    (if sudo asks for a password it needs a terminal: `scp` the file to a 0700 directory first, run the same `install`
    from it with `ssh -t`, then `shred -u` the copy).
 3. BEFORE the release that ships the merge authority ledger is applied: create the directory,
-   `sudo install -d -o root -g 10004 -m 1770 /var/lib/acthelm-merge-authority`, and add to the host `.env`:
+   `sudo install -d -o root -g 10004 -m 0750 /var/lib/acthelm-merge-authority`,
+   `sudo install -d -o 10004 -g 10004 -m 0700 /var/lib/acthelm-merge-authority/host`, and add to the host `.env`:
    `STAGE_C_MERGE_AUTHORITY_HOST=/var/lib/acthelm-merge-authority` and `STAGE_C_MERGE_GRANT_KEY` (random, at least 32
    characters, never shown to an agent; created on the host in one step:
    `sudo sh -c 'umask 077; grep -q "^STAGE_C_MERGE_GRANT_KEY=" <env file> || echo "STAGE_C_MERGE_GRANT_KEY=$(openssl rand -hex 32)" >> <env file>'`).

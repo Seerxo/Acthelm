@@ -37,6 +37,7 @@ class GitHub:
 @pytest.fixture
 def ledger(tmp_path, monkeypatch):
     monkeypatch.setenv(merge_authority.DIR_ENV, str(tmp_path))
+    (tmp_path / "host").mkdir()
     main_watch.run(GitHub([sha(1)], {}), BOT, NOW)                                           # the baseline
     return tmp_path
 

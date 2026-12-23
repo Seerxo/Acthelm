@@ -13,6 +13,7 @@ DIFF = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n"
 @pytest.fixture
 def task(tmp_path, monkeypatch):
     monkeypatch.setenv(merge_authority.DIR_ENV, str(tmp_path))
+    (tmp_path / "host").mkdir()
     return SimpleNamespace(key="TASK-0070", objective="fix x", title="t", success_criteria="x is b")
 
 
@@ -103,7 +104,7 @@ def test_what_a_reviewer_cannot_see_is_never_approved(task, diff):
 
 
 def test_a_damaged_or_missing_ledger_denies(task, tmp_path, monkeypatch):
-    (tmp_path / f"{task.key}.{HEAD}.claude.review").write_text("{")
+    (tmp_path / f"host/{task.key}.{HEAD}.claude.review").write_text("{")
     assert merge_review.denial(task, 7, HEAD) == "merge_authority_unavailable"
     monkeypatch.setenv(merge_authority.DIR_ENV, str(tmp_path / "none"))
     assert merge_review.denial(task, 7, HEAD) == "merge_authority_unavailable"
