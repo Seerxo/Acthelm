@@ -627,6 +627,18 @@ def test_a_task_renamed_while_the_founder_authorizes_it_is_refused(ready, monkey
     assert _run(db, task, gh)["outcome"] == "NO_AUTHORITY" and gh.calls == []
 
 
+def test_a_revocation_without_a_database_connection_is_reported_not_done(ready, monkeypatch):
+    db, task, _ = ready
+    _grant(db, task)
+
+    def exhausted(*a, **k):
+        raise ex.PoolTimeout("QueuePool limit reached")
+    monkeypatch.setattr(ex, "_revoke_row", exhausted)
+    with pytest.raises(merge_authority.Unavailable, match="the database is busy"):
+        ex.revoke_grant(db, task.key, actor=FID)
+    assert "void" in {kind for _, kind in merge_authority.records(task.key)}         # no merge follows all the same
+
+
 def test_a_revocation_bounds_its_waits_before_it_reads(ready, monkeypatch):
     db, task, _ = ready
     order, bound, attempt = [], ex._bound_locks, ex.attempt_of
@@ -639,7 +651,7 @@ def test_a_revocation_bounds_its_waits_before_it_reads(ready, monkeypatch):
 @pytest.mark.parametrize("write", ["record_call", "record"])
 @pytest.mark.parametrize("change,reason", [
     ("withdrawn", "merge_grant_revoked"), ("rejected", "merge_review_rejected"), ("paused", "agents are paused"),
-    ("locked", ex.LOCKED)])
+    ("locked", ex.LOCKED), ("malformed", "the last check failed (AttributeError)")])
 def test_a_change_while_the_call_is_recorded_stops_it(ready, monkeypatch, write, change, reason):
     from sqlalchemy import update
 
@@ -658,6 +670,9 @@ def test_a_change_while_the_call_is_recorded_stops_it(ready, monkeypatch, write,
             elif change == "paused":                         # the row itself, behind the back of the session that read it before
                 db.execute(update(models.ControlState).where(models.ControlState.key == control._PAUSE_KEY)
                            .values(value={"paused": True}).execution_options(synchronize_session=False))
+            elif change == "malformed":
+                db.execute(update(models.ControlState).where(models.ControlState.key == control._PAUSE_KEY)
+                           .values(value=["x"]).execution_options(synchronize_session=False))
             elif change == "locked":
                 def locked(d):
                     raise ex.OperationalError("x", {}, Exception("lock timeout"))

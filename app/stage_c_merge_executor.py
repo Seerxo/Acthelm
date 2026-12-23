@@ -37,7 +37,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError, TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session
 
 from app import (approval_identity, audit, enums, main_watch, merge_authority, merge_review, models, repo_guardian_github, stage_c,
@@ -332,9 +332,9 @@ def revoke_grant(db: Session, task_key: str, *, actor: str, reason: str = "revok
         except merge_authority.Unavailable:
             _revoke_row(db, task_key, actor=actor, reason=reason)
             raise
-    except OperationalError:
+    except (OperationalError, PoolTimeout):
         db.rollback()
-        raise merge_authority.Unavailable("the task is locked by another operation in the database") from None
+        raise merge_authority.Unavailable("the database is busy or the task is locked by another operation in it") from None
 
 
 def _revoke_row(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
@@ -1165,9 +1165,9 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
                     late = "merge_grant_expired"
             except merge_authority.Unavailable as exc:
                 late = str(exc)
-            except OperationalError:
-                db.rollback()
-                late = LOCKED
+            except Exception as exc:  # noqa: BLE001 - whatever failed: no call was made, and it is settled as that
+                _rollback(db)
+                late = LOCKED if isinstance(exc, OperationalError) else f"the last check failed ({type(exc).__name__})"
         if late is not None:                                     # no call was made: settled, not merged
             with contextlib.suppress(merge_authority.Unavailable):   # spent without a call: never usable again either
                 merge_authority.record(key, spent, "void")
@@ -1178,7 +1178,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
                     _set_attempt(db, row, task, state="NOT_MERGED", no_call=True, settled_at=_now(now).isoformat(),
                                  reason="no call: " + late)
                 db.commit()
-            except OperationalError:                             # the attempt stays open; _settle_uncalled finds it
+            except OperationalError:                             # the attempt stays open: settled later, or retired when the PR is closed
                 _rollback(db)
             return {"outcome": "REFUSED", "reason": late, "grant_spent": True}
         called = notes["called"] = True

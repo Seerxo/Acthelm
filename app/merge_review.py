@@ -53,8 +53,9 @@ def write_kept() -> None:
 def rejections(head: str) -> list[tuple[str, str, dict]]:
     """(task, provider, record) of every recorded verdict on this head that is not an approval, whatever the task: which
     task a head belongs to is a database claim."""
-    return ([r for r in merge_authority.head_reviews(head) if r[2].get("verdict") != "APPROVE"]
-            + [(task, provider, body) for (task, sha, provider), body in list(_UNWRITTEN.items()) if sha == head])
+    # Memory first: one that is written meanwhile leaves the memory only after it is in the ledger.
+    kept = [(task, provider, body) for (task, sha, provider), body in list(_UNWRITTEN.items()) if sha == head]
+    return kept + [r for r in merge_authority.head_reviews(head) if r[2].get("verdict") != "APPROVE"]
 
 
 def rejected_heads(number: int, head: str | None) -> list[tuple[str, str, str, dict]]:

@@ -103,7 +103,7 @@ worker holding the database credential:
 | Restore an older grant the founder replaced | refused: a new grant withdraws every older one of the task |
 | Undo a spend or a revocation, delete the row in between, or swap it while the founder revokes | refused: the spend is in the ledger before the database commit, and the ledger decides; a revocation voids every grant issued for the task, whatever the database says |
 | Erase an unresolved attempt, or move it to another task, to obtain a second grant | refused: a task, or a PR at a head, with a recorded merge call never gets another grant or call |
-| Hold the task's or grant's row lock while the founder revokes | the withdrawal is already in the ledger, where the merge host reads it last; the merge host's lock waits, and those of issuing and revoking in the API, end after 5 seconds and are tried again |
+| Hold the task's or grant's row lock while the founder revokes | the withdrawal is already in the ledger, where the merge host reads it last; the merge host's lock waits, and those of issuing and revoking in the API, end after 5 seconds: the merge host tries again on its next pass, a request to the API is answered with an error and is to be repeated |
 | Relabel a rejected PR and head to another task | refused: a rejection counts for the head under every task |
 | Write a malformed task or grant row | no merge follows from it, and the others are handled. A live row that is not what the API issued, or an authorization refused because the task's text or a review changed, is shown in Needs you. A worker that deletes the grant row, marks it used or withdrawn, or changes the task's status, stage or recorded head stops the merge without a warning there: the merge is then not made. While a task's publication record is unreadable, the merge gate refuses every merge and names that task: it could be the same PR |
 | Erase the warning about a token that may still be valid, or fake the merge host's heartbeat | shown anyway: both are in the ledger |
@@ -255,13 +255,17 @@ GitHub. The ledger directory and `STAGE_C_MERGE_GRANT_KEY` stay: `company-api` n
 - A reviewer that gave no usable verdict for a head (no quota, no login, an outage, a wrong answer) is asked again after 5, 10,
   20, 40, 80 and 160 minutes, then every 4 hours. So after a long outage a review can take up to 4 hours to come.
 - Do not start a release while a merge is under way: the new API is healthy only after it ended, and the release rolls back if
-  that takes longer than about a minute.
+  that takes longer than about a minute. The same happens when the database stalls while the merge host works.
 - A reviewer's answer counts once it is in the ledger. While the ledger cannot be written, the merge host keeps a rejection in memory
   and asks for no review until it is written. If the merge host stops before that, the head is asked again: a rejection lost that
   way can be followed by an approval.
 - While the merge host or the API waits for a stalled database it can hold the ledger's lock. A revocation then answers after 2
   minutes that it is not durable yet: the grants of the task are already withdrawn in the ledger, and an authorization that
   still waits is refused by the API. Try it again until the Desk confirms it.
+- Pausing agents is a database value, and pausing does not wait for a merge call under way. Against a compromised worker revoke
+  the authorization, or stop the merge host: `docker stop company-stage-c-merge`. Do the latter too when the API does not
+  answer a revocation at all: a worker can use up the API's connections, and an authorization lasts at most 30 minutes.
+- An authorization that reaches the API after a revocation, for example from a slow browser, is a new decision.
 - Which key a task has is a database value. Revoke the task that the authorization's answer named: "nothing to revoke" for another
   task key says nothing about that authorization.
 - The merge token is revoked after the merge host's database work. If the database stalls there, the token can live up to its hour;

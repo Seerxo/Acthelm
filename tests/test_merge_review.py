@@ -153,6 +153,27 @@ def test_a_rejection_the_ledger_did_not_take_is_not_forgotten(task, monkeypatch)
     assert merge_review.denial(task, 7, HEAD) == "merge_review_rejected"
 
 
+def test_a_rejection_written_while_it_is_looked_for_is_seen(task, monkeypatch):
+    """The review thread writes it and drops it from memory between the two reads of the merge thread."""
+    body = {"verdict": "REJECT", "head": HEAD}
+    monkeypatch.setattr(merge_review, "_UNWRITTEN", {("TASK-0071", HEAD, "codex"): body})
+    read = merge_authority.head_reviews
+
+    def meanwhile(head):
+        found = read(head)
+        merge_review.write_kept()
+        return found
+    monkeypatch.setattr(merge_authority, "head_reviews", meanwhile)
+    assert merge_review.rejections(HEAD) == [("TASK-0071", "codex", body)] and merge_review._UNWRITTEN == {}
+    assert merge_review.rejections(HEAD) == [("TASK-0071", "codex", body)]
+
+
+def test_a_record_nested_too_deep_is_unreadable_not_a_crash(task, tmp_path):
+    (tmp_path / "host" / "main.state").write_text("[" * 200_000)
+    with pytest.raises(merge_authority.Unavailable, match="cannot be read"):
+        merge_authority._read("main.state")
+
+
 def _at(task, minutes, codex):
     return merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: ("c" * 40, DIFF),
                                {"claude": _says("APPROVE"), "codex": codex}, NOW + timedelta(minutes=minutes))["codex"]

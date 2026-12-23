@@ -272,7 +272,7 @@ def _read(name: str) -> dict | None:
             body = json.loads(handle.read(MAX_REVIEW + 1))
     except FileNotFoundError:
         return None
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise Unavailable(f"the record cannot be read ({type(exc).__name__})") from None
     finally:
         os.close(fd)
