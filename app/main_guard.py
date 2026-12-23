@@ -14,6 +14,7 @@ staying silent. Read-only on GitHub. Runs in company-worker from host cron:
 """
 import os
 import sys
+import time
 
 from app import enums, models
 from app.notify import fingerprint, notifier
@@ -22,6 +23,7 @@ REPOSITORY = "Seerxo/Acthelm"
 BRANCH = "main"
 FOUNDERS = frozenset({"semihbugrasezer"})
 CHECKPOINT = "main-guard"
+PR_SHOWN_AFTER = 30                             # seconds: GitHub shows a PR as merged shortly after its merge is on main
 MAX_WALK, MAX_PAGES = 50, 10                    # commits per page, pages: branch commits of a merge count too
 
 
@@ -66,14 +68,18 @@ def check(fetch, last_head: str | None, app_merge=None, judged: list | None = No
                            "(history rewritten or too many commits): main must be checked by hand")
         chain.append(sha)
         sha = (commit.get("parents") or [{}])[0].get("sha")
-    problems = []
+    def merged_prs(sha):
+        return [p for p in fetch(f"/repos/{REPOSITORY}/commits/{sha}/pulls") if p.get("merge_commit_sha") == sha and p.get("merged_at")
+                and (p.get("base") or {}).get("ref") == BRANCH]      # merged into another branch, then pushed here: a push
+    problems, waited = [], False
     for sha in reversed(chain):
         if sha in (judged or ()):
             problems.append(f"{sha}: {AGAIN}")
             continue
-        pulls = fetch(f"/repos/{REPOSITORY}/commits/{sha}/pulls")
-        merged = [p for p in pulls if p.get("merge_commit_sha") == sha and p.get("merged_at")
-                  and (p.get("base") or {}).get("ref") == BRANCH]      # merged into another branch, then pushed here: a push
+        merged = merged_prs(sha)
+        if not merged and not waited:                                # once per check
+            time.sleep(PR_SHOWN_AFTER)
+            waited, merged = True, merged_prs(sha)
         if not merged:
             problems.append(f"{sha}: on main without a pull request merged into it (direct push)")
             continue

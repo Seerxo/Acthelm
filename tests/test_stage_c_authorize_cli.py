@@ -63,7 +63,8 @@ def host(tmp_path):
         db.commit()
     env = os.environ | {"PATH": f"{bin_dir}:{os.environ['PATH']}", "DATABASE_URL": url, "PYTHONPATH": str(ROOT),
                         "FAKE_DOCKER_LOG": str(tmp_path / "docker.log"), "FAKE_PYTHON": sys.executable,
-                        "FAKE_WORKER_SHA": SHA}
+                        "FAKE_WORKER_SHA": SHA, "STAGE_C_MERGE_AUTHORITY_DIR": str(tmp_path / "authority")}
+    (tmp_path / "authority" / "host").mkdir(parents=True, mode=0o700)
 
     def run(*args, **override):
         return subprocess.run(["bash", str(COMPANYCTL), "stage-c", *args], text=True, capture_output=True,
@@ -157,7 +158,8 @@ def test_stop_pauses_agents_and_withdraws_both_authorizations_in_one_command(hos
         control.issue_standing(db, ["tests/test_metrics.py"], SHA, founder=FOUNDER, days=1, max_per_day=1)
     res = host("stop")
     assert res.returncode == 0, res.stderr
-    assert json.loads(res.stdout) == {"paused": True, "pilot_revoked": True, "standing_revoked": True}
+    assert json.loads(res.stdout) == {"paused": True, "pilot_revoked": True, "standing_revoked": True,
+                                      "merge_grants_withdrawn": 0}
     with Session(host.engine) as db:
         assert control.agents_paused(db)
         assert db.get(models.ControlState, control.STANDING_AUTHORIZATION) is None

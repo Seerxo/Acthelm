@@ -253,27 +253,17 @@ def test_ordinary_task_names_are_not_credentials(name):
                                   '"' + " " * (1 << 20) + "!", "token" + " " * (1 << 20) + "!"],
                          ids=["letters", "json-dotted", "dotted", "spaces", "tabs", "literal-spaces", "key-spaces"])
 def test_jwt_scanning_stays_linear_on_hostile_megabyte_inputs(text):
-    """One of three tries within five seconds: a busy host slows a single one down (2.2 s became over 5 s once on the release
-    host), but a scan that is not linear misses the limit every time."""
+    import time
     import signal
-
-    class TooSlow(BaseException):                     # not an Exception, so that no handler in the scanner can take it
-        pass
-
     def timed_out(*_):
-        raise TooSlow
+        raise AssertionError("credential scanning exceeded five seconds")
     previous = signal.signal(signal.SIGALRM, timed_out)
+    signal.setitimer(signal.ITIMER_REAL, 5)
+    started = time.monotonic()
     try:
-        for _ in range(3):
-            try:
-                signal.setitimer(signal.ITIMER_REAL, 5)                 # was over 4 s for 16 KiB of "a" alone
-                stage_c_runner._redact_secrets(text)
-                stage_c_runner._outgoing_credentials(("diff --git a/t.py b/t.py\n+" + text + "\n").encode())
-                signal.setitimer(signal.ITIMER_REAL, 0)
-                return
-            except TooSlow:
-                pass
-        raise AssertionError("credential scanning exceeded five seconds three times")
+        stage_c_runner._redact_secrets(text)
+        stage_c_runner._outgoing_credentials(("diff --git a/t.py b/t.py\n+" + text + "\n").encode())
+        assert time.monotonic() - started < 5   # was over 4 s for 16 KiB of "a" alone
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)

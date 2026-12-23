@@ -17,7 +17,7 @@ from app import stage_c_credential_boundary as cb
 ROOT = Path(__file__).resolve().parents[1]
 # Literal merge-capable calls; this inventory cannot prove absence of computed runtime calls.
 MERGE_CAPABLE = re.compile(
-    r'''["']pr["']\s*,\s*["'](merge|ready|review)["']|gh pr (merge|ready|review)|/pulls/[^"\s]*/(merge|reviews)\b|'''
+    r'''["']pr["']\s*,\s*["'](merge|ready|review)["']|gh pr (merge|ready|review)|/pulls/[^"\s]*/(merge|reviews)\b|/merges\b|'''
     r'mergePullRequest|markPullRequestReadyForReview|enablePullRequestAutoMerge|addPullRequestReview|'
     r'--admin\b|--auto\b.*merge|push[^\n]*\b(origin|--force)[^\n]*\bmain\b')
 # The files that may merge: the founder-run gate, and the C6 merge executor, which merges only a head the verified founder
@@ -93,6 +93,7 @@ def test_coder_sandbox_environments_never_inherit_the_github_token():
 @pytest.mark.parametrize("command", [
     "subprocess.run(['gh', 'pr', 'merge', '1'])",
     'subprocess.run(["gh", "pr", "merge", "1"])',
+    'subprocess.run(["gh", "api", "repos/a/b/merges", "-f", "base=main"])',
     "subprocess.run(['gh',\n 'pr',\n 'review', '--approve'])",
 ])
 @pytest.mark.parametrize("rel", ["merge.py", "app/latest.py", "app/docs.py", ".github/workflows/test.yml"])

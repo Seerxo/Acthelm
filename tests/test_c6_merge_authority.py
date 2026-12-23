@@ -330,7 +330,10 @@ def _strict(**changes):
 
 
 # What GitHub may answer to one of the four reads (None: no answer), and the refusal it must give.
-REFUSED = [({"rules": []}, "no active ruleset"), ({"rules": RULES[:3]}, "no active ruleset"), ({"rules": {}}, "no active ruleset"),
+REFUSED = [({"rules": []}, "no active ruleset"), ({"rules": RULES[:3]}, "no active ruleset"),
+           ({"rules": [RULES[0], RULES[1], RULES[3]]}, "no active ruleset"),                    # no pull request required
+           ({"rules": [{**RULES[2], "ruleset_id": 2}, RULES[3]]}, "no active ruleset"),          # required by a ruleset nobody checked
+           ({"rules": {}}, "no active ruleset"),
            ({"rules": APP_ONLY}, "no active ruleset"),
            ({"rules": [{**r, "ruleset_id": None} for r in RULES]}, "no active ruleset"),
            *(({"rulesets": {**BINDING, "current_user_can_bypass": may}}, "bind the merge App")

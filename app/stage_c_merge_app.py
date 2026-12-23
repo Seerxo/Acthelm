@@ -4,10 +4,8 @@ The App (`acthelm-stagec-merge`, owner Seerxo, installed on Seerxo/Acthelm only,
 set; this module never uses any other credential and never falls back to one (every failure is AppAuthError, the executor
 then refuses before spending the founder's grant).
 
-  repository permissions: Contents: write + Pull requests: write, Actions: read + Commit statuses: read (+ the implicit
-  Metadata: read), nothing else.
-  Why both: the executor's merge command calls a GraphQL mutation (Pull requests: write); GitHub's REST permissions table lists
-  Contents: write for the same action.
+  repository permissions: Contents: write, Pull requests: read, Actions: read, Commit statuses: read (+ the implicit
+  Metadata: read), nothing else. The merge call merges a commit into main (Contents: write); no token can change a pull request.
   Reads (the merge host has no other GitHub credential) use READ-ONLY tokens of two shapes, each revoked after its use:
   READ_PERMISSIONS (Pull requests, Actions, Commit statuses: read) for a PR, its exact-head workflow runs and its commit
   statuses; DIFF_PERMISSIONS (Contents, Pull requests: read) for an exact commit's diff and for main's history and its PRs.
@@ -29,7 +27,7 @@ APP_ID_ENV, INSTALLATION_ENV, KEY_FILE_ENV = ("STAGE_C_MERGE_APP_ID", "STAGE_C_M
                                               "STAGE_C_MERGE_APP_KEY_FILE")
 API = "https://api.github.com"
 REPOSITORIES = ["Acthelm"]
-MERGE_PERMISSIONS = {"contents": "write", "pull_requests": "write"}
+MERGE_PERMISSIONS = {"contents": "write", "pull_requests": "read"}
 READ_PERMISSIONS = {"pull_requests": "read", "actions": "read", "statuses": "read"}
 DIFF_PERMISSIONS = {"contents": "read", "pull_requests": "read"}   # an exact commit's diff; main's history and its PRs
 IMPLICIT = {"metadata": "read"}

@@ -50,7 +50,7 @@ class Fake:
         if request.url.path == "/app":
             return httpx.Response(self.over.get("app_status", 200), json={"slug": self.over.get("slug", "acthelm-stagec-merge")})
         body = {"token": SECRET, "expires_at": (NOW + self.over.get("ttl", timedelta(hours=1))).isoformat(),
-                "permissions": self.over.get("permissions", {"contents": "write", "pull_requests": "write", "metadata": "read"}),
+                "permissions": self.over.get("permissions", {"contents": "write", "pull_requests": "read", "metadata": "read"}),
                 "repositories": self.over.get("repositories", [{"name": "Acthelm"}])}
         return httpx.Response(self.over.get("status", 201), json=body)
 
@@ -68,14 +68,15 @@ def test_token_request_one_repo_two_perms(key_file):
     assert (token, login) == (SECRET, "acthelm-stagec-merge[bot]") and expires == NOW + timedelta(hours=1)
     post = next(r for r in fake.requests if r.method == "POST")
     assert post.url.path == "/app/installations/678/access_tokens"
-    assert json.loads(post.content) == {"repositories": ["Acthelm"], "permissions": {"contents": "write", "pull_requests": "write"}}
+    assert json.loads(post.content) == {"repositories": ["Acthelm"], "permissions": {"contents": "write", "pull_requests": "read"}}
     assert post.headers["authorization"].startswith("Bearer ey") and "installation" not in post.headers["authorization"]
 
 
 UNEXPECTED = [
-    {"permissions": {"contents": "write", "pull_requests": "write", "workflows": "write"}},
+    {"permissions": {"contents": "write", "pull_requests": "read", "workflows": "write"}},
     {"permissions": {"contents": "write", "administration": "write"}},
-    {"permissions": {"contents": "read", "pull_requests": "write"}},
+    {"permissions": {"contents": "read", "pull_requests": "read"}},
+    {"permissions": {"contents": "write", "pull_requests": "write"}},
     {"repositories": [{"name": "Acthelm"}, {"name": "other"}]}, {"repositories": []}, {"repositories": None},
     {"ttl": timedelta(hours=3)}, {"ttl": timedelta(seconds=30)}, {"ttl": timedelta(seconds=-5)},
     {"status": 401}, {"status": 403}, {"app_status": 401}, {"slug": "Bad Slug"}]
@@ -204,7 +205,7 @@ def test_only_dedicated_group_reads_0440_key(key_file, monkeypatch):
 
 
 def test_refused_token_revoked(key_file):
-    for over in ({"permissions": {"contents": "write", "pull_requests": "write", "workflows": "write"}},
+    for over in ({"permissions": {"contents": "write", "pull_requests": "read", "workflows": "write"}},
                  {"repositories": [{"name": "Acthelm"}, {"name": "other"}]}, {"ttl": timedelta(hours=3)},
                  {"app_status": 401}, {"slug": "Bad Slug"}):
         fake = Fake(**over)

@@ -34,6 +34,11 @@ class GitHub:
                 "closed_at": p.get("closed_at"), "merged_by": {"login": p.get("by")}, "merge_commit_sha": p.get("merge"), "merged_at": "t"}
 
 
+@pytest.fixture(autouse=True)
+def no_wait(monkeypatch):
+    monkeypatch.setattr(main_watch.main_guard, "PR_SHOWN_AFTER", 0)
+
+
 @pytest.fixture
 def ledger(tmp_path, monkeypatch):
     monkeypatch.setenv(merge_authority.DIR_ENV, str(tmp_path))

@@ -244,7 +244,10 @@ def test_merge_call_bounded(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://secret")
     monkeypatch.setenv("STAGE_C_MERGE_APP_KEY_FILE", "/run/secrets/stage-c-merge-app.pem")
     assert ex.gh_merge(7, SHA, "ghs_tok", run=run)[0] == 0
-    assert seen["cmd"][:4] == ["timeout", "-k", "2", "30"] and "--match-head-commit" in seen["cmd"] and SHA in seen["cmd"]
+    assert seen["cmd"][:4] == ["timeout", "-k", "2", "30"]
+    # Both the target branch and the commit are named: a PR retargeted after the last read cannot take the merge elsewhere.
+    assert seen["cmd"][4:-2] == ["gh", "api", "--method", "POST", f"repos/{ex.stage_c_merge_gate.REPOSITORY}/merges", "-f", "base=main", "-f", f"head={SHA}"]
+    assert seen["cmd"][-1].startswith("commit_message=Merge pull request #7 ")
     assert seen["env"]["GH_TOKEN"] == "ghs_tok"
     assert not any("secret" in v or "pem" in v for k, v in seen["env"].items() if k != "GH_TOKEN")
 

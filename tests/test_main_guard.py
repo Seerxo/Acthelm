@@ -33,6 +33,13 @@ class GitHub:
         return {"number": n, "merged_by": {"login": self.prs[n][1]} if self.prs[n][1] else None}
 
 
+@pytest.fixture(autouse=True)
+def waits(monkeypatch):
+    seen = []
+    monkeypatch.setattr(main_guard.time, "sleep", seen.append)
+    return seen
+
+
 @pytest.fixture
 def db(monkeypatch):
     engine = create_engine("sqlite://")
@@ -80,6 +87,19 @@ def test_a_merge_into_another_branch_does_not_excuse_a_push_to_main(db):
     main_guard.run(db, GitHub([sha(1)], {}))
     out = main_guard.run(db, GitHub([sha(2), sha(1)], {10: (sha(2), "semihbugrasezer")}, base="side"))
     assert out["status"] == "ALERT" and "direct push" in out["problems"][0]
+
+
+def test_a_merge_whose_pr_is_shown_a_moment_later_is_no_push(db, monkeypatch):
+    main_guard.run(db, GitHub([sha(1)], {}))
+    gh = GitHub([sha(2), sha(1)], {})
+    monkeypatch.setattr(main_guard.time, "sleep", lambda s: gh.prs.update({10: (sha(2), "semihbugrasezer")}))
+    assert main_guard.run(db, gh)["status"] == "OK" and events(db) == []
+
+
+def test_many_pushes_wait_once(db, waits):
+    main_guard.run(db, GitHub([sha(1)], {}))
+    assert len(main_guard.run(db, GitHub([sha(3), sha(2), sha(1)], {}))["problems"]) == 2
+    assert waits == [main_guard.PR_SHOWN_AFTER]
 
 
 def test_one_bad_commit_among_good_ones_is_named(db):

@@ -368,20 +368,26 @@ with SessionLocal() as db:
         # company-api holds the founder pause fence the pause must take.
         docker exec "$API_CONTAINER" python -c '
 import json
-from app import control
+from app import control, merge_authority
 from app.db import SessionLocal
 
 with SessionLocal() as db:
-    actor, reason = "operator:host-root", "companyctl stage-c stop"
-    # Revoke first: database only, never blocked by a coder start that holds the pause fence.
-    out = {"pilot_revoked": control.revoke_pilot_authorization(db, actor=actor, reason=reason),
-           "standing_revoked": control.revoke_standing(db, actor=actor, reason=reason)}
+    actor, reason, out = "operator:host-root", "companyctl stage-c stop", {"paused": False}
     try:
+        # Revoke first: database only, never blocked by a coder start that holds the pause fence.
+        out["pilot_revoked"] = control.revoke_pilot_authorization(db, actor=actor, reason=reason)
+        out["standing_revoked"] = control.revoke_standing(db, actor=actor, reason=reason)
         out["paused"] = control.set_agents_paused(db, True, actor=actor, reason=reason)["paused"]
     except control.PauseUnavailable as error:
-        out["paused"], out["pause_error"] = False, str(error)
+        out["pause_error"] = str(error)
+    except Exception as error:   # the database: the merge authorizations below need only the ledger
+        out["pause_error"] = type(error).__name__
+    try:                       # when this returns, no merge call is under way and no unused merge authorization is left
+        out["merge_grants_withdrawn"] = merge_authority.withdraw_unused()
+    except merge_authority.Unavailable as error:
+        out["merge_grants_withdrawn"], out["merge_error"] = None, str(error)
     print(json.dumps(out))
-    raise SystemExit(0 if out["paused"] else 3)
+    raise SystemExit(0 if out["paused"] and out["merge_grants_withdrawn"] is not None else 3)
 ' ;;
       *) echo "companyctl stage-c: preflight [--json] | status | merge-authorize PR SHA | merge-complete PR SHA ID | authorize | revoke | stop" >&2; exit 2 ;;
     esac

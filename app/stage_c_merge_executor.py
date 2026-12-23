@@ -20,7 +20,7 @@ Acthelm never claims who performed the merge beyond GitHub's merged_by.
 
 CREDENTIAL (founder GO 2026-12-03): a dedicated GitHub App, installed on Seerxo/Acthelm only (app/stage_c_merge_app.py). Per
 merge the executor mints a short-lived installation token limited to that repository and to Contents: write + Pull requests:
-write, uses it for the reads before the spend and right before the merge call (read_base) and for that call, revokes it, and does not log or
+read, uses it for the reads before the spend and right before the merge call (read_base) and for that call, revokes it, and does not log or
 store it. No App configuration, or any App-auth error, means no
 merge: never a fallback to another token. ENABLE_STAGE_C_MERGE_EXECUTOR defaults off.
 """
@@ -225,6 +225,9 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
     if not _KEY.fullmatch(task.key or "") or not _SHA.fullmatch(head or "") or typed != head \
             or not timedelta(0) < ttl <= GRANT_MAX_TTL:
         raise ValueError("a merge grant needs the exact 40-hex head typed again, and a ttl up to 30 minutes")
+    from app import control
+    if control.agents_paused(db):                     # read under the ledger's lock: a pause withdraws grants under it, after it is stored
+        raise ValueError("agents are paused; nothing was authorized. Resume agents first, then authorize again")
     asked = task.key                                  # the task the founder named
     _bound_locks(db)
     db.refresh(task, with_for_update=True)
@@ -560,13 +563,17 @@ def _spend(db: Session, task: models.Task, head: str, now: datetime | None, logi
 
 # ---------------------------------------------------------------- the bounded GitHub merge call
 def gh_merge(number: int, head: str, token: str, run=subprocess.run) -> tuple[int, str]:
-    """`gh pr merge` bounded by timeout -k, pinned to the head, with the installation token only in this call's environment."""
+    """Merge exactly `head` into main, bounded by timeout -k, with the installation token only in this call's environment.
+    POST /merges names both the target branch and the commit; the pull request's own merge call names no target, so a PR
+    retargeted after the last read would be merged elsewhere. main's ruleset (_strict_ruleset) lets GitHub accept this only while
+    an open PR against main has this head, is up to date and has green checks; GitHub then shows an open PR with this head as merged."""
     # A MINIMAL environment: nothing of this process's own (database URL, other tokens, the key file's path) reaches gh.
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C", "GH_TOKEN": token,
            "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
     try:
-        out = run(["timeout", "-k", str(KILL_GRACE), str(MERGE_CALL_TIMEOUT), "gh", "pr", "merge", str(number), "--repo",
-                   stage_c_merge_gate.REPOSITORY, "--merge", "--match-head-commit", head],
+        out = run(["timeout", "-k", str(KILL_GRACE), str(MERGE_CALL_TIMEOUT), "gh", "api", "--method", "POST",
+                   f"repos/{stage_c_merge_gate.REPOSITORY}/merges", "-f", f"base={main_watch.main_guard.BRANCH}", "-f", f"head={head}",
+                   "-f", f"commit_message=Merge pull request #{int(number)} at {head}"],
                   capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=MERGE_CALL_TIMEOUT + KILL_GRACE + 5)
         return out.returncode, "merge call finished"          # output may carry secrets: never surfaced
     except (OSError, subprocess.SubprocessError):
@@ -577,12 +584,16 @@ REQUIRED_CHECKS = {"python-tests", "frontend-tests", "trufflehog"}    # the job 
 
 
 def _strict_ruleset(rules) -> int | None:
-    """The id of the ruleset behind the first strict rule that names every one of REQUIRED_CHECKS: GitHub then holds them at the merge
-    itself, on a branch that is up to date (strict), also when one turns red after the last read here. The rule that lets only the App update main is another ruleset: neither
-    needed here nor enough. None: there is no such rule."""
-    for rule in rules if isinstance(rules, list) else ():
-        p = rule.get("parameters") if isinstance(rule, dict) and rule.get("type") == "required_status_checks" else None
-        if (isinstance(p, dict) and p.get("strict_required_status_checks_policy") is True and type(rule.get("ruleset_id")) is int):
+    """The id of the ruleset behind the first strict rule that names every one of REQUIRED_CHECKS, when the same ruleset requires a
+    pull request. GitHub then holds both at the merge itself: an open PR of this head against main, up to date (strict), its checks
+    green, also when one of these changes after the last read here. The rule that lets only the App update main is another ruleset:
+    neither needed here nor enough. None: there is no such ruleset."""
+    rules = [r for r in rules if isinstance(r, dict)] if isinstance(rules, list) else []
+    with_pr = {r.get("ruleset_id") for r in rules if r.get("type") == "pull_request"}
+    for rule in rules:
+        p = rule.get("parameters") if rule.get("type") == "required_status_checks" else None
+        if (isinstance(p, dict) and p.get("strict_required_status_checks_policy") is True and type(rule.get("ruleset_id")) is int
+                and rule["ruleset_id"] in with_pr):
             checks = p.get("required_status_checks")
             if isinstance(checks, list) and REQUIRED_CHECKS <= {c.get("context") for c in checks if isinstance(c, dict)}:
                 return rule["ruleset_id"]
@@ -594,7 +605,7 @@ def read_base(number: int, head: str, token: str, run=subprocess.run) -> str:
     ValueError when GitHub would not enforce that at the merge itself, the PR is no longer open at `head` against main, or
     main moved past the branch; RuntimeError when GitHub cannot be read.
 
-    GitHub's merge call names the head but no base, so a move of main after this read is GitHub's to refuse: main's strict
+    The merge call names main but not the tip it had here, so a move of main after this read is GitHub's to refuse: main's strict
     required checks rule does (GET /rules/branches/main), unless the App may bypass it. GitHub says that for the token that asks
     (GET /rulesets/{id}, current_user_can_bypass): any answer but "never", or none, means no merge."""
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C", "GH_TOKEN": token,
@@ -611,8 +622,8 @@ def read_base(number: int, head: str, token: str, run=subprocess.run) -> str:
         raise RuntimeError(f"GitHub did not answer {path.split('/')[0]}")
     ruleset = _strict_ruleset(get(f"rules/branches/{main_watch.main_guard.BRANCH}?per_page=100", "."))
     if ruleset is None:
-        raise ValueError("main has no active ruleset that requires status checks on an up-to-date branch: GitHub would not "
-                         "refuse a merge after main moved. Enable the main ruleset (runbook stage-c-merge-app)")
+        raise ValueError("main has no active ruleset that requires a pull request and status checks on an up-to-date branch: GitHub "
+                         "would not refuse a merge after main moved or without an open PR of this head. Enable the main ruleset (runbook stage-c-merge-app)")
     if get(f"rulesets/{ruleset}", "[.enforcement, .current_user_can_bypass]") != ["active", "never"]:
         raise ValueError("GitHub does not confirm that main's required checks bind the merge App: remove it from that ruleset's "
                          "bypass list (runbook stage-c-merge-app)")

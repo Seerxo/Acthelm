@@ -384,6 +384,71 @@ def test_an_api_start_between_spend_and_call_stops_the_call(ready):
     assert len(reads) >= 2 and gh.calls == [] and ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
 
 
+def test_a_pause_before_the_call_stops_the_call_and_withdraws_every_grant(ready, env, monkeypatch):   # noqa: F811
+    db, task, gh = ready
+    _grant(db, task)
+    def pause():
+        return _founder().post("/control/agents", json={"paused": True, "actor": "founder", "reason": "stop"}, headers=ASSERT)
+    reads = []
+    def read(number):
+        reads.append(1)
+        if len(reads) == 2:                                                           # after the spend, before the call
+            assert pause().status_code == 200
+        return gh.read(number)
+    ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert len(reads) >= 2 and gh.calls == [] and ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
+    monkeypatch.setattr(merge_authority, "withdraw_unused", _unavailable)             # a merge call holds the ledger's lock
+    r = pause()
+    assert r.status_code == 503 and "Agents are paused, but a merge call may still be under way" in r.json()["detail"]
+    from app import control, main
+    assert control.agents_paused(next(main.app.dependency_overrides[main.get_db]()))
+
+
+def _stop(db, monkeypatch, capsys):
+    """The program `companyctl stage-c stop` runs in company-api."""
+    import contextlib
+    import json
+    from pathlib import Path
+    text = (Path(__file__).parents[1] / "scripts/companyctl").read_text()
+    program = text[text.index("import json\nfrom app import control, merge_authority"):].split("\n' ;;")[0]
+    monkeypatch.setattr("app.db.SessionLocal", lambda: contextlib.nullcontext(db))
+    with pytest.raises(SystemExit) as stop:
+        exec(program, {})
+    return json.loads(capsys.readouterr().out), stop.value.code
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_the_stop_command_withdraws_every_grant_and_says_when_it_cannot(ready, monkeypatch, capsys, held):
+    db, task, _ = ready
+    _grant(db, task)
+    if held:
+        monkeypatch.setattr(merge_authority, "withdraw_unused", _unavailable)
+    out, code = _stop(db, monkeypatch, capsys)
+    assert out["paused"] is True and code == (3 if held else 0)
+    assert out["merge_grants_withdrawn"] == (None if held else 1) and ("merge_error" in out) is held
+    assert held or ex.grant_denial(db, task, SHA) == "merge_grant_revoked"
+    with pytest.raises(ValueError, match="agents are paused"):                         # also one that waited for the lock
+        _grant(db, task)
+
+
+def test_the_stop_command_withdraws_the_grants_without_the_database(ready, monkeypatch, capsys):
+    from sqlalchemy.exc import OperationalError
+    from app import control
+    db, task, _ = ready
+    _grant(db, task)
+
+    def down(*a, **kw):
+        raise OperationalError("x", {}, Exception("down"))
+    monkeypatch.setattr(control, "revoke_pilot_authorization", down)
+    out, code = _stop(db, monkeypatch, capsys)
+    assert code == 3 and out == {"paused": False, "pause_error": "OperationalError", "merge_grants_withdrawn": 1}
+    assert ex.grant_denial(db, task, SHA) == "merge_grant_revoked"
+
+
+def _unavailable():
+    raise merge_authority.Unavailable("the merge authority directory is locked")
+
+
 def test_health_fails_until_the_withdrawal_at_start_is_done(ready, env, monkeypatch):   # noqa: F811
     """The release gate asks the container's health: a release is not accepted while an old grant may still be used."""
     from fastapi import HTTPException
