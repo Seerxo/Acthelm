@@ -54,8 +54,8 @@ _withdrawing = threading.Event()                      # /health is 503 while set
 
 
 def _withdraw_merge_grants() -> None:
-    """No merge authorization outlives the API process that gave it (merge_authority.withdraw_unused). Tried until it is
-    done; until then /health fails, so a release is not accepted while an old authorization may still be used.
+    """Withdraws every unused merge authorization given before this start (merge_authority.withdraw_unused). Tried until it
+    is done; until then /health fails, so a release is not accepted while an old authorization may still be used.
     Without the ledger nothing can be withdrawn, and a merge host may still have it: /health fails then too.
     Any other error ends this thread with /health still failing."""
     while True:
@@ -990,7 +990,7 @@ def accept_call_outcome(body: schemas.MainCallOutcome, request: Request, db: Ses
 
 @app.post("/tasks/{key}/merge", status_code=202)
 def merge_task(key: str, body: schemas.MergeRequest, request: Request, db: Session = Depends(get_db)) -> dict:
-    """C6: the verified founder authorizes the merge of ONE Stage C task's PR at exactly `head_sha` (typed twice, like
+    """C6: the verified founder authorizes the merge of ONE Stage C task's PR at exactly `head_sha` (typed again, like
     scripts/merge-pr). This records the founder merge grant only; the merge host's executor merges through the existing
     merge gate (reviewer APPROVE, exact-head CI, delivery evidence), and only if it holds the merge App credential
     (ENABLE_STAGE_C_MERGE_EXECUTOR). Otherwise the founder's own merge stays the way."""

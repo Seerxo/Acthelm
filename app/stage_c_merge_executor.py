@@ -1,7 +1,7 @@
 """C6: the Stage C merge executor. It merges a READY_TO_MERGE Stage C PR ONLY under an explicit founder merge grant for
 that exact head, through the existing merge gate, and records the result the same way scripts/merge-pr does.
 
-Authority, in the order the executor checks it (any miss refuses; nothing here widens the founder's merge default):
+Authority (any miss refuses; nothing here widens the founder's merge default):
   0. the merge host's own review of that head, kept in the merge authority ledger (merge_review);
   1. a per-task FOUNDER MERGE GRANT: issued through the Desk (POST /tasks/{key}/merge) by the verified founder, naming the
      exact head the founder typed, short-lived (<= 30 min), audited, spent once. It is its own row (a merge scope
@@ -79,7 +79,8 @@ HOST_STATES = ("enabled", "disabled", "paused", "cooling", "github_unreadable")
 def host_view(now: datetime | None = None) -> dict:
     """What the merge host (the only process holding the App key) will do, from its own heartbeat in the ledger; the API
     process does not have the App configuration, so its enabled() says nothing. state: "enabled" only when the heartbeat is
-    fresh, agents are not paused, no App cooldown runs and the last GitHub read worked; otherwise the reason (HOST_STATES)."""
+    fresh, agents are not paused, no App cooldown runs and the last reads of GitHub did not all fail (github_read is None until
+    the first one); otherwise the reason (HOST_STATES)."""
     try:
         v = merge_authority.read_state(merge_authority.HOST_STATE) or {}
     except merge_authority.Unavailable:                         # main_watch.attention says so
@@ -110,9 +111,15 @@ def _heartbeat(now: datetime | None, **extra) -> dict:
         return {}
 
 
+class NotAGrant(ValueError):
+    """The row names no task, or is not what the API wrote when it issued the grant."""
+
+
 def _problem(row: str, exc: Exception) -> dict:
     """One row a loop could not handle, as the Desk shows it: its key and the error's type, no content of the row."""
-    return {"row": re.sub(r"[^\w:-]", "?", str(row))[:80], "why": f"{type(exc).__name__} while handling it; the other rows are handled"}
+    why = ("not an authorization the API issued, or it was altered. Authorize the merge again on the task" if isinstance(exc, NotAGrant)
+           else f"{type(exc).__name__} while handling it")
+    return {"row": re.sub(r"[^\w:-]", "?", str(row))[:80], "why": f"{why}; the other rows are handled"}
 
 
 def _named(problems: list[dict]) -> list[dict]:
@@ -342,14 +349,21 @@ _ALTERED = "the merge authority ledger says otherwise than the database: the dat
 _WITHDRAWN = ("this authorization was withdrawn: the API started again after it was given, as in every release, or the database "
               "record was altered. Authorize the merge again")
 _USED = ("the merge authority ledger says this authorization was used: the merge host stopped while using it, or the database "
-         "record was altered. Authorize the merge again")
+         "record was altered. Unless a merge call is on record, authorize the merge again")
 UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify: it was not written by the API, or the API "
              f"and the merge host have different {GRANT_KEY_ENV} values",
              OTHER_RELEASE: "the merge host does not run the release of the API that signed this authorization. Recreate the "
              "merge host (docs/runbooks/stage-c-merge-app.md, step 6)",
              "merge_authority_unavailable": f"the merge host cannot read the merge authority directory "
              f"({merge_authority.DIR_ENV})", "merge_grant_not_issued": _ALTERED, "merge_grant_revoked": _WITHDRAWN,
-             "merge_grant_consumed": _USED}             # a live-looking row (tick skips rows that say spent or revoked)
+             "merge_grant_consumed": _USED,             # a live-looking row (tick skips rows that say spent or revoked)
+             "merge_review_changed": "the task's objective, criteria or PR changed after the merge host's review. Restore them, "
+             "or close the PR and continue in a new task",
+             "merge_review_rejected": "a reviewer of the merge host rejected this head. Close the PR and continue in a new task",
+             "merge_review_missing": "the merge host has no approval of this head by both reviewers on record"}
+INVALID = "merge_grant_invalid"                        # not shown by attention(): nothing such a row says can be relied on
+REJECTED = "merge_review_rejected"
+CLOSE = "A merge call for this PR and head is on record: close the PR and continue in a new task"
 
 
 def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None = None, *, lock: bool = False) -> str | None:
@@ -739,6 +753,14 @@ def _warn_unrevoked(db: Session, task_key: str, task_id: int, expires_by: str, f
            reason=warning, after={"failure": str(failure)[:60], "attempts": REVOKE_TRIES if verified else 1, "expires_at": expires_by})
 
 
+def _call_on_record(task: models.Task, head) -> bool:
+    """The API then accepts no new grant for this PR at this head (a call's record that failed half way is one too)."""
+    try:
+        return (_number(task), head) in merge_authority.calls()
+    except merge_authority.Unavailable:                         # main_watch.attention says so
+        return False
+
+
 def attention(db: Session, now: datetime | None = None) -> list[dict]:
     """What the database adds to main_watch.attention for the Desk (desk.needs_you): merge attempts whose outcome is not
     settled (UNRESOLVED, IN_FLIGHT longer than one bounded call and its verification, or merged on GitHub but not recorded),
@@ -768,11 +790,14 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
                         "title": f"{v.get('task_key')}: merge authorized, not made",
                         "why": f"{refusal.get('outcome')}: {refusal.get('reason') or 'see the merge host log'}",
                         "since": refusal.get("at"),
-                        "action": "The merge host retries until the authorization expires; fix the cause, or revoke it"})
+                        "action": CLOSE if _call_on_record(task, v.get("head_sha")) else
+                        "Close the PR and continue in a new task" if refusal.get("outcome") == REJECTED else
+                        "The merge host retries until the authorization expires; fix the cause, or revoke it"})
         if uncalled and ready:
             out.append({"task": task.key, "kind": "merge_refused", "title": f"{task.key}: merge authorized, not made",
                         "why": f"{a.get('reason')}. The authorization is used up", "since": a.get("settled_at"),
-                        "action": "Authorize the merge again on the task once the cause is gone"})
+                        "action": CLOSE if _call_on_record(task, a.get("head")) else
+                        "Authorize the merge again on the task once the cause is gone"})
         if not a or a.get("state") not in ATTEMPT_OPEN:
             continue
         started, key, head = _utc(a.get("started_at")), v.get("task_key"), str(a.get("head"))[:12]
@@ -1243,7 +1268,7 @@ def _one(db: Session, key: str, now, facts_fn, merge_fn, *, may_merge: bool) -> 
                          .execution_options(populate_existing=True)))
     task = db.scalar(select(models.Task).where(models.Task.key == v.get("task_key")))
     if task is None:
-        return None, False
+        raise NotAGrant
     task_key = task.key
     a = v.get("attempt") if isinstance(v.get("attempt"), dict) and v.get("consumed_at") is not None else None
     if a is not None:
@@ -1256,6 +1281,8 @@ def _one(db: Session, key: str, now, facts_fn, merge_fn, *, may_merge: bool) -> 
         denial = grant_denial(db, task, head, now) if head is not None else "merge_grant_head_mismatch"
         if denial in UNTRUSTED and (v.get("last_refusal") or {}).get("outcome") != denial:
             _note_refusal(db, task_key, denial, UNTRUSTED[denial], now)   # not merged under, and the Desk says why
+        if denial == INVALID:
+            raise NotAGrant                                       # said from the ledger: the row itself cannot be relied on
         if not may_merge or denial is not None:
             return None, False
     try:
@@ -1277,7 +1304,7 @@ def read_diff(number: int, head: str, *, mint_fn=None, revoke_fn=None, run=subpr
     number, a head swapped during the read and then restored would have another change reviewed. The branch must be a plain
     line of commits from `base` (a merge commit in it makes the base ambiguous), or Unreviewable; _moved checks before the
     call that `base` is still where it leaves main. The diff is GitHub's bytes, no line ending translated. Raises if
-    GitHub's file list and the diff do not agree, or the list may be cut (GitHub stops at 300 files)."""
+    GitHub's list and the diff do not have the same number of files, or the list may be cut (GitHub stops at 300 files)."""
     if not _SHA.fullmatch(head):
         raise ValueError("invalid head sha")
 

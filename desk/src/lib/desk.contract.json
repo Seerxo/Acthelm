@@ -75,7 +75,7 @@
      "affected": null,
      "since": null,
      "evidence": "main_call 8 4444444444444444444444444444444444444444 closed 6",
-     "action": "Do not reopen that PR. Then acknowledge it here; it is shown again if the PR is reopened or merged",
+     "action": "Do not reopen that PR. Then acknowledge it here; it is shown again if the PR is reopened or this merge call still completes",
      "target": {
       "page": "health",
       "key": null

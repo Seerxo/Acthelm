@@ -6,7 +6,7 @@ company-reasoner, and keeps each verdict in the merge authority ledger, which th
 
 Both providers must approve. Which provider wrote the code is a database claim too; two approvals mean one of them is
 independent of the coder whoever that was. The objective and criteria also come from the database: the record keeps the
-text that was reviewed, a later edit of it voids the record, and the Desk shows the founder the recorded text.
+text that was reviewed, while the task's text differs the record does not count, and the Desk shows the founder the recorded text.
 A recorded verdict is not asked for again, and a rejection of a head counts under every task that names that head. No
 verdict records nothing and is asked again, each time after a longer wait (_wait): whatever the cause was, a provider that is
 back is asked again, and one that never answers usably is not asked on every pass.

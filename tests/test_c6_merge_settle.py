@@ -365,7 +365,7 @@ def test_crash_points(monkeypatch, tmp_path):
         row.value = live                                                               # the worker undoes the spend
         db.commit()
         assert _tick(db, gh) == [] and gh.calls == [], step
-        assert "Authorize the merge again" in str(_shown(db)) or step not in ("spent", "read")
+        assert "uthorize the merge again" in str(_shown(db)) or step not in ("spent", "read")
         row = ex._grant_row(db, task.key)
         row.value = kept
         db.commit()
@@ -451,13 +451,54 @@ def test_malformed_rows(host, monkeypatch, tmp_path):
         db.add(models.ControlState(key=f"{ex.KEY_PREFIX}TASK-000{n}", value=value, updated_by="worker"))
     db.commit()
     assert [o["outcome"] for o in _tick(db, gh)][-1] == "MERGED" and len(gh.calls) == 1
-    assert ex.KEY_PREFIX + "TASK-0000" in str(_shown(db))
+    assert all(f"{ex.KEY_PREFIX}TASK-000{n}" in str(_shown(db)) for n in (0, 1))
     assert desk._merge_attention(db)
 
     def full(*a, **k):
         raise merge_authority.Unavailable("disk full")
     monkeypatch.setattr(merge_authority, "write_state", full)                          # the recording itself does not raise
     assert ex.review_pass(db, reviewers) is None and isinstance(_tick(db, gh), list)
+
+
+@pytest.mark.parametrize("change", ["objective", "rejected", "text", "empty", "task_key", "expires_at", "issued_by", "audit"])
+def test_a_grant_that_cannot_be_used_is_shown(host, change):
+    """Each of these ways to make a live authorization unusable is shown."""
+    db, task, gh = host
+    value = _grant(db, task)
+    row = db.get(models.ControlState, ex.KEY_PREFIX + task.key)
+    if change == "objective":
+        task.objective = "something else"
+    elif change == "rejected":
+        merge_authority.write_review("TASK-0999", SHA, "codex", {"pr": 7, "base": "e" * 40, "head": SHA, "contract": {}, "verdict": "REJECT"})
+    elif change == "audit":
+        db.query(models.AuditLog).filter_by(action="stage-c.merge-grant.issue").delete()
+    else:
+        row.value = {"text": "x", "empty": {}, "task_key": {**value, "task_key": "nope"}, "expires_at": {**value, "expires_at": "x"},
+                     "issued_by": {**value, "issued_by": 5}}[change]
+    db.commit()
+    for _ in range(2):
+        assert _tick(db, gh) == [] and gh.calls == []
+        (item,) = [i for i in _shown(db) if i["kind"] in ("merge_refused", "merge_host")]
+        assert ("changed after" if change == "objective" else "rejected this head" if change == "rejected" else
+                "not an authorization the API issued") in item["why"]
+        assert change != "rejected" or item["action"] == "Close the PR and continue in a new task"
+
+
+def test_a_call_record_that_failed_half_way_names_the_way_out(ready, monkeypatch):
+    """The ledger names the PR and head, but no call was made: the API accepts no new grant, so none is advised."""
+    db, task, gh = ready
+    record = merge_authority.record
+
+    def fails(task_key, signature, kind):
+        if kind == "called":
+            raise merge_authority.Unavailable("disk full")
+        record(task_key, signature, kind)
+    monkeypatch.setattr(merge_authority, "record", fails)
+    _grant(db, task)
+    _run(db, task, gh)
+    assert gh.calls == [] and merge_authority.calls() == {(7, SHA)}
+    (item,) = [i for i in _shown(db) if i["kind"] == "merge_refused"]
+    assert item["action"] == ex.CLOSE
 
 
 def test_founder_merge_settles_unresolved(host):

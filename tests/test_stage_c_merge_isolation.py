@@ -47,6 +47,9 @@ def test_grant_key_only_api_and_merge_host():
     holders = {n for n, svc in COMPOSE["services"].items() if "STAGE_C_MERGE_GRANT_KEY" in repr(svc)}
     assert holders == {"company-api", "company-stage-c-merge"} and "GRANT_KEY" not in DOCKERFILE
     assert holders == {n for n, svc in COMPOSE["services"].items() if "merge-authority" in repr(svc)}   # nor its ledger
+    # One ledger, from no setting: an API with another one, or none, could not withdraw what an old merge host still accepts.
+    mounts = {n: [v for v in _mounts(COMPOSE["services"][n]) if "merge-authority" in v] for n in holders}
+    assert all(v == ["/var/lib/acthelm-merge-authority:/run/stage-c-merge-authority"] for v in mounts.values()) and len(mounts) == 2
     api = COMPOSE["services"]["company-api"]      # root with default capabilities: it owns the root:10004 0750 ledger
     assert not any(api.get(k) for k in ("user", "cap_drop", "read_only")) and not re.search(r"(?m)^USER ", _stage("api"))
     assert all(not s.get("env_file") for s in COMPOSE["services"].values())             # nothing gets the whole .env

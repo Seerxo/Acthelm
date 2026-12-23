@@ -103,8 +103,9 @@ services:
       # The company's real permanent facts stay on the host; the image only carries the public template.
       - /opt/company-os/facts:/run/company-facts:ro
       # Which merge grants were issued, withdrawn or used (app/merge_authority.py): API and merge host only, NEVER the
-      # worker. A host directory root:10004 0750 with the merge host's own host/ inside: it only reads the API's. Unset: /dev/null, which is refused: no grant, no merge, and the API's /health fails.
-      - ${STAGE_C_MERGE_AUTHORITY_HOST:-/dev/null}:/run/stage-c-merge-authority
+      # worker. A host directory root:10004 0750 with the merge host's own host/ inside: it only reads the API's. One fixed path
+      # for both services; do not replace the directory while the merge host runs (runbook, step 6).
+      - /var/lib/acthelm-merge-authority:/run/stage-c-merge-authority
     networks:
       - default
       # Joined so youtube-auto can POST to http://company-api:8000/webhooks/youtube-auto
@@ -180,7 +181,7 @@ services:
     image: ${COMPANY_OS_IMAGE_WORKER:?bound image ID required}
     container_name: company-stage-c-merge
     profiles: ["stage-c-merge"]
-    # Its own uid, not the worker's/coder's 10001: no process of another service shares its uid, so nothing else can
+    # Its own uid, not the worker's/coder's 10001: no process of another service shares its uid, so no other service can
     # read the short-lived merge token in the gh call's environment or this process's memory.
     user: "10004:10004"
     restart: unless-stopped
@@ -208,8 +209,9 @@ services:
       # refused), read-only, in this service only. Unset: /dev/null, which read_key refuses.
       - ${STAGE_C_MERGE_APP_KEY_HOST:-/dev/null}:/run/secrets/stage-c-merge-app.pem:ro
       # Which merge grants were issued, withdrawn or used (app/merge_authority.py): API and merge host only, NEVER the
-      # worker. A host directory root:10004 0750 with the merge host's own host/ inside: it only reads the API's. Unset: /dev/null, which is refused: no grant, no merge, and the API's /health fails.
-      - ${STAGE_C_MERGE_AUTHORITY_HOST:-/dev/null}:/run/stage-c-merge-authority
+      # worker. A host directory root:10004 0750 with the merge host's own host/ inside: it only reads the API's. One fixed path
+      # for both services; do not replace the directory while the merge host runs (runbook, step 6).
+      - /var/lib/acthelm-merge-authority:/run/stage-c-merge-authority
     # The key is read through a DEDICATED host group, never the worker uid's own group.
     group_add:
       - "${STAGE_C_MERGE_APP_KEY_GID:-10003}"

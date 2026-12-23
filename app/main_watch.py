@@ -118,7 +118,7 @@ def acknowledge(commit: str, found: int) -> None:
 
 def accept_outcome(number: int, head: str, outcome: str, found: int) -> None:
     """The founder has seen this outcome of a merge call; ValueError when it is not the one shown. Each outcome is put away
-    on its own: a closed PR that is reopened, closed again or merged later is shown again."""
+    on its own: a closed PR that is reopened or closed again, or whose merge call completes after all, is shown again."""
     _shown(f"main_call {number} {head} {outcome} {found}")
     merge_authority.accept_outcome(number, head, outcome, found)
 
@@ -136,7 +136,7 @@ def attention(now: datetime | None = None) -> list[dict]:
     if not merge_authority.provisioned():
         return []
     now, out, unread = now or datetime.now(timezone.utc), [], None
-    for part in (_main, _tokens, _merge_loop, _review_loop):     # one unreadable record never hides what the others say
+    for part in (_main, _tokens, _merge_loop, _review_loop):     # an unreadable record hides only the parts that read it, and that is said
         try:
             out += part(now)
         except merge_authority.Unavailable as exc:
@@ -232,7 +232,7 @@ def _main(now: datetime) -> list[dict]:
                 out.append(_item(f"PR #{number} was closed, but its merge call was never proven dead",
                                  f"head {sha[:12]}: GitHub shows the PR closed and not merged. If it is reopened, the merge may "
                                  "still complete", None, "Do not reopen that PR. Then acknowledge it here; it is shown again if "
-                                 "the PR is reopened or merged", f"main_call {number} {sha} closed {merge.get('found')}"))
+                                 "the PR is reopened or this merge call still completes", f"main_call {number} {sha} closed {merge.get('found')}"))
         elif outcome == "MERGED" and merge.get("late"):
             if (number, sha, "late", merge.get("found")) not in put_away:
                 out.append(_item(f"PR #{number} was merged late", f"head {sha[:12]}, merge {str(merge.get('commit'))[:12]}: its merge call "

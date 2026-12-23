@@ -26,7 +26,7 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
    between the last read and the call, GitHub itself refuses the merge, because the branch is no longer up to date;
 4. `gh pr merge --merge --match-head-commit <head>` with only that token in its environment, bounded by `timeout`;
 5. revoke the token; read the PR again; record `improvement.merge_completed` only if GitHub says merged at that head by
-   the App's own login (history `merge_path: stage_c_merge_app`, `merged_by` the App). A timed-out call is UNKNOWN,
+   the App's own login (history `merge_path: stage_c_merge_app`, `merged_by` the App) or by the founder (`founder_github`). A timed-out call is UNKNOWN,
    never "not merged".
 
 ## What is and is not guaranteed (no atomicity across GitHub and the database)
@@ -50,7 +50,7 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
   (shown in Needs you): authorize the merge again.
 - The Desk shows the merge host's own heartbeat, from the ledger, on the Stage C page ("Merge host") without any grant:
   enabled, disabled (not enabled, or no heartbeat for 3 minutes; the line says whether it runs), paused (agents paused:
-  nothing runs, reconciliation included; read again before a grant is spent and last before the merge call, which then is
+  nothing runs but the check of `main`, reconciliation included; read again before a grant is spent and last before the merge call, which then is
   not made), cooling (an App auth failure: no MERGE token is minted for 5 minutes; reads of open attempts go on) or
   github_unreadable (its last reads failed).
 
@@ -87,7 +87,7 @@ credential (no `GH_TOKEN`; `tests/test_c6_merge_host.py::test_merge_service_has_
 | Not readable through another service's uid | the key is `root:<dedicated gid> 0440`; `read_key` refuses a key owned by its own uid, group- or world-writable modes, symlinks and the process's primary group |
 | The merge host executes no repository or model content | it reads diffs and sends them to the reviewers as text; `gh` children get PATH/HOME/LANG and the short-lived token, not the database URL or key path |
 | The key is in no image and no shared path | Dockerfile has no key; host path `/etc/acthelm/`, outside `/srv/company-coder` |
-| Profile-gated, off by default | the service has `profiles: ["stage-c-merge"]`; `ENABLE_STAGE_C_MERGE_EXECUTOR` defaults to false and is ignored without App id, installation id and key |
+| Profile-gated, off by default | the service has `profiles: ["stage-c-merge"]`; `ENABLE_STAGE_C_MERGE_EXECUTOR` defaults to false and is ignored without App id and installation id; without a usable key every token request fails, so nothing merges |
 
 Residual: root on the host, and any host process in the dedicated group, can read the key. Keep that group empty.
 
@@ -105,7 +105,7 @@ worker holding the database credential:
 | Erase an unresolved attempt, or move it to another task, to obtain a second grant | refused: a task, or a PR at a head, with a recorded merge call never gets another grant or call |
 | Hold the task's or grant's row lock while the founder revokes | the withdrawal is already in the ledger, where the merge host reads it last; the merge host's lock waits, and those of issuing and revoking in the API, end after 5 seconds and are tried again |
 | Relabel a rejected PR and head to another task | refused: a rejection counts for the head under every task |
-| Write a malformed task or grant row | that row is shown in Needs you and the others are handled. While a task's publication record is unreadable, the merge gate refuses every merge and names that task: it could be the same PR |
+| Write a malformed task or grant row | no merge follows from it, and the others are handled. A live row that is not what the API issued, or an authorization refused because the task's text or a review changed, is shown in Needs you. A worker that deletes the grant row, marks it used or withdrawn, or changes the task's status, stage or recorded head stops the merge without a warning there: the merge is then not made. While a task's publication record is unreadable, the merge gate refuses every merge and names that task: it could be the same PR |
 | Erase the warning about a token that may still be valid, or fake the merge host's heartbeat | shown anyway: both are in the ledger |
 | Write a spent grant and an open attempt, so that a merge by the App is recorded as authorized | refused by the merge host: the App counts as the merger only if the ledger recorded the call for that signed grant, under the login the merge host itself signed; shown in Needs you |
 | Break the database lock held through the merge call | a revocation still waits: it takes the ledger's own lock |
@@ -127,7 +127,7 @@ The directory is root:10004 0750 and holds the API's records: grants issued and 
 container runs as root with default capabilities; the merge host is uid 10004 and can only read there, so it can neither
 change such a record nor occupy its name. Its own records and state are in `host/` (10004:10004 0700) inside it, where a grant
 or an answer does not count. The outer directory is refused when it has another owner or others can write it, and so is a
-missing `host/`: `/health` then fails.
+missing `host/`: an API that starts then stays unhealthy, and if it breaks later the Desk says so in Needs you.
 `tests/test_merge_ledger_ownership.py` proves this with both real users in CI.
 Issuing, revoking and the merge call each hold the ledger's lock, taken before any row lock, until their database half is committed; a revocation is written to the ledger
 once before it waits for that lock, and again under it.
@@ -183,10 +183,10 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
 3. BEFORE the release that ships the merge authority ledger is applied: create the directory,
    `sudo install -d -o root -g 10004 -m 0750 /var/lib/acthelm-merge-authority`,
    `sudo install -d -o 10004 -g 10004 -m 0700 /var/lib/acthelm-merge-authority/host`, and add to the host `.env`:
-   `STAGE_C_MERGE_AUTHORITY_HOST=/var/lib/acthelm-merge-authority` and `STAGE_C_MERGE_GRANT_KEY` (random, at least 32
+   `STAGE_C_MERGE_GRANT_KEY` (random, at least 32
    characters, never shown to an agent; created on the host in one step:
    `sudo sh -c 'umask 077; grep -q "^STAGE_C_MERGE_GRANT_KEY=" <env file> || echo "STAGE_C_MERGE_GRANT_KEY=$(openssl rand -hex 32)" >> <env file>'`).
-   That release's deploy gives both to `company-api`. Never recreate `company-api` by hand for this: its environment and
+   The path is fixed in `docker-compose.yml` for both services. That release's deploy gives directory and key to `company-api`. Never recreate `company-api` by hand for this: its environment and
    mounts are part of the recorded production identity, so the next release would be BLOCKED. Changing the key (which
    voids unspent grants, and leaves the merge of a still open attempt to your own review) therefore also goes with a release. The merge host is not part of that identity: then add
    `STAGE_C_MERGE_APP_ID`, `STAGE_C_MERGE_APP_INSTALLATION_ID`,
@@ -221,9 +221,11 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    another than its own, and the Desk says so (`merge_host_other_release`). It still records merges already made and checks
    `main`. An authorization given before the release is withdrawn in the ledger when the new API starts, so the old host cannot
    use it either: authorize again. Every start of the API does this, and `/health` answers 503 until it is done and no merge
-   call is under way, so a release is accepted only after it. Without the ledger (`STAGE_C_MERGE_AUTHORITY_HOST` unset, or not a
-   directory) nothing can be withdrawn, so `/health` stays 503: the ledger is required even while merging is off. Stop the merge
-   host before you ever point that setting to another directory: what it still has mounted is not withdrawn there.
+   call is under way, so a release is accepted only after it. Without the ledger nothing can be withdrawn,
+   so `/health` stays 503: the directory is required even while merging is off. Never delete, replace or restore the directory
+   while the merge host runs: it would keep the old one, where a new API can withdraw nothing. Stop `company-stage-c-merge` also
+   before a release that returns to code without this ledger, and while the API is down for longer: until an API starts, an
+   authorization stays usable to its expiry (at most 30 minutes).
 
 ## Known limits (accepted for V1)
 

@@ -157,6 +157,15 @@ def test_frontend_tests_run_in_exactly_one_place():
         assert step in frontend
 
 
+def test_the_desk_build_in_git_stays_frozen():
+    """A local `npm run build` changes it; committed, frontend.yml fails and the release diff grows by megabytes."""
+    import hashlib
+    from pathlib import Path
+    build = Path(__file__).resolve().parents[1] / "app/static/desk.html"
+    assert hashlib.sha256(build.read_bytes()).hexdigest() == "2b78214313e06587bf16a78ed2c6be4c49159805b24e815cfc0cf5fbd176479a", (
+        "restore app/static/desk.html from the last commit where this test passed; only desk/bundle.sha256 follows a new build")
+
+
 CIRCLE = {"login": "circleci-app[bot]", "id": 127350680}
 CONTEXTS = ("ci/circleci: python-tests", "ci/circleci: frontend-tests")
 

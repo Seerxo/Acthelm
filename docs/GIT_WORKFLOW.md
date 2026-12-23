@@ -82,7 +82,7 @@ private self-hosted CI as the normal engineering path.
    Cleanup failures are warnings. The merge is already complete.
 4. Set `MERGE_PR_DELETE_BRANCH=0` to keep a branch on purpose.
 5. Stage C task PRs can also be merged from the Desk (C6, `ENABLE_STAGE_C_MERGE_EXECUTOR`, off by default). The
-   verified founder issues a merge grant for one task at exactly the READY_TO_MERGE head, typed twice
+   verified founder issues a merge grant for one task at exactly the READY_TO_MERGE head, typed again
    (`POST /tasks/{key}/merge`, at most 30 minutes, audited, spent once; revocable by the founder or a host operator).
    `app/stage_c_merge_executor.py` then runs the same merge gate as `merge-pr` (independent review of that head,
    reviewer not the coder, CI on the exact head, delivery evidence), spends the grant, re-checks, and merges with

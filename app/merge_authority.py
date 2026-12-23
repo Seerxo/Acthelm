@@ -76,8 +76,8 @@ def _open(host: bool = False) -> int:
 
 
 def provisioned() -> bool:
-    """False when no host directory is configured: unset, or the /dev/null device compose mounts then. Anything else that
-    is not a readable directory is a broken ledger, which the other functions report."""
+    """False when no directory is configured (unset, or a device such as /dev/null), as in development. Anything else that is
+    not a readable directory is a broken ledger, which the other functions report. docker-compose.yml always mounts one."""
     path = os.environ.get(DIR_ENV)
     try:
         return bool(path) and not stat.S_ISCHR(os.stat(path).st_mode)
@@ -218,8 +218,9 @@ def withdraw(task_key: str) -> bool:
 
 
 def withdraw_unused() -> int:
-    """Void every grant of every task that has no record of its merge call. The API asks for it when it starts: no
-    authorization outlives the API process that gave it, so a merge host a release left running cannot use an old one.
+    """Void every grant of every task that has no record of its merge call. The API asks for it when it starts, so
+    that no authorization given before is usable once this returns. Until then, and while no API runs, a merge host can still
+    use one that has not expired.
     As in a revocation, first without waiting, so that a host still waiting for the lock sees it at its last check, then
     under the lock: when this returns, no merge call is under way and no unused grant is left."""
     early = _void_unused()

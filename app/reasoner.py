@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from app import liveness, providers
 
-MAX_BODY = 2_000_000          # the callers bound what they send below this
+MAX_BODY = 2_000_000          # a larger request is refused: no answer, so no approval
 MAX_TIMEOUT_S = 1800
 MAX_TURNS = 20
 # No served liveness probe for this long: exit so docker restarts the reasoner (app/liveness.py).

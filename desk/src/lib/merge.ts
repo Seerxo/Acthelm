@@ -60,7 +60,7 @@ export const reviewProblem = (e: MergeEvidence | null | undefined, head: string 
       if (e.host === "paused") return "Agents are paused: the merge host reviews this head when they are resumed."
       return "Waiting for the merge host's own reviews of this head."
     case "merge_review_rejected": return "A reviewer rejected this head: it cannot be merged. Close the PR and continue in a new task."
-    case "merge_review_changed": return "The task's objective, criteria or PR changed after the review."
+    case "merge_review_changed": return "The task's objective, criteria or PR changed after the review: restore them, or close the PR and continue in a new task."
     default: return "The merge authority records cannot be read."
   }
 }
@@ -88,7 +88,7 @@ export const mainCall = (evidence: unknown): MainCall | null => {
 
 /** What the founder confirms for each outcome, before it is sent. */
 export const CALL_SEEN: Record<MainCall["outcome"], string> = {
-  closed: "Do this only after you saw on GitHub that the PR is closed and not merged. The warning comes back if it is reopened or merged.",
+  closed: "Do this only after you saw on GitHub that the PR is closed and not merged. The warning comes back if it is reopened, or if this merge call still completes.",
   other_base: "Do this only after you reviewed that merge on GitHub. A later push of it to main is still reported.",
   late: "Do this only after you reviewed that merge on GitHub, and reverted it there if you did not want it.",
 }
@@ -117,7 +117,7 @@ export const hostTone = (h: MergeHostView): Tone => {
 /** The panel's one line on what it is for now. */
 export const mergeIntro = (head: string | null, unsettled: boolean): string => unsettled
   ? `An earlier merge of this task needs you (see Needs you).${head === null ? " No new merge can be authorized here." : ""}`
-  : head === null ? "No head of this task is ready to merge." : "Authorizes the merge of exactly this head. Nothing merges without it."
+  : head === null ? "No head of this task is ready to merge." : "Authorizes the merge of exactly this head. The merge host merges nothing without it."
 
 /** What the founder's last action here did. It is about one head: another head, or the end of the authorization, ends
  *  it. The outcome of a revocation stays when the task then has no ready head (a retired attempt). */
@@ -134,7 +134,7 @@ export interface MergeGrant { task: string; state: string; head_sha: string; exp
 export const nextStep = (g: Pick<MergeGrant, "executor" | "expires_at">): string => {
   const until = `Merge authorized until ${when(g.expires_at)}`
   switch (g.executor) {
-    case "enabled": return `${until}. The merge host merges it within a minute if the merge gate still passes; a refusal is shown under Needs you.`
+    case "enabled": return `${until}. The merge host tries it on its next passes, usually within a minute; a refusal is shown under Needs you.`
     case "paused": return `${until}, but agents are paused: nothing merges until they are resumed.`
     case "cooling": return `${until}. The merge App failed to authenticate; the host retries in a few minutes.`
     case "github_unreadable": return `${until}, but the merge host cannot read GitHub: nothing merges until it can.`
