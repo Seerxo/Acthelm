@@ -247,6 +247,8 @@ class ClaudeCodeProvider(Provider):
         return res
 
     def _run_once(self, prompt, schema, *, cwd, timeout_s, max_turns, environ):
+        # An exception in _ask is not caught here or in run(): the reasoner then sends no answer, and RemoteProvider counts
+        # that as a lost one (tests/test_reasoner.py).
         said: list[str] = []
         res = self._ask(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns, environ=environ, said=said)
         res.answer_lost = res.output is None and any(_answered(out, schema) for out in said)

@@ -2,12 +2,13 @@
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from app import enums, merge_authority, merge_review, models, stage_c_merge_app, stage_c_merge_executor as ex
+from app import enums, merge_authority, merge_review, models, schemas, stage_c_merge_app, stage_c_merge_executor as ex
 from tests.test_founder_authorization import ASSERT, CALLERS, FID, _c, _founder, env  # noqa: F401 (fixture)
 from tests.test_stage_c_merge_gate import MERGE, SHA, _ready, _same_repository_publishing  # noqa: F401 (fixture)
 from tests.test_c6_merge import (  # noqa: F401 (fixtures)
@@ -402,6 +403,31 @@ def test_a_pause_before_the_call_stops_the_call_and_withdraws_every_grant(ready,
     assert r.status_code == 503 and "Agents are paused, but a merge call may still be under way" in r.json()["detail"]
     from app import control, main
     assert control.agents_paused(next(main.app.dependency_overrides[main.get_db]()))
+
+
+def test_an_authorization_that_waited_through_a_pause_and_a_resume_is_refused(ready, monkeypatch):
+    """All on one database: the API's own route pauses and resumes while the request waits."""
+    from app import control, main
+    db, task, _ = ready
+    monkeypatch.setattr(ex, "_REVOKED", {})
+    arrived = time.monotonic()
+
+    def agents(paused):
+        return main.control_agents(schemas.AgentExecutionControl(paused=paused, actor="founder", reason="test"), db, request=None)
+    monkeypatch.setattr(main.approval_identity, "principal_of", lambda r: SimpleNamespace(id=FID))
+    monkeypatch.setattr(main.approval_identity, "require_founder", lambda r: SimpleNamespace(id=FID))
+    assert agents(True)["paused"] is True
+    with pytest.raises(ValueError, match="agents are paused"):
+        _grant(db, task)
+    assert agents(False)["paused"] is False
+    with pytest.raises(ValueError, match="paused or resumed, while this request waited"):
+        _grant(db, task, received=arrived)
+    assert _grant(db, task) and ex.grant_denial(db, task, SHA) is None                 # a new decision after the resume
+    arrived = time.monotonic()                                                         # between a slow resume and this pause
+    assert agents(True)["paused"] is True
+    control.set_agents_paused(db, False, actor=FID, reason="the slow resume, stored last")
+    with pytest.raises(ValueError, match="paused or resumed, while this request waited"):
+        _grant(db, task, received=arrived)
 
 
 def _stop(db, monkeypatch, capsys):

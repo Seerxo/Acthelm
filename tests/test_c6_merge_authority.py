@@ -557,7 +557,7 @@ def test_a_waiting_authorization_is_refused_after_a_revocation(ready):
     db, task, gh = ready
     clicked = time.monotonic()
     assert ex.revoke_grant(db, task.key, actor=FID) is False              # nothing issued yet, and reported so
-    with pytest.raises(ValueError, match="revoked while this request waited"):
+    with pytest.raises(ValueError, match="revoked, .* while this request waited"):
         _grant(db, task, received=clicked)
     assert merge_authority.records(task.key) == set()                     # refused before anything is recorded
     assert _run(db, task, gh)["outcome"] == "NO_AUTHORITY" and gh.calls == []
@@ -580,7 +580,7 @@ def test_a_click_while_a_revocation_waits_for_the_ledger_is_refused(ready, monke
     with monkeypatch.context() as m:
         m.setattr(merge_authority, "lock", waits)
         ex.revoke_grant(db, task.key, actor=FID)
-    with pytest.raises(ValueError, match="revoked while this request waited"):
+    with pytest.raises(ValueError, match="revoked, .* while this request waited"):
         _grant(db, task, received=clicks[0])
     assert _run(db, task, gh)["outcome"] == "NO_AUTHORITY" and gh.calls == []
 
@@ -601,7 +601,7 @@ def test_a_revocation_that_gave_up_waiting_still_ends_a_stalled_authorization(re
                 ex.revoke_grant(db, task.key, actor=FID)
         return record(*a, **k)
     monkeypatch.setattr(ex.audit, "record", stalls)
-    with pytest.raises(ValueError, match="revoked while this request waited"):
+    with pytest.raises(ValueError, match="revoked, .* while this request waited"):
         _grant(db, task)
     assert refused == [1] and {kind for _, kind in merge_authority.records(task.key)} == {"issued", "void"}
     assert _run(db, task, gh)["outcome"] != "MERGED" and gh.calls == []

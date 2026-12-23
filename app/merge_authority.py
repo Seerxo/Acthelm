@@ -7,7 +7,7 @@ are not changed or removed by this code; that one exists is the statement:
   <task>.<grant signature>.void     withdrawn (API), or refused after the spend without a call (merge host)
   <task>.<grant signature>.spent    the merge host used the grant up; written before the database says so
   <task>.<grant signature>.called   written before the merge call: a merge of this task may have been requested (merge host;
-                                    the API copies it when it starts)
+                                    the API copies it when it starts or agents are paused)
   pr-<number>.<head>.called         written before it: the PR and head that call names
   pr-<number>.<head>.<outcome>-<found>.seen   the founder has seen that outcome of this call: closed, other_base, late (API)
   main.<commit>.<found>.acknowledged          the founder reviewed that commit on main (API). <found>: when it was found
@@ -219,7 +219,7 @@ def withdraw(task_key: str) -> bool:
 
 
 def withdraw_unused() -> int:
-    """Void every grant of every task that has no record of its merge call. The API asks for it when it starts, so
+    """Void every grant of every task that has no record of its merge call. The API asks for it when it starts and when agents are paused, so
     that no authorization given before is usable once this returns. Until then, and while no API runs, a merge host can still
     use one that has not expired.
     As in a revocation, first without waiting, so that a host still waiting for the lock sees it at its last check, then

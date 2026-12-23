@@ -186,14 +186,20 @@ def _bound_locks(db: Session) -> None:
 
 
 _REVOKED: dict[str, float] = {}      # task key -> time.monotonic() of its last revocation. The API, which alone issues and revokes, is one process
+_ALL = "*"                            # in _REVOKED: every task, when agents were paused or resumed (POST /control/agents)
 
 
-_MEANWHILE = ("the merge authorization of this task was revoked while this request waited; nothing was authorized. Authorize it "
-              "again if you still want the merge")
+_MEANWHILE = ("the merge authorization of this task was revoked, or agents were paused or resumed, while this request waited; "
+              "nothing was authorized. Authorize it again if you still want the merge")
 
 
 def _revoked_since(task_key: str, received: float) -> bool:
-    return _REVOKED.get(task_key, received - 1) >= received
+    return any(_REVOKED.get(k, received - 1) >= received for k in (task_key, _ALL))
+
+
+def agents_switched() -> None:
+    """Agents are being paused or resumed: an authorization that arrived before this is refused, also after a later resume."""
+    _REVOKED[_ALL] = time.monotonic()
 
 
 def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founder: str, ttl: timedelta = timedelta(minutes=15),
@@ -380,8 +386,8 @@ def _revoke_row(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
 SIGNATURE_INVALID = "merge_grant_signature_invalid"
 OTHER_RELEASE = "merge_host_other_release"             # a release does not recreate the merge host: it merges nothing until then
 _ALTERED = "the merge authority ledger says otherwise than the database: the database record may have been altered"
-_WITHDRAWN = ("this authorization was withdrawn: the API started again after it was given, as in every release, or the database "
-              "record was altered. Authorize the merge again")
+_WITHDRAWN = ("this authorization was withdrawn: after it was given, agents were paused or the API started again (as in every release), "
+              "or the database record was altered. Authorize the merge again")
 _USED = ("the merge authority ledger says this authorization was used: the merge host stopped while using it, or the database "
          "record was altered. Unless a merge call is on record, authorize the merge again")
 UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify: it was not written by the API, or the API "

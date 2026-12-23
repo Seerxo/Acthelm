@@ -1364,6 +1364,7 @@ def control_agents(body: schemas.AgentExecutionControl,
     and stays open to every authorized caller; RESUMING lifts the kill switch and needs the verified founder.
     The audit actor is the verified principal, never `body.actor`."""
     who = approval_identity.principal_of(request) if body.paused else approval_identity.require_founder(request)
+    stage_c_merge_executor.agents_switched()             # first: an authorization that waits by now is refused, whatever is stored last
     try:
         out = control.set_agents_paused(db, body.paused, actor=who.id,
                                         reason=body.reason + ("" if body.actor == who.id else f" [claimed actor: {body.actor[:60]}]"))
