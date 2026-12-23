@@ -208,7 +208,8 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    up to date before merging" and has an EMPTY bypass list. GitHub, not this code, refuses a merge once `main` has moved;
    without the rule the merge host merges nothing. Check it:
    `gh api repos/Seerxo/Acthelm/rules/branches/main --jq '.[] | select(.type == "required_status_checks")'` must show
-   `strict_required_status_checks_policy: true` and at least one check, and for its `ruleset_id`
+   `strict_required_status_checks_policy: true` and all three checks `python-tests`, `frontend-tests` and `trufflehog` (the host itself
+   refuses only a rule without any check; GitHub enforces the ones named here at the moment of the merge), and for its `ruleset_id`
    `gh api repos/Seerxo/Acthelm/rulesets/<id> --jq '[.enforcement, .bypass_actors, .current_user_can_bypass]'` must show
    `active`, `[]` and `never`. The App must never be a bypass actor of THAT ruleset: the merge host then merges nothing.
    GitHub shows the list itself only to an administrator. A separate ruleset may let only the App update `main`.
