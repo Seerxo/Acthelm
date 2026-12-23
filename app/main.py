@@ -968,6 +968,22 @@ def accept_main_baseline(body: schemas.MainBaseline, request: Request, db: Sessi
     return {"accepted": body.head}
 
 
+@app.post("/main-watch/closed")
+def accept_closed_call(body: schemas.MainClosedCall, request: Request, db: Session = Depends(get_db)) -> dict:
+    """The founder has seen that the PR of a merge call is closed, not merged. It settles nothing about the merge."""
+    who = approval_identity.require_founder(request)
+    try:
+        main_watch.accept_closed(body.pr, body.head)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    except merge_authority.Unavailable as e:
+        raise HTTPException(503, str(e))
+    audit.record(db, actor=who.id, action="main-watch.closed", entity_type="commit", entity_key=body.head,
+                 reason=f"PR #{body.pr} closed, not merged")
+    db.commit()
+    return {"seen_closed": body.pr}
+
+
 @app.post("/tasks/{key}/merge", status_code=202)
 def merge_task(key: str, body: schemas.MergeRequest, request: Request, db: Session = Depends(get_db)) -> dict:
     """C6: the verified founder authorizes the merge of ONE Stage C task's PR at exactly `head_sha` (typed twice, like

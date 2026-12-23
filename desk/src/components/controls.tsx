@@ -265,24 +265,26 @@ export function MarkReady({ taskKey, status, codeWrite, note }: { taskKey: strin
   </>
 }
 
-/** The founder's answer to a main-watch warning (Needs you): a commit they reviewed, or main's current head as the new
- *  start. It is recorded and cannot be taken back, so the exact commit is shown before it is sent. */
-export function AnswerMainWatch({ commit, base }: { commit: string | null; base: { checked: string; head: string } | null }) {
+/** The founder's answer to a main-watch warning (Needs you): a commit they reviewed, main's current head as the new
+ *  start, or a merge call whose PR is closed. It is recorded and cannot be taken back, so the exact commit is shown before it is sent. */
+export function AnswerMainWatch({ commit, base, closed }: { commit: string | null; base: { checked: string; head: string } | null; closed: { pr: number; head: string } | null }) {
   const { act } = useDesk()
   const [busy, setBusy] = useState(false)
-  const sha = commit ?? base?.head ?? ""
+  const sha = commit ?? base?.head ?? closed?.head ?? ""
   const send = () => {
     setBusy(true)
     void (commit !== null ? act("/main-watch/acknowledge", { commit }, `Commit ${commit} acknowledged`)
+      : closed !== null ? act("/main-watch/closed", closed, `PR #${closed.pr} acknowledged as closed`)
       : act("/main-watch/baseline", base, `Head ${sha.slice(0, 12)} accepted`)).finally(() => setBusy(false))
   }
   return (
-    <Confirm title={commit !== null ? "Acknowledge this commit?" : "Accept this head of main?"} action={commit !== null ? "Acknowledge" : "Accept head"} onConfirm={send}
+    <Confirm title={commit !== null ? "Acknowledge this commit?" : closed !== null ? `Acknowledge that PR #${closed.pr} is closed?` : "Accept this head of main?"} action={base === null ? "Acknowledge" : "Accept head"} onConfirm={send}
       description={<><p>{commit !== null ? "Do this only after you reviewed the commit on GitHub. The warning about it does not come back."
+        : closed !== null ? "Do this only after you saw on GitHub that the PR is closed and not merged. The warning comes back if it is reopened or merged."
         : "Do this only after you reviewed every commit on main since the last checked one. Checks of main go on from this head."}</p>
         <p className="font-mono text-xs break-all text-foreground">{sha}</p></>}>
       <Button size="sm" variant="outline" disabled={busy} className="h-8 px-2.5 text-xs">{busy ? <Loader2 className="animate-spin" /> : <Check />}
-        {commit !== null ? "Acknowledge" : "Accept head"}</Button>
+        {base === null ? "Acknowledge" : "Accept head"}</Button>
     </Confirm>
   )
 }

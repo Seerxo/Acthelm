@@ -68,8 +68,41 @@ def test_a_call_github_does_not_show_is_shown(ledger):
     assert "not read yet" in main_watch.attention(NOW)[0]["why"]
     main_watch.run(GitHub([sha(1)], {7: {"head": sha(70), "state": "open"}}), BOT, NOW)
     assert "OPEN" in main_watch.attention(NOW)[0]["why"]
-    main_watch.run(GitHub([sha(1)], {7: {"head": sha(70)}}), BOT, NOW)
+
+
+def test_a_closed_pr_stays_shown_until_the_founder_has_seen_it(ledger):
+    """Closed is not settled: the PR can be reopened and the request may still complete. The ledger alone must say so."""
+    merge_authority.record_call(7, sha(70))
+    closed, opened = {7: {"head": sha(70)}}, {7: {"head": sha(70), "state": "open"}}
+    with pytest.raises(ValueError):
+        main_watch.accept_closed(7, sha(70))                                                 # not read yet
+    main_watch.run(GitHub([sha(1)], opened), BOT, NOW)
+    with pytest.raises(ValueError):
+        main_watch.accept_closed(7, sha(70))
+    main_watch.run(GitHub([sha(1)], closed), BOT, NOW)
+    assert [i["kind"] for i in main_watch.attention(NOW)] == [f"main_closed 7 {sha(70)}"]
+    for other in ((8, sha(70)), (7, sha(71))):
+        with pytest.raises(ValueError):
+            main_watch.accept_closed(*other)
+    main_watch.accept_closed(7, sha(70))
+    assert _titles() == [] and merge_authority.calls() == {(7, sha(70))} and merge_authority.acknowledged() == set()
+    main_watch.run(GitHub([sha(1)], opened), BOT, NOW)
+    assert "OPEN" in main_watch.attention(NOW)[0]["why"]                                      # reopened: shown again
+    merge = sha(2 << 120)
+    main_watch.run(GitHub([merge, sha(1)], {7: {"merge": merge, "by": BOT, "head": sha(70)}}), BOT, NOW)
+    item = main_watch.attention(NOW)[0]
+    assert "after you had seen it closed" in item["title"] and item["kind"] == f"main_change {merge[:12]}"
+    merge_authority.acknowledge(merge[:12])
     assert _titles() == []
+
+
+def test_seeing_a_closed_pr_hides_no_push_of_its_head(ledger):
+    head = sha(70 << 120)
+    merge_authority.record_call(7, head)
+    main_watch.run(GitHub([sha(1)], {7: {"head": head}}), BOT, NOW)
+    main_watch.accept_closed(7, head)
+    main_watch.run(GitHub([head, sha(1)], {7: {"head": head}}), BOT, NOW)
+    assert _titles() == ["main changed outside an authorized merge"]
 
 
 def test_a_check_that_stopped_or_fails_is_shown(ledger):

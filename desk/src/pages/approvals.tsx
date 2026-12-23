@@ -1,7 +1,7 @@
 // The founder's one decision inbox. First the approvals the Desk can decide here (POST /approvals/{key}); then every
 // other thing that needs the founder (needs_you), each with the place it is resolved. Opening never approves; HIGH and
 // CRITICAL grants need the verified founder session (the API refuses others) and a typed confirmation.
-import { mainBaseline, mainChange } from "@/lib/merge"
+import { mainBaseline, mainChange, mainClosed } from "@/lib/merge"
 import { CircleCheck, ShieldAlert } from "lucide-react"
 import type { Approval, Need, Tone } from "@/lib/api"
 import { ago, humanize, humanizeTokens, when } from "@/lib/format"
@@ -59,7 +59,8 @@ function NeedRow({ n }: { n: Need }) {
   )
   const commit = mainChange(n.evidence)
   const base = mainBaseline(n.evidence)
-  const control = retry !== null ? <RetryDelivery eventId={retry} compact /> : commit !== null || base !== null ? <AnswerMainWatch commit={commit} base={base} /> : null
+  const closed = mainClosed(n.evidence)
+  const control = retry !== null ? <RetryDelivery eventId={retry} compact /> : commit !== null || base !== null || closed !== null ? <AnswerMainWatch commit={commit} base={base} closed={closed} /> : null
   if (control === null) return row
   // The control sits beside the row (a button inside the row's button would be invalid and unreachable).
   return <div className="flex items-center gap-2 pr-3 max-sm:flex-wrap max-sm:pb-3 max-sm:pl-11"><div className="min-w-0 flex-1 max-sm:-ml-11 max-sm:basis-[calc(100%+2.75rem)]">{row}</div>{control}</div>

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { canAuthorize, mainBaseline, mainChange, hostLabel, reviewProblem, mergeBody, mergeNeedsYou, nextStep, readyHead, revokeOutcome, type MergeEvidence } from "./merge.ts"
+import { canAuthorize, mainBaseline, mainChange, mainClosed, hostLabel, reviewProblem, mergeBody, mergeNeedsYou, nextStep, readyHead, revokeOutcome, type MergeEvidence } from "./merge.ts"
 
 const H = "a".repeat(40)
 const ctx = (stage: string, commit: unknown = H) => ({ improvement: { stage, history: [
@@ -82,6 +82,12 @@ test("a new baseline names both exact commits", () => {
   assert.deepEqual(mainBaseline(`main_baseline ${c} ${H}`), { checked: c, head: H })
   for (const x of ["main_watch", `main_change ${H.slice(0, 12)}`, `main_baseline ${c}`, `main_baseline None ${H}`, null])
     assert.equal(mainBaseline(x), null)
+})
+
+test("a closed merge call names its PR and exact head", () => {
+  assert.deepEqual(mainClosed(`main_closed 7 ${H}`), { pr: 7, head: H })
+  for (const x of ["main_watch", `main_closed ${H}`, `main_closed 0 ${H}`, `main_closed 7 ${H.slice(0, 12)}`, `main_baseline ${H} ${H}`, null])
+    assert.equal(mainClosed(x), null)
 })
 
 test("the merge host line never calls a stopped or unproven host ready", () => {

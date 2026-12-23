@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app import enums, merge_authority, merge_review, models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_gate as gate
 from tests.test_founder_authorization import ASSERT, CALLERS, FID, _c, _founder, env  # noqa: F401 (fixture)
@@ -2294,6 +2295,21 @@ def test_accept_baseline_route_is_the_founders(env):   # noqa: F811
     assert _founder().post("/main-watch/baseline", json={**body, "head": "c" * 40}, headers=ASSERT).status_code == 409
     assert _founder().post("/main-watch/baseline", json=body, headers=ASSERT).status_code == 200
     assert merge_authority.baselines("a" * 40) == {"b" * 40}
+
+
+def test_a_closed_call_is_put_away_by_the_founder_only(env):   # noqa: F811
+    body = {"pr": 7, "head": "a" * 40}
+    merge_authority.record_call(7, "a" * 40)
+    merge_authority.write_state({"merges": {f"7.{'a' * 40}": {"state": "CLOSED"}}})
+    for label, headers, host in CALLERS:
+        assert _c(host=host).post("/main-watch/closed", json=body, headers=headers).status_code in (401, 403), label
+    assert _founder().post("/main-watch/closed", json={**body, "pr": 8}, headers=ASSERT).status_code == 409
+    assert _founder().post("/main-watch/closed", json={**body, "head": "a" * 12}, headers=ASSERT).status_code == 422
+    assert merge_authority.closed() == set()
+    assert _founder().post("/main-watch/closed", json=body, headers=ASSERT).status_code == 200
+    assert merge_authority.closed() == {(7, "a" * 40)}
+    with Session(env[0]) as db:
+        assert db.scalar(select(models.AuditLog.entity_key).where(models.AuditLog.action == "main-watch.closed")) == "a" * 40
 
 
 def test_malformed_database_rows_keep_the_ledger_warnings(ready, monkeypatch):

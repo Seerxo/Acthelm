@@ -75,6 +75,12 @@ export const mainBaseline = (evidence: unknown): { checked: string; head: string
   return m ? { checked: m[1], head: m[2] } : null
 }
 
+/** The merge call a "closed, but never proven dead" warning names, so the founder can put exactly that one away. */
+export const mainClosed = (evidence: unknown): { pr: number; head: string } | null => {
+  const m = typeof evidence === "string" ? /^main_closed ([1-9][0-9]{0,8}) ([0-9a-f]{40})$/.exec(evidence) : null
+  return m ? { pr: Number(m[1]), head: m[2] } : null
+}
+
 export type MergeHostView = { state: MergeHostState | "UNKNOWN"; running: boolean | null; github_read: "ok" | "failed" | null }
 
 /** The merge host's own heartbeat in one line. "disabled" and still running is what the setup check expects before enabling. */

@@ -332,6 +332,12 @@ class MainBaseline(BaseModel):
     head: str = Field(pattern=r"^[0-9a-f]{40}$")
 
 
+class MainClosedCall(BaseModel):
+    """A merge call whose PR the last check showed closed and not merged."""
+    pr: int = Field(ge=1, le=999_999_999)
+    head: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
 class MergeRequest(BaseModel):
     """The founder's merge authority for exactly one head: the head, and the same head typed again (merge-pr's prompt)."""
     head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")

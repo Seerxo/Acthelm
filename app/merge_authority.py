@@ -8,6 +8,7 @@ are not changed or removed by this code; that one exists is the statement:
   <task>.<grant signature>.spent    the merge host used the grant up; written before the database says so
   <task>.<grant signature>.called   written before the merge call: a merge of this task may have been requested
   pr-<number>.<head>.called         written before it: the PR and head that call names
+  pr-<number>.<head>.closed         the founder has seen that this call's PR is closed, not merged (API)
   main.<commit>.acknowledged        the founder reviewed that commit on main (API)
   main.<checked>.<head>.baseline    the founder accepted <head> as main after the checked commit <checked> (API)
 These are JSON written by the merge host, and their content counts:
@@ -37,6 +38,7 @@ _REVIEW = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.(claude|codex)\.review$")
 _TRY = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.review-try$")
 MAX_REVIEW = 256 * 1024
 _CALL = re.compile(r"^pr-(\d{1,9})\.([0-9a-f]{40})\.called$")
+_CLOSED = re.compile(r"^pr-(\d{1,9})\.([0-9a-f]{40})\.closed$")
 STATE, HOST_STATE, REVIEWS_STATE = "main.state", "host.state", "reviews.state"
 _TOKEN = re.compile(r"^token\.([0-9a-f]{16})$")
 _ACK = re.compile(r"^main\.([0-9a-f]{12})\.acknowledged$")
@@ -91,6 +93,21 @@ def calls() -> set[tuple[int, str]]:
     try:
         found = (_CALL.fullmatch(name) for name in os.listdir(fd))
         return {(int(m[1]), m[2]) for m in found if m}
+    except OSError as exc:
+        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+
+
+def accept_closed(number: int, head: str) -> None:
+    _create(f"pr-{number}.{head}.closed", _CLOSED)
+
+
+def closed() -> set[tuple[int, str]]:
+    """The calls whose closed PR the founder has seen. It proves nothing about the merge: a closed PR can be reopened."""
+    fd = _open()
+    try:
+        return {(int(m[1]), m[2]) for m in map(_CLOSED.fullmatch, os.listdir(fd)) if m}
     except OSError as exc:
         raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
     finally:

@@ -89,6 +89,15 @@ def accept(checked: str, head: str) -> None:
     merge_authority.accept_baseline(checked, head)
 
 
+def accept_closed(number: int, head: str) -> None:
+    """The founder has seen that the PR of this merge call is closed, not merged: only while the last check says so, or
+    ValueError. What GitHub shows later (reopened, merged) is shown again."""
+    merge = ((merge_authority.read_state() or {}).get("merges") or {}).get(f"{number}.{head}") or {}
+    if (number, head) not in merge_authority.calls() or merge.get("state") != "CLOSED":
+        raise ValueError("the last check did not show that pull request closed; reload and review it again")
+    merge_authority.accept_closed(number, head)
+
+
 def _item(title, why, since, action, kind="main_watch", task=None) -> dict:
     return {"task": task, "kind": kind, "title": title, "why": why, "since": since, "action": action}
 
@@ -180,6 +189,7 @@ def _main(now: datetime) -> list[dict]:
                          "commits to follow. Nothing on main is checked until you accept that head", state.get("failed_at"),
                          "Review every commit on main since the last checked one on GitHub, then accept the head here",
                          f"main_baseline {state.get('head')} {state['unlinked']}"))
+    closed = merge_authority.closed()
     for number, sha in sorted(made):
         merge = (state.get("merges") or {}).get(f"{number}.{sha}") or {}
         outcome = merge.get("state")
@@ -187,8 +197,20 @@ def _main(now: datetime) -> list[dict]:
             if (commit := str(merge.get("commit"))[:12]) not in seen:
                 out.append(_item(f"PR #{number} was merged into another branch than main", f"head {sha[:12]}, merge {commit}",
                                  merge.get("at"), "Review that merge on GitHub, then acknowledge it here", f"main_change {commit}"))
+        elif outcome == "CLOSED":
+            # It can be reopened, and the request may still complete: only the founder can put this away.
+            if (number, sha) not in closed:
+                out.append(_item(f"PR #{number} was closed, but its merge call was never proven dead",
+                                 f"head {sha[:12]}: GitHub shows the PR closed and not merged. If it is reopened, the merge may "
+                                 "still complete", None, "Do not reopen that PR. Then acknowledge it here; it is shown again if "
+                                 "the PR is reopened or merged", f"main_closed {number} {sha}"))
+        elif outcome == "MERGED" and (number, sha) in closed:
+            if (commit := str(merge.get("commit"))[:12]) not in seen:
+                out.append(_item(f"PR #{number} was merged after you had seen it closed", f"head {sha[:12]}, merge {commit}",
+                                 merge.get("at"), "Review that merge on GitHub; revert it there if unwanted, then acknowledge it "
+                                 "here", f"main_change {commit}"))
         # Merged at another head: that PR is final, so this call can no longer land; main_guard judged the merge itself.
-        elif outcome not in ("MERGED", "MERGED_OTHER_HEAD", "CLOSED"):
+        elif outcome not in ("MERGED", "MERGED_OTHER_HEAD"):
             out.append(_item(f"PR #{number}: a merge may have been requested and GitHub does not show it",
                              f"head {sha[:12]}: {outcome or 'not read yet'}", None, "Check the PR on GitHub"))
     return out
