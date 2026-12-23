@@ -206,7 +206,7 @@ def desk() -> HTMLResponse:
 
     Still one self-contained file with no CDN, so serving needs no pipeline (§104). Its
     source is `desk/` (React + shadcn/ui, founder request 2026-10-05); `npm run build` there
-    writes this file inside the image, which is not built unless it matches desk/bundle.sha256.
+    rewrites this file and CI fails if the committed file does not match the source.
     """
     return HTMLResponse(_DESK.read_text(), headers={"cache-control": "no-store"})
 

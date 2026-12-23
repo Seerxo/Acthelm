@@ -1,6 +1,6 @@
 """The Founder Desk the API serves is built in the image from the reviewed desk/ sources, never taken from git.
 
-app/static in git is frozen at an old build (the digest of the current one is desk/bundle.sha256) and excluded from the build context; the api stage copies app/static
+app/static in git is frozen at an old build and excluded from the build context; the api stage copies app/static
 only from the `desk` stage, which installs exactly the lockfile (no install scripts) on a digest-pinned node
 image. The real-Docker test proves it on the release archive itself: it alters the git copy of desk.html before
 building, and the image must still hold the desk stage's bytes, file for file.
@@ -39,10 +39,6 @@ def test_the_desk_stage_installs_the_lockfile_on_a_pinned_image_without_scripts(
     assert "COPY desk/package.json desk/package-lock.json ./" in desk
     assert re.search(r"(?m)^RUN npm ci --ignore-scripts\b", desk)
     assert not re.search(r"(?m)^RUN npm (install|i)\b", desk)
-
-
-def test_the_image_is_not_built_with_another_desk_than_the_recorded_one():
-    assert re.search(r"(?m)^RUN .*npm run build && cd /w && sha256sum --check --strict desk/bundle\.sha256$", _stage("desk"))
 
 
 def test_the_api_serves_app_static_only_from_the_desk_stage():
@@ -88,14 +84,8 @@ def test_the_image_serves_the_desk_stage_build_not_the_git_copy(tmp_path):
     for target in ("desk", "api"):
         subprocess.run(["docker", "build", "-q", "--target", target, "-t", f"desk-image-test:{target}", str(ctx)],
                        check=True, capture_output=True)
-    recorded = ctx / "desk/bundle.sha256"
-    kept = recorded.read_text()
-    recorded.write_text("0" * 64 + kept[64:])
-    refused = subprocess.run(["docker", "build", "--target", "desk", str(ctx)], capture_output=True, text=True)   # -q hides why
-    assert refused.returncode != 0 and "app/static/desk.html: FAILED" in refused.stderr + refused.stdout
     built = _files("desk-image-test:desk", "/w/app/static")
     served = _files("desk-image-test:api", "/app/app/static")
     assert SERVED <= set(built) and any(name.startswith("icons/") for name in built), json.dumps(sorted(built))
     assert served == built                           # every served file is the desk stage's, nothing else
     assert served["desk.html"] != bad                # the altered git copy never reached the image
-    assert f'{served["desk.html"]}  app/static/desk.html\n' == (ROOT / "desk/bundle.sha256").read_text()   # and it is the recorded one

@@ -47,7 +47,7 @@ These workflows must pass on the **exact head commit** of the pull request. They
 | Workflow | Check (job) name | What it runs |
 |---|---|---|
 | `.github/workflows/python-tests.yml` | `python-tests` | Compile, single Alembic head, the pytest suite and golden evaluations, and the PostgreSQL, concurrency, Stage C and crash-recovery tests |
-| `.github/workflows/frontend.yml` | `frontend-tests` | Desk build, check against `desk/bundle.sha256`, unit tests, lint |
+| `.github/workflows/frontend.yml` | `frontend-tests` | Desk build, committed-bundle check, unit tests, lint |
 | `.github/workflows/secret-scan.yml` | `trufflehog` | TruffleHog secret scan of the pull request's commits |
 
 Also run on pull requests, but not required: `dependency-scan` (OSV, when dependency files change) and
