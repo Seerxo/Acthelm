@@ -1003,6 +1003,8 @@ def merge_task(key: str, body: schemas.MergeRequest, request: Request, db: Sessi
     if _withdrawing.is_set():                         # it would be withdrawn with those of the previous process
         raise HTTPException(503, "the API is still starting; authorize the merge again in a moment")
     task = _by_key(db, models.Task, key)
+    if task.key != key:                               # the answer names `key`: what is authorized must be revocable under it
+        raise HTTPException(409, "the database answered with another task; nothing was authorized")
     try:
         grant = stage_c_merge_executor.issue_grant(db, task, body.head_sha, body.typed_head, founder=who.id,
                                                    ttl=timedelta(minutes=body.minutes), received=request.state.received)

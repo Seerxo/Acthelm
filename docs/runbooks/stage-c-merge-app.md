@@ -44,7 +44,7 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
 - NOT_MERGED means that the host knows it made no call: GitHub was unreadable, `main` had moved or its ruleset was gone, or the gate, task or grant refused, after
   the spend and before the call; or the host stopped in between, and on a later pass found the spend in the ledger without
   a call record. A new grant is then accepted for the task, with one exception: if writing the call's record itself
-  failed half way, or the authorization expired or was withdrawn, or a rejection was recorded, while it was written, the ledger may already hold it, and the Desk answers "a merge call may already have been
+  failed half way, or while it was written the authorization expired or was withdrawn, a rejection was recorded, agents were paused or the database was locked, the ledger may already hold it, and the Desk answers "a merge call may already have been
   made for this task", or "for this PR at this head". Close the PR and continue in a new task.
 - A host that stops after the ledger's spend and before the database commit leaves a grant that looks live and is refused
   (shown in Needs you): authorize the merge again.
@@ -259,6 +259,9 @@ GitHub. The ledger directory and `STAGE_C_MERGE_GRANT_KEY` stay: `company-api` n
 - A reviewer's answer counts once it is in the ledger. While the ledger cannot be written, the merge host keeps a rejection in memory
   and asks for no review until it is written. If the merge host stops before that, the head is asked again: a rejection lost that
   way can be followed by an approval.
+- While the merge host or the API waits for a stalled database it can hold the ledger's lock. A revocation then answers after 2
+  minutes that it is not durable yet: the grants of the task are already withdrawn in the ledger, and an authorization that
+  still waits is refused by the API. Try it again until the Desk confirms it.
 - Which key a task has is a database value. Revoke the task that the authorization's answer named: "nothing to revoke" for another
   task key says nothing about that authorization.
 - The merge token is revoked after the merge host's database work. If the database stalls there, the token can live up to its hour;

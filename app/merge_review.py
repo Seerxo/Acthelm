@@ -43,11 +43,18 @@ def fingerprint(number: int, base: str, head: str, asked: dict, diff: str) -> st
     return hashlib.sha256(json.dumps([number, base, head, asked, diff], sort_keys=True).encode()).hexdigest()
 
 
+def write_kept() -> None:
+    """Write the rejections the ledger did not take. Raises Unavailable while it still does not."""
+    for kept, body in list(_UNWRITTEN.items()):
+        merge_authority.write_review(*kept, body)
+        _UNWRITTEN.pop(kept, None)
+
+
 def rejections(head: str) -> list[tuple[str, str, dict]]:
     """(task, provider, record) of every recorded verdict on this head that is not an approval, whatever the task: which
     task a head belongs to is a database claim."""
     return ([r for r in merge_authority.head_reviews(head) if r[2].get("verdict") != "APPROVE"]
-            + [(task, provider, body) for (task, sha, provider), body in _UNWRITTEN.items() if sha == head])
+            + [(task, provider, body) for (task, sha, provider), body in list(_UNWRITTEN.items()) if sha == head])
 
 
 def rejected_heads(number: int, head: str | None) -> list[tuple[str, str, str, dict]]:
@@ -104,9 +111,7 @@ def _wait(asked: int) -> timedelta:
 def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict, now) -> dict:
     """Ask every provider that has no recorded verdict for this task and head, unless the head is already rejected.
     {provider: verdict, or why there is none}."""
-    for kept in list(_UNWRITTEN):                     # first: until the ledger takes a rejection, nothing is asked
-        merge_authority.write_review(*kept, _UNWRITTEN[kept])
-        del _UNWRITTEN[kept]
+    write_kept()                                      # first: until the ledger takes a rejection, nothing is asked
     out, todo = {}, []
     for provider in PROVIDERS:
         r = merge_authority.read_review(task.key, head, provider)

@@ -506,6 +506,47 @@ def test_an_old_verdict_does_not_end_the_review_pass(ready, tmp_path, monkeypatc
     assert ex.review_pass(db, reviewers, diff_fn=read)["task"] == "TASK-0071"
 
 
+def test_the_review_pass_writes_a_kept_rejection_when_the_ledger_is_back(ready, tmp_path, monkeypatch):
+    """Its head is no longer waiting for a review, and no other head is: the pass itself must write it."""
+    db, task, _ = ready
+    _drop_reviews(tmp_path)
+    monkeypatch.setattr(merge_review, "_UNWRITTEN", {})
+    monkeypatch.setattr(stage_c_merge_app, "configured", lambda: True)
+    monkeypatch.setenv(ex.FLAG, "true")
+    asked = []
+
+    def reject(packet):
+        asked.append(1)
+        return {"verdict": "REJECT", "fingerprint": packet["fingerprint"], "findings": ["why"]}
+
+    def full(*a):
+        raise merge_authority.Unavailable("disk full")
+    reviewers, read = {p: reject for p in merge_review.PROVIDERS}, lambda number, head: ("e" * 40, "diff")
+    with monkeypatch.context() as m:
+        m.setattr(merge_authority, "write_review", full)
+        ex.review_pass(db, reviewers, diff_fn=read)
+        ex.review_pass(db, reviewers, diff_fn=read)                      # still full: the pass goes on, nobody is asked again
+    assert asked == [1] and merge_authority.head_reviews(SHA) == []
+    ex.review_pass(db, reviewers, diff_fn=read)
+    assert [r[2]["verdict"] for r in merge_authority.head_reviews(SHA)] == ["REJECT"] and merge_review._UNWRITTEN == {}
+    assert asked == [1] and merge_review.denial(task, 7, SHA) == "merge_review_rejected"
+
+
+def test_the_route_authorizes_only_the_task_it_names(ready, monkeypatch):
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app import approval_identity, main
+    db, task, _ = ready
+    monkeypatch.setattr(approval_identity, "require_founder", lambda r: SimpleNamespace(id=FID))
+    monkeypatch.setattr(main, "_by_key", lambda *a: task)
+    body = SimpleNamespace(head_sha=SHA, typed_head=SHA, minutes=15)
+    with pytest.raises(HTTPException, match="another task"):
+        main.merge_task("TASK-0071", body, SimpleNamespace(state=SimpleNamespace(received=None)), db)
+    assert merge_authority.records(task.key) == set()
+
+
 def test_a_waiting_authorization_is_refused_after_a_revocation(ready):
     """The founder authorizes, the database stalls, the founder revokes: the request that still waits authorizes nothing."""
     import time
@@ -514,6 +555,7 @@ def test_a_waiting_authorization_is_refused_after_a_revocation(ready):
     assert ex.revoke_grant(db, task.key, actor=FID) is False              # nothing issued yet, and reported so
     with pytest.raises(ValueError, match="revoked while this request waited"):
         _grant(db, task, received=clicked)
+    assert merge_authority.records(task.key) == set()                     # refused before anything is recorded
     assert _run(db, task, gh)["outcome"] == "NO_AUTHORITY" and gh.calls == []
     _grant(db, task)                                                     # a new click is a new decision
     assert _run(db, task, gh)["outcome"] == "MERGED"
@@ -537,6 +579,30 @@ def test_a_click_while_a_revocation_waits_for_the_ledger_is_refused(ready, monke
     with pytest.raises(ValueError, match="revoked while this request waited"):
         _grant(db, task, received=clicks[0])
     assert _run(db, task, gh)["outcome"] == "NO_AUTHORITY" and gh.calls == []
+
+
+def test_a_revocation_that_gave_up_waiting_still_ends_a_stalled_authorization(ready, monkeypatch):
+    """The authorization holds the lock while the database stalls; the revocation finds no grant yet and gives up."""
+    db, task, gh = ready
+    monkeypatch.setattr(ex, "_REVOKED", {})
+    real, record, refused = merge_authority.lock, ex.audit.record, []
+
+    def stalls(*a, **k):
+        if k.get("action") == "stage-c.merge-grant.issue" and not refused:
+            refused.append(1)
+            with monkeypatch.context() as m, pytest.raises(merge_authority.Unavailable, match="locked"):
+                m.setattr(merge_authority, "lock", lambda *_: real(0.1))
+                m.setattr(merge_authority, "withdraw", lambda key: False)          # it looked before the grant was recorded
+                m.setattr(ex, "_revoke_row", lambda *_, **__: False)               # the row is locked, too
+                ex.revoke_grant(db, task.key, actor=FID)
+        return record(*a, **k)
+    monkeypatch.setattr(ex.audit, "record", stalls)
+    with pytest.raises(ValueError, match="revoked while this request waited"):
+        _grant(db, task)
+    assert refused == [1] and {kind for _, kind in merge_authority.records(task.key)} == {"issued", "void"}
+    assert _run(db, task, gh)["outcome"] != "MERGED" and gh.calls == []
+    _grant(db, task)                                                                # a new click is a new decision
+    assert _run(db, task, gh)["outcome"] == "MERGED"
 
 
 def test_a_task_renamed_while_the_founder_authorizes_it_is_refused(ready, monkeypatch):
@@ -571,9 +637,16 @@ def test_a_revocation_bounds_its_waits_before_it_reads(ready, monkeypatch):
 
 
 @pytest.mark.parametrize("write", ["record_call", "record"])
-@pytest.mark.parametrize("change,reason", [("withdrawn", "merge_grant_revoked"), ("rejected", "merge_review_rejected")])
+@pytest.mark.parametrize("change,reason", [
+    ("withdrawn", "merge_grant_revoked"), ("rejected", "merge_review_rejected"), ("paused", "agents are paused"),
+    ("locked", ex.LOCKED)])
 def test_a_change_while_the_call_is_recorded_stops_it(ready, monkeypatch, write, change, reason):
+    from sqlalchemy import update
+
+    from app import control
     db, task, gh = ready
+    db.add(models.ControlState(key=control._PAUSE_KEY, value={"paused": False}, updated_by="founder"))
+    db.commit()
     _grant(db, task)
     real = getattr(merge_authority, write)
 
@@ -582,6 +655,13 @@ def test_a_change_while_the_call_is_recorded_stops_it(ready, monkeypatch, write,
         if write == "record_call" or a[2] == "called":
             if change == "withdrawn":
                 merge_authority.withdraw(task.key)
+            elif change == "paused":                         # the row itself, behind the back of the session that read it before
+                db.execute(update(models.ControlState).where(models.ControlState.key == control._PAUSE_KEY)
+                           .values(value={"paused": True}).execution_options(synchronize_session=False))
+            elif change == "locked":
+                def locked(d):
+                    raise ex.OperationalError("x", {}, Exception("lock timeout"))
+                monkeypatch.setattr(ex, "_paused", locked)
             else:
                 merge_authority.write_review("TASK-0999", SHA, "codex", {"verdict": "REJECT", "head": SHA})
     monkeypatch.setattr(merge_authority, write, stalls)
@@ -614,6 +694,7 @@ def test_a_rejection_written_during_the_last_reads_is_seen(ready, monkeypatch):
     monkeypatch.setattr(ex, "_paused", rejects)
     out = _run(db, task, gh)
     assert out["reason"] == "merge_review_rejected" and gh.calls == []
+    assert merge_authority.calls() == set()                              # refused before a call is on record
 
 
 def test_a_rejection_between_the_two_review_reads_is_seen(ready, monkeypatch):

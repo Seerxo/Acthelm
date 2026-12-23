@@ -188,6 +188,14 @@ def _bound_locks(db: Session) -> None:
 _REVOKED: dict[str, float] = {}      # task key -> time.monotonic() of its last revocation. The API, which alone issues and revokes, is one process
 
 
+_MEANWHILE = ("the merge authorization of this task was revoked while this request waited; nothing was authorized. Authorize it "
+              "again if you still want the merge")
+
+
+def _revoked_since(task_key: str, received: float) -> bool:
+    return _REVOKED.get(task_key, received - 1) >= received
+
+
 def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founder: str, ttl: timedelta = timedelta(minutes=15),
                 now: datetime | None = None, received: float | None = None) -> dict:
     """The verified founder's merge authority for exactly `head`. `typed` is the head the founder typed (merge-pr's
@@ -199,13 +207,12 @@ def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founde
         raise PermissionError("only a verified founder identity may issue a merge grant")
     try:
         with merge_authority.lock():                  # before the row locks, held until the commit
-            if _REVOKED.get(task.key, received - 1) >= received:
-                raise ValueError("the merge authorization of this task was revoked while this request waited; nothing was "
-                                 "authorized. Authorize it again if you still want the merge")
+            if _revoked_since(task.key, received):
+                raise ValueError(_MEANWHILE)
             waited = timedelta(seconds=time.monotonic() - received)
             if waited >= ttl:
                 raise ValueError("this request waited longer than its time limit; nothing was authorized, try again")
-            return _issue_row(db, task, head, typed, founder=founder, ttl=ttl, now=_now(now) - waited)
+            return _issue_row(db, task, head, typed, founder=founder, ttl=ttl, now=_now(now) - waited, received=received)
     except OperationalError:
         db.rollback()
         raise ValueError("the task is locked by another operation; nothing was authorized, try again") from None
@@ -213,7 +220,8 @@ def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founde
         raise ValueError(f"the merge authorization cannot be recorded: {exc}") from None
 
 
-def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder: str, ttl: timedelta, now: datetime) -> dict:
+def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder: str, ttl: timedelta, now: datetime,
+               received: float) -> dict:
     if not _KEY.fullmatch(task.key or "") or not _SHA.fullmatch(head or "") or typed != head \
             or not timedelta(0) < ttl <= GRANT_MAX_TTL:
         raise ValueError("a merge grant needs the exact 40-hex head typed again, and a ttl up to 30 minutes")
@@ -261,6 +269,10 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
         audit.record(db, actor=founder, action="stage-c.merge-grant.issue", entity_type="control_state", entity_key=key,
                      reason=f"{task_key} @ {head[:7]}", before=before, after=value, task_id=task.id)
         db.commit()
+        # Last, still under the ledger's lock: a revocation that gave up waiting for it during a stall above found no grant
+        # to withdraw. One that is noted after this finds the grant in the ledger.
+        if _revoked_since(task_key, received):
+            raise ValueError("revoked")
     except Exception as exc:  # noqa: BLE001 - the commit may have reached the database: only the ledger can take it back
         log.error("merge grant of %s not completed (%s)", task_key, type(exc).__name__)
         try:
@@ -270,7 +282,8 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
                              "Revoke the merge authorization now, until the Desk confirms it") from None
         finally:
             _rollback(db)
-        raise ValueError("the merge authorization could not be completed and was withdrawn; nothing is authorized, try again") from None
+        raise ValueError(_MEANWHILE if _revoked_since(task_key, received) else "the merge authorization could not be completed "
+                         "and was withdrawn; nothing is authorized, try again") from None
     return value
 
 
@@ -506,8 +519,8 @@ def _late_denial(v: dict, key: str, spent: str, number: int, head: str, now: dat
 
 
 def _paused(db: Session) -> str | None:
-    """The kill switch, read again before a grant is spent and once more under the locks, right before the grant's own last
-    check and the merge call: a pass can wait minutes for GitHub and for locks after tick() read it."""
+    """The kill switch, read again before a grant is spent, under the locks before the grant's own last check, and once more
+    after the call is recorded, right before the merge call: a pass can wait minutes for GitHub and for locks after tick() read it."""
     from app import control
     return "agents are paused" if control.agents_paused(db) else None
 
@@ -1145,13 +1158,16 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             try:
                 merge_authority.record_call(number, head)               # both durable before the call
                 merge_authority.record(key, spent, "called")
-                # A stalled disk: what the ledger says now, and last the time limit, hold up to the call.
-                late = merge_review.denial(locked, number, head) or (
+                # A stalled disk: the pause, then what the ledger says now, and last the time limit, hold up to the call.
+                late = _paused(db) or merge_review.denial(locked, number, head) or (
                     "merge_grant_revoked" if (spent, "void") in merge_authority.records(key) else None)
                 if late is None and _now(now) >= _utc(granted["expires_at"]):
                     late = "merge_grant_expired"
             except merge_authority.Unavailable as exc:
                 late = str(exc)
+            except OperationalError:
+                db.rollback()
+                late = LOCKED
         if late is not None:                                     # no call was made: settled, not merged
             with contextlib.suppress(merge_authority.Unavailable):   # spent without a call: never usable again either
                 merge_authority.record(key, spent, "void")
@@ -1391,6 +1407,10 @@ def review_pass(db: Session, reviewers: dict, *, diff_fn=None, now: datetime | N
     problems: list = []
     unrevoked: list = []
     last = None
+    try:
+        merge_review.write_kept()                     # every pass: a head whose rejection is kept in memory is no longer waiting
+    except merge_authority.Unavailable as exc:
+        log.error("a rejection is not in the ledger yet (%s)", exc)
     if enabled() and not control.agents_paused(db):
         diff_fn = diff_fn or (lambda number, head: read_diff(number, head, on_unrevoked=_collect(unrevoked)))
         last = _review_waiting(db, reviewers, diff_fn, now, problems)

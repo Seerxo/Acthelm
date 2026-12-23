@@ -89,7 +89,7 @@ def check(fetch, last_head: str | None, app_merge=None, judged: list | None = No
 def _record(db, event_type: str, severity: enums.Severity, title: str, detail: str, condition: str | None = None) -> None:
     """condition: what this alert is about. The notifier sends one alert per condition, so each new head of main is its own."""
     ev = models.Event(event_type=event_type, source="main-guard", severity=severity,
-                      payload={"title": title, "message": detail[:400], **({"condition_key": condition} if condition else {})},
+                      payload={"title": title, "message": detail[:1500], **({"condition_key": condition} if condition else {})},
                       dedupe_key=fingerprint(event_type, "main-guard", title + detail[:200]))
     db.add(ev)
     db.commit()
