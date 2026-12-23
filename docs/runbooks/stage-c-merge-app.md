@@ -76,7 +76,7 @@ Three token shapes, each limited to `repositories: ["Acthelm"]` and exactly its 
 refused: the MERGE token (Contents write, Pull requests write) for one merge (four reads before the spend, the same four before the call, and the
 call), a READ token (Pull requests, Actions, Commit statuses: read) for one PR's state, and a DIFF token (Contents, Pull
 requests: read) for one diff or one check of main. Each is revoked after that use. The merge host has no other GitHub
-credential (no `GH_TOKEN`; `tests/test_c6_merge.py::test_merge_service_has_no_github_token`).
+credential (no `GH_TOKEN`; `tests/test_c6_merge_host.py::test_merge_service_has_no_github_token`).
 
 ## Who can read the key
 
