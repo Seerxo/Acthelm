@@ -187,6 +187,22 @@ def withdraw(task_key: str) -> bool:
     return bool(live) and not any(kind == "called" for _, kind in seen)
 
 
+def withdraw_unused() -> int:
+    """Void every grant of every task that has no record of its merge call. The API asks for it when it starts: no
+    authorization outlives the API process that gave it, so a merge host a release left running cannot use an old one."""
+    fd = _open()
+    try:
+        seen = {(m[1], m[2], m[3]) for m in map(_NAME.fullmatch, os.listdir(fd)) if m}
+    except OSError as exc:
+        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+    unused = [(t, s) for t, s, kind in sorted(seen) if kind == "issued" and not {(t, s, "void"), (t, s, "called")} & seen]
+    for task_key, signature in unused:
+        record(task_key, signature, "void")
+    return len(unused)
+
+
 def _write(name: str, body: dict, *, replace: bool) -> None:
     """Complete and durable when this returns, or not there at all. replace=False: an existing file stays as it is."""
     data = json.dumps(body, sort_keys=True).encode()

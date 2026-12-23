@@ -5,12 +5,15 @@ to a host port. Public access, when it is ever wanted, goes through Cloudflare A
 plus a tunnel — not through an opened port.
 """
 import base64
+import contextlib
 import hashlib
 import json
 import os
 import re
 import stat
 import logging
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -44,7 +47,32 @@ _FOUNDER_ONLY_TASK_STATES = (
     enums.TaskStatus.REVIEW,
 )
 
+MERGE_WITHDRAW_RETRY_S = 5
+
+
+def _withdraw_merge_grants() -> None:
+    """No merge authorization outlives the API process that gave it (merge_authority.withdraw_unused). While the ledger
+    cannot be written this API issues none either; tried again until it can."""
+    while merge_authority.provisioned():
+        try:
+            if n := merge_authority.withdraw_unused():
+                logging.getLogger("company.api").warning("%s unused merge authorization(s) withdrawn at start", n)
+            return
+        except merge_authority.Unavailable as exc:
+            logging.getLogger("company.api").error("unused merge authorizations not withdrawn yet (%s)", exc)
+            time.sleep(MERGE_WITHDRAW_RETRY_S)
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    first = threading.Thread(target=_withdraw_merge_grants, name="withdraw-merge-grants", daemon=True)
+    first.start()
+    first.join(10)                                    # done before the first request, unless the ledger is unavailable
+    yield
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     title="Acthelm",
     description="Internal company state, tasks, events, incidents and approvals.",
     version="0.1.0",

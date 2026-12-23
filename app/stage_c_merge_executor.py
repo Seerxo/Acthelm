@@ -339,6 +339,8 @@ def _revoke_row(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
 SIGNATURE_INVALID = "merge_grant_signature_invalid"
 OTHER_RELEASE = "merge_host_other_release"             # a release does not recreate the merge host: it merges nothing until then
 _ALTERED = "the merge authority ledger says otherwise than the database: the database record may have been altered"
+_WITHDRAWN = ("this authorization was withdrawn: the API started again after it was given, as in every release, or the database "
+              "record was altered. Authorize the merge again")
 _USED = ("the merge authority ledger says this authorization was used: the merge host stopped while using it, or the database "
          "record was altered. Authorize the merge again")
 UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify: it was not written by the API, or the API "
@@ -346,7 +348,7 @@ UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify:
              OTHER_RELEASE: "the merge host does not run the release of the API that signed this authorization. Recreate the "
              "merge host (docs/runbooks/stage-c-merge-app.md, step 6)",
              "merge_authority_unavailable": f"the merge host cannot read the merge authority directory "
-             f"({merge_authority.DIR_ENV})", "merge_grant_not_issued": _ALTERED, "merge_grant_revoked": _ALTERED,
+             f"({merge_authority.DIR_ENV})", "merge_grant_not_issued": _ALTERED, "merge_grant_revoked": _WITHDRAWN,
              "merge_grant_consumed": _USED}             # a live-looking row (tick skips rows that say spent or revoked)
 
 

@@ -2366,3 +2366,51 @@ def test_two_unnamed_releases_are_not_the_same_release(ready, monkeypatch):
     db.commit()
     monkeypatch.setenv("COMPANY_OS_GIT_SHA", "")
     assert ex.grant_denial(db, task, SHA) == "merge_host_other_release"
+
+
+def test_an_api_start_withdraws_every_unused_grant(host, tmp_path):
+    """A release restarts the API but not the merge host: a grant given before it must not be used after it."""
+    from fastapi.testclient import TestClient
+    from app import main
+    db, task, gh = host
+    _grant(db, task)
+    used, ledger = "a" * 64, tmp_path / "authority"
+    for kind in ("issued", "spent", "called"):
+        (ledger / f"TASK-0999.{used}.{kind}").touch()
+    with TestClient(main.app):
+        pass
+    assert not (ledger / f"TASK-0999.{used}.void").exists()                           # its call is on record: left as it is
+    _tick(db, gh)
+    assert gh.calls == [] and ex.grant_denial(db, task, SHA) == "merge_grant_revoked"
+    (item,) = [i for i in ex.attention(db) if i["kind"] == "merge_refused"]
+    assert "Authorize the merge again" in item["why"]
+    _grant(db, task)
+    _tick(db, gh)
+    assert len(gh.calls) == 1
+
+
+def test_an_api_start_between_spend_and_call_stops_the_call(ready):
+    db, task, gh = ready
+    _grant(db, task)
+    reads = []
+    def read(number):
+        reads.append(1)
+        if len(reads) == 2:                                                           # after the spend, before the call
+            merge_authority.withdraw_unused()
+        return gh.read(number)
+    ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert len(reads) >= 2 and gh.calls == [] and ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
+
+
+def test_the_withdrawal_at_start_is_tried_until_the_ledger_can_be_written(monkeypatch):
+    from app import main
+    tries = []
+    def withdraw():
+        tries.append(1)
+        if len(tries) < 3:
+            raise merge_authority.Unavailable("x")
+        return 0
+    monkeypatch.setattr(main, "MERGE_WITHDRAW_RETRY_S", 0)
+    monkeypatch.setattr(merge_authority, "withdraw_unused", withdraw)
+    main._withdraw_merge_grants()
+    assert len(tries) == 3

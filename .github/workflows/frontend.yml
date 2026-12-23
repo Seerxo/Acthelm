@@ -35,13 +35,15 @@ jobs:
         run: npm ci --prefix desk
       # app/static in git is frozen at an old build and never enters the image, which builds it from desk/
       # (tests/test_desk_image_bundle.py). So the build must succeed and write the page, and the copy in git must
-      # stay exactly the frozen one (its tree id). A file the build leaves that git does not know still fails.
+      # stay exactly the frozen one (its tree id). The build may change desk.html only: any other
+      # tracked file, or a file git does not know, still fails.
       - name: Build Founder Desk
         run: |
           test "$(git rev-parse HEAD:app/static)" = fb4c8fb9bf3e7e14ba3ea2cfcd893606dab60f91
           rm app/static/desk.html
           npm run build --prefix desk
           test -s app/static/desk.html
+          git diff --exit-code -- app/static ':(exclude)app/static/desk.html'
           test -z "$(git ls-files --others --exclude-standard -- app/static)"
       - name: Founder Desk unit tests
         run: npm test --prefix desk

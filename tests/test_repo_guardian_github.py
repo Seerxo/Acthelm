@@ -152,6 +152,7 @@ def test_frontend_tests_run_in_exactly_one_place():
     assert not (root / ".circleci").exists()            # the only CI is GitHub Actions (frontend.yml, python-tests.yml)
     frontend = (root / ".github/workflows/frontend.yml").read_text()
     for step in ("npm ci --prefix desk", 'test "$(git rev-parse HEAD:app/static)" = fb4c8fb9bf3e7e14ba3ea2cfcd893606dab60f91', "rm app/static/desk.html", "npm run build --prefix desk", "test -s app/static/desk.html",
+                 "git diff --exit-code -- app/static ':(exclude)app/static/desk.html'",
                  "npm test --prefix desk", "npm run lint --prefix desk"):
         assert step in frontend
 
