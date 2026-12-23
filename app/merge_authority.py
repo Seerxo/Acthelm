@@ -116,7 +116,7 @@ def record(task_key: str, signature: str, kind: str) -> None:
     _create(f"{task_key}.{signature}.{kind}", _NAME, host=True)
 
 
-def issue(task_key: str, signature: str) -> None:
+def record_issued(task_key: str, signature: str) -> None:
     """By the API."""
     _create(f"{task_key}.{signature}.issued", _NAME)
 

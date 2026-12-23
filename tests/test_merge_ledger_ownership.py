@@ -30,7 +30,7 @@ def test_the_directories_are_provisioned_as_tested_here():
 
 
 def test_the_apis_records_count_only_in_the_apis_directory(one_user):
-    ledger.issue("TASK-0001", LIVE)
+    ledger.record_issued("TASK-0001", LIVE)
     ledger.record("TASK-0001", LIVE, "spent")
     names = (f"main.{HEAD}.1.acknowledged", f"pr-7.{HEAD}.closed-1.seen", f"main.{HEAD}.{HEAD}.1.baseline", f"TASK-0001.{FAKE}.issued")
     for name in names:
@@ -46,7 +46,7 @@ def test_the_apis_records_count_only_in_the_apis_directory(one_user):
 def test_a_directory_others_could_write_is_refused(one_user, monkeypatch):
     for mode, ok in ((0o700, True), (0o750, True), (0o770, False), (0o1770, False), (0o702, False)):
         one_user.chmod(mode)
-        for use in (lambda: ledger.records("TASK-0001"), lambda: ledger.issue("TASK-0001", LIVE), ledger.read_state):
+        for use in (lambda: ledger.records("TASK-0001"), lambda: ledger.record_issued("TASK-0001", LIVE), ledger.read_state):
             if ok:
                 use()
             else:
@@ -94,8 +94,8 @@ def real(monkeypatch):
 @pytest.mark.parametrize("make", ["void", "called", "directory"])
 def test_the_merge_host_cannot_prevent_or_undo_a_withdrawal(real, withdraw, make):
     """Whatever it put there first and removes afterwards, the grant stays unusable; nor is another task's grant spared."""
-    ledger.issue("TASK-0001", LIVE)
-    ledger.issue("TASK-0002", GONE)
+    ledger.record_issued("TASK-0001", LIVE)
+    ledger.record_issued("TASK-0002", GONE)
 
     def foresee():
         if make == "directory":
@@ -117,10 +117,10 @@ def test_the_merge_host_cannot_prevent_or_undo_a_withdrawal(real, withdraw, make
 
 
 def test_the_merge_host_cannot_touch_the_apis_records(real):
-    ledger.issue("TASK-0001", LIVE)
-    ledger.issue("TASK-0001", GONE)
+    ledger.record_issued("TASK-0001", LIVE)
+    ledger.record_issued("TASK-0001", GONE)
     ledger.withdraw("TASK-0001")
-    ledger.issue("TASK-0001", FAKE)
+    ledger.record_issued("TASK-0001", FAKE)
     ledger.acknowledge(HEAD, 1)
     api = sorted(n for n in os.listdir(real) if n != "host")
     before = ledger.records("TASK-0001")
@@ -129,7 +129,7 @@ def test_the_merge_host_cannot_touch_the_apis_records(real):
         assert ledger.records("TASK-0001") == before
         open(f"{real}/host/own", "w").close()
         attacks = [lambda: os.mkdir(f"{real}/x"), lambda: open(f"{real}/x", "w"), lambda: os.rename(f"{real}/host", f"{real}/x"),
-                   lambda: os.chmod(real, 0o777), lambda: ledger.acknowledge(HEAD, 2), lambda: ledger.issue("TASK-0001", "e" * 64)]
+                   lambda: os.chmod(real, 0o777), lambda: ledger.acknowledge(HEAD, 2), lambda: ledger.record_issued("TASK-0001", "e" * 64)]
         for name in api:
             attacks += [lambda n=name: os.unlink(f"{real}/{n}"), lambda n=name: os.rename(f"{real}/{n}", f"{real}/host/x"),
                         lambda n=name: os.rename(f"{real}/host/own", f"{real}/{n}"), lambda n=name: open(f"{real}/{n}", "w")]

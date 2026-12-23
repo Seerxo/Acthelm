@@ -2466,7 +2466,7 @@ def test_two_unnamed_releases_are_not_the_same_release(ready, monkeypatch):
     row = ex._grant_row(db, task.key)
     unnamed = {**row.value, "release": None}
     row.value = {**unnamed, "signature": ex._signature(unnamed)}                      # even signed and issued
-    merge_authority.issue(task.key, row.value["signature"])
+    merge_authority.record_issued(task.key, row.value["signature"])
     db.commit()
     monkeypatch.setenv("COMPANY_OS_GIT_SHA", "")
     assert ex.grant_denial(db, task, SHA) == "merge_host_other_release"

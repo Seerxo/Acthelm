@@ -231,7 +231,7 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
     task_key = task.key
     merge_authority.withdraw(task_key)                # a newer grant replaces every older one, in the ledger too
     try:
-        merge_authority.issue(task_key, value["signature"])
+        merge_authority.record_issued(task_key, value["signature"])
         if row is None:
             db.add(models.ControlState(key=key, value=value, updated_by=founder))
         else:
