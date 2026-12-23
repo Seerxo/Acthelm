@@ -9,7 +9,8 @@ import re
 import pytest
 
 MAX_NODE_ID = 8192                 # characters in one node id
-MAX_PASSED_LINES = 512 * 1024      # bytes of all `PASSED <id>\n` lines: half the launcher's stdout bound
+MAX_PASSED_LINES = 640 * 1024      # bytes of all `PASSED <id>\n` lines: 5/8 of the launcher's stdout bound; a passing run
+                                   # prints about 10 KB besides them (progress, warnings, summary)
 
 
 AUTO_ID_MAX = 20                   # longer automatic parametrize ids are shortened (explicit ids= are untouched)

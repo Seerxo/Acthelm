@@ -19,7 +19,7 @@ from app import merge_review, providers, stage_c_merge_executor, stage_c_runner
 log = logging.getLogger("company.merge_host")
 INTERVAL_S = 30
 WATCH_INTERVAL_S = 600
-REVIEW_INTERVAL_S = 300                            # also the wait before a head without a verdict is asked again
+REVIEW_INTERVAL_S = 300                            # between two passes; merge_review._wait says when a head is asked again
 
 
 def bound_lock_waits(engine) -> None:
