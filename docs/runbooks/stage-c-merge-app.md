@@ -115,17 +115,19 @@ worker holding the database credential:
 | Write a task's merge history directly | possible, and not evidence: the authoritative history is GitHub's answer for each call in the ledger, shown in the task's Merge panel |
 | Edit the objective or criteria BEFORE the review | not prevented: the founder reads the reviewed text in the Merge panel before typing the head |
 
-The merge host itself is trusted, and this ledger does not limit it. It holds the App key, which can merge a pull request
-without any grant, and it owns the directory: a compromised merge host could merge, or alter these records, and its own
-check of main (`app/main_watch.py`) would then prove nothing. What remains against it is outside it: the rules GitHub
-enforces on `main` for the App, `app/main_guard.py` in the worker (a Telegram message for every merge the founder did not
-make), and the release gateway and the founder's signature before anything reaches production. That is why it runs no
-repository or model content and shares its uid and App key with no other service, and the
-ledger directory only with the API.
+The merge host cannot issue a grant, undo a revocation or answer a warning for the founder (next paragraph). It is still
+trusted with the merge itself: it holds the App key, which can merge a pull request without any grant, and it writes the
+records of its own work, so a compromised one could merge, and its own check of main (`app/main_watch.py`) would then prove
+nothing. What remains against it is outside it: the rules GitHub enforces on `main` for the App, `app/main_guard.py` in the
+worker (a Telegram message for every merge the founder did not make), and the release gateway and the founder's signature
+before anything reaches production. That is why it runs no repository or model content and shares its uid and App key with no
+other service, and the ledger directory only with the API.
 
-The directory is 10004:10004 0700. The merge host is uid 10004; the API container runs as root with default capabilities, so
-it can write there (`tests/test_stage_c_merge_isolation.py` holds it to that). Issuing, revoking and the merge call each hold
-the ledger's lock, taken before any row lock, until their database half is committed; a revocation is written to the ledger
+The directory is root:10004 1770 (sticky). The API container runs as root with default capabilities; the merge host is uid
+10004 and writes through the group. The kernel therefore separates them: the merge host can add its own records, but not
+remove, rename or change what the API recorded (grants issued and withdrawn, the founder's answers), and a record of the API's
+kinds that root did not make is not counted. `tests/test_merge_ledger_ownership.py` proves it with both real users in CI.
+Issuing, revoking and the merge call each hold the ledger's lock, taken before any row lock, until their database half is committed; a revocation is written to the ledger
 once before it waits for that lock, and again under it.
 No directory, or any error: no grant is issued, no call is made; a revocation is applied to the database and reported as
 incomplete (503). A lost directory voids unspent grants. Do not empty it: it is the only record the worker cannot change.
@@ -177,7 +179,7 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    (if sudo asks for a password it needs a terminal: `scp` the file to a 0700 directory first, run the same `install`
    from it with `ssh -t`, then `shred -u` the copy).
 3. BEFORE the release that ships the merge authority ledger is applied: create the directory,
-   `sudo install -d -o 10004 -g 10004 -m 0700 /var/lib/acthelm-merge-authority`, and add to the host `.env`:
+   `sudo install -d -o root -g 10004 -m 1770 /var/lib/acthelm-merge-authority`, and add to the host `.env`:
    `STAGE_C_MERGE_AUTHORITY_HOST=/var/lib/acthelm-merge-authority` and `STAGE_C_MERGE_GRANT_KEY` (random, at least 32
    characters, never shown to an agent; created on the host in one step:
    `sudo sh -c 'umask 077; grep -q "^STAGE_C_MERGE_GRANT_KEY=" <env file> || echo "STAGE_C_MERGE_GRANT_KEY=$(openssl rand -hex 32)" >> <env file>'`).

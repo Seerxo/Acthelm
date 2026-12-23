@@ -20,8 +20,10 @@ These are JSON written by the merge host, and their content counts:
                                     fails: a host killed between the two leaves no record of it (read-only, up to one hour)
   main.state                        replaced each check: main as the merge host saw it (app/main_watch.py)
   host.state, reviews.state         replaced each pass: the merge loop's heartbeat, and the rows each loop could not handle
-The directory is 10004:10004 0700 (the merge host's own uid); the API writes it as root. Only the merge host writes the JSON
-files and the API (root) reads them; of the API's root-owned records only the existence is read.
+The directory is root:10004 1770 (sticky). The API writes it as root, the merge host as uid 10004 through the group. So the
+kernel lets the merge host add records and replace its own, but not remove, rename or change one the API made (issued, void,
+seen, acknowledged, baseline), and one of those kinds that root did not make counts for nothing (_found). Any other owner of
+the directory leaves no valid grant. Only the merge host writes the JSON files; the API reads them.
 No directory, or any error: no grant is issued and no merge call is made."""
 import contextlib
 import fcntl
@@ -67,16 +69,24 @@ def provisioned() -> bool:
         return True                                   # configured but broken: every use of it raises Unavailable
 
 
-def records(task_key: str) -> set[tuple[str, str]]:
-    """(signature, kind) of every record of this task."""
+def _found(form) -> list[re.Match]:
+    """The records of this form. One that only the API writes counts only if the directory's owner (root, the API) made it:
+    the merge host can create a file of that name, but not as root."""
     fd = _open()
     try:
-        found = (_NAME.fullmatch(name) for name in os.listdir(fd))
-        return {(m[2], m[3]) for m in found if m and m[1] == task_key}
+        owner = os.fstat(fd).st_uid
+        return [m for m in map(form.fullmatch, os.listdir(fd)) if m and (
+            not (form in (_SEEN, _ACK, _BASELINE) or form is _NAME and m[3] == "issued")
+            or os.stat(m[0], dir_fd=fd, follow_symlinks=False).st_uid == owner)]
     except OSError as exc:
         raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
     finally:
         os.close(fd)
+
+
+def records(task_key: str) -> set[tuple[str, str]]:
+    """(signature, kind) of every record of this task."""
+    return {(m[2], m[3]) for m in _found(_NAME) if m[1] == task_key}
 
 
 def record(task_key: str, signature: str, kind: str) -> None:
@@ -90,14 +100,7 @@ def record_call(number: int, head: str) -> None:
 
 def calls() -> set[tuple[int, str]]:
     """(PR number, head) of every merge call the merge host may have made."""
-    fd = _open()
-    try:
-        found = (_CALL.fullmatch(name) for name in os.listdir(fd))
-        return {(int(m[1]), m[2]) for m in found if m}
-    except OSError as exc:
-        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
-    finally:
-        os.close(fd)
+    return {(int(m[1]), m[2]) for m in _found(_CALL)}
 
 
 def accept_outcome(number: int, head: str, outcome: str, found: int) -> None:
@@ -106,13 +109,7 @@ def accept_outcome(number: int, head: str, outcome: str, found: int) -> None:
 
 def seen_outcomes() -> set[tuple[int, str, str, int]]:
     """The (PR, head, outcome, found) of merge calls the founder has seen. It proves nothing about a merge."""
-    fd = _open()
-    try:
-        return {(int(m[1]), m[2], m[3], int(m[4])) for m in map(_SEEN.fullmatch, os.listdir(fd)) if m}
-    except OSError as exc:
-        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
-    finally:
-        os.close(fd)
+    return {(int(m[1]), m[2], m[3], int(m[4])) for m in _found(_SEEN)}
 
 
 def acknowledge(commit: str, found: int) -> None:
@@ -120,13 +117,7 @@ def acknowledge(commit: str, found: int) -> None:
 
 
 def acknowledged() -> set[tuple[str, int]]:
-    fd = _open()
-    try:
-        return {(m[1], int(m[2])) for m in map(_ACK.fullmatch, os.listdir(fd)) if m}
-    except OSError as exc:
-        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
-    finally:
-        os.close(fd)
+    return {(m[1], int(m[2])) for m in _found(_ACK)}
 
 
 def accept_baseline(checked: str, head: str, found: int) -> None:
@@ -135,13 +126,7 @@ def accept_baseline(checked: str, head: str, found: int) -> None:
 
 def baselines() -> set[tuple[str, str, int]]:
     """The rewrites of main the founder accepted: (last checked head, accepted head, when it was found)."""
-    fd = _open()
-    try:
-        return {(m[1], m[2], int(m[3])) for m in map(_BASELINE.fullmatch, os.listdir(fd)) if m}
-    except OSError as exc:
-        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
-    finally:
-        os.close(fd)
+    return {(m[1], m[2], int(m[3])) for m in _found(_BASELINE)}
 
 
 def _create(name: str, form) -> None:
@@ -216,13 +201,7 @@ def withdraw_unused() -> int:
 
 
 def _void_unused() -> int:
-    fd = _open()
-    try:
-        seen = {(m[1], m[2], m[3]) for m in map(_NAME.fullmatch, os.listdir(fd)) if m}
-    except OSError as exc:
-        raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
-    finally:
-        os.close(fd)
+    seen = {(m[1], m[2], m[3]) for m in _found(_NAME)}
     unused = [(t, s) for t, s, kind in sorted(seen) if kind == "issued" and not {(t, s, "void"), (t, s, "called")} & seen]
     for task_key, signature in unused:
         record(task_key, signature, "void")

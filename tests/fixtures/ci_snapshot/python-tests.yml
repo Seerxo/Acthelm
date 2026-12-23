@@ -100,3 +100,5 @@ jobs:
         env:
           SEERXO_REAL_DESK_IMAGE: "1"
         run: python -u -m pytest -q -s tests/test_desk_image_bundle.py
+      - name: Real merge ledger, API as root and merge host as its own user
+        run: sudo env SEERXO_REAL_LEDGER=1 "$(command -v python)" -u -m pytest -q -s -p no:cacheprovider tests/test_merge_ledger_ownership.py

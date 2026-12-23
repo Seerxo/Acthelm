@@ -33,18 +33,17 @@ jobs:
           cache-dependency-path: desk/package-lock.json
       - name: Install frontend dependencies
         run: npm ci --prefix desk
-      # The old step compared app/static in git with a fresh build. That copy is an old build (last regenerated before the
-      # deployed release, whose desk/ it no longer matches, so the comparison could not pass) and is never shipped:
-      # .dockerignore excludes it and the image builds its own from desk/. python-tests.yml proves that on the real image
-      # (tests/test_desk_image_bundle.py: an altered git copy never reaches it). Here: the copy stays exactly the frozen
-      # tree, and the build succeeds, writes desk.html and changes or adds nothing else in app/static. A regenerated copy
-      # would add 2.5 MB to the release diff; the release reviewer accepts 1.5 MB.
+      # A fresh build must be exactly the one recorded with the source: desk/bundle.sha256. After a change of desk/, build it and
+      # record the new digest (npm run build --prefix desk; sha256sum app/static/desk.html > desk/bundle.sha256). The image
+      # builds its own copy from desk/, and python-tests.yml checks that one against the same digest
+      # (tests/test_desk_image_bundle.py). The old bundle under app/static in git is never shipped (.dockerignore) and stays the
+      # frozen tree; recording 64 characters instead of a new 1.3 MB bundle keeps the release diff reviewable.
       - name: Build Founder Desk
         run: |
           test "$(git rev-parse HEAD:app/static)" = fb4c8fb9bf3e7e14ba3ea2cfcd893606dab60f91
           rm app/static/desk.html
           npm run build --prefix desk
-          test -s app/static/desk.html
+          sha256sum --check --strict desk/bundle.sha256
           git diff --exit-code -- app/static ':(exclude)app/static/desk.html'
           test -z "$(git ls-files --others --exclude-standard -- app/static)"
       - name: Founder Desk unit tests
