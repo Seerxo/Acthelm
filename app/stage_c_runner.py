@@ -1268,7 +1268,7 @@ def _pytest_passed(summary: str) -> bool:
     return bool(_PYTEST_PASSED.search(summary)) and not _PYTEST_FAILED.search(summary)
 
 
-def launcher_checks(repo: str, timeout_s: int = 1200, poll_s: float = 5.0, sleep=time.sleep) -> Checks:
+def launcher_checks(repo: str, timeout_s: int = 1700, poll_s: float = 5.0, sleep=time.sleep) -> Checks:
     def call(directory: Path) -> dict:
         try:
             result = _launch(Path(directory).parent, {"kind": "checks", "repo": repo, "timeout_s": timeout_s},

@@ -135,6 +135,24 @@ def test_a_rejection_is_recorded_whatever_its_findings(task, findings):
     assert merge_authority.read_review(task.key, HEAD, "codex")["findings"]
 
 
+def test_a_rejection_the_ledger_did_not_take_is_not_forgotten(task, monkeypatch):
+    monkeypatch.setattr(merge_review, "_UNWRITTEN", {})
+    asked = []
+
+    def full(*a):
+        raise merge_authority.Unavailable("disk full")
+    with monkeypatch.context() as m:
+        m.setattr(merge_authority, "write_review", full)
+        for claude in (_says("REJECT"), _says("APPROVE", asked)):          # the second pass asks nobody
+            with pytest.raises(merge_authority.Unavailable):
+                _obtain(task, claude, _says("APPROVE", asked))
+        other = SimpleNamespace(**{**vars(task), "key": "TASK-0071"})
+        assert asked == [] and merge_review.denial(other, 7, HEAD) == "merge_review_rejected"
+    assert _obtain(task, _says("APPROVE", asked), _says("APPROVE", asked))["claude"] == "REJECT" and asked == []
+    assert merge_authority.read_review(task.key, HEAD, "claude")["findings"] == ["why"] and merge_review._UNWRITTEN == {}
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_rejected"
+
+
 def _at(task, minutes, codex):
     return merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: ("c" * 40, DIFF),
                                {"claude": _says("APPROVE"), "codex": codex}, NOW + timedelta(minutes=minutes))["codex"]

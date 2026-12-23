@@ -657,15 +657,15 @@ def test_the_host_wizard_writes_a_config_the_launcher_accepts(L, tmp_path, monke
 
 def test_checks_budget_fits_the_full_suite_and_the_stage_c_stale_window():
     # TASK-0070 (L2 pilot, 2026-10-19): the complete offline suite timed out at 600 s. Measured on the host with the
-    # exact checks profile and --init: 493 s at --cpus=1. The ceiling keeps ~2.4x headroom, the worker asks for exactly
-    # that ceiling, and code + checks + review stays inside the 1 h window after which recover_stale treats a Stage C
+    # exact checks profile and --init: 493 s at --cpus=1. By 2026-12-23 the suite had grown: 727 to 1102 s there, so
+    # 1200 s could stop a correct change. The ceiling keeps 1.5x the slowest run, the worker asks for exactly that ceiling, and code + checks + review stays inside the 1 h window after which recover_stale treats a Stage C
     # run as lost.
     import inspect
     mod = _load()
     checks = mod.LIMITS["checks"]
     default = inspect.signature(stage_c_runner.launcher_checks).parameters["timeout_s"].default
     coder = inspect.signature(stage_c_runner.launcher_coder).parameters["timeout_s"].default
-    assert checks >= 2 * 493 and default == checks
+    assert checks >= 1.5 * 1102 and default == checks
     assert mod.LIMITS["code"] + checks + 600 < 3600 and coder <= mod.LIMITS["code"]
 
 

@@ -170,7 +170,7 @@ the model.
 **D6. Profiles and limits** (both kinds): `--pull=never` with an image ID pinned by the
 launcher, `--read-only`, `--user=10001:10001`, `--cap-drop=ALL`,
 `--security-opt=no-new-privileges:true`, `--pids-limit=256`, `--memory=2g`, `--cpus=1`, private
-PID/IPC, no ports. Wall clock: code 20 min, checks 10 min, enforced by the launcher with
+PID/IPC, no ports. Wall clock: code 20 min, checks 28 min, enforced by the launcher with
 `timeout` + `docker rm -f`. At most one Stage C container at a time (the repository lease
 already serialises; the launcher is a systemd oneshot unit, so requests run one after another). The host has 4 vCPU.
 Production keeps priority.

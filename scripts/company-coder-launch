@@ -43,7 +43,7 @@ CLAUDE_ENV = Path(os.environ.get("CODER_CLAUDE_ENV", "/etc/company-coder/claude.
 WORKER_UID = 10001
 KEY = re.compile(r"TASK-\d{4,}")
 IMAGE = re.compile(r"sha256:[a-f0-9]{64}")
-LIMITS = {"code": 1200, "checks": 1200}          # wall clock ceilings, seconds (checks: full suite measured 493 s at --cpus=1)
+LIMITS = {"code": 1200, "checks": 1700}          # wall clock ceilings, seconds (checks: full suite measured up to 1102 s at --cpus=1)
 START_TIMEOUT = 30
 PAUSE_FENCE = Path("/etc/company-coder/pause.lock")
 PAUSE_AUTHORITY_TIMEOUT = 30   # seconds for company-api to answer READY/ALLOW

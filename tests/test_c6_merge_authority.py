@@ -519,6 +519,77 @@ def test_a_waiting_authorization_is_refused_after_a_revocation(ready):
     assert _run(db, task, gh)["outcome"] == "MERGED"
 
 
+def test_a_click_while_a_revocation_waits_for_the_ledger_is_refused(ready, monkeypatch):
+    """The revocation is reported done only after it held the lock: it ends every request that arrived before that."""
+    import contextlib
+    import time
+    db, task, gh = ready
+    real, clicks = merge_authority.lock, []
+
+    @contextlib.contextmanager
+    def waits(*a):
+        clicks.append(time.monotonic())
+        with real(*a):
+            yield
+    with monkeypatch.context() as m:
+        m.setattr(merge_authority, "lock", waits)
+        ex.revoke_grant(db, task.key, actor=FID)
+    with pytest.raises(ValueError, match="revoked while this request waited"):
+        _grant(db, task, received=clicks[0])
+    assert _run(db, task, gh)["outcome"] == "NO_AUTHORITY" and gh.calls == []
+
+
+def test_a_task_renamed_while_the_founder_authorizes_it_is_refused(ready, monkeypatch):
+    """The key is a database value. The founder names TASK-0071; the worker gives the row its true key back meanwhile."""
+    from sqlalchemy import update
+    db, task, gh = ready
+    task.key = "TASK-0071"
+    db.commit()
+    assert task.key == "TASK-0071"
+    bound = ex._bound_locks
+
+    def renamed(d):
+        d.execute(update(models.Task).where(models.Task.id == task.id).values(key="TASK-0070")
+                  .execution_options(synchronize_session=False))
+        bound(d)
+    with monkeypatch.context() as m:
+        m.setattr(ex, "_bound_locks", renamed)
+        with pytest.raises(ValueError, match="the task changed while this request waited"):
+            _grant(db, task)
+    db.commit()
+    assert merge_authority.records("TASK-0070") == merge_authority.records("TASK-0071") == set()
+    assert _run(db, task, gh)["outcome"] == "NO_AUTHORITY" and gh.calls == []
+
+
+def test_a_revocation_bounds_its_waits_before_it_reads(ready, monkeypatch):
+    db, task, _ = ready
+    order, bound, attempt = [], ex._bound_locks, ex.attempt_of
+    monkeypatch.setattr(ex, "_bound_locks", lambda d: order.append("bound") or bound(d))
+    monkeypatch.setattr(ex, "attempt_of", lambda *a: order.append("read") or attempt(*a))
+    ex.revoke_grant(db, task.key, actor=FID)
+    assert order == ["bound", "read", "bound"]
+
+
+@pytest.mark.parametrize("write", ["record_call", "record"])
+@pytest.mark.parametrize("change,reason", [("withdrawn", "merge_grant_revoked"), ("rejected", "merge_review_rejected")])
+def test_a_change_while_the_call_is_recorded_stops_it(ready, monkeypatch, write, change, reason):
+    db, task, gh = ready
+    _grant(db, task)
+    real = getattr(merge_authority, write)
+
+    def stalls(*a):
+        real(*a)
+        if write == "record_call" or a[2] == "called":
+            if change == "withdrawn":
+                merge_authority.withdraw(task.key)
+            else:
+                merge_authority.write_review("TASK-0999", SHA, "codex", {"verdict": "REJECT", "head": SHA})
+    monkeypatch.setattr(merge_authority, write, stalls)
+    out = _run(db, task, gh)
+    assert out["outcome"] == "REFUSED" and out["reason"] == reason and gh.calls == []
+    assert ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
+
+
 def test_the_time_limit_runs_from_the_founders_click(ready, monkeypatch):
     import time
     db, task, _ = ready

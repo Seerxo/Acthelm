@@ -44,8 +44,8 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
 - NOT_MERGED means that the host knows it made no call: GitHub was unreadable, `main` had moved or its ruleset was gone, or the gate, task or grant refused, after
   the spend and before the call; or the host stopped in between, and on a later pass found the spend in the ledger without
   a call record. A new grant is then accepted for the task, with one exception: if writing the call's record itself
-  failed half way, or took so long that the authorization expired, the ledger may already name the PR and head, and the Desk answers "a merge call may already have been
-  made for this PR at this head". Close the PR and continue in a new task.
+  failed half way, or the authorization expired or was withdrawn, or a rejection was recorded, while it was written, the ledger may already hold it, and the Desk answers "a merge call may already have been
+  made for this task", or "for this PR at this head". Close the PR and continue in a new task.
 - A host that stops after the ledger's spend and before the database commit leaves a grant that looks live and is refused
   (shown in Needs you): authorize the merge again.
 - The Desk shows the merge host's own heartbeat, from the ledger, on the Stage C page ("Merge host") without any grant:
@@ -256,8 +256,11 @@ GitHub. The ledger directory and `STAGE_C_MERGE_GRANT_KEY` stay: `company-api` n
   20, 40, 80 and 160 minutes, then every 4 hours. So after a long outage a review can take up to 4 hours to come.
 - Do not start a release while a merge is under way: the new API is healthy only after it ended, and the release rolls back if
   that takes longer than about a minute.
-- A reviewer's answer counts once it is in the ledger. If the merge host dies, or the ledger cannot be written, between the answer
-  and that write, the head is asked again: a rejection lost that way can be followed by an approval.
+- A reviewer's answer counts once it is in the ledger. While the ledger cannot be written, the merge host keeps a rejection in memory
+  and asks for no review until it is written. If the merge host stops before that, the head is asked again: a rejection lost that
+  way can be followed by an approval.
+- Which key a task has is a database value. Revoke the task that the authorization's answer named: "nothing to revoke" for another
+  task key says nothing about that authorization.
 - The merge token is revoked after the merge host's database work. If the database stalls there, the token can live up to its hour;
   it stays in the merge host, and Needs you shows it.
 - `main.state` keeps every merge call. After about a thousand of them it reaches the ledger's size limit, the check of `main`

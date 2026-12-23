@@ -28,6 +28,9 @@ _BARE_CR = re.compile(r"\r(?!\n)")                # a line break to Python but n
 _UNSEEN = ("Binary files ", "GIT binary patch")   # content a diff does not show the reviewer
 
 
+_UNWRITTEN: dict[tuple[str, str, str], dict] = {}  # (task, head, provider) -> a rejection the ledger did not take yet, in the merge host's memory
+
+
 class Unreviewable(Exception):
     """The change cannot be shown to a reviewer completely. The message is ours and is shown in the Desk."""
 
@@ -43,7 +46,8 @@ def fingerprint(number: int, base: str, head: str, asked: dict, diff: str) -> st
 def rejections(head: str) -> list[tuple[str, str, dict]]:
     """(task, provider, record) of every recorded verdict on this head that is not an approval, whatever the task: which
     task a head belongs to is a database claim."""
-    return [r for r in merge_authority.head_reviews(head) if r[2].get("verdict") != "APPROVE"]
+    return ([r for r in merge_authority.head_reviews(head) if r[2].get("verdict") != "APPROVE"]
+            + [(task, provider, body) for (task, sha, provider), body in _UNWRITTEN.items() if sha == head])
 
 
 def rejected_heads(number: int, head: str | None) -> list[tuple[str, str, str, dict]]:
@@ -100,6 +104,9 @@ def _wait(asked: int) -> timedelta:
 def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict, now) -> dict:
     """Ask every provider that has no recorded verdict for this task and head, unless the head is already rejected.
     {provider: verdict, or why there is none}."""
+    for kept in list(_UNWRITTEN):                     # first: until the ledger takes a rejection, nothing is asked
+        merge_authority.write_review(*kept, _UNWRITTEN[kept])
+        del _UNWRITTEN[kept]
     out, todo = {}, []
     for provider in PROVIDERS:
         r = merge_authority.read_review(task.key, head, provider)
@@ -146,8 +153,12 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
             continue
         said = answer.get("findings") or []
         findings = [str(f)[:2000] for f in (said if isinstance(said, list) else [said])[:20]]
-        merge_authority.write_review(task.key, head, provider, {
+        body = {
             "pr": number, "base": base, "head": head, "contract": asked, "fingerprint": fp, "verdict": answer["verdict"],
-            "findings": stage_c_runner._redact_items(findings), "provider": provider, "at": now.isoformat()})
+            "findings": stage_c_runner._redact_items(findings), "provider": provider, "at": now.isoformat()}
+        if answer["verdict"] == "REJECT":
+            _UNWRITTEN[task.key, head, provider] = body
+        merge_authority.write_review(task.key, head, provider, body)
+        _UNWRITTEN.pop((task.key, head, provider), None)
         out[provider] = answer["verdict"]
     return out

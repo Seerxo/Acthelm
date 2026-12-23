@@ -217,8 +217,11 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
     if not _KEY.fullmatch(task.key or "") or not _SHA.fullmatch(head or "") or typed != head \
             or not timedelta(0) < ttl <= GRANT_MAX_TTL:
         raise ValueError("a merge grant needs the exact 40-hex head typed again, and a ttl up to 30 minutes")
+    asked = task.key                                  # the task the founder named
     _bound_locks(db)
     db.refresh(task, with_for_update=True)
+    if task.key != asked:                             # a database value: a grant under another key would survive the revocation of this one
+        raise ValueError("the task changed while this request waited; nothing was authorized")
     if task.status != enums.TaskStatus.REVIEW or ready_head(task) != head:
         raise ValueError("the task is not READY_TO_MERGE for that exact head")
     key = KEY_PREFIX + task.key
@@ -327,10 +330,11 @@ def _revoke_row(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
     if not isinstance(actor, str) or not (approval_identity.is_founder_id(actor) or actor.startswith("operator:")):
         raise PermissionError("revocation needs a verified founder or operator identity")
     key = KEY_PREFIX + task_key
+    _bound_locks(db)
     if (attempt_of(db, task_key) or {}).get("pr_state") == "closed" and approval_identity.is_founder_id(actor) \
             and _retire(db, task_key, actor=actor, reason=reason):
         return True
-    _bound_locks(db)
+    _bound_locks(db)                                   # again: _retire may have ended the transaction it was set for
     row = db.scalar(select(models.ControlState).where(models.ControlState.key == key).with_for_update()
                     .execution_options(populate_existing=True))
     if row is None or not isinstance(row.value, dict):
@@ -1141,7 +1145,10 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             try:
                 merge_authority.record_call(number, head)               # both durable before the call
                 merge_authority.record(key, spent, "called")
-                if _now(now) >= _utc(granted["expires_at"]):            # a stalled disk: the time limit holds up to the call
+                # A stalled disk: what the ledger says now, and last the time limit, hold up to the call.
+                late = merge_review.denial(locked, number, head) or (
+                    "merge_grant_revoked" if (spent, "void") in merge_authority.records(key) else None)
+                if late is None and _now(now) >= _utc(granted["expires_at"]):
                     late = "merge_grant_expired"
             except merge_authority.Unavailable as exc:
                 late = str(exc)
