@@ -2363,7 +2363,8 @@ def test_two_unnamed_releases_are_not_the_same_release(ready, monkeypatch):
     _grant(db, task)
     row = ex._grant_row(db, task.key)
     unnamed = {**row.value, "release": None}
-    row.value = {**unnamed, "signature": ex._signature(unnamed)}                      # even signed
+    row.value = {**unnamed, "signature": ex._signature(unnamed)}                      # even signed and issued
+    merge_authority.record(task.key, row.value["signature"], "issued")
     db.commit()
     monkeypatch.setenv("COMPANY_OS_GIT_SHA", "")
     assert ex.grant_denial(db, task, SHA) == "merge_host_other_release"
@@ -2442,3 +2443,70 @@ def test_the_withdrawal_at_start_waits_for_a_merge_call_under_way(ready):
         assert ex.grant_denial(db, task, SHA) == "merge_grant_revoked"                 # but already seen by a last check
     t.join(10)
     assert done.is_set()
+
+
+def test_the_review_pass_keeps_the_count_of_asks(host, tmp_path):
+    db, task, _ = host
+    for f in (tmp_path / "authority").glob("*.review"):
+        f.unlink()
+    asked = []
+    def bad(packet):
+        asked.append(1)
+        raise RuntimeError("timeout")
+    for _ in range(5):
+        ex.review_pass(db, {p: bad for p in merge_review.PROVIDERS}, diff_fn=lambda n, h: ("e" * 40, "+x\n"))
+    assert len(asked) == 2 * merge_review.MAX_ASKS
+
+
+def test_a_withdrawn_grant_is_said_to_be_withdrawn_on_a_recreated_host(ready, monkeypatch):
+    db, task, _ = ready
+    _grant(db, task)
+    merge_authority.withdraw_unused()
+    monkeypatch.setenv("COMPANY_OS_GIT_SHA", "8" * 40)
+    assert ex.grant_denial(db, task, SHA) == "merge_grant_revoked"
+
+
+@pytest.mark.parametrize("task_key", [{"a": 1}, ["x"], 7, None])
+def test_a_malformed_task_key_leaves_the_ledgers_warnings(ready, monkeypatch, task_key):
+    from app import desk, main_watch
+    db, task, _ = ready
+    db.add(models.ControlState(key=ex.KEY_PREFIX + "TASK-0998", updated_by="x", value={
+        "task_key": task_key, "consumed_at": "x", "attempt": {"state": "NOT_MERGED", "no_call": True}}))
+    db.commit()
+    monkeypatch.setattr(main_watch, "attention", lambda now=None: [{"kind": "ledger warning"}])
+    assert [i["kind"] for i in desk._merge_attention(db)] == ["ledger warning"]
+
+
+def test_the_api_start_arms_the_health_gate(ready, monkeypatch):
+    """/health is 503 from the start of the API until the withdrawal is done."""
+    import threading
+    from fastapi.testclient import TestClient
+    from app import main
+    from app.db import get_db
+    go = threading.Event()
+    monkeypatch.setattr(merge_authority, "withdraw_unused", lambda: go.wait(10) and 0)
+    main.app.dependency_overrides[get_db] = lambda: ready[0]
+    try:
+        with TestClient(main.app) as c:
+            assert c.get("/health").status_code == 503
+            go.set()
+            for _ in range(200):
+                if not main._withdrawing.is_set():
+                    break
+                time.sleep(0.02)
+            assert c.get("/health").status_code == 200
+    finally:
+        go.set()
+        main.app.dependency_overrides.pop(get_db, None)
+
+
+def test_a_grant_issued_while_the_start_waits_is_withdrawn_too(ready, tmp_path):
+    import threading
+    late = "TASK-0997." + "b" * 64
+    with merge_authority.lock():
+        t = threading.Thread(target=merge_authority.withdraw_unused)
+        t.start()
+        time.sleep(0.3)
+        (tmp_path / "authority" / f"{late}.issued").touch()
+    t.join(10)
+    assert (tmp_path / "authority" / f"{late}.void").exists()

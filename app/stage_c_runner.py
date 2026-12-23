@@ -413,6 +413,10 @@ def review(db: Session, task: models.Task, diff: bytes, reviewer: Reviewer,
     return {"outcome": "APPROVED", "fingerprint": fingerprint, "findings": findings}
 
 
+class ReviewerNotRun(RuntimeError):
+    """The provider gave no answer because it could not run (quota, login, unreachable): nothing was asked of the model."""
+
+
 def provider_reviewer(provider: providers.Provider, timeout_s: int = 300) -> Reviewer:
     """A Stage B provider as reviewer: no tools, an empty scratch directory, structured output."""
     def call(packet: dict) -> dict:
@@ -420,7 +424,8 @@ def provider_reviewer(provider: providers.Provider, timeout_s: int = 300) -> Rev
             result = provider.run(REVIEW_PROMPT + json.dumps(packet), REVIEW_SCHEMA, cwd=scratch,
                                   timeout_s=timeout_s, max_turns=1)
         if not result.ok:
-            raise RuntimeError(f"{result.provider}: {result.health.value}: {result.error or ''}")
+            kind = RuntimeError if result.health == providers.Health.AVAILABLE else ReviewerNotRun
+            raise kind(f"{result.provider}: {result.health.value}: {result.error or ''}")
         return result.output
     return call
 

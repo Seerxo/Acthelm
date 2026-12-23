@@ -380,9 +380,11 @@ def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None
         return "merge_grant_consumed"
     if now >= expires:
         return "merge_grant_expired"
+    if (said := merge_authority.denial(task.key, v["signature"], _number(task), head)) is not None:
+        return said                                        # first: a withdrawn grant needs a new one, whatever the release
     if _release() is None or v.get("release") != _release():
         return OTHER_RELEASE
-    return merge_authority.denial(task.key, v["signature"], _number(task), head) or merge_review.denial(task, _number(task), head)
+    return merge_review.denial(task, _number(task), head)
 
 
 # ---------------------------------------------------------------- the merge attempt (durable, written before the call)
@@ -753,7 +755,8 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
                         "why": f"{refusal.get('outcome')}: {refusal.get('reason') or 'see the merge host log'}",
                         "since": refusal.get("at"),
                         "action": "The merge host retries until the authorization expires; fix the cause, or revoke it"})
-        if a and a.get("state") == "NOT_MERGED" and a.get("no_call") is True and not v.get("revoked_at"):
+        if (a and a.get("state") == "NOT_MERGED" and a.get("no_call") is True and not v.get("revoked_at")
+                and isinstance(v.get("task_key"), str)):            # malformed: the database would refuse the query
             task = db.scalar(select(models.Task).where(models.Task.key == v.get("task_key")))
             if task is not None and task.status == enums.TaskStatus.REVIEW and ready_head(task) == a.get("head"):
                 out.append({"task": task.key, "kind": "merge_refused", "title": f"{task.key}: merge authorized, not made",
@@ -1357,7 +1360,7 @@ def _review_waiting(db: Session, reviewers: dict, diff_fn, now, problems: list) 
                 log.warning("no review for %s (%s)", key, type(exc).__name__)
                 out = {p: f"NO_VERDICT (the change could not be read or recorded: {type(exc).__name__})" for p in merge_review.PROVIDERS}
             last = {"task": key, "head": head, **out}
-            merge_authority.write_try(key, head, {"at": _now(now).isoformat(), "out": out})
+            merge_authority.write_try(key, head, {**(merge_authority.read_try(key, head) or {}), "at": _now(now).isoformat(), "out": out})
         except Exception as exc:  # noqa: BLE001 - this head only
             unusable(key, exc)
             continue

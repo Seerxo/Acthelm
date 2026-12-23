@@ -131,3 +131,45 @@ def test_a_rejection_is_recorded_whatever_its_findings(task, findings):
     _obtain(task, reject, reject)
     assert merge_review.denial(task, 7, HEAD) == "merge_review_rejected"
     assert merge_authority.read_review(task.key, HEAD, "codex")["findings"]
+
+
+def test_a_reviewer_without_a_usable_verdict_is_asked_three_times(task):
+    asked = []
+    def timeout(packet):
+        asked.append(1)
+        raise RuntimeError("timeout after 300s")
+    for _ in range(6):
+        out = _obtain(task, _says("APPROVE"), timeout)
+    assert len(asked) == merge_review.MAX_ASKS == 3 and out["codex"].startswith("UNREVIEWABLE (asked 3 times")
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_missing"                # and never mergeable without it
+    reads = []
+    merge_review.obtain(task, 7, HEAD, "", lambda n, h: reads.append(1), {}, NOW)
+    assert reads == []                                                                 # nothing is read for it either
+
+
+def test_a_reviewer_that_could_not_run_is_asked_until_it_can(task):
+    from app import stage_c_runner
+    def no_quota(packet):
+        raise stage_c_runner.ReviewerNotRun("codex: QUOTA_EXHAUSTED")
+    for _ in range(5):
+        assert "could not run" in _obtain(task, _says("APPROVE"), no_quota)["codex"]
+    assert _obtain(task, _says("APPROVE"), _says("APPROVE"))["codex"] == "APPROVE"
+
+
+def test_an_ask_the_host_died_in_counts(task):
+    def die(packet):
+        raise SystemExit
+    for _ in range(3):
+        with pytest.raises(SystemExit):
+            _obtain(task, _says("APPROVE"), die)
+    assert "asked 3 times" in _obtain(task, _says("APPROVE"), _says("APPROVE"))["codex"]
+
+
+@pytest.mark.parametrize("health, counts", [("AVAILABLE", True), ("QUOTA_EXHAUSTED", False), ("RATE_LIMITED", False),
+                                            ("AUTH_REQUIRED", False), ("BROKEN", False)])
+def test_only_a_provider_that_ran_counts_as_asked(health, counts):
+    from app import providers, stage_c_runner
+    provider = SimpleNamespace(run=lambda *a, **k: providers.ProviderResult("codex", providers.Health(health), error="x"))
+    with pytest.raises(RuntimeError) as e:
+        stage_c_runner.provider_reviewer(provider)({"diff": ""})
+    assert isinstance(e.value, stage_c_runner.ReviewerNotRun) is not counts
