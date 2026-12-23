@@ -221,7 +221,9 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    another than its own, and the Desk says so (`merge_host_other_release`). It still records merges already made and checks
    `main`. An authorization given before the release is withdrawn in the ledger when the new API starts, so the old host cannot
    use it either: authorize again. Every start of the API does this, and `/health` answers 503 until it is done and no merge
-   call is under way, so a release is accepted only after it.
+   call is under way, so a release is accepted only after it. Without the ledger (`STAGE_C_MERGE_AUTHORITY_HOST` unset, or not a
+   directory) nothing can be withdrawn, so `/health` stays 503: the ledger is required even while merging is off. Stop the merge
+   host before you ever point that setting to another directory: what it still has mounted is not withdrawn there.
 
 ## Known limits (accepted for V1)
 

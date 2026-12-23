@@ -349,6 +349,36 @@ def test_health_fails_until_the_withdrawal_at_start_is_done(ready, env, monkeypa
         main._withdrawing.clear()
 
 
+@pytest.mark.parametrize("ledger", [None, "/dev/null", "missing"])
+def test_health_never_passes_without_the_ledger(ready, monkeypatch, tmp_path, ledger):
+    """Binding review of fc3771c: the mount was removed, but a merge host that still runs has the old ledger and a grant."""
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from app import main
+    from app.db import get_db
+    db, task, _ = ready
+    _grant(db, task)
+    if ledger is None:
+        monkeypatch.delenv(merge_authority.DIR_ENV)
+    else:
+        monkeypatch.setenv(merge_authority.DIR_ENV, ledger if ledger == "/dev/null" else str(tmp_path / ledger))
+    monkeypatch.setattr(main, "MERGE_WITHDRAW_RETRY_S", 0.01)
+    main.app.dependency_overrides[get_db] = lambda: SimpleNamespace(execute=lambda q: None)      # not `db`: another thread
+    try:
+        with TestClient(main.app) as c:
+            time.sleep(0.3)                                        # many tries
+            assert c.get("/health").status_code == 503
+            monkeypatch.setenv(merge_authority.DIR_ENV, str(tmp_path / "authority"))      # the ledger is back
+            for _ in range(200):
+                if not main._withdrawing.is_set():
+                    break
+                time.sleep(0.02)
+            assert c.get("/health").status_code == 200
+    finally:
+        main.app.dependency_overrides.pop(get_db, None)
+    assert ex.grant_denial(db, task, SHA) == "merge_grant_revoked"
+
+
 def test_the_withdrawal_at_start_waits_for_a_merge_call_under_way(ready):
     """A call that passed its last check cannot be stopped: the withdrawal is done only after it returned."""
     import threading

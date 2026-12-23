@@ -56,8 +56,9 @@ _withdrawing = threading.Event()                      # /health is 503 while set
 def _withdraw_merge_grants() -> None:
     """No merge authorization outlives the API process that gave it (merge_authority.withdraw_unused). Tried until it is
     done; until then /health fails, so a release is not accepted while an old authorization may still be used.
+    Without the ledger nothing can be withdrawn, and a merge host may still have it: /health fails then too.
     Any other error ends this thread with /health still failing."""
-    while merge_authority.provisioned():
+    while True:
         try:
             if n := merge_authority.withdraw_unused():
                 logging.getLogger("company.api").warning("%s unused merge authorization(s) withdrawn at start", n)

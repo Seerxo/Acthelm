@@ -131,7 +131,8 @@ LOOK = "Check main on GitHub and the merge host (company-stage-c-merge)"
 
 
 def attention(now: datetime | None = None) -> list[dict]:
-    """What the Desk must show, from the ledger alone. Nothing while the ledger is not provisioned (no merge is possible)."""
+    """What the Desk must show, from the ledger alone. Nothing while the ledger is not provisioned: this API gives no grant then, and
+    its /health fails (main._withdraw_merge_grants)."""
     if not merge_authority.provisioned():
         return []
     now, out, unread = now or datetime.now(timezone.utc), [], None
