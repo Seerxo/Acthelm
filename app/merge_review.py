@@ -8,18 +8,20 @@ Both providers must approve. Which provider wrote the code is a database claim t
 independent of the coder whoever that was. The objective and criteria also come from the database: the record keeps the
 text that was reviewed, a later edit of it voids the record, and the Desk shows the founder the recorded text.
 A recorded verdict is not asked for again, and a rejection of a head counts under every task that names that head. No
-verdict records nothing and is asked again, at most MAX_ASKS times for a head; an ask that could not run does not count.
+verdict records nothing and is asked again, each time after a longer wait (_wait): whatever the cause was, a provider that is
+back is asked again, and one that never answers usably is not asked on every pass.
 What a merge brings equals the reviewed diff only while the branch still leaves main at the reviewed base: the executor reads
 that again right before the call, and a branch containing a merge commit is not reviewed at all (its base is ambiguous)."""
 import hashlib
 import json
 import re
+from datetime import datetime, timedelta
 
 from app import merge_authority, stage_c_runner
 
 PROVIDERS = ("claude", "codex")
 MAX_DIFF = 400_000                                # characters; a larger change is not reviewable here, so not mergeable
-MAX_ASKS = 3                                      # model calls per provider for one task and head without a usable verdict
+FIRST_WAIT, LONGEST_WAIT = timedelta(minutes=5), timedelta(hours=4)     # between two asks of one provider for one head
 MAX_CONTRACT = 20_000                             # encoded bytes; with it and at most 20 redacted findings a verdict fits merge_authority.MAX_REVIEW
 MAX_REQUEST = 1_500_000                           # bytes of the packet encoded twice, as it is sent (reasoner.MAX_BODY is 2,000,000)
 _BARE_CR = re.compile(r"\r(?!\n)")                # a line break to Python but not to a diff: it can hide an added line
@@ -88,6 +90,11 @@ def _unseen(diff: str, packet: dict) -> str | None:
     return None
 
 
+def _wait(asked: int) -> timedelta:
+    """After the given number of asks without a usable verdict: 5, 10, 20, 40, 80, 160 minutes, then every 4 hours."""
+    return min(FIRST_WAIT * 2 ** min(asked - 1, 10), LONGEST_WAIT)
+
+
 def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict, now) -> dict:
     """Ask every provider that has no recorded verdict for this task and head, unless the head is already rejected.
     {provider: verdict, or why there is none}."""
@@ -102,9 +109,11 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
     if rejected := rejections(head):
         return {**out, **{p: f"NOT_ASKED (this head was rejected under {rejected[0][0]})" for p in todo}}
     asks = dict((merge_authority.read_try(task.key, head) or {}).get("asks") or {})
-    for provider in [p for p in todo if asks.get(p, 0) >= MAX_ASKS]:
-        out[provider] = f"UNREVIEWABLE (asked {MAX_ASKS} times without a usable verdict)"
-        todo.remove(provider)
+    for provider in [p for p in todo if p in asks]:
+        due = datetime.fromisoformat(asks[provider]["last"]) + _wait(asks[provider]["n"])
+        if now < due:
+            out[provider] = f"NO_VERDICT (asked {asks[provider]['n']} times without a usable verdict; asked again after {due:%Y-%m-%d %H:%M} UTC)"
+            todo.remove(provider)
     if not todo:
         return out
     asked = contract(task)
@@ -118,17 +127,12 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
     packet = {**asked, "fingerprint": fp, "base": base, "head": head, "checks": checks, "diff": diff}
     if (why := _unseen(diff, packet)) is not None:
         return {**out, **{p: f"UNREVIEWABLE ({why})" for p in todo}}
-    def count(provider: str, by: int) -> None:
-        asks[provider] = asks.get(provider, 0) + by
-        merge_authority.write_try(task.key, head, {**(merge_authority.read_try(task.key, head) or {}), "asks": asks})
     for provider in todo:
-        count(provider, 1)                                # before the call: a host that dies in it has asked
+        asks[provider] = {"n": asks.get(provider, {}).get("n", 0) + 1, "last": now.isoformat()}
+        merge_authority.write_try(task.key, head, {              # before the call: a host that dies in it has asked
+            **(merge_authority.read_try(task.key, head) or {}), "asks": asks})
         try:
             answer = reviewers[provider](packet)
-        except stage_c_runner.ReviewerNotRun:
-            count(provider, -1)
-            out[provider] = "NO_VERDICT (the provider could not run: quota, login or connection; asked again)"
-            continue
         except Exception as exc:  # noqa: BLE001 - no verdict; asked again on a later pass
             out[provider] = f"NO_VERDICT ({type(exc).__name__})"
             continue

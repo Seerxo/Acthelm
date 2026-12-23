@@ -211,8 +211,8 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
 - An administrator can change or disable the ruleset, or add a bypass actor. The merge host refuses when the
   rule is missing or not strict or the App itself may bypass it; it does not see that somebody else may.
 - While GitHub shows a merge that cannot be recorded, each pass may write the same audit rows again.
-- A reviewer that answers three times without a usable verdict for a head is not asked again: close the PR and continue in a
-  new task. A provider without quota or login was not asked; it is tried again every 5 minutes.
+- A reviewer that gave no usable verdict for a head (no quota, no login, an outage, a wrong answer) is asked again after 5, 10,
+  20, 40, 80 and 160 minutes, then every 4 hours. So after a long outage a review can take up to 4 hours to come.
 - Do not start a release while a merge is under way: the new API is healthy only after it ended, and the release rolls back if
   that takes longer than about 90 seconds.
 - Every open attempt is read from GitHub again on every pass (30 s), however old it is.

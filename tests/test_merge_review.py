@@ -1,5 +1,5 @@
 """Activation blocker A: the merge host's own review, kept where the worker cannot write."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -74,7 +74,8 @@ def test_no_verdict_records_nothing_and_is_asked_again(task):
     wrong = lambda packet: {"verdict": "APPROVE", "fingerprint": "0" * 64}      # noqa: E731
     assert _obtain(task, down, wrong) == {"claude": "NO_VERDICT (RuntimeError)", "codex": "NO_VERDICT (invalid)"}
     assert merge_review.denial(task, 7, HEAD) == "merge_review_missing"
-    _obtain(task, _says("APPROVE"), _says("APPROVE"))
+    merge_review.obtain(task, 7, HEAD, "", lambda n, h: ("c" * 40, DIFF), {p: _says("APPROVE") for p in merge_review.PROVIDERS},
+                        NOW + merge_review.FIRST_WAIT)
     assert merge_review.denial(task, 7, HEAD) is None
 
 
@@ -133,43 +134,49 @@ def test_a_rejection_is_recorded_whatever_its_findings(task, findings):
     assert merge_authority.read_review(task.key, HEAD, "codex")["findings"]
 
 
-def test_a_reviewer_without_a_usable_verdict_is_asked_three_times(task):
+def _at(task, minutes, codex):
+    return merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: ("c" * 40, DIFF),
+                               {"claude": _says("APPROVE"), "codex": codex}, NOW + timedelta(minutes=minutes))["codex"]
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("codex: QUOTA_EXHAUSTED"), RuntimeError("timeout after 300s"), None])
+def test_a_reviewer_without_a_usable_verdict_is_asked_ever_less_often(task, failure):
     asked = []
-    def timeout(packet):
+    def bad(packet):
         asked.append(1)
-        raise RuntimeError("timeout after 300s")
-    for _ in range(6):
-        out = _obtain(task, _says("APPROVE"), timeout)
-    assert len(asked) == merge_review.MAX_ASKS == 3 and out["codex"].startswith("UNREVIEWABLE (asked 3 times")
-    assert merge_review.denial(task, 7, HEAD) == "merge_review_missing"                # and never mergeable without it
+        if failure is not None:
+            raise failure
+        return {"verdict": "APPROVE", "fingerprint": "0" * 64}
+    minutes = []
+    for minute in range(0, 24 * 60, 5):                                    # one day of passes
+        before = len(asked)
+        out = _at(task, minute, bad)
+        if len(asked) > before:
+            minutes.append(minute)
+    assert minutes == [0, 5, 15, 35, 75, 155, 315, 555, 795, 1035, 1275]
+    assert "asked 11 times" in out and "asked again after 2026-12-23 01:15 UTC" in out
+    assert merge_review.denial(task, 7, HEAD) == "merge_review_missing"    # and not mergeable without it
+    assert _at(task, 1275 + 239, _says("APPROVE")).startswith("NO_VERDICT")
+    assert _at(task, 1275 + 240, _says("APPROVE")) == "APPROVE"            # whatever the cause was, never stuck for ever
+
+
+def test_nothing_is_read_while_nobody_is_due(task):
+    def down(packet):
+        raise RuntimeError("x")
     reads = []
-    merge_review.obtain(task, 7, HEAD, "", lambda n, h: reads.append(1), {}, NOW)
-    assert reads == []                                                                 # nothing is read for it either
-
-
-def test_a_reviewer_that_could_not_run_is_asked_until_it_can(task):
-    from app import stage_c_runner
-    def no_quota(packet):
-        raise stage_c_runner.ReviewerNotRun("codex: QUOTA_EXHAUSTED")
-    for _ in range(5):
-        assert "could not run" in _obtain(task, _says("APPROVE"), no_quota)["codex"]
-    assert _obtain(task, _says("APPROVE"), _says("APPROVE"))["codex"] == "APPROVE"
+    for _ in range(2):
+        merge_review.obtain(task, 7, HEAD, "", lambda n, h: reads.append(1) or ("c" * 40, DIFF), {"claude": down, "codex": down}, NOW)
+    assert reads == [1]
 
 
 def test_an_ask_the_host_died_in_counts(task):
     def die(packet):
         raise SystemExit
-    for _ in range(3):
-        with pytest.raises(SystemExit):
-            _obtain(task, _says("APPROVE"), die)
-    assert "asked 3 times" in _obtain(task, _says("APPROVE"), _says("APPROVE"))["codex"]
+    with pytest.raises(SystemExit):
+        _at(task, 0, die)
+    assert "asked 1 times" in _at(task, 1, _says("APPROVE"))
+    assert _at(task, 5, _says("APPROVE")) == "APPROVE"
 
 
-@pytest.mark.parametrize("health, counts", [("AVAILABLE", True), ("QUOTA_EXHAUSTED", False), ("RATE_LIMITED", False),
-                                            ("AUTH_REQUIRED", False), ("BROKEN", False)])
-def test_only_a_provider_that_ran_counts_as_asked(health, counts):
-    from app import providers, stage_c_runner
-    provider = SimpleNamespace(run=lambda *a, **k: providers.ProviderResult("codex", providers.Health(health), error="x"))
-    with pytest.raises(RuntimeError) as e:
-        stage_c_runner.provider_reviewer(provider)({"diff": ""})
-    assert isinstance(e.value, stage_c_runner.ReviewerNotRun) is not counts
+def test_the_wait_is_bounded_however_often_it_was_asked():
+    assert merge_review._wait(10 ** 6) == merge_review.LONGEST_WAIT

@@ -2453,9 +2453,11 @@ def test_the_review_pass_keeps_the_count_of_asks(host, tmp_path):
     def bad(packet):
         asked.append(1)
         raise RuntimeError("timeout")
-    for _ in range(5):
-        ex.review_pass(db, {p: bad for p in merge_review.PROVIDERS}, diff_fn=lambda n, h: ("e" * 40, "+x\n"))
-    assert len(asked) == 2 * merge_review.MAX_ASKS
+    t0 = datetime.now(timezone.utc)
+    for minute in (0, 1, 5, 6, 10, 15):
+        ex.review_pass(db, {p: bad for p in merge_review.PROVIDERS}, diff_fn=lambda n, h: ("e" * 40, "+x\n"),
+                       now=t0 + timedelta(minutes=minute))
+    assert len(asked) == 2 * 3                                                         # at 0, 5 and 15 minutes
 
 
 def test_a_withdrawn_grant_is_said_to_be_withdrawn_on_a_recreated_host(ready, monkeypatch):

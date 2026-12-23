@@ -12,7 +12,7 @@ are not changed or removed by this code; that one exists is the statement:
   main.<checked>.<head>.baseline    the founder accepted <head> as main after the checked commit <checked> (API)
 These are JSON written by the merge host, and their content counts:
   <task>.<head>.<provider>.review   the verdict the merge host itself obtained for that head (app/merge_review.py); not replaced
-  <task>.<head>.review-try          replaced each try: why that head has no verdict yet, and how often each provider was asked
+  <task>.<head>.review-try          replaced each try: why that head has no verdict yet, and how often and when each provider was asked
   token.<id>                        a GitHub token that may still be valid (no token material); replaced, removed on revocation.
                                     Written before a merge token is minted, but for a read token only when its revocation
                                     fails: a host killed between the two leaves no record of it (read-only, up to one hour)
