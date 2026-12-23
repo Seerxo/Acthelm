@@ -85,7 +85,7 @@ def test_compose_keeps_control_plane_secrets_and_logins_apart():
     # Break caught: a model CLI shares a container or network with the database and tokens.
     assert set(rsn["environment"]).isdisjoint(
         {"DATABASE_URL", "GH_TOKEN", "TELEGRAM_BOT_TOKEN", "POSTGRES_PASSWORD"})
-    assert rsn["networks"] == ["reasoner-net", "review-net", "merge-review-net"] and "ports" not in rsn
+    assert rsn["networks"] == ["reasoner-net", "review-net"] and "ports" not in rsn
     assert not any("docker.sock" in v for v in rsn.get("volumes", []))
     assert {"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_2"}.isdisjoint(worker["environment"])
     assert not any(".codex" in v or ".claude" in v for v in worker.get("volumes", []))

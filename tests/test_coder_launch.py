@@ -773,10 +773,3 @@ def test_a_jwt_wrapped_inside_its_header_in_check_output_is_withheld(L, monkeypa
     monkeypatch.setattr(L.subprocess, "Popen", lambda *a, **k: FakeProcess(out))
     result = L.run_container(["docker"], b"", 5, "checks")
     assert result["failures"] == [L.WITHHELD] and jwt[80:160] not in json.dumps(result)
-
-
-def test_the_id_budget_leaves_room_in_the_launchers_output_bound(L):
-    """conftest.py refuses a collection whose PASSED lines could overflow the checks output, which fails closed."""
-    import re
-    budget = re.search(r"^MAX_PASSED_LINES = (\d+) \* 1024 ", (Path(__file__).resolve().parents[1] / "conftest.py").read_text(), re.M)
-    assert int(budget[1]) * 1024 <= L.MAX_STDOUT * 3 // 4

@@ -11,8 +11,7 @@ production claims here.
 
 - **Fact:** `Seerxo/Acthelm` is the only active repository for development and CI (renamed from
   `Seerxo/seerxo-os`; same repository). Code identities name `seerxo/acthelm`. Stage C publishes from the fork
-  `seerxo-agent/acthelm` (GitHub fork of `Seerxo/Acthelm`). `seerxo-agent/seerxo-os` left the fork network and can
-  no longer open PRs upstream; it has no Stage C role. `Seerxo/os` is archived and
+  `seerxo-agent/seerxo-os`, which is a separate repository and keeps its name. `Seerxo/os` is archived and
   read-only; it has no release, migration or CI role.
 - **Production identity:** the signed production release identity is moved to `seerxo/acthelm` only by a
   founder-signed policy and a founder-signed ledger rebase; a code change never moves it. Until that migration is
@@ -34,11 +33,9 @@ production claims here.
 
 ## FACT-03 · Desk build
 
-- **Fact:** `app/static/desk.html` is the build output of `desk/`. The copy in git is an old build that is never
-  served: the image builds its own from `desk/` (`Dockerfile`, stage `desk`). CI requires that it
-  stays exactly that frozen tree, and that a fresh build is exactly the one recorded in `desk/bundle.sha256` and changes or
-  adds nothing else there; the image's own build is compared with the same digest (`tests/test_desk_image_bundle.py`). After a
-  change of `desk/`, record the new digest (`frontend.yml`; a copy is in `tests/fixtures/ci_snapshot/`). Its `desk-build` meta tag is a 12-hex sha256 of `desk/src` and `desk/index.html`, so every source change also
+- **Fact:** `app/static/desk.html` is the build output of `desk/` (outside the deployed paths). CI rebuilds it
+  and fails on any byte difference (`frontend.yml`; a copy is in `tests/fixtures/ci_snapshot/`). Its
+  `desk-build` meta tag is a 12-hex sha256 of `desk/src` and `desk/index.html`, so every source change also
   changes that tag. (`desk/vite.config.ts`.)
 
 ## FACT-04 · Host names and host-installed controls

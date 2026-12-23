@@ -2,7 +2,6 @@
 // status, owner, timestamps, error, supervisor verdict and dependencies; nothing is invented and nothing is promoted
 // (REVIEW is never "done", queued is never "running", a missing reason says it is missing).
 import type { TaskDetail, TaskRow, Tone } from "./api"
-import { improvementStage, isCodeWrite, prEnded, stoppedWithPr } from "./ready.ts"
 
 /** Founder-facing groups, in the order the Work page shows them. */
 export type Group = "attention" | "running" | "review" | "next" | "waiting" | "backlog" | "closed"
@@ -60,17 +59,6 @@ export interface Story {
   founder: ("approve" | "assign" | "follow-up")[]
 }
 
-/** A published code task stays in REVIEW until its end; what it waits for is its Stage C stage. [now, next] */
-const CODE_REVIEW: Record<string, [string, string]> = {
-  PR_OPEN: ["The pull request is open", "CI runs on it. If GitHub asks for it, approve the workflow run on the pull request."],
-  CI: ["CI is judging the pull request", "Green CI makes it ready to merge; a failure is repaired, at most twice. If GitHub asks for it, approve the workflow run on the pull request."],
-  READY_TO_MERGE: ["CI passed. The merge waits for you", "Authorize the merge below once the merge host's reviews approve this head."],
-  MERGED: ["Merged. Not in production yet", "It is verified after a release that contains the merge is live and CI on main passed."],
-  VERIFYING: ["Live in production; the verification is being recorded", "Nothing to do."],
-  MEASURED: ["Finished: merged, live and verified", "Nothing further."],
-  ABANDONED: ["Ended without a merge", "Nothing further here. The same request can be made again as a new task."],
-}
-
 /** The founder-facing explanation of a task, from its detail record. */
 export function story(t: TaskDetail, opts: { paused?: boolean } = {}): Story {
   const waitingOn = t.dependencies.filter(d => d.status !== "DONE")
@@ -86,17 +74,10 @@ export function story(t: TaskDetail, opts: { paused?: boolean } = {}): Story {
     : null
   const tone: Tone = stopped ? "danger" : ["WAITING_APPROVAL", "WAITING_EXTERNAL", "REVIEW"].includes(t.status) ? "warning"
     : t.status === "IN_PROGRESS" ? "info" : "neutral"
-  const review = t.status === "REVIEW" ? CODE_REVIEW[improvementStage(t.context) ?? ""] : undefined
-  const again = isCodeWrite(t) && t.status === "READY" && lastRun !== undefined
-  const now = review ? review[0] : t.status === "BLOCKED" ? "Stopped. It will not continue on its own"
+  const now = t.status === "BLOCKED" ? "Stopped. It will not continue on its own"
     : t.status === "FAILED" ? "Failed. It will not retry on its own"
     : nextLine({ status: t.status, agent: t.assigned_agent }, { paused: opts.paused })
-  const next = review ? review[1]
-    : prEnded(t) === "closed" ? "Its pull request is closed, so this task is over. The same request can be made again as a new task."
-    : prEnded(t) === "merged" ? "Review that merge on GitHub and revert it there if it is unwanted. This task runs no more code."
-    : stoppedWithPr(t) ? "It cannot continue. Close its pull request on GitHub; a few minutes later the same request can be made again as a new task."
-    : again && !opts.paused ? `The last attempt ended${lastRun.error?.trim() ? `: ${lastRun.error.trim()}` : ""}. The next one needs a new Stage C authorization, unless a standing one covers it.`
-    : ({
+  const next = ({
     WAITING_APPROVAL: "It continues after the approval is granted in Approvals.",
     BLOCKED: "It stays blocked until the cause is fixed, then it can be re-queued.",
     FAILED: "It will not retry on its own. Reassign it or create a follow-up task.",

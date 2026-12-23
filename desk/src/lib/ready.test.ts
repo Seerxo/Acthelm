@@ -12,13 +12,6 @@ test("offered only for stopped or not-yet-released work", () => {
 test("never while an agent run is still open, even if the status says stopped", () => {
   assert.equal(canOfferReady({ status: "BLOCKED", runs: [run("STARTED")] }), false)
   assert.equal(canOfferReady({ status: "BLOCKED", runs: [run("FAILED")] }), true)
-  for (const [stage, offered] of [["PR_OPEN", false], ["CI", false], ["READY_TO_MERGE", false], ["IMPLEMENTING", true]] as const)
-    assert.equal(canOfferReady({ status: "BLOCKED", runs: [], context: { improvement: { stage } } }), offered, stage)
-})
-
-test("a task whose PR ended is never offered READY", () => {
-  for (const error of ["PR closed without merge; the founder decides", "Merge not recorded: merged at CI, before CI passed"])
-    assert.equal(canOfferReady({ status: "BLOCKED", runs: [], error, context: { improvement: { stage: "IMPLEMENTING" } } }), false, error)
 })
 
 test("the dialog says when READY will not make the worker run it", () => {

@@ -62,7 +62,7 @@ def test_transient_pr_lookup_failure_recovers_delivery_without_another_execution
     assert len(reads) == 1 and db.query(models.AgentRun).count() == 1
 
 
-@pytest.mark.parametrize("failed_publication", ["seerxo-agent/acthelm"], indirect=True)
+@pytest.mark.parametrize("failed_publication", ["seerxo-agent/seerxo-os"], indirect=True)
 def test_b5_fork_publication_recovers_after_restart_without_another_coder_or_pr_create(failed_publication, monkeypatch):
     db, task, run, coded, providers, reads, _ = failed_publication
     task_id = task.id
@@ -81,7 +81,7 @@ def test_b5_fork_publication_recovers_after_restart_without_another_coder_or_pr_
     stage_c_worker.reconcile(fresh)
     task = fresh.get(models.Task, task_id)
     assert task.status == enums.TaskStatus.REVIEW and task.context["improvement"]["stage"] == "PR_OPEN"
-    assert lookups == [("seerxo/acthelm", "main", "seerxo-agent/acthelm")]
+    assert lookups == [("seerxo/acthelm", "main", "seerxo-agent/seerxo-os")]
     assert len(reads) == 1 and coded == ["claude"] and len(providers["codex"].packets) == 1
     assert fresh.query(models.AgentRun).count() == 1
     stage_c_worker.reconcile(fresh)

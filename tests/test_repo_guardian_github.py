@@ -151,22 +151,9 @@ def test_frontend_tests_run_in_exactly_one_place():
     root = Path(__file__).resolve().parents[1]
     assert not (root / ".circleci").exists()            # the only CI is GitHub Actions (frontend.yml, python-tests.yml)
     frontend = (root / ".github/workflows/frontend.yml").read_text()
-    for step in ("npm ci --prefix desk", 'test "$(git rev-parse HEAD:app/static)" = fb4c8fb9bf3e7e14ba3ea2cfcd893606dab60f91', "rm app/static/desk.html", "npm run build --prefix desk", "sha256sum --check --strict desk/bundle.sha256",
-                 "git diff --exit-code -- app/static ':(exclude)app/static/desk.html'",
+    for step in ("npm ci --prefix desk", "npm run build --prefix desk", "git diff --exit-code -- app/static",
                  "npm test --prefix desk", "npm run lint --prefix desk"):
         assert step in frontend
-    # The file whose digest was just checked can be read by a reviewer: it is not in the diff.
-    kept = frontend.index("path: app/static/desk.html")
-    assert frontend.index("sha256sum --check") < frontend.index("uses: actions/upload-artifact@", 0, kept) < kept
-
-
-def test_the_desk_build_in_git_stays_frozen():
-    """A local `npm run build` changes it; committed, frontend.yml fails and the release diff grows by megabytes."""
-    import hashlib
-    from pathlib import Path
-    build = Path(__file__).resolve().parents[1] / "app/static/desk.html"
-    assert hashlib.sha256(build.read_bytes()).hexdigest() == "2b78214313e06587bf16a78ed2c6be4c49159805b24e815cfc0cf5fbd176479a", (
-        "restore app/static/desk.html from the last commit where this test passed; only desk/bundle.sha256 follows a new build")
 
 
 CIRCLE = {"login": "circleci-app[bot]", "id": 127350680}
@@ -254,7 +241,7 @@ def test_b5_publish_fork_is_optional_exact_and_canonical(tmp_path):
 def test_b5_repository_policy_in_git_publishes_from_the_agent_fork():
     from pathlib import Path
     policy = github.load_policy(Path(github.__file__).resolve().parents[1] / "agents/repository_guardian.yaml")
-    assert github.publish_repository(policy, "seerxo/acthelm") == "seerxo-agent/acthelm"
+    assert github.publish_repository(policy, "seerxo/acthelm") == "seerxo-agent/seerxo-os"
 
 
 @pytest.mark.parametrize("declaration", [

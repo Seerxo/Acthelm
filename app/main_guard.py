@@ -1,13 +1,11 @@
 """B5 interim detective control: every commit on Seerxo/Acthelm `main` must be a pull request merged by the founder.
 
-It DETECTS, it does not prevent: what GitHub refuses on `main` is a repository setting that an administrator can change.
-Production is protected by the release gateway, never by this alarm. A GitHub login is not
+It DETECTS, it does not prevent: GitHub Free offers no branch protection for a private repository, so a Write token
+can still push or merge. Production is protected by the release gateway, never by this alarm. A GitHub login is not
 a person either; this only tells the founder that `main` moved in a way he did not make through a reviewed PR.
 
 Walks `main`'s first-parent chain from the last checked head. Each commit must be the merge (or squash) commit of a
-merged PR whose `merged_by` is the founder; anything else is MAIN_UNEXPECTED_CHANGE (critical, Telegram). A merge by the merge
-App is reported too: nothing the worker can read proves the founder authorized it, so it is to be compared
-with the authorization given in the Desk. app/main_watch.py checks it against the merge authority ledger, in the merge host. When the
+merged PR whose `merged_by` is the founder; anything else is MAIN_UNEXPECTED_CHANGE (critical, Telegram). When the
 check cannot run (no token, GitHub error, history rewritten or too long) it reports MAIN_GUARD_DEGRADED instead of
 staying silent. Read-only on GitHub. Runs in company-worker from host cron:
     docker exec company-worker python -m app.main_guard
@@ -22,74 +20,47 @@ REPOSITORY = "Seerxo/Acthelm"
 BRANCH = "main"
 FOUNDERS = frozenset({"semihbugrasezer"})
 CHECKPOINT = "main-guard"
-MAX_WALK, MAX_PAGES = 50, 10                    # commits per page, pages: branch commits of a merge count too
-
-
-AGAIN = "on main again after it was taken off main"
+MAX_WALK = 50
 
 
 class Degraded(Exception):
     pass
 
 
-class Unlinked(Degraded):
-    """main's history does not lead back to the last checked head. `head` is main now."""
-
-    def __init__(self, head: str, message: str):
-        super().__init__(message)
-        self.head = head
-
-
-def check(fetch, last_head: str | None, app_merge=None, judged: list | None = None) -> tuple[str, list[str]]:
-    """(current head, problems: each starts with the full commit). fetch(path) -> parsed JSON, raising on any HTTP or network error.
-    app_merge(login, number, head): whether the merge host made that merge (the ledger, in app/main_watch.py); without it, founder only.
-    judged: the commits earlier checks found on main; the new ones are added. One of them found again was taken off main and
-    put back, which no merge excuses a second time."""
+def check(fetch, last_head: str | None) -> tuple[str, list[str]]:
+    """(current head, problems). fetch(path) -> parsed JSON, raising on any HTTP or network error."""
     commits = fetch(f"/repos/{REPOSITORY}/commits?sha={BRANCH}&per_page={MAX_WALK}")
     if not isinstance(commits, list) or not commits:
         raise Degraded("no commits returned for main")
     by_sha = {c["sha"]: c for c in commits}
-    head, page = commits[0]["sha"], 1
+    head = commits[0]["sha"]
     if last_head is None or head == last_head:
         return head, []                       # first run records a baseline; no movement, nothing to judge
     chain, sha = [], head
     while sha != last_head:
-        while sha is not None and sha not in by_sha and page < MAX_PAGES:   # older pages of the same head
-            page += 1
-            more = fetch(f"/repos/{REPOSITORY}/commits?sha={head}&per_page={MAX_WALK}&page={page}")
-            if not isinstance(more, list) or not more:
-                break
-            by_sha.update({c["sha"]: c for c in more})
         commit = by_sha.get(sha)
         if commit is None:
-            raise Unlinked(head, f"previous head {last_head[:12]} not within the last {len(by_sha)} commits "
+            raise Degraded(f"previous head {last_head[:12]} not within the last {MAX_WALK} commits "
                            "(history rewritten or too many commits): main must be checked by hand")
         chain.append(sha)
         sha = (commit.get("parents") or [{}])[0].get("sha")
     problems = []
     for sha in reversed(chain):
-        if sha in (judged or ()):
-            problems.append(f"{sha}: {AGAIN}")
-            continue
         pulls = fetch(f"/repos/{REPOSITORY}/commits/{sha}/pulls")
-        merged = [p for p in pulls if p.get("merge_commit_sha") == sha and p.get("merged_at")
-                  and (p.get("base") or {}).get("ref") == BRANCH]      # merged into another branch, then pushed here: a push
+        merged = [p for p in pulls if p.get("merge_commit_sha") == sha and p.get("merged_at")]
         if not merged:
-            problems.append(f"{sha}: on main without a pull request merged into it (direct push)")
+            problems.append(f"{sha[:12]}: on main without a merged pull request (direct push)")
             continue
         pr = fetch(f"/repos/{REPOSITORY}/pulls/{merged[0]['number']}")
         who = ((pr.get("merged_by") or {}).get("login")) or "unknown"
-        if who not in FOUNDERS and not (app_merge and app_merge(who, pr.get("number"), (pr.get("head") or {}).get("sha"))):
-            problems.append(f"{sha}: PR #{pr.get('number')} merged by {who}, not the founder")
-    if judged is not None:
-        judged += [sha for sha in reversed(chain) if sha not in judged]
+        if who not in FOUNDERS:
+            problems.append(f"{sha[:12]}: PR #{pr.get('number')} merged by {who}, not the founder")
     return head, problems
 
 
-def _record(db, event_type: str, severity: enums.Severity, title: str, detail: str, condition: str | None = None) -> None:
-    """condition: what this alert is about. The notifier sends one alert per condition, so each new head of main is its own."""
+def _record(db, event_type: str, severity: enums.Severity, title: str, detail: str) -> None:
     ev = models.Event(event_type=event_type, source="main-guard", severity=severity,
-                      payload={"title": title, "message": detail[:400], **({"condition_key": condition} if condition else {})},
+                      payload={"title": title, "message": detail[:400]},
                       dedupe_key=fingerprint(event_type, "main-guard", title + detail[:200]))
     db.add(ev)
     db.commit()
@@ -108,9 +79,7 @@ def run(db, fetch) -> dict:
         return {"status": "DEGRADED", "error": type(error).__name__}
     if problems:
         _record(db, "MAIN_UNEXPECTED_CHANGE", enums.Severity.HIGH,
-                f"Seerxo/Acthelm main changed outside a founder-merged PR ({len(problems)})",
-                "; ".join(problems) + ". A merge by the merge App is expected only if you just authorized it in the Desk.",
-                condition=f"main:{head}")
+                f"Seerxo/Acthelm main changed outside a founder-merged PR ({len(problems)})", "; ".join(problems))
     if row is None:
         db.add(models.ControlState(key=CHECKPOINT, value={"head": head}, updated_by="main-guard"))
     else:

@@ -31,11 +31,6 @@ def _violated(error: IntegrityError) -> str:
     return diag or str(error.orig)
 
 
-def is_duplicate(error: IntegrityError) -> bool:
-    """Whether a duplicate-work rule, and no other constraint, refused the write."""
-    return any(name in _violated(error) for name in OPEN_WORK_CONSTRAINTS)
-
-
 def add_with_key(db: Session, obj, prefix: str, width: int = 4):
     """Insert `obj` with a fresh key. Flushes but does not commit."""
     model, table = type(obj), type(obj).__tablename__
@@ -51,7 +46,7 @@ def add_with_key(db: Session, obj, prefix: str, width: int = 4):
             return obj
         except IntegrityError as e:
             violated = _violated(e)
-            if is_duplicate(e):
+            if any(name in violated for name in OPEN_WORK_CONSTRAINTS):
                 raise DuplicateOpenWork(violated) from e
             if f"ix_{table}_key" not in violated and f"{table}.key" not in violated:
                 raise

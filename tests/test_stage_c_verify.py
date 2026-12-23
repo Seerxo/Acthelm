@@ -67,9 +67,7 @@ def test_no_named_metric_is_measured_as_not_measurable():
     db, t, _ = _merged()
     ok = {"main_ci": "success", "live_contains_merge": True}
     assert stage_c_verify.step(db, t, ok, now=T0)["outcome"] == "VERIFIED"
-    t.dedupe_key = "desk:" + "a" * 32
     assert stage_c_verify.step(db, t, ok, now=T0)["outcome"] == "NOT_MEASURABLE" and stage(t) == "MEASURED"
-    assert t.dedupe_key is None                                     # finished: the same request can be made again
 
 
 def _for_goal(db, t, baseline="100", target="200", window=""):

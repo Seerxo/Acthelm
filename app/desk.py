@@ -6,7 +6,6 @@ from datetime import datetime, timedelta, timezone
 from statistics import median
 
 from sqlalchemy import String, cast, func, inspect, or_, select, text
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 import yaml
@@ -14,8 +13,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from pathlib import Path
 
-from app import (business_reconciler, control, enums, goals, metrics_store, models, project_profiles, reconciler_heartbeat, watchdog,
-                 worker)
+from app import business_reconciler, enums, goals, metrics_store, models, reconciler_heartbeat, watchdog, worker
 from app.notify import NotificationService
 from app.redact import MAX_SCAN_CHARS, redact
 
@@ -76,10 +74,9 @@ def _scalar(value):
     return _clean(value, 300) if isinstance(value, str) else value if isinstance(value, (int, float, bool)) else None
 
 
-def _context_view(task: models.Task) -> dict | None:
-    """What the Desk reads from task.context (lib/ready.ts, lib/pipeline.ts, lib/stage-c-grant.ts), nothing else: no
-    previous diff, failures, findings, approval, verify policy or read-only file list."""
-    context = task.context
+def _context_view(context) -> dict | None:
+    """What the Desk reads from task.context (lib/ready.ts, lib/pipeline.ts), nothing else: no previous diff,
+    failures, findings, approval or verify policy."""
     if not isinstance(context, dict):
         return None
     view = {k: _scalar(context[k]) for k in ("write", "autonomous", "source") if k in context}
@@ -91,10 +88,6 @@ def _context_view(task: models.Task) -> dict | None:
              "evidence": {k: _scalar(ev[k]) for k in _EVIDENCE_SHOWN if k in ev}}
             for h in history if isinstance(h, dict)
             for ev in [h.get("evidence") if isinstance(h.get("evidence"), dict) else {}]]}
-    # The files the founder authorizes: the exact value the grant compares (control._task_paths), or nothing at all.
-    paths = control._task_paths(task)
-    if paths is not None and all(_clean(p) == p for p in paths):
-        view["stage_c"] = {"paths": paths}
     return view or None
 
 
@@ -253,7 +246,7 @@ def provider_health(w: dict, now: datetime) -> dict[str, str]:
 def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
               now: datetime | None = None, affected: dict | None = None,
               reconciler: dict | None = None, notifications=(),
-              recovery_events=(), backup_verified: bool = False, merge_attention=()) -> list[dict]:
+              recovery_events=(), backup_verified: bool = False) -> list[dict]:
     now = now or datetime.now(timezone.utc)
     items = []
 
@@ -280,9 +273,6 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
                 "Telegram may have accepted this alert; automatic retries are stopped to avoid duplicates.",
                 "notification", n.attempted_at, f"event {n.event_id} · {n.delivery_status}",
                 "Inspect the event and retry with verified founder identity if needed", "activity")
-    for m in merge_attention:   # _merge_attention: unrevoked tokens, unsettled merges, main
-        add("SECURITY", "critical", m["title"], m["why"], m["task"], m.get("since"), m["kind"], m["action"],
-            "tasks" if m["task"] else "health", m["task"])
     for event in recovery_events:
         pending = event.notify_reason == "recovery delivery pending"
         add("SECURITY", "critical", "Recovery alert delivery needs review",
@@ -361,7 +351,7 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
     if paused:
         add("OTHER", "info", "Agents are paused", "Autonomous execution is stopped by founder control.",
             "all agents", None, "control: agents_paused", "Resume when ready", "overview")
-    return sorted(items, key=lambda x: (x["rank"], str(x["since"] or "")))
+    return sorted(items, key=lambda x: (x["rank"], x["since"] or ""))
 
 
 def _aware(value: datetime) -> datetime:
@@ -459,26 +449,6 @@ def runtime_view(db: Session, worker_view: dict) -> dict:
             "stage_c_enabled": autonomy.get("code_write_flag"),
             "reconciler_autonomous_planning": business_reconciler.autonomous_planning(),
             "guardian_enabled": _guardian_enabled(), "drift": drift}
-
-
-def _code_files() -> dict:
-    """{project: files a code task may name}; empty when the profile registry cannot be read (no code task is offered)."""
-    try:
-        return {key: files for key in project_profiles.load()["projects"] if (files := project_profiles.code_files(key))}
-    except Exception:  # noqa: BLE001 - the Desk stays readable; Stage C admission refuses on its own
-        return {}
-
-
-def _merge_attention(db: Session) -> list[dict]:
-    from app import main_watch, stage_c_merge_executor   # imported here: the executor imports the Stage C modules
-    # main_watch reads the ledger only: rows a compromised worker erased or wrote cannot hide its warnings (blocker B).
-    ledger = main_watch.attention()
-    try:
-        return ledger + stage_c_merge_executor.attention(db)
-    except (TypeError, ValueError, AttributeError, KeyError, SQLAlchemyError) as exc:       # malformed rows never take the ledger's warnings down
-        db.rollback()                                                      # a value PostgreSQL refuses ends the transaction
-        return ledger + [{"task": None, "kind": "merge_outcome", "title": "The merge records in the database are malformed",
-                          "why": type(exc).__name__, "since": None, "action": "Check the stage-c-merge rows of control_state"}]
 
 
 def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
@@ -643,7 +613,6 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
                                notifications=notification_attention,
                                recovery_events=recovery_attention,
                                backup_verified=company_backup_verified,
-                               merge_attention=_merge_attention(db),
                                affected={i.key: " · ".join(x for x in (
                                    (unit_by_id.get(service_by_id[i.service_id].business_unit_id).name
                                     if i.service_id in service_by_id
@@ -675,7 +644,6 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
                        "project": project_by_id[g.project_id].key if g.project_id in project_by_id else None}
                       for g in db.execute(select(models.Goal).order_by(models.Goal.id)).scalars()
                       if g.status not in goals.CLOSED],
-            "code_files": _code_files(),
         },  # with source, observed_at and freshness; None = no verified source
         "overview": {
             # Null until a revenue source reports. Null is evidence; zero would be invented data.
@@ -847,7 +815,7 @@ def task_detail(db: Session, task: models.Task) -> dict:
         "assigned_agent": agent.key if agent else None,
         "project": project.key if project else None,
         "business_unit": unit.key if unit else None,
-        "success_criteria": task.success_criteria, "context": _context_view(task),
+        "success_criteria": task.success_criteria, "context": _context_view(task.context),
         "origin": {**origin(task), "reason": _clean(created)},
         "goal": {"id": goal.id, "title": goal.title, "status": goal.status.value} if goal else None,
         "approval_required": task.approval_required,

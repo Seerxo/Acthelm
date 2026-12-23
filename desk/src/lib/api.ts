@@ -114,9 +114,7 @@ export interface DeskState {
   /** Created to DONE, for tasks closed in the last 30 days. Null means no valid sample. */
   task_lead_time?: { median_hours: number | null; sample_size: number; review_pending: number }
   /** What a new task can attach to. Absent = older API. */
-  catalog?: { projects: { key: string; name: string; business_unit: string | null }[]; goals: { id: number; title: string; status: string; project: string | null }[]
-    /** Per project, the files a code task may name (app/project_profiles.py). */
-    code_files?: Record<string, string[]> }
+  catalog?: { projects: { key: string; name: string; business_unit: string | null }[]; goals: { id: number; title: string; status: string; project: string | null }[] }
   /** Latest verified revenue (Polar); null = no verified source. Absent = older API. */
   revenue?: { today: number | null; month: number | null; mrr: number | null; total?: number | null; unit: string | null; source: string; observed_at: string; freshness: "VERIFIED" | "STALE"; series?: Partial<Record<"today" | "month" | "mrr" | "total", { source: string; observed_at: string; freshness: "VERIFIED" | "STALE" } | null>> } | null
   overview: {
@@ -176,15 +174,10 @@ export class ApiError extends Error {
   readonly status: number
   /** A genuine sign-out: 401, or Access's sign-in page. An unreadable or broken body is not one (status 0 for both). */
   readonly signIn: boolean
-  /** The API's own sentence, without the status. */
-  readonly detail: string
   constructor(status: number, detail: string, signIn = status === 401) {
-    super(`${status} ${detail}`); this.status = status; this.signIn = signIn; this.detail = detail
+    super(`${status} ${detail}`); this.status = status; this.signIn = signIn
   }
 }
-
-/** Why an action was refused, to show beside the control that asked for it. */
-export const refusal = (e: unknown): string => e instanceof ApiError ? e.detail : "Could not reach the API"
 
 /** Positive evidence that a fetch ended on Cloudflare Access's login page: it was redirected to
  *  /cdn-cgi/access/login on the Access team domain (*.cloudflareaccess.com) or on this origin. Probed 2026-10-22: an

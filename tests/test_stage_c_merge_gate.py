@@ -32,8 +32,8 @@ MERGE = "b" * 40
 OK = [{"name": "test", "status": "completed", "conclusion": "success"}]
 
 
-def _ready(engine=None):
-    engine = engine or create_engine("sqlite://")
+def _ready():
+    engine = create_engine("sqlite://")
     models.Base.metadata.create_all(engine)
     db = Session(engine)
     task = models.Task(key="TASK-0070", title="fix", success_criteria="reviewed CI",

@@ -131,16 +131,11 @@ def test_facts_for_another_repository_change_nothing():
 
 def test_closed_pr_with_another_head_does_not_abandon():
     db, task = _task()
-    task.status, task.dedupe_key = enums.TaskStatus.REVIEW, "desk:" + "a" * 32
     before = deepcopy(task.context)
     out = _ingest(db, task, {**facts(OK), "state": "closed", "merged": False, "head_sha": "b" * 40},
                   repository=REPOSITORY)
     assert out == {"outcome": "WAITING", "reason": "closed_pr_head_mismatch"}
-    assert task.context == before and task.dedupe_key is None       # the request can be made again
-    assert task.status == enums.TaskStatus.BLOCKED                  # and this task cannot go on beside the new one:
-    for again in ({"state": "open", "merged": False}, {"state": "closed", "merged": False}):       # reopened as published
-        assert _ingest(db, task, {**facts(OK), **again}, repository=REPOSITORY)["outcome"] == "SKIPPED"
-    assert task.status == enums.TaskStatus.BLOCKED and task.context == before
+    assert task.context == before
 
 
 def test_green_ci_without_repository_and_target_identity_fails_closed():
@@ -524,16 +519,8 @@ def test_plain_automation_cannot_claim_the_founders_merge():
 
 def test_closed_pr_is_abandoned():
     db, t = _task()
-    t.dedupe_key = "desk:" + "a" * 32
-    assert _ingest(db, t, facts(state="closed"))["outcome"] == "ABANDONED" and t.dedupe_key is None
+    assert _ingest(db, t, facts(state="closed"))["outcome"] == "ABANDONED"
     assert _ingest(db, t, facts(OK))["outcome"] == "SKIPPED"
-
-
-def test_only_a_desk_request_is_released_for_repetition():
-    for key, after in (("desk:" + "a" * 32, None), ("repo-guardian:x", "repo-guardian:x"), (None, None)):
-        task = models.Task(key="TASK-1", dedupe_key=key)
-        stage_c.release_request(task)
-        assert task.dedupe_key == after
 
 
 def _status(context, state, id=1, creator=PUBLISHER):

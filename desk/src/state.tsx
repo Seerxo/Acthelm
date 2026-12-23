@@ -3,7 +3,7 @@
 // (pure reads, no model calls), paused while the tab is hidden. Server errors keep the last real values marked STALE; lost connectivity or auth clears them.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { toast } from "sonner"
-import { api, ApiError, refusal, type DeskState } from "@/lib/api"
+import { api, ApiError, type DeskState } from "@/lib/api"
 import { BURST_MS, coalesce, due } from "@/lib/refresh"
 import { describe, FRESH_MS, prune, statusChanges, type Change, type Changes } from "@/lib/changes"
 import { humanize } from "@/lib/format"
@@ -41,9 +41,9 @@ interface Ctx {
   detail: Detail
   open: (d: Detail) => void
   /** POST and refresh; the success toast may use the response body. Errors surface as a toast and return false. */
-  act: (path: string, body: unknown, done: string | ((result: unknown) => string), refused?: (why: string) => void) => Promise<boolean>
+  act: (path: string, body: unknown, done: string | ((result: unknown) => string)) => Promise<boolean>
   /** POST /desk/command: on 201 the command is accepted and a task recorded, nothing more. */
-  command: (body: CommandBody, refused?: (why: string) => void) => Promise<SentCommand | null>
+  command: (body: CommandBody) => Promise<SentCommand | null>
   sent: SentCommand[]
   /** The one create flow (brief the CEO, or a full task contract): open it from anywhere. */
   composing: boolean
@@ -212,7 +212,7 @@ export function DeskProvider({ children }: { children: ReactNode }) {
     location.hash = `/${page}${key ? `/${encodeURIComponent(key)}` : ""}`
   }, [])
 
-  const act = useCallback(async (path: string, body: unknown, done: string | ((result: unknown) => string), refused?: (why: string) => void) => {
+  const act = useCallback(async (path: string, body: unknown, done: string | ((result: unknown) => string)) => {
     if (!navigator.onLine) { toast.error("Reconnect before making changes."); return false }
     try {
       const result = await api<unknown>(path, body)
@@ -223,14 +223,12 @@ export function DeskProvider({ children }: { children: ReactNode }) {
       // A refused action (403) may be a missing permission, not a lost session: re-read once. If the session is gone
       // that read fails too and the Desk stays cleared; a live stream would otherwise never bring the data back.
       if (sessionLost(e)) { endSession(e); void reload() }
-      // Shown where it was asked, for as long as it matters; a lost session closes that place, so then as a toast.
-      if (refused && !sessionLost(e)) refused(refusal(e))
-      else toast.error((e as Error).message)
+      toast.error((e as Error).message)
       return false
     }
   }, [kick, reload, endSession])
 
-  const command = useCallback(async (body: CommandBody, refused?: (why: string) => void) => {
+  const command = useCallback(async (body: CommandBody) => {
     if (!navigator.onLine) { toast.error("Reconnect before sending a command."); return null }
     try {
       const out = await api<{ key: string; status: string; agent: string }>("/desk/command", body)
@@ -247,8 +245,7 @@ export function DeskProvider({ children }: { children: ReactNode }) {
       // A refused action (403) may be a missing permission, not a lost session: re-read once. If the session is gone
       // that read fails too and the Desk stays cleared; a live stream would otherwise never bring the data back.
       if (sessionLost(e)) { endSession(e); void reload() }
-      if (refused && !sessionLost(e)) refused(refusal(e))
-      else toast.error(`Command not accepted: ${(e as Error).message}`)
+      toast.error(`Command not accepted: ${(e as Error).message}`)
       return null
     }
   }, [kick, reload, endSession])

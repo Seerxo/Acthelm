@@ -334,8 +334,8 @@ access to the host.
 
 Served as one self-contained file with no CDN: a dashboard that needs its own deployment
 pipeline is a second system to keep alive (§104). Since 2026-10-05 (founder request) the
-file is built from `desk/` (React + shadcn/ui). The image builds it from the reviewed sources (Dockerfile, stage
-`desk`); the `app/static/desk.html` in git is an old build that is never served; CI requires that it stays exactly that frozen tree and that a fresh build matches `desk/bundle.sha256`, and keeps that build for 90 days as the artifact `desk-build` of the frontend run.
+file is built from `desk/` (React + shadcn/ui) on the laptop; servers still only serve the
+committed `app/static/desk.html`, and CI checks it matches the source.
 
 **A second bug the desk itself exposed.** Its "recent activity" panel showed three
 `WORKER_UNHEALTHY` alerts, all delivered. Syncing the roster had enabled four agents, and

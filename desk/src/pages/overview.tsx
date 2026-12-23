@@ -66,7 +66,7 @@ function NeedsPreview() {
           title={n.title} trail={a || retry !== null ? undefined : <><span className="font-medium text-foreground">{needAction(n)}</span><ChevronRight className="size-4 text-muted-foreground/50 max-sm:hidden" /></>} />
         if (!a && retry === null) return row
         return (
-          <div key={`${n.kind}-${a?.key ?? retry}-${i}`} className="flex items-center gap-x-2 pr-3 max-sm:flex-wrap max-sm:pb-2.5 max-sm:pl-7">
+          <div key={`${n.kind}-${i}`} className="flex items-center gap-x-2 pr-3 max-sm:flex-wrap max-sm:pb-2.5 max-sm:pl-7">
             <div className="min-w-0 flex-1 max-sm:-ml-7 max-sm:basis-[calc(100%+1.75rem)]">{row}</div>
             {a ? <ApprovalDecision a={a} compact /> : <RetryDelivery eventId={retry!} compact />}
           </div>

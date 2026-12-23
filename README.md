@@ -400,7 +400,7 @@ Every workflow runs on GitHub-hosted `ubuntu-24.04` runners with a read-only tok
 | Workflow | Purpose | Required |
 |---|---|---|
 | `python-tests` | Backend suite and PostgreSQL, concurrency and crash-recovery tests | yes |
-| `frontend` (`frontend-tests`) | Desk build, tests and lint, and a check that the build is the one recorded in `desk/bundle.sha256` | yes |
+| `frontend` (`frontend-tests`) | Desk build, tests and lint, and a check that the built bundle is committed | yes |
 | `secret-scan` (`trufflehog`) | TruffleHog over the pull request's commits and every push to `main` | yes |
 | `dependency-scan` | OSV scan of Python and npm dependencies | no |
 | `workflow-lint` | zizmor and actionlint | no |

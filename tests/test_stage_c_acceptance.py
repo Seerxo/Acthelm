@@ -95,7 +95,7 @@ def test_the_founder_accepts_the_candidate_for_the_deployed_sha(env):   # noqa: 
         assert control.acceptance_valid(s, SHA)
 
 
-def test_route_refuses_a_disagreement_and_ignores_other_fields(env, monkeypatch):   # noqa: F811
+def test_the_route_refuses_when_api_and_worker_disagree_and_ignores_a_body(env, monkeypatch):   # noqa: F811
     engine, _ = env
     with Session(engine) as s:
         control.record_acceptance_candidate(s, SHA, ALL)
