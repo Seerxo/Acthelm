@@ -1,8 +1,9 @@
 """The Founder Desk the API serves is built in the image from the reviewed desk/ sources, never taken from git.
 
-app/static in git is frozen at an old build and excluded from the build context; the api stage copies app/static
+app/static/desk in git is the same build, compared by CI (frontend.yml, which rebuilds and compares all of app/static; the old
+desk.html there is written by no build), and app/static is excluded from the build context; the api stage copies app/static
 only from the `desk` stage, which installs exactly the lockfile (no install scripts) on a digest-pinned node
-image. The real-Docker test proves it on the release archive itself: it alters the git copy of desk.html before
+image. The real-Docker test proves it on the release archive itself: it alters the git copy of the page before
 building, and the image must still hold the desk stage's bytes, file for file.
 """
 import hashlib
@@ -18,7 +19,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE = (ROOT / "Dockerfile").read_text()
-SERVED = {"desk.html", "manifest.webmanifest", "sw.js"}   # app/main.py serves these plus icons/
+PARTS = {f"desk/{n}" for n in ("page.html", "fonts.css", "app.css", "libs.js", "charts.js", "app.js")}
+SERVED = PARTS | {"manifest.webmanifest", "sw.js"}   # app/main.py serves these plus icons/
 
 
 def _stage(name: str) -> str:
@@ -78,7 +80,7 @@ def test_the_image_serves_the_desk_stage_build_not_the_git_copy(tmp_path):
     tarfile.open(fileobj=io.BytesIO(rg.release_archive(ROOT, "HEAD"))).extractall(tmp_path / "ctx", filter="data")
     ctx = tmp_path / "ctx"
     assert (ctx / ".dockerignore").is_file(), "the release archive must ship .dockerignore"
-    tampered = ctx / "app/static/desk.html"
+    tampered = ctx / "app/static/desk/page.html"
     tampered.write_bytes(tampered.read_bytes() + b"<!-- not reviewed -->")
     bad = hashlib.sha256(tampered.read_bytes()).hexdigest()
     for target in ("desk", "api"):
@@ -88,6 +90,6 @@ def test_the_image_serves_the_desk_stage_build_not_the_git_copy(tmp_path):
     served = _files("desk-image-test:api", "/app/app/static")
     assert SERVED <= set(built) and any(name.startswith("icons/") for name in built), json.dumps(sorted(built))
     assert served == built                           # every served file is the desk stage's, nothing else
-    assert served["desk.html"] != bad                # the altered git copy never reached the image
-    parts = {f"desk/{p.name}": hashlib.sha256(p.read_bytes()).hexdigest() for p in (ROOT / "app/static/desk").iterdir()}
-    assert parts and parts == {name: h for name, h in built.items() if name.startswith("desk/")}   # the committed parts are this build
+    assert served["desk/page.html"] != bad                # the altered git copy never reached the image
+    in_git = {name: hashlib.sha256((ROOT / "app/static" / name).read_bytes()).hexdigest() for name in served}
+    assert served == in_git                          # what ships is byte for byte what the release diff showed

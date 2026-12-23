@@ -34,13 +34,15 @@ production claims here.
 
 ## FACT-03 · Desk build
 
-- **Fact:** `app/static/desk.html` is the build output of `desk/` (outside the deployed paths). CI rebuilds it
-  and fails on any byte difference (`frontend.yml`; a copy is in `tests/fixtures/ci_snapshot/`). Its
-  `desk-build` meta tag is a 12-hex sha256 of `desk/src` and `desk/index.html`, so every source change also
-  changes that tag. (`desk/vite.config.ts`.)
-- **Between releases:** a change of `desk/src` and its rebuilt page can go out in separate releases, because a review packet is
-  bounded. `frontend-tests` is then red until the page is committed; the check is never relaxed for it. The production image is not
-  affected (the `Dockerfile` builds its own page). The merge host requires that check, so no merge from the Desk is possible meanwhile.
+- **Fact:** `app/static/desk/` is the build output of `desk/`, in parts that `app/main.py` puts together into one page.
+  CI rebuilds it and fails on any byte difference (`frontend.yml`; a copy is in `tests/fixtures/ci_snapshot/`). The page's
+  `desk-build` meta tag is a 12-hex sha256 of `desk/src`, `desk/index.html`, `desk/build.mjs` and `desk/package-lock.json`,
+  so every source change also changes that tag. (`desk/build.mjs`.) `app/static/desk.html` is an old build in the former
+  single-file form; nothing serves it, and no build writes it.
+- **Between releases:** a change of `desk/src` and its rebuilt parts can go out in separate releases, because a review packet is
+  bounded. `frontend-tests` and the image test in `python-tests` are then red until the parts are committed; neither check is ever
+  relaxed for it. The production image is not affected (the `Dockerfile` builds its own parts). The merge host requires both checks,
+  so no merge from the Desk is possible meanwhile.
 
 ## FACT-04 · Host names and host-installed controls
 

@@ -332,10 +332,10 @@ Verified: direct access from outside returns `000`, through the tunnel `200`. Th
 needs no login of its own because anyone who can open the tunnel already has shell
 access to the host.
 
-Served as one self-contained file with no CDN: a dashboard that needs its own deployment
+Served as one self-contained page with no CDN: a dashboard that needs its own deployment
 pipeline is a second system to keep alive (§104). Since 2026-10-05 (founder request) the
-file is built from `desk/` (React + shadcn/ui) on the laptop; servers still only serve the
-committed `app/static/desk.html`, and CI checks it matches the source.
+page is built from `desk/` (React + shadcn/ui). The image builds it again from the same sources, and CI
+checks that this is byte for byte the committed build (`app/static/desk/`).
 
 **A second bug the desk itself exposed.** Its "recent activity" panel showed three
 `WORKER_UNHEALTHY` alerts, all delivered. Syncing the roster had enabled four agents, and

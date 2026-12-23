@@ -196,8 +196,8 @@ pre-publication stop (`tests/test_stage_c_state.py`).
 
 ## Founder Desk
 
-The Founder Desk is a React single-page app in `desk/`, built into `app/static/desk.html` and served by
-the API at `/`. It shows the system's real state from the database: tasks and their evidence,
+The Founder Desk is a React single-page app in `desk/`, built into the parts in `app/static/desk/` and
+served by the API at `/` as one page. It shows the system's real state from the database: tasks and their evidence,
 approvals, agents, automation, projects, growth and finance metrics, incidents, activity and memory.
 Founder-only decisions and issuing Stage C authorizations require a verified founder identity; the host
 operator may also decide approvals and withdraw authority (revoke)

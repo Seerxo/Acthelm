@@ -1,16 +1,14 @@
-// Builds the Desk in parts that a release diff can show. NOT SERVED YET: company-api still serves ../app/static/desk.html, which
-// the rest of `npm run build` writes. The parts are too large for one reviewable release, so they are committed over several (COMMITTED below)
-// into ../app/static/desk/; the last one makes app/main.py serve the page from them:
+// Builds the Desk that company-api serves into ../app/static/desk/, in parts that a release diff can show:
 //   libs.js    React, Radix, cmdk, sonner, class-variance-authority and cn, exactly the names in LIBS below (minified by the
 //              build; the long encoded strings are cn's tables of Tailwind class names)
 //   charts.js  the recharts components named in CHARTS (minified)
 //   fonts.css  the Geist font, inline
 //   app.css    the styles, readable (Tailwind reads every file in desk/ for class names)
 //   app.js     our own code from src/, readable
-//   page.html  index.html with the build id and a place for the parts
+//   page.html  index.html with the build id; app/main.py puts the parts into it (one page, no other request, no CDN)
 // A part changes only when its own input does: libs.js and charts.js depend on this file and package-lock.json, not on src/.
 import { createHash } from "node:crypto"
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import tailwindcss from "@tailwindcss/vite"
 import react from "@vitejs/plugin-react"
@@ -18,7 +16,6 @@ import { build } from "vite"
 
 const root = import.meta.dirname
 const out = path.resolve(root, "../app/static/desk")
-const COMMITTED = ["charts.js", "fonts.css", "libs.js", "app.css"]     // so far; tests/test_desk_image_bundle.py compares each with the image's own build
 
 // Shared whole, because packages require() them. The name of each in the DeskLibs global:
 const WHOLE = { "react": "react", "react/jsx-runtime": "jsxRuntime", "react-dom": "reactDom", "react-dom/client": "reactDomClient" }
@@ -99,5 +96,6 @@ for (const [name, text] of Object.entries(parts)) {
 }
 rmSync(out, { recursive: true, force: true })
 mkdirSync(out, { recursive: true })
-for (const name of COMMITTED) writeFileSync(path.join(out, name), parts[name])
+for (const [name, text] of Object.entries(parts)) writeFileSync(path.join(out, name), text)
+cpSync(path.join(root, "public"), path.dirname(out), { recursive: true })
 console.log(Object.entries(parts).map(([name, text]) => `${name} ${Buffer.byteLength(text)}`).join("\n"))
