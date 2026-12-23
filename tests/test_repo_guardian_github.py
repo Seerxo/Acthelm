@@ -155,6 +155,9 @@ def test_frontend_tests_run_in_exactly_one_place():
                  "git diff --exit-code -- app/static ':(exclude)app/static/desk.html'",
                  "npm test --prefix desk", "npm run lint --prefix desk"):
         assert step in frontend
+    # The file whose digest was just checked can be read by a reviewer: it is not in the diff.
+    kept = frontend.index("path: app/static/desk.html")
+    assert frontend.index("sha256sum --check") < frontend.index("uses: actions/upload-artifact@", 0, kept) < kept
 
 
 def test_the_desk_build_in_git_stays_frozen():
