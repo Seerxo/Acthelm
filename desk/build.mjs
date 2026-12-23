@@ -18,7 +18,7 @@ import { build } from "vite"
 
 const root = import.meta.dirname
 const out = path.resolve(root, "../app/static/desk")
-const COMMITTED = ["charts.js", "fonts.css"]     // so far; tests/test_desk_image_bundle.py compares each with the image's own build
+const COMMITTED = ["charts.js", "fonts.css", "libs.js", "app.css"]     // so far; tests/test_desk_image_bundle.py compares each with the image's own build
 
 // Shared whole, because packages require() them. The name of each in the DeskLibs global:
 const WHOLE = { "react": "react", "react/jsx-runtime": "jsxRuntime", "react-dom": "reactDom", "react-dom/client": "reactDomClient" }
