@@ -9,6 +9,8 @@ from app import desk, main_guard, main_watch, merge_authority, stage_c_merge_exe
 
 BOT, NOW = "acthelm-stagec-merge[bot]", datetime(2026, 12, 22, tzinfo=timezone.utc)
 sha = lambda n: f"{n:040x}"                                                                  # noqa: E731
+us = lambda t: int(t.timestamp() * 1_000_000)                                                # noqa: E731
+AT = us(NOW)
 
 
 class GitHub:
@@ -24,7 +26,7 @@ class GitHub:
             return rows[(page - 1) * main_guard.MAX_WALK:page * main_guard.MAX_WALK]
         if "/commits/" in path:
             c = path.split("/commits/")[1].split("/")[0]
-            return [{"number": n, "merge_commit_sha": c, "merged_at": "t"} for n, p in self.prs.items() if p.get("merge") == c]
+            return [{"number": n, "merge_commit_sha": c, "merged_at": "t", "base": {"ref": p.get("base", "main")}} for n, p in self.prs.items() if p.get("merge") == c]
         n = int(path.rsplit("/", 1)[1])
         p = self.prs[n]
         return {"number": n, "merged": bool(p.get("merge")), "state": p.get("state", "closed"), "head": {"sha": p["head"]},
@@ -48,7 +50,7 @@ def test_recorded_app_merge_is_authorized(ledger):
     gh = GitHub([sha(2), sha(1)], {7: {"merge": sha(2), "by": BOT, "head": sha(70)}})
     assert main_watch.run(gh, BOT, NOW)["problems"] == 0 and _titles() == []
     assert merge_authority.read_state()["merges"][f"7.{sha(70)}"] == {
-        "state": "MERGED", "commit": sha(2), "by": BOT, "at": "t"}
+        "state": "MERGED", "commit": sha(2), "by": BOT, "at": "t", "found": AT}
 
 
 @pytest.mark.parametrize("call, by", [(None, BOT), ((7, sha(71)), BOT), ((8, sha(70)), BOT), ((7, sha(70)), "intruder")],
@@ -75,24 +77,24 @@ def test_a_closed_pr_stays_shown_until_the_founder_has_seen_it(ledger):
     merge_authority.record_call(7, sha(70))
     closed, opened = {7: {"head": sha(70)}}, {7: {"head": sha(70), "state": "open"}}
     with pytest.raises(ValueError):
-        main_watch.accept_closed(7, sha(70))                                                 # not read yet
+        main_watch.accept_outcome(7, sha(70), "closed", AT)                                       # not read yet
     main_watch.run(GitHub([sha(1)], opened), BOT, NOW)
     with pytest.raises(ValueError):
-        main_watch.accept_closed(7, sha(70))
+        main_watch.accept_outcome(7, sha(70), "closed", AT)
     main_watch.run(GitHub([sha(1)], closed), BOT, NOW)
-    assert [i["kind"] for i in main_watch.attention(NOW)] == [f"main_closed 7 {sha(70)}"]
-    for other in ((8, sha(70)), (7, sha(71))):
+    assert [i["kind"] for i in main_watch.attention(NOW)] == [f"main_call 7 {sha(70)} closed {AT}"]
+    for other in ((8, sha(70), "closed", AT), (7, sha(71), "closed", AT), (7, sha(70), "late", AT), (7, sha(70), "closed", AT + 1)):
         with pytest.raises(ValueError):
-            main_watch.accept_closed(*other)
-    main_watch.accept_closed(7, sha(70))
+            main_watch.accept_outcome(*other)
+    main_watch.accept_outcome(7, sha(70), "closed", AT)
     assert _titles() == [] and merge_authority.calls() == {(7, sha(70))} and merge_authority.acknowledged() == set()
     main_watch.run(GitHub([sha(1)], opened), BOT, NOW)
     assert "OPEN" in main_watch.attention(NOW)[0]["why"]                                      # reopened: shown again
     merge = sha(2 << 120)
     main_watch.run(GitHub([merge, sha(1)], {7: {"merge": merge, "by": BOT, "head": sha(70)}}), BOT, NOW)
     item = main_watch.attention(NOW)[0]
-    assert "merged late" in item["title"] and item["kind"] == f"main_change {merge[:12]}"
-    merge_authority.acknowledge(merge[:12])
+    assert "merged late" in item["title"] and item["kind"] == f"main_call 7 {sha(70)} late {AT}"
+    main_watch.accept_outcome(7, sha(70), "late", AT)
     assert _titles() == []
 
 
@@ -108,7 +110,8 @@ def test_a_late_merge_is_shown_whatever_the_founder_did_before(ledger, before, b
     for _ in range(2):                                                                       # and it stays shown
         assert main_watch.run(gh, BOT, NOW)["problems"] == 0
         assert _titles() == (["PR #7 was merged late"] if by == BOT else [])
-    merge_authority.acknowledge(merge[:12])
+    if by == BOT:
+        main_watch.accept_outcome(7, sha(70), "late", AT)
     assert _titles() == []
 
 
@@ -116,7 +119,7 @@ def test_seeing_a_closed_pr_hides_no_push_of_its_head(ledger):
     head = sha(70 << 120)
     merge_authority.record_call(7, head)
     main_watch.run(GitHub([sha(1)], {7: {"head": head}}), BOT, NOW)
-    main_watch.accept_closed(7, head)
+    main_watch.accept_outcome(7, head, "closed", AT)
     main_watch.run(GitHub([head, sha(1)], {7: {"head": head}}), BOT, NOW)
     assert _titles() == ["main changed outside an authorized merge"]
 
@@ -171,9 +174,55 @@ def test_the_founder_acknowledges_one_commit(ledger):
     gh = GitHub([sha(3 << 120), sha(2 << 120), sha(1)], {})
     main_watch.run(gh, BOT, NOW)
     kinds = [i["kind"] for i in main_watch.attention(NOW)]
-    assert kinds == [f"main_change {sha(2 << 120)[:12]}", f"main_change {sha(3 << 120)[:12]}"]
-    merge_authority.acknowledge(sha(2 << 120)[:12])
+    assert kinds == [f"main_change {sha(2 << 120)} {AT}", f"main_change {sha(3 << 120)} {AT}"]
+    main_watch.acknowledge(sha(2 << 120), AT)
     assert [i["kind"] for i in main_watch.attention(NOW)] == kinds[1:]
+
+
+def test_only_a_shown_commit_can_be_acknowledged_and_only_that_one(ledger):
+    """An acknowledgement made before the finding, or for a commit that shares its first characters, silences nothing."""
+    seen, later = "ab" * 6 + "0" * 28, "ab" * 6 + "1" * 28
+    for early in (seen, later, seen[:12]):
+        with pytest.raises(ValueError):
+            main_watch.acknowledge(early, AT)
+    main_watch.run(GitHub([seen, sha(1)], {}), BOT, NOW)
+    main_watch.acknowledge(seen, AT)
+    with pytest.raises(ValueError):
+        main_watch.acknowledge(seen, AT)                                                         # already put away
+    with pytest.raises(ValueError):
+        main_watch.acknowledge(later, AT)
+    assert _titles() == [] and merge_authority.acknowledged() == {(seen, AT)}
+    main_watch.run(GitHub([later, seen, sha(1)], {}), BOT, NOW)
+    assert [i["kind"] for i in main_watch.attention(NOW)] == [f"main_change {later} {AT}"]
+
+
+@pytest.mark.parametrize("checked_between", [True, False])
+def test_a_commit_taken_off_main_and_pushed_again_is_shown_again(ledger, checked_between):
+    """An acknowledgement answers one finding: not the same commit on main a second time."""
+    bad, t = sha(9 << 120), [NOW + timedelta(minutes=10 * n) for n in range(5)]
+    main_watch.run(GitHub([bad, sha(1)], {}), BOT, t[0])
+    main_watch.acknowledge(bad, us(t[0]))
+    main_watch.run(GitHub([sha(1)], {}), BOT, t[1])                                          # the founder reset main
+    main_watch.accept(bad, sha(1))
+    if checked_between:
+        assert main_watch.run(GitHub([sha(1)], {}), BOT, t[2])["problems"] == 0
+    assert _titles(t[2]) == []
+    main_watch.run(GitHub([bad, sha(1)], {}), BOT, t[3])
+    assert [i["kind"] for i in main_watch.attention(t[3])] == [f"main_change {bad} {us(t[3])}"]
+    main_watch.run(GitHub([bad, sha(1)], {}), BOT, t[4])                                     # found once, not on every pass
+    assert len(_titles(t[4])) == 1
+
+
+def test_a_pr_closed_a_second_time_is_shown_a_second_time(ledger):
+    merge_authority.record_call(7, sha(70))
+    closed, t = GitHub([sha(1)], {7: {"head": sha(70)}}), [NOW + timedelta(minutes=10 * n) for n in range(4)]
+    main_watch.run(closed, BOT, t[0])
+    main_watch.accept_outcome(7, sha(70), "closed", us(t[0]))
+    main_watch.run(closed, BOT, t[1])
+    assert _titles(t[1]) == []                                                               # the same closing
+    main_watch.run(GitHub([sha(1)], {7: {"head": sha(70), "state": "open"}}), BOT, t[2])
+    main_watch.run(closed, BOT, t[3])
+    assert [i["kind"] for i in main_watch.attention(t[3])] == [f"main_call 7 {sha(70)} closed {us(t[3])}"]
 
 
 def test_a_long_move_of_main_is_followed_page_by_page(ledger):
@@ -217,9 +266,12 @@ def test_a_merge_into_another_base_is_shown_until_acknowledged(ledger):
     merge_authority.record_call(7, sha(70))
     main_watch.run(GitHub([sha(1)], {7: {"merge": sha(5 << 120), "by": BOT, "head": sha(70), "base": "other"}}), BOT, NOW)
     item = main_watch.attention(NOW)[0]
-    assert "another branch" in item["title"] and item["kind"] == f"main_change {sha(5 << 120)[:12]}"
-    merge_authority.acknowledge(sha(5 << 120)[:12])
+    assert "another branch" in item["title"] and item["kind"] == f"main_call 7 {sha(70)} other_base {AT}"
+    main_watch.accept_outcome(7, sha(70), "other_base", AT)
     assert _titles() == []
+    prs = {7: {"merge": sha(5 << 120), "by": BOT, "head": sha(70), "base": "other"}}
+    main_watch.run(GitHub([sha(5 << 120), sha(1)], prs), BOT, NOW)                            # pushed to main afterwards
+    assert _titles() == ["main changed outside an authorized merge"]
 
 
 def test_a_pr_merged_at_another_head_settles_the_call(ledger):
@@ -234,9 +286,9 @@ def test_unacknowledged_changes_are_never_dropped(ledger, monkeypatch):
     chain = [sha(n << 120) for n in (4, 3, 2)] + [sha(1)]
     assert main_watch.run(GitHub(chain, {}), BOT, NOW) == {"error": "Degraded"}
     main_watch.run(GitHub(chain[1:], {}), BOT, NOW)
-    merge_authority.acknowledge(chain[2][:12])
+    main_watch.acknowledge(chain[2], AT)
     assert main_watch.run(GitHub(chain, {}), BOT, NOW)["problems"] == 1                      # room again: the check goes on
-    assert [p["commit"] for p in merge_authority.read_state()["problems"]] == [chain[1][:12], chain[0][:12]]
+    assert [p["commit"] for p in merge_authority.read_state()["problems"]] == [chain[1], chain[0]]
 
 
 def test_a_database_error_never_ends_a_loop(ledger, monkeypatch):

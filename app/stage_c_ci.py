@@ -288,6 +288,7 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
                                    or published.get("pr") != f"https://github.com/{repository}/pull/{number}"):
         return {"outcome": "WAITING", "reason": "pr_identity_mismatch"}
     if facts.get("state") == "closed" and not facts.get("merged") and (not commit or facts.get("head_sha") != commit):
+        stage_c.release_request(task)     # nothing more can come of it, so the founder may make the same request again
         return {"outcome": "WAITING", "reason": "closed_pr_head_mismatch"}
 
     if task.status == enums.TaskStatus.BLOCKED and not recovering:

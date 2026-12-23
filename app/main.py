@@ -944,7 +944,9 @@ def acknowledge_main(body: schemas.MainAcknowledge, request: Request, db: Sessio
     """The founder reviewed a commit the merge host reported on main. Kept in the ledger, so only the API can do it."""
     who = approval_identity.require_founder(request)
     try:
-        merge_authority.acknowledge(body.commit)
+        main_watch.acknowledge(body.commit, body.found)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
     except merge_authority.Unavailable as e:
         raise HTTPException(503, str(e))
     audit.record(db, actor=who.id, action="main-watch.acknowledge", entity_type="commit", entity_key=body.commit)
@@ -968,20 +970,20 @@ def accept_main_baseline(body: schemas.MainBaseline, request: Request, db: Sessi
     return {"accepted": body.head}
 
 
-@app.post("/main-watch/closed")
-def accept_closed_call(body: schemas.MainClosedCall, request: Request, db: Session = Depends(get_db)) -> dict:
-    """The founder has seen that the PR of a merge call is closed, not merged. It settles nothing about the merge."""
+@app.post("/main-watch/call")
+def accept_call_outcome(body: schemas.MainCallOutcome, request: Request, db: Session = Depends(get_db)) -> dict:
+    """The founder has seen this outcome of a merge call. It settles nothing about the merge."""
     who = approval_identity.require_founder(request)
     try:
-        main_watch.accept_closed(body.pr, body.head)
+        main_watch.accept_outcome(body.pr, body.head, body.outcome, body.found)
     except ValueError as e:
         raise HTTPException(409, str(e))
     except merge_authority.Unavailable as e:
         raise HTTPException(503, str(e))
-    audit.record(db, actor=who.id, action="main-watch.closed", entity_type="commit", entity_key=body.head,
-                 reason=f"PR #{body.pr} closed, not merged")
+    audit.record(db, actor=who.id, action="main-watch.call", entity_type="commit", entity_key=body.head,
+                 reason=f"PR #{body.pr}: {body.outcome}")
     db.commit()
-    return {"seen_closed": body.pr}
+    return {"seen": body.outcome, "pr": body.pr}
 
 
 @app.post("/tasks/{key}/merge", status_code=202)
@@ -991,6 +993,8 @@ def merge_task(key: str, body: schemas.MergeRequest, request: Request, db: Sessi
     merge gate (reviewer APPROVE, exact-head CI, delivery evidence), and only if it holds the merge App credential
     (ENABLE_STAGE_C_MERGE_EXECUTOR). Otherwise the founder's own merge stays the way."""
     who = approval_identity.require_founder(request)
+    if _withdrawing.is_set():                         # it would be withdrawn with those of the previous process
+        raise HTTPException(503, "the API is still starting; authorize the merge again in a moment")
     task = _by_key(db, models.Task, key)
     try:
         grant = stage_c_merge_executor.issue_grant(db, task, body.head_sha, body.typed_head, founder=who.id,

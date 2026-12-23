@@ -65,9 +65,12 @@ export const reviewProblem = (e: MergeEvidence | null | undefined, head: string 
   }
 }
 
-/** The commit a "main changed" warning is about (app/main_watch.py), so it can be acknowledged; null for any other item. */
-export const mainChange = (evidence: unknown): string | null =>
-  typeof evidence === "string" ? /^main_change ([0-9a-f]{12})$/.exec(evidence)?.[1] ?? null : null
+/** The finding a "main changed" warning is about (app/main_watch.py: the commit, and when it was found), so exactly that one
+ *  can be acknowledged; null for any other item. */
+export const mainChange = (evidence: unknown): { commit: string; found: number } | null => {
+  const m = typeof evidence === "string" ? /^main_change ([0-9a-f]{40}) ([0-9]{1,16})$/.exec(evidence) : null
+  return m ? { commit: m[1], found: Number(m[2]) } : null
+}
 
 /** The checked commit and the head a "history does not lead back" warning names, so the founder can accept that head. */
 export const mainBaseline = (evidence: unknown): { checked: string; head: string } | null => {
@@ -75,10 +78,19 @@ export const mainBaseline = (evidence: unknown): { checked: string; head: string
   return m ? { checked: m[1], head: m[2] } : null
 }
 
-/** The merge call a "closed, but never proven dead" warning names, so the founder can put exactly that one away. */
-export const mainClosed = (evidence: unknown): { pr: number; head: string } | null => {
-  const m = typeof evidence === "string" ? /^main_closed ([1-9][0-9]{0,8}) ([0-9a-f]{40})$/.exec(evidence) : null
-  return m ? { pr: Number(m[1]), head: m[2] } : null
+export type MainCall = { pr: number; head: string; outcome: "closed" | "other_base" | "late"; found: number }
+
+/** The merge call and the outcome a warning names, so the founder can put exactly that one away. */
+export const mainCall = (evidence: unknown): MainCall | null => {
+  const m = typeof evidence === "string" ? /^main_call ([1-9][0-9]{0,8}) ([0-9a-f]{40}) (closed|other_base|late) ([0-9]{1,16})$/.exec(evidence) : null
+  return m ? { pr: Number(m[1]), head: m[2], outcome: m[3] as MainCall["outcome"], found: Number(m[4]) } : null
+}
+
+/** What the founder confirms for each outcome, before it is sent. */
+export const CALL_SEEN: Record<MainCall["outcome"], string> = {
+  closed: "Do this only after you saw on GitHub that the PR is closed and not merged. The warning comes back if it is reopened or merged.",
+  other_base: "Do this only after you reviewed that merge on GitHub. A later push of it to main is still reported.",
+  late: "Do this only after you reviewed that merge on GitHub, and reverted it there if you did not want it.",
 }
 
 export type MergeHostView = { state: MergeHostState | "UNKNOWN"; running: boolean | null; github_read: "ok" | "failed" | null }

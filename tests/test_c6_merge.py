@@ -5,7 +5,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app import enums, merge_authority, merge_review, models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_gate as gate
@@ -294,17 +294,14 @@ def test_revoke_after_spend_no_call(ready):
     assert gh.calls == [] and gh.revoked == ["ghs_one_merge_token"]
 
 
-def test_expiry_after_spend_no_call(ready):
+def test_expiry_after_spend_no_call(ready, monkeypatch):
     db, task, gh = ready
     _grant(db, task)
     reads = []
     def read(number):
         reads.append(number)
         if len(reads) == 2:                                   # time passes past the expiry between spend and call
-            row = db.get(models.ControlState, ex.KEY_PREFIX + task.key)
-            row.value = {**row.value, "expires_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()}
-            row.value = {**row.value, "signature": ex._signature(row.value)}       # a real one that ran out
-            db.commit()
+            monkeypatch.setattr(ex, "_now", lambda now, real=ex._now: real(now) + timedelta(hours=1))
         return gh.read(number)
     out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
     assert out["outcome"] == "REFUSED" and out["reason"] == "merge_grant_expired" and gh.calls == []
@@ -1170,9 +1167,9 @@ def test_timed_out_mint_stays_shown(ready):
         raise err
     out = ex.execute(db, task, facts_fn=gh.read, merge_fn=gh.merge, mint_fn=timed_out, revoke_fn=gh.revoke,
                      sleep=lambda s: None, now=t0)
-    assert out["outcome"] == "APP_AUTH_FAILED" and len(_intents(db)) == 1 and gh.calls == []
-    later = t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=1)
-    assert [i["kind"] for i in _shown(db, now=later)] == ["merge_token"]
+    assert out["outcome"] == "APP_AUTH_FAILED" and gh.calls == []
+    (item,) = _shown(db, now=t0)                                   # at once, with the real reason
+    assert item["kind"] == "merge_token" and "never received" in item["why"]
     still = t0 + stage_c_merge_app.TOKEN_MAX_LIFETIME + timedelta(seconds=1)       # GitHub's hour may start later
     assert "merge_token" in [i["kind"] for i in _shown(db, now=still)]
     gone = stage_c_merge_app.latest_expiry(t0) + timedelta(seconds=1)
@@ -1970,13 +1967,16 @@ def test_diff_is_read_by_commit_and_the_token_revoked():
 def test_merge_evidence_and_acknowledge_are_the_founders(env, tmp_path):   # noqa: F811
     for label, headers, host in CALLERS:
         assert _c(host=host).get("/tasks/TASK-0045/merge", headers=headers).status_code in (401, 403), label
-        r = _c(host=host).post("/main-watch/acknowledge", json={"commit": "a" * 12}, headers=headers)
+        r = _c(host=host).post("/main-watch/acknowledge", json={"commit": "a" * 40, "found": 5}, headers=headers)
         assert r.status_code in (401, 403), label
     assert not list((tmp_path / "authority").glob("main.*"))
     r = _founder().get("/tasks/TASK-0045/merge", headers=ASSERT)
     assert r.status_code == 200 and r.json()["reviews"] == [] and r.json()["calls"] == []
-    assert _founder().post("/main-watch/acknowledge", json={"commit": "a" * 12}, headers=ASSERT).status_code == 200
-    assert merge_authority.acknowledged() == {"a" * 12}
+    assert _founder().post("/main-watch/acknowledge", json={"commit": "a" * 40, "found": 5}, headers=ASSERT).status_code == 409   # not reported
+    merge_authority.write_state({"problems": [{"found": 5, "commit": "a" * 40, "what": "a direct push"}]})
+    assert _founder().post("/main-watch/acknowledge", json={"commit": "a" * 12, "found": 5}, headers=ASSERT).status_code == 422
+    assert _founder().post("/main-watch/acknowledge", json={"commit": "a" * 40, "found": 5}, headers=ASSERT).status_code == 200
+    assert merge_authority.acknowledged() == {("a" * 40, 5)}
 
 
 def test_the_call_is_on_record_before_it_is_made(ready):
@@ -2297,19 +2297,19 @@ def test_accept_baseline_route_is_the_founders(env):   # noqa: F811
     assert merge_authority.baselines("a" * 40) == {"b" * 40}
 
 
-def test_a_closed_call_is_put_away_by_the_founder_only(env):   # noqa: F811
-    body = {"pr": 7, "head": "a" * 40}
+def test_a_call_outcome_is_put_away_by_the_founder_only(env):   # noqa: F811
+    body = {"pr": 7, "head": "a" * 40, "outcome": "closed", "found": 6}
     merge_authority.record_call(7, "a" * 40)
-    merge_authority.write_state({"merges": {f"7.{'a' * 40}": {"state": "CLOSED"}}})
+    merge_authority.write_state({"merges": {f"7.{'a' * 40}": {"state": "CLOSED", "found": 6}}})
     for label, headers, host in CALLERS:
-        assert _c(host=host).post("/main-watch/closed", json=body, headers=headers).status_code in (401, 403), label
-    assert _founder().post("/main-watch/closed", json={**body, "pr": 8}, headers=ASSERT).status_code == 409
-    assert _founder().post("/main-watch/closed", json={**body, "head": "a" * 12}, headers=ASSERT).status_code == 422
-    assert merge_authority.closed() == set()
-    assert _founder().post("/main-watch/closed", json=body, headers=ASSERT).status_code == 200
-    assert merge_authority.closed() == {(7, "a" * 40)}
+        assert _c(host=host).post("/main-watch/call", json=body, headers=headers).status_code in (401, 403), label
+    for other, code in (({"pr": 8}, 409), ({"found": 5}, 409), ({"outcome": "late"}, 409), ({"outcome": "merged"}, 422), ({"head": "a" * 12}, 422)):
+        assert _founder().post("/main-watch/call", json={**body, **other}, headers=ASSERT).status_code == code, other
+    assert merge_authority.seen_outcomes() == set()
+    assert _founder().post("/main-watch/call", json=body, headers=ASSERT).status_code == 200
+    assert merge_authority.seen_outcomes() == {(7, "a" * 40, "closed", 6)}
     with Session(env[0]) as db:
-        assert db.scalar(select(models.AuditLog.entity_key).where(models.AuditLog.action == "main-watch.closed")) == "a" * 40
+        assert db.scalar(select(models.AuditLog.entity_key).where(models.AuditLog.action == "main-watch.call")) == "a" * 40
 
 
 def test_malformed_database_rows_keep_the_ledger_warnings(ready, monkeypatch):
@@ -2323,8 +2323,59 @@ def test_malformed_database_rows_keep_the_ledger_warnings(ready, monkeypatch):
     monkeypatch.setattr(ex, "attention", broken)
     items = desk._merge_attention(db)
     assert [i["title"] for i in items] == ["ledger", "The merge records in the database are malformed"]
+    monkeypatch.setattr(ex, "attention", lambda db: db.execute(text("select no_such_column")))       # refused by the database
+    assert [i["title"] for i in desk._merge_attention(db)] == [i["title"] for i in items]
     items[1]["since"] = "2026-12-22T00:00:00+00:00"                  # a number beside a text never breaks the list
     assert len([i for i in desk.needs_you([], [], [], {}, None, False, merge_attention=items) if i["kind"] == "SECURITY"]) == 2
+
+
+def test_a_spent_grant_of_another_task_does_not_replace_a_revoked_one(ready):
+    """Both grants are real, for one PR and head; the worker copies this pass's spend id onto the other task's grant."""
+    import copy
+    db, task, gh = ready
+    twin = models.Task(**{**{c.name: copy.deepcopy(getattr(task, c.name)) for c in models.Task.__table__.columns
+                             if c.name not in ("id", "key", "dedupe_key")}, "key": "TASK-0099"})
+    db.add(twin)
+    db.commit()
+    for p in merge_review.PROVIDERS:
+        merge_authority.write_review("TASK-0099", SHA, p, {"pr": 7, "base": "e" * 40, "head": SHA, "verdict": "APPROVE",
+                                                            "contract": merge_review.contract(twin)})
+    other = dict(ex.issue_grant(db, twin, SHA, SHA, founder=FID))
+    assert ex._spend(db, twin, SHA, None, BOT, 1, secrets.token_hex(8)) is None
+    db.rollback()                                                    # spent in the ledger, the database commit failed
+    twin.context = {}
+    db.commit()
+    _grant(db, task)
+    reads = []
+
+    def read(number):
+        reads.append(number)
+        if len(reads) == 2:
+            assert merge_authority.withdraw(task.key) is True        # the founder revokes
+            row = ex._grant_row(db, task.key)
+            row.value = {**other, **{k: row.value[k] for k in ("consumed_at", "spend_id", "attempt")}}
+            db.commit()
+        return gh.read(number)
+    out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert gh.calls == [] and out["reason"] == "merge_grant_replaced"
+
+
+@pytest.mark.parametrize("at", [1, 2], ids=["before-spend", "before-call"])
+def test_a_pause_during_the_pass_stops_the_merge(ready, at):
+    from app import control
+    db, task, gh = ready
+    _grant(db, task)
+    reads = []
+
+    def read(number):
+        reads.append(number)
+        if len(reads) == at:
+            db.merge(models.ControlState(key=control._PAUSE_KEY, value={"paused": True}, updated_by="founder"))
+            db.commit()
+        return gh.read(number)
+    out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+    assert gh.calls == [] and merge_authority.calls() == set() and out["reason"] == "agents are paused"
+    assert (ex._grant_row(db, task.key).value["consumed_at"] is None) == (at == 1)          # paused before: still usable
 
 
 @pytest.mark.parametrize("host_release", ["8" * 40, "", "7" * 7])
@@ -2424,7 +2475,7 @@ def test_an_api_start_between_spend_and_call_stops_the_call(ready):
     assert len(reads) >= 2 and gh.calls == [] and ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
 
 
-def test_health_fails_until_the_withdrawal_at_start_is_done(ready, monkeypatch):
+def test_health_fails_until_the_withdrawal_at_start_is_done(ready, env, monkeypatch):   # noqa: F811
     """The release gate asks the container's health: a release is not accepted while an old grant may still be used."""
     from fastapi import HTTPException
     from app import main
@@ -2440,6 +2491,8 @@ def test_health_fails_until_the_withdrawal_at_start_is_done(ready, monkeypatch):
     monkeypatch.setattr(merge_authority, "withdraw_unused", withdraw)
     main._withdrawing.set()
     try:
+        refused = _founder().post("/tasks/TASK-0045/merge", json={"head_sha": SHA, "typed_head": SHA}, headers=ASSERT)
+        assert refused.status_code == 503 and "still starting" in refused.json()["detail"]      # it would be withdrawn too
         main._withdraw_merge_grants()
         assert tries == [503] * 3 and main.health(db)["status"] == "ok"
     finally:

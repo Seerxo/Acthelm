@@ -6,7 +6,7 @@ import { test } from "node:test"
 import { api, refusal, type DeskState, type TaskDetail } from "./api.ts"
 import { codeChoice, codeFields, NONE, taskBody } from "./code-task.ts"
 import { when } from "./format.ts"
-import { elsewhere, liveNote, mainBaseline, mainChange, mainClosed, mergeBody, mergeIntro, nextStep, readyHead, reviewProblem, revokeOutcome, revokeTitle,
+import { elsewhere, liveNote, mainBaseline, mainChange, mainCall, mergeBody, mergeIntro, nextStep, readyHead, reviewProblem, revokeOutcome, revokeTitle,
   type MergeEvidence, type MergeGrant } from "./merge.ts"
 import { canOfferReady, isCodeWrite } from "./ready.ts"
 import { acceptancePreview, confirmedGrantRequest, grantPreview } from "./stage-c-grant.ts"
@@ -84,9 +84,9 @@ test("a rejection recorded elsewhere says whether it counts here", () => {
 
 test("the main warnings are answered with the exact commits the API named", () => {
   const evidence = (state.needs_you ?? []).map(n => n.evidence)
-  assert.deepEqual(evidence.map(mainChange).filter(Boolean).map(commit => ({ commit })), [sent.acknowledge])
+  assert.deepEqual(evidence.map(mainChange).filter(Boolean), [sent.acknowledge])
   assert.deepEqual(evidence.map(mainBaseline).filter(Boolean), [sent.baseline])
-  assert.deepEqual(evidence.map(mainClosed).filter(Boolean), [sent.closed])
+  assert.deepEqual(evidence.map(mainCall).filter(Boolean), [sent.call])
 })
 
 test("a refused duplicate names the active task, at creation and at READY", async () => {

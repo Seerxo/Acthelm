@@ -20,25 +20,28 @@ KEEP = 500                                      # unacknowledged changes; more s
 def run(fetch, app_login: str, now: datetime) -> dict:
     """One check. GitHub errors are recorded, and the checkpoint does not move past what was not checked."""
     old = merge_authority.read_state() or {}
+    found = int(now.timestamp() * 1_000_000)       # names each finding, so an answer to one never covers a later one
 
     def ours(who, number, sha) -> bool:                  # the ledger is read after GitHub: a call precedes its merge
         return who == app_login and (number, sha) in merge_authority.calls()
     try:
-        head, problems = _check(fetch, old.get("head"), ours)
+        head, problems = _check(fetch, old, ours)
         made = merge_authority.calls()
         merges = dict(old.get("merges") or {})
         for number, sha in sorted(made):
             key = f"{number}.{sha}"
             if (merges.get(key) or {}).get("state") != "MERGED":
-                before, merges[key] = (merges.get(key) or {}).get("state"), _outcome(fetch, number, sha)
+                was, merges[key] = merges.get(key) or {}, _outcome(fetch, number, sha)
+                before = was.get("state")
+                merges[key]["found"] = was.get("found") if before == merges[key]["state"] else found
                 # Not merged when last seen, merged now, and not by the founder: the call completed after the Desk had
                 # shown it as unproven, perhaps after the founder gave it up.
                 if (merges[key]["state"] == "MERGED" and before in ("OPEN", "CLOSED")
                         and merges[key]["by"] not in main_guard.FOUNDERS):
                     merges[key]["late"] = True
         seen = merge_authority.acknowledged()
-        kept = [p for p in old.get("problems") or [] if p.get("commit") not in seen]
-        kept += [{"at": now.isoformat(), "commit": p[:12], "what": p} for p in problems]
+        kept = [p for p in old.get("problems") or [] if (p.get("commit"), p.get("found")) not in seen]
+        kept += [{"at": now.isoformat(), "found": found, "commit": p.partition(":")[0], "what": p} for p in problems]
         if len(kept) > KEEP:
             raise main_guard.Degraded("too many unacknowledged changes of main")
     except main_guard.Unlinked as exc:
@@ -51,18 +54,17 @@ def run(fetch, app_login: str, now: datetime) -> dict:
     return {"head": head, "problems": len(problems)}
 
 
-def _check(fetch, checked: str | None, ours) -> tuple[str, list[str]]:
-    """main_guard.check from the last checked head, or, when main no longer leads back to it, from a head the founder
-    accepted in its place (merge_authority.accept_baseline). What came after that head is judged as always."""
-    try:
-        return main_guard.check(fetch, checked, ours)
-    except main_guard.Unlinked:
-        for accepted in sorted(merge_authority.baselines(checked)):
-            try:
-                return main_guard.check(fetch, accepted, ours)
-            except main_guard.Unlinked:
-                continue
-        raise
+def _check(fetch, old: dict, ours) -> tuple[str, list[str]]:
+    """main_guard.check from the last checked head. Once main no longer led back to it, only from a head the founder accepted
+    in its place (merge_authority.accept_baseline): the old head pushed again is then a change like any other. What came
+    after that head is judged as always."""
+    accepted = sorted(merge_authority.baselines(old["head"])) if old.get("unlinked") else []
+    for start in accepted[:-1]:
+        try:
+            return main_guard.check(fetch, start, ours)
+        except main_guard.Unlinked:
+            continue
+    return main_guard.check(fetch, accepted[-1] if accepted else old.get("head"), ours)
 
 
 def _outcome(fetch, number: int, sha: str) -> dict:
@@ -94,13 +96,24 @@ def accept(checked: str, head: str) -> None:
     merge_authority.accept_baseline(checked, head)
 
 
-def accept_closed(number: int, head: str) -> None:
-    """The founder has seen that the PR of this merge call is closed, not merged: only while the last check says so, or
-    ValueError. What GitHub shows later (reopened, merged) is shown again."""
-    merge = ((merge_authority.read_state() or {}).get("merges") or {}).get(f"{number}.{head}") or {}
-    if (number, head) not in merge_authority.calls() or merge.get("state") != "CLOSED":
-        raise ValueError("the last check did not show that pull request closed; reload and review it again")
-    merge_authority.accept_closed(number, head)
+def _shown(kind: str) -> None:
+    """Only a warning the Desk shows now can be put away, so no record can silence one that comes later."""
+    if kind not in [i["kind"] for i in _main(datetime.now(timezone.utc))]:
+        raise ValueError("that warning is not shown any more; reload and review it again")
+
+
+def acknowledge(commit: str, found: int) -> None:
+    """The founder reviewed this commit on main, reported as unexpected at `found`. ValueError when that is not shown. The
+    same commit pushed again later is a new finding."""
+    _shown(f"main_change {commit} {found}")
+    merge_authority.acknowledge(commit, found)
+
+
+def accept_outcome(number: int, head: str, outcome: str, found: int) -> None:
+    """The founder has seen this outcome of a merge call; ValueError when it is not the one shown. Each outcome is put away
+    on its own: a closed PR that is reopened, closed again or merged later is shown again."""
+    _shown(f"main_call {number} {head} {outcome} {found}")
+    merge_authority.accept_outcome(number, head, outcome, found)
 
 
 def _item(title, why, since, action, kind="main_watch", task=None) -> dict:
@@ -180,7 +193,8 @@ def _main(now: datetime) -> list[dict]:
     accepted = merge_authority.baselines(str(state.get("head")))
     out = [_item("main changed outside an authorized merge", p.get("what"), p.get("at"),
                  "Review that commit on GitHub; revert it there if it is not yours, then acknowledge it here",
-                 f"main_change {p['commit']}") for p in state.get("problems") or [] if p.get("commit") not in seen]
+                 f"main_change {p['commit']} {p['found']}") for p in state.get("problems") or []
+           if (p["commit"], p["found"]) not in seen]
     try:
         fresh = now - datetime.fromisoformat(state["checked_at"]) <= STALE
     except (KeyError, TypeError, ValueError):
@@ -194,27 +208,28 @@ def _main(now: datetime) -> list[dict]:
                          "commits to follow. Nothing on main is checked until you accept that head", state.get("failed_at"),
                          "Review every commit on main since the last checked one on GitHub, then accept the head here",
                          f"main_baseline {state.get('head')} {state['unlinked']}"))
-    closed = merge_authority.closed()
+    put_away = merge_authority.seen_outcomes()
     for number, sha in sorted(made):
         merge = (state.get("merges") or {}).get(f"{number}.{sha}") or {}
         outcome = merge.get("state")
         if outcome == "MERGED_OTHER_BASE":
-            if (commit := str(merge.get("commit"))[:12]) not in seen:
-                out.append(_item(f"PR #{number} was merged into another branch than main", f"head {sha[:12]}, merge {commit}",
-                                 merge.get("at"), "Review that merge on GitHub, then acknowledge it here", f"main_change {commit}"))
+            if (number, sha, "other_base", merge.get("found")) not in put_away:
+                out.append(_item(f"PR #{number} was merged into another branch than main",
+                                 f"head {sha[:12]}, merge {str(merge.get('commit'))[:12]}", merge.get("at"),
+                                 "Review that merge on GitHub, then acknowledge it here", f"main_call {number} {sha} other_base {merge.get('found')}"))
         elif outcome == "CLOSED":
             # It can be reopened, and the request may still complete: only the founder can put this away.
-            if (number, sha) not in closed:
+            if (number, sha, "closed", merge.get("found")) not in put_away:
                 out.append(_item(f"PR #{number} was closed, but its merge call was never proven dead",
                                  f"head {sha[:12]}: GitHub shows the PR closed and not merged. If it is reopened, the merge may "
                                  "still complete", None, "Do not reopen that PR. Then acknowledge it here; it is shown again if "
-                                 "the PR is reopened or merged", f"main_closed {number} {sha}"))
+                                 "the PR is reopened or merged", f"main_call {number} {sha} closed {merge.get('found')}"))
         elif outcome == "MERGED" and merge.get("late"):
-            if (commit := str(merge.get("commit"))[:12]) not in seen:
-                out.append(_item(f"PR #{number} was merged late", f"head {sha[:12]}, merge {commit}: its merge call "
+            if (number, sha, "late", merge.get("found")) not in put_away:
+                out.append(_item(f"PR #{number} was merged late", f"head {sha[:12]}, merge {str(merge.get('commit'))[:12]}: its merge call "
                                  "completed after GitHub had shown the PR not merged",
                                  merge.get("at"), "Review that merge on GitHub; revert it there if unwanted, then acknowledge it "
-                                 "here", f"main_change {commit}"))
+                                 "here", f"main_call {number} {sha} late {merge.get('found')}"))
         # Merged at another head: that PR is final, so this call can no longer land; main_guard judged the merge itself.
         elif outcome not in ("MERGED", "MERGED_OTHER_HEAD"):
             out.append(_item(f"PR #{number}: a merge may have been requested and GitHub does not show it",

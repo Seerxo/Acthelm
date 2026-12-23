@@ -50,7 +50,8 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
   (shown in Needs you): authorize the merge again.
 - The Desk shows the merge host's own heartbeat, from the ledger, on the Stage C page ("Merge host") without any grant:
   enabled, disabled (not enabled, or no heartbeat for 3 minutes; the line says whether it runs), paused (agents paused:
-  nothing runs, reconciliation included), cooling (an App auth failure: no MERGE token is minted for 5 minutes; reads of open attempts go on) or
+  nothing runs, reconciliation included; read again before a grant is spent and last before the merge call, which then is
+  not made), cooling (an App auth failure: no MERGE token is minted for 5 minutes; reads of open attempts go on) or
   github_unreadable (its last reads failed).
 
 GitHub's own gate is part of this: without the main ruleset (step 4 below) nothing is merged. Required checks apply to the App (it may be
@@ -114,6 +115,13 @@ worker holding the database credential:
 | Write a task's merge history directly | possible, and not evidence: the authoritative history is GitHub's answer for each call in the ledger, shown in the task's Merge panel |
 | Edit the objective or criteria BEFORE the review | not prevented: the founder reads the reviewed text in the Merge panel before typing the head |
 
+The merge host itself is trusted, and this ledger does not limit it. It holds the App key, which can merge a pull request
+without any grant, and it owns the directory: a compromised merge host could merge, or alter these records, and its own
+check of main (`app/main_watch.py`) would then prove nothing. What remains against it is outside it: the rules GitHub
+enforces on `main` for the App, `app/main_guard.py` in the worker (a Telegram message for every merge the founder did not
+make), and the release gateway and the founder's signature before anything reaches production. That is why it runs no
+repository or model content and shares its uid, key and mounts with no other service.
+
 The directory is 10004:10004 0700. The merge host is uid 10004; the API container runs as root with default capabilities, so
 it can write there (`tests/test_stage_c_merge_isolation.py` holds it to that). Issuing, revoking and the merge call each hold
 the ledger's lock, taken before any row lock, until their database half is committed; a revocation is written to the ledger
@@ -152,7 +160,7 @@ readable). Per task and kind of token the longest-lived one is listed. Only a to
 ## Tokens and revocation
 
 Each merge mints a fresh token (never cached) and revokes it right after (`DELETE /installation/token`, also on error or
-timeout; three attempts in all, failure class only in the audit). To shut the App off: delete its private key in GitHub AND suspend
+timeout; three attempts in all, one for a token its checks refused; failure class only in the audit). To shut the App off: delete its private key in GitHub AND suspend
 the installation, then set `ENABLE_STAGE_C_MERGE_EXECUTOR=false` and recreate the merge host (the command in step 5 below;
 a restart keeps the old environment). Withdrawing one grant: Desk or
 `POST /tasks/{key}/merge/revoke`.
@@ -181,6 +189,8 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    The scheduled `app.main_guard` check (scripts/company-os.cron) goes on beside it. It alerts by Telegram whenever `main`
    moved by a merge you did not make yourself, so also after a Desk merge. It runs every 15 minutes and sends one message for
    all changes since the last run; the Desk names the PRs. Any change you did not authorize is an incident. The merge host's own check reports in the Desk, from the ledger.
+   After a rewrite of `main`, accepting the new head in the Desk moves the merge host's check only: `app.main_guard` stays
+   degraded (events in the Desk, no Telegram) until its `main-guard` row in `control_state` is deleted and it starts anew.
 4. MANDATORY before the merge host is enabled: a ruleset on `main` that requires status checks with "Require branches to be
    up to date before merging" and has an EMPTY bypass list. GitHub, not this code, refuses a merge once `main` has moved;
    without the rule the merge host merges nothing. Check it:

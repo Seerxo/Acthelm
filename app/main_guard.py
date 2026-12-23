@@ -38,7 +38,7 @@ class Unlinked(Degraded):
 
 
 def check(fetch, last_head: str | None, app_merge=None) -> tuple[str, list[str]]:
-    """(current head, problems). fetch(path) -> parsed JSON, raising on any HTTP or network error.
+    """(current head, problems: each starts with the full commit). fetch(path) -> parsed JSON, raising on any HTTP or network error.
     app_merge(login, number, head): whether the merge host made that merge (the ledger, in app/main_watch.py); without it, founder only."""
     commits = fetch(f"/repos/{REPOSITORY}/commits?sha={BRANCH}&per_page={MAX_WALK}")
     if not isinstance(commits, list) or not commits:
@@ -64,14 +64,15 @@ def check(fetch, last_head: str | None, app_merge=None) -> tuple[str, list[str]]
     problems = []
     for sha in reversed(chain):
         pulls = fetch(f"/repos/{REPOSITORY}/commits/{sha}/pulls")
-        merged = [p for p in pulls if p.get("merge_commit_sha") == sha and p.get("merged_at")]
+        merged = [p for p in pulls if p.get("merge_commit_sha") == sha and p.get("merged_at")
+                  and (p.get("base") or {}).get("ref") == BRANCH]      # merged into another branch, then pushed here: a push
         if not merged:
-            problems.append(f"{sha[:12]}: on main without a merged pull request (direct push)")
+            problems.append(f"{sha}: on main without a pull request merged into it (direct push)")
             continue
         pr = fetch(f"/repos/{REPOSITORY}/pulls/{merged[0]['number']}")
         who = ((pr.get("merged_by") or {}).get("login")) or "unknown"
         if who not in FOUNDERS and not (app_merge and app_merge(who, pr.get("number"), (pr.get("head") or {}).get("sha"))):
-            problems.append(f"{sha[:12]}: PR #{pr.get('number')} merged by {who}, not the founder")
+            problems.append(f"{sha}: PR #{pr.get('number')} merged by {who}, not the founder")
     return head, problems
 
 

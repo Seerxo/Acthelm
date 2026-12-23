@@ -451,14 +451,15 @@ def _set_attempt(db: Session, row, task: models.Task, **changes) -> None:
                  reason=str(changes.get("reason", ""))[:300] or None)
 
 
-def _late_denial(v: dict, number: int, head: str, now: datetime | None, spend_id: str) -> str | None:
+def _late_denial(v: dict, key: str, spent: str, number: int, head: str, now: datetime | None, spend_id: str) -> str | None:
     """Under the row lock, after the spend: None only while the grant is still THE one this pass spent (same spend, its
     attempt still IN_FLIGHT: not settled, not replaced by a new grant), as signed, for this head, unrevoked, unexpired. The
-    spend id is a database value and can be copied onto another grant: the ledger must hold the spend of this signature, and
-    a grant replaced by a newer one is void there."""
+    spend id is a database value and can be copied onto another grant, another task's too: the row must still be the grant
+    `spent` of task `key`, and the ledger is asked about exactly that one."""
     expires = _utc(v.get("expires_at"))
     a = v.get("attempt") if isinstance(v.get("attempt"), dict) else {}
-    if v.get("spend_id") != spend_id or a.get("spend_id") != spend_id or a.get("state") != "IN_FLIGHT":
+    if v.get("spend_id") != spend_id or a.get("spend_id") != spend_id or a.get("state") != "IN_FLIGHT" \
+            or v.get("task_key") != key or v.get("signature") != spent:
         return "merge_grant_replaced"
     if not _signed(v, number):
         return SIGNATURE_INVALID
@@ -468,7 +469,14 @@ def _late_denial(v: dict, number: int, head: str, now: datetime | None, spend_id
         return "merge_grant_revoked"
     if expires is None or _now(now) >= expires:
         return "merge_grant_expired"
-    return merge_authority.denial(str(v.get("task_key")), v["signature"], number, head, spent=True)
+    return merge_authority.denial(key, spent, number, head, spent=True)
+
+
+def _paused(db: Session) -> str | None:
+    """The kill switch, read again before a grant is spent and as the last thing before the merge call: a pass can wait
+    minutes for GitHub and for locks after tick() read it."""
+    from app import control
+    return "agents are paused" if control.agents_paused(db) else None
 
 
 def _spend(db: Session, task: models.Task, head: str, now: datetime | None, login: str, authorization_id,
@@ -728,7 +736,7 @@ def _warn_unrevoked(db: Session, task_key: str, task_id: int, expires_by: str, f
                 _why(failure) + ("" if verified else f". {UNVERIFIED}"), expires_by)
     notes.update(token_revoked=False, warning=warning)
     _audit(db, action="improvement.merge_executor.token_revoke_failed", entity_type="task", entity_key=task_key, task_id=task_id,
-           reason=warning, after={"failure": str(failure)[:60], "attempts": REVOKE_TRIES, "expires_at": expires_by})
+           reason=warning, after={"failure": str(failure)[:60], "attempts": REVOKE_TRIES if verified else 1, "expires_at": expires_by})
 
 
 def attention(db: Session, now: datetime | None = None) -> list[dict]:
@@ -1000,7 +1008,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
     if facts.get("merged"):                                      # not our attempt: the Stage C worker records it
         db.rollback()
         return {"outcome": "MERGED_ELSEWHERE"}
-    if (denial := grant_denial(db, task, head, now)) is not None:
+    if (denial := grant_denial(db, task, head, now) or _paused(db)) is not None:
         return {"outcome": "NO_AUTHORITY", "reason": denial}
     try:
         task = gate.task_for_pr(db, number, facts)
@@ -1020,8 +1028,10 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         if getattr(exc, "unrevoked", None):                       # GitHub minted a token we refused and could not revoke
             _warn_unrevoked(db, key, task_id, exc.unrevoked["expires_by"], exc.unrevoked["failure"], notes, intent,
                             verified=False)
-        elif not exc.maybe_minted:                                # a token we never received stays shown until expiry
+        elif not exc.maybe_minted:
             _token_done(intent)
+        else:                                                     # a token we never received stays shown until its expiry
+            _note_token(intent, key, "merge token", _why(UNANSWERED), stage_c_merge_app.latest_expiry(_now(now)).isoformat())
         _heartbeat(now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
         return {"outcome": "APP_AUTH_FAILED", "reason": str(exc)[:200]}
     called, rc, authority = False, None, contextlib.ExitStack()
@@ -1077,7 +1087,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
             # call. A withdrawal is in the ledger before it waits for them, so it is seen here or it waits until the call
             # returned.
             granted = _value(_grant_row(db, key, lock=True))
-            late = late or _late_denial(granted, number, head, now, spend_id)
+            late = late or _late_denial(granted, key, spent, number, head, now, spend_id) or _paused(db)
         except OperationalError:
             db.rollback()
             late = LOCKED

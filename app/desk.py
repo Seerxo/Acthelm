@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import median
 
 from sqlalchemy import String, cast, func, inspect, or_, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 import yaml
@@ -474,7 +475,8 @@ def _merge_attention(db: Session) -> list[dict]:
     ledger = main_watch.attention()
     try:
         return ledger + stage_c_merge_executor.attention(db)
-    except (TypeError, ValueError, AttributeError, KeyError) as exc:       # malformed rows never take the ledger's warnings down
+    except (TypeError, ValueError, AttributeError, KeyError, SQLAlchemyError) as exc:       # malformed rows never take the ledger's warnings down
+        db.rollback()                                                      # a value PostgreSQL refuses ends the transaction
         return ledger + [{"task": None, "kind": "merge_outcome", "title": "The merge records in the database are malformed",
                           "why": type(exc).__name__, "since": None, "action": "Check the stage-c-merge rows of control_state"}]
 

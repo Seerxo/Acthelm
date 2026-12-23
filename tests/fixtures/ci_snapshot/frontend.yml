@@ -33,10 +33,12 @@ jobs:
           cache-dependency-path: desk/package-lock.json
       - name: Install frontend dependencies
         run: npm ci --prefix desk
-      # app/static in git is frozen at an old build and never enters the image, which builds it from desk/
-      # (tests/test_desk_image_bundle.py). So the build must succeed and write the page, and the copy in git must
-      # stay exactly the frozen one (its tree id). The build may change desk.html only: any other
-      # tracked file, or a file git does not know, still fails.
+      # The old step compared app/static in git with a fresh build. That copy is an old build (last regenerated before the
+      # deployed release, whose desk/ it no longer matches, so the comparison could not pass) and is never shipped:
+      # .dockerignore excludes it and the image builds its own from desk/. python-tests.yml proves that on the real image
+      # (tests/test_desk_image_bundle.py: an altered git copy never reaches it). Here: the copy stays exactly the frozen
+      # tree, and the build succeeds, writes desk.html and changes or adds nothing else in app/static. A regenerated copy
+      # would add 2.5 MB to the release diff; the release reviewer accepts 1.5 MB.
       - name: Build Founder Desk
         run: |
           test "$(git rev-parse HEAD:app/static)" = fb4c8fb9bf3e7e14ba3ea2cfcd893606dab60f91

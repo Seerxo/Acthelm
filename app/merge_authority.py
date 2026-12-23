@@ -8,8 +8,8 @@ are not changed or removed by this code; that one exists is the statement:
   <task>.<grant signature>.spent    the merge host used the grant up; written before the database says so
   <task>.<grant signature>.called   written before the merge call: a merge of this task may have been requested
   pr-<number>.<head>.called         written before it: the PR and head that call names
-  pr-<number>.<head>.closed         the founder has seen that this call's PR is closed, not merged (API)
-  main.<commit>.acknowledged        the founder reviewed that commit on main (API)
+  pr-<number>.<head>.<outcome>-<found>.seen   the founder has seen that outcome of this call: closed, other_base, late (API)
+  main.<commit>.<found>.acknowledged          the founder reviewed that commit on main (API). <found>: when it was found
   main.<checked>.<head>.baseline    the founder accepted <head> as main after the checked commit <checked> (API)
 These are JSON written by the merge host, and their content counts:
   <task>.<head>.<provider>.review   the verdict the merge host itself obtained for that head (app/merge_review.py); not replaced
@@ -38,10 +38,10 @@ _REVIEW = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.(claude|codex)\.review$")
 _TRY = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.review-try$")
 MAX_REVIEW = 256 * 1024
 _CALL = re.compile(r"^pr-(\d{1,9})\.([0-9a-f]{40})\.called$")
-_CLOSED = re.compile(r"^pr-(\d{1,9})\.([0-9a-f]{40})\.closed$")
+_SEEN = re.compile(r"^pr-(\d{1,9})\.([0-9a-f]{40})\.(closed|other_base|late)-(\d{1,20})\.seen$")
 STATE, HOST_STATE, REVIEWS_STATE = "main.state", "host.state", "reviews.state"
 _TOKEN = re.compile(r"^token\.([0-9a-f]{16})$")
-_ACK = re.compile(r"^main\.([0-9a-f]{12})\.acknowledged$")
+_ACK = re.compile(r"^main\.([0-9a-f]{40})\.(\d{1,20})\.acknowledged$")
 _BASELINE = re.compile(r"^main\.([0-9a-f]{40})\.([0-9a-f]{40})\.baseline$")
 
 
@@ -99,29 +99,29 @@ def calls() -> set[tuple[int, str]]:
         os.close(fd)
 
 
-def accept_closed(number: int, head: str) -> None:
-    _create(f"pr-{number}.{head}.closed", _CLOSED)
+def accept_outcome(number: int, head: str, outcome: str, found: int) -> None:
+    _create(f"pr-{number}.{head}.{outcome}-{found}.seen", _SEEN)
 
 
-def closed() -> set[tuple[int, str]]:
-    """The calls whose closed PR the founder has seen. It proves nothing about the merge: a closed PR can be reopened."""
+def seen_outcomes() -> set[tuple[int, str, str, int]]:
+    """The (PR, head, outcome, found) of merge calls the founder has seen. It proves nothing about a merge."""
     fd = _open()
     try:
-        return {(int(m[1]), m[2]) for m in map(_CLOSED.fullmatch, os.listdir(fd)) if m}
+        return {(int(m[1]), m[2], m[3], int(m[4])) for m in map(_SEEN.fullmatch, os.listdir(fd)) if m}
     except OSError as exc:
         raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
     finally:
         os.close(fd)
 
 
-def acknowledge(commit: str) -> None:
-    _create(f"main.{commit}.acknowledged", _ACK)
+def acknowledge(commit: str, found: int) -> None:
+    _create(f"main.{commit}.{found}.acknowledged", _ACK)
 
 
-def acknowledged() -> set[str]:
+def acknowledged() -> set[tuple[str, int]]:
     fd = _open()
     try:
-        return {m[1] for m in map(_ACK.fullmatch, os.listdir(fd)) if m}
+        return {(m[1], int(m[2])) for m in map(_ACK.fullmatch, os.listdir(fd)) if m}
     except OSError as exc:
         raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
     finally:

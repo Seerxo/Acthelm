@@ -48,8 +48,8 @@ def test_contract(env, monkeypatch, tmp_path):  # noqa: F811
     now = datetime.now(timezone.utc).isoformat()
     merge_authority.record_call(8, "4" * 40)
     merge_authority.write_state({"head": "1" * 40, "unlinked": "2" * 40, "checked_at": now, "failed_at": now,
-                                 "merges": {f"8.{'4' * 40}": {"state": "CLOSED"}},
-                                 "problems": [{"commit": "3" * 12, "what": "a direct push", "at": now}]})
+                                 "merges": {f"8.{'4' * 40}": {"state": "CLOSED", "found": 6}},
+                                 "problems": [{"found": 5, "commit": "3" * 40, "what": "a direct push", "at": now}]})
     got = {}
 
     def step(name, status, path, body=None, keep=lambda a: a):
@@ -78,7 +78,7 @@ def test_contract(env, monkeypatch, tmp_path):  # noqa: F811
     step("nothing_revoked", 200, "/tasks/TASK-0070/merge/revoke", {})
     step("acknowledged", 200, "/main-watch/acknowledge", SENT["acknowledge"])
     step("baseline", 200, "/main-watch/baseline", SENT["baseline"])
-    step("closed", 200, "/main-watch/closed", SENT["closed"])
+    step("call_outcome", 200, "/main-watch/call", SENT["call"])
     # An ordinary request with the same text is active: the code task cannot join it, nor can another one be created.
     active = _call("/desk/command", {"text": SENT["create"]["text"]})[1]["key"]
     assert active in step("not_ready", 409, f"/tasks/{key}/status", {"status": "READY", "actor": "founder"})["detail"]

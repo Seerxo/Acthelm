@@ -28,15 +28,18 @@
    "minutes": 15
   },
   "acknowledge": {
-   "commit": "333333333333"
+   "commit": "3333333333333333333333333333333333333333",
+   "found": 5
   },
   "baseline": {
    "checked": "1111111111111111111111111111111111111111",
    "head": "2222222222222222222222222222222222222222"
   },
-  "closed": {
+  "call": {
    "pr": 8,
-   "head": "4444444444444444444444444444444444444444"
+   "head": "4444444444444444444444444444444444444444",
+   "outcome": "closed",
+   "found": 6
   }
  },
  "answers": {
@@ -70,7 +73,7 @@
      "why": "head 444444444444: GitHub shows the PR closed and not merged. If it is reopened, the merge may still complete",
      "affected": null,
      "since": null,
-     "evidence": "main_closed 8 4444444444444444444444444444444444444444",
+     "evidence": "main_call 8 4444444444444444444444444444444444444444 closed 6",
      "action": "Do not reopen that PR. Then acknowledge it here; it is shown again if the PR is reopened or merged",
      "target": {
       "page": "health",
@@ -85,7 +88,7 @@
      "why": "a direct push",
      "affected": null,
      "since": "2026-12-22T22:07:42+00:00",
-     "evidence": "main_change 333333333333",
+     "evidence": "main_change 3333333333333333333333333333333333333333 5",
      "action": "Review that commit on GitHub; revert it there if it is not yours, then acknowledge it here",
      "target": {
       "page": "health",
@@ -322,13 +325,14 @@
    "attempt": null
   },
   "acknowledged": {
-   "acknowledged": "333333333333"
+   "acknowledged": "3333333333333333333333333333333333333333"
   },
   "baseline": {
    "accepted": "2222222222222222222222222222222222222222"
   },
-  "closed": {
-   "seen_closed": 8
+  "call_outcome": {
+   "seen": "closed",
+   "pr": 8
   },
   "not_ready": {
    "detail": "TASK-0003 has the same request as TASK-0004, which is still active; finish or cancel that one first, or close its pull request and try again in a few minutes"

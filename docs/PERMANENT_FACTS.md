@@ -33,9 +33,10 @@ production claims here.
 
 ## FACT-03 · Desk build
 
-- **Fact:** `app/static/desk.html` is the build output of `desk/`. The copy in git is an old build that nothing serves
-  or compares: the image builds its own from `desk/` (`Dockerfile`, stage `desk`), and CI only requires that the build
-  succeeds, writes the page and leaves no untracked file there (`frontend.yml`; a copy is in `tests/fixtures/ci_snapshot/`). Its `desk-build` meta tag is a 12-hex sha256 of `desk/src` and `desk/index.html`, so every source change also
+- **Fact:** `app/static/desk.html` is the build output of `desk/`. The copy in git is an old build that is never
+  served: the image builds its own from `desk/` (`Dockerfile`, stage `desk`). It is not compared with a fresh build; CI
+  requires that it stays exactly that frozen tree, and that the build succeeds, writes the page and changes or adds nothing
+  else there (`frontend.yml`; a copy is in `tests/fixtures/ci_snapshot/`). Its `desk-build` meta tag is a 12-hex sha256 of `desk/src` and `desk/index.html`, so every source change also
   changes that tag. (`desk/vite.config.ts`.)
 
 ## FACT-04 · Host names and host-installed controls

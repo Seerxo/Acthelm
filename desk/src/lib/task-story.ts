@@ -93,7 +93,7 @@ export function story(t: TaskDetail, opts: { paused?: boolean } = {}): Story {
     : nextLine({ status: t.status, agent: t.assigned_agent }, { paused: opts.paused })
   const next = review ? review[1]
     : prEnded(t) === "closed" ? "Its pull request is closed, so this task is over. The same request can be made again as a new task."
-    : prEnded(t) === "merged" ? "Review that merge on GitHub and revert it there if it is unwanted. This task does not continue."
+    : prEnded(t) === "merged" ? "Review that merge on GitHub and revert it there if it is unwanted. This task runs no more code."
     : stoppedWithPr(t) ? "It cannot continue. Close its pull request on GitHub; a few minutes later the same request can be made again as a new task."
     : again && !opts.paused ? `The last attempt ended${lastRun.error?.trim() ? `: ${lastRun.error.trim()}` : ""}. The next one needs a new Stage C authorization, unless a standing one covers it.`
     : ({

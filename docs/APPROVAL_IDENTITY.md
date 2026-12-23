@@ -60,11 +60,11 @@ The Access founder can reach the two routes through `api_auth.FOUNDER_SCOPE`; th
 | `POST /stage-c/authorization` | Founder-only, enforce-always | `require_founder`; SHA is the deployed SHA (API and worker must agree) and must equal `expected_sha`, the task's files `expected_paths`; task, repository, action, TTL <= 60 min bound and audited |
 | `POST /stage-c/acceptance` | Founder-only, enforce-always | `require_founder`; accepts the host's fresh all-PASS candidate for the deployed SHA, which must equal `expected_sha` |
 | `POST /desk/command` with `code_paths` | Founder-only | `require_founder` in the route; without `code_paths` the caller rules of the route are unchanged. The task waits in BACKLOG |
-| `POST /tasks/{key}/status` -> READY | Founder or host operator | a code task also needs a Stage C authorization that covers it (one-task or standing); re-coding a published PR is the founder's |
+| `POST /tasks/{key}/status` -> READY | Founder, host operator or the admin credential | a code task also needs a Stage C authorization that covers it (one-task or standing); re-coding a published PR is the founder's |
 | `GET /tasks/{key}/merge` | Founder-only | `require_founder`; the merge host's reviews and GitHub's answers, from the merge authority ledger |
 | `POST /tasks/{key}/merge` | Founder-only, enforce-always | `require_founder`; one signed grant for the exact head typed again, at most 30 minutes, audited |
 | `POST /tasks/{key}/merge/revoke` | Founder or host operator, enforce-always | withdrawing authority is the safe direction; giving up on a closed attempt is the founder's |
-| `POST /main-watch/acknowledge`, `POST /main-watch/baseline`, `POST /main-watch/closed` | Founder-only, enforce-always | `require_founder`; kept in the ledger and audited |
+| `POST /main-watch/acknowledge`, `POST /main-watch/baseline`, `POST /main-watch/call` | Founder-only, enforce-always | `require_founder`; kept in the ledger and audited |
 | `POST /control/agents` resume | Founder-only | `require_founder`; pausing (emergency stop) stays open to every authorized caller and records the real principal |
 | `POST /stage-c/authorization/revoke` | Founder or host operator, enforce-always | withdrawing authority is the safe direction; audit names who |
 | `POST /experiments...` founder steps (approve, accept, reject) | Founder-only, enforce-always | route layer is Agent 3's; contract below |
