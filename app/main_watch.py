@@ -140,6 +140,8 @@ def attention(now: datetime | None = None) -> list[dict]:
             out += part(now)
         except merge_authority.Unavailable as exc:
             unread = exc
+        except (TypeError, ValueError, AttributeError, KeyError, RecursionError) as exc:    # a record of another shape
+            unread = f"a record is malformed ({type(exc).__name__})"
     return out if unread is None else [_item("The merge authority records cannot be read", str(unread), None, LOOK), *out]
 
 

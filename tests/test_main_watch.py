@@ -144,6 +144,17 @@ def test_without_a_ledger_nothing_or_a_warning(monkeypatch, tmp_path):
     assert _titles() == ["The merge authority records cannot be read"]
 
 
+@pytest.mark.parametrize("body", ['{"problems": 5}', '{"merges": [1]}', '{"problems": [{}]}', '{"unlinked": 3}'],
+                         ids=["number", "list", "empty-problem", "number-head"])
+def test_a_malformed_record_is_a_warning_and_hides_no_other(ledger, body):
+    merge_authority.record_call(7, sha(70))
+    merge_authority.write_token("f" * 16, {"task": "TASK-0001", "kind": "merge token", "why": "x",
+                                           "expires_at": (NOW + timedelta(hours=1)).isoformat()})
+    (ledger / "host/main.state").write_text(body)
+    titles = _titles()
+    assert "The merge authority records cannot be read" in titles and "TASK-0001: merge token may be unrevoked" in titles
+
+
 def test_the_desk_reads_it_without_the_database(ledger, monkeypatch):
     monkeypatch.setattr(ex, "attention", lambda db: [])                                      # every row erased
     items = desk._merge_attention(None)

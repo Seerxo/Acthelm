@@ -25,7 +25,8 @@ Two directories, so that the kernel separates who may write what (docs/runbooks/
   .      root:10004 0750   the API's records; the merge host (uid 10004) can only read them, and cannot occupy a name there
   host/  10004:10004 0700  the merge host's records and JSON files; the API (root) only reads them
 Issued, seen, acknowledged and baseline count only in the API's directory, the others in either. A withdrawal is therefore the
-API's own record, whatever the merge host wrote. _open refuses a directory with another owner or that others can write.
+API's own record, whatever the merge host wrote. _open refuses the outer directory when it has another owner or others can
+write it; host/ is not checked, because nothing in it can issue a grant, undo a withdrawal or answer for the founder.
 No directory, or any error: no grant is issued and no merge call is made."""
 import contextlib
 import fcntl
