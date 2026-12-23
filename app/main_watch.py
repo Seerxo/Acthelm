@@ -30,7 +30,12 @@ def run(fetch, app_login: str, now: datetime) -> dict:
         for number, sha in sorted(made):
             key = f"{number}.{sha}"
             if (merges.get(key) or {}).get("state") != "MERGED":
-                merges[key] = _outcome(fetch, number, sha)
+                before, merges[key] = (merges.get(key) or {}).get("state"), _outcome(fetch, number, sha)
+                # Not merged when last seen, merged now, and not by the founder: the call completed after the Desk had
+                # shown it as unproven, perhaps after the founder gave it up.
+                if (merges[key]["state"] == "MERGED" and before in ("OPEN", "CLOSED")
+                        and merges[key]["by"] not in main_guard.FOUNDERS):
+                    merges[key]["late"] = True
         seen = merge_authority.acknowledged()
         kept = [p for p in old.get("problems") or [] if p.get("commit") not in seen]
         kept += [{"at": now.isoformat(), "commit": p[:12], "what": p} for p in problems]
@@ -204,9 +209,10 @@ def _main(now: datetime) -> list[dict]:
                                  f"head {sha[:12]}: GitHub shows the PR closed and not merged. If it is reopened, the merge may "
                                  "still complete", None, "Do not reopen that PR. Then acknowledge it here; it is shown again if "
                                  "the PR is reopened or merged", f"main_closed {number} {sha}"))
-        elif outcome == "MERGED" and (number, sha) in closed:
+        elif outcome == "MERGED" and merge.get("late"):
             if (commit := str(merge.get("commit"))[:12]) not in seen:
-                out.append(_item(f"PR #{number} was merged after you had seen it closed", f"head {sha[:12]}, merge {commit}",
+                out.append(_item(f"PR #{number} was merged late", f"head {sha[:12]}, merge {commit}: its merge call "
+                                 "completed after GitHub had shown the PR not merged",
                                  merge.get("at"), "Review that merge on GitHub; revert it there if unwanted, then acknowledge it "
                                  "here", f"main_change {commit}"))
         # Merged at another head: that PR is final, so this call can no longer land; main_guard judged the merge itself.

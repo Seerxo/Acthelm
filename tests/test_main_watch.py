@@ -91,7 +91,23 @@ def test_a_closed_pr_stays_shown_until_the_founder_has_seen_it(ledger):
     merge = sha(2 << 120)
     main_watch.run(GitHub([merge, sha(1)], {7: {"merge": merge, "by": BOT, "head": sha(70)}}), BOT, NOW)
     item = main_watch.attention(NOW)[0]
-    assert "after you had seen it closed" in item["title"] and item["kind"] == f"main_change {merge[:12]}"
+    assert "merged late" in item["title"] and item["kind"] == f"main_change {merge[:12]}"
+    merge_authority.acknowledge(merge[:12])
+    assert _titles() == []
+
+
+@pytest.mark.parametrize("before", ["open", "closed"])
+@pytest.mark.parametrize("by", [BOT, "semihbugrasezer"], ids=["app", "founder"])
+def test_a_late_merge_is_shown_whatever_the_founder_did_before(ledger, before, by):
+    """The founder may have withdrawn the grant and nothing else; the database may no longer hold the attempt. A merge the
+    founder made is no late call."""
+    merge_authority.record_call(7, sha(70))
+    main_watch.run(GitHub([sha(1)], {7: {"head": sha(70), "state": before}}), BOT, NOW)
+    merge = sha(2 << 120)
+    gh = GitHub([merge, sha(1)], {7: {"merge": merge, "by": by, "head": sha(70)}})
+    for _ in range(2):                                                                       # and it stays shown
+        assert main_watch.run(gh, BOT, NOW)["problems"] == 0
+        assert _titles() == (["PR #7 was merged late"] if by == BOT else [])
     merge_authority.acknowledge(merge[:12])
     assert _titles() == []
 
