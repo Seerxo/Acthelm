@@ -189,7 +189,15 @@ def withdraw(task_key: str) -> bool:
 
 def withdraw_unused() -> int:
     """Void every grant of every task that has no record of its merge call. The API asks for it when it starts: no
-    authorization outlives the API process that gave it, so a merge host a release left running cannot use an old one."""
+    authorization outlives the API process that gave it, so a merge host a release left running cannot use an old one.
+    As in a revocation, first without waiting, so that a host still waiting for the lock sees it at its last check, then
+    under the lock: when this returns, no merge call is under way and no unused grant is left."""
+    early = _void_unused()
+    with lock():
+        return early + _void_unused()
+
+
+def _void_unused() -> int:
     fd = _open()
     try:
         seen = {(m[1], m[2], m[3]) for m in map(_NAME.fullmatch, os.listdir(fd)) if m}

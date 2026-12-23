@@ -1,6 +1,7 @@
 """C6 merge executor: it merges a READY_TO_MERGE Stage C PR only under a live founder merge grant for that exact head,
 through the existing merge gate, with a short-lived App token that is revoked on every path; off by default."""
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -2378,7 +2379,11 @@ def test_an_api_start_withdraws_every_unused_grant(host, tmp_path):
     for kind in ("issued", "spent", "called"):
         (ledger / f"TASK-0999.{used}.{kind}").touch()
     with TestClient(main.app):
-        pass
+        for _ in range(200):
+            if not main._withdrawing.is_set():
+                break
+            time.sleep(0.02)
+    assert not main._withdrawing.is_set()
     assert not (ledger / f"TASK-0999.{used}.void").exists()                           # its call is on record: left as it is
     _tick(db, gh)
     assert gh.calls == [] and ex.grant_denial(db, task, SHA) == "merge_grant_revoked"
@@ -2402,15 +2407,38 @@ def test_an_api_start_between_spend_and_call_stops_the_call(ready):
     assert len(reads) >= 2 and gh.calls == [] and ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
 
 
-def test_the_withdrawal_at_start_is_tried_until_the_ledger_can_be_written(monkeypatch):
+def test_health_fails_until_the_withdrawal_at_start_is_done(ready, monkeypatch):
+    """The release gate asks the container's health: a release is not accepted while an old grant may still be used."""
+    from fastapi import HTTPException
     from app import main
-    tries = []
+    db, tries = ready[0], []
     def withdraw():
-        tries.append(1)
+        with pytest.raises(HTTPException) as e:
+            main.health(db)
+        tries.append(e.value.status_code)
         if len(tries) < 3:
             raise merge_authority.Unavailable("x")
         return 0
     monkeypatch.setattr(main, "MERGE_WITHDRAW_RETRY_S", 0)
     monkeypatch.setattr(merge_authority, "withdraw_unused", withdraw)
-    main._withdraw_merge_grants()
-    assert len(tries) == 3
+    main._withdrawing.set()
+    try:
+        main._withdraw_merge_grants()
+        assert tries == [503] * 3 and main.health(db)["status"] == "ok"
+    finally:
+        main._withdrawing.clear()
+
+
+def test_the_withdrawal_at_start_waits_for_a_merge_call_under_way(ready):
+    """A call that passed its last check cannot be stopped: the withdrawal is done only after it returned."""
+    import threading
+    db, task, _ = ready
+    _grant(db, task)
+    done = threading.Event()
+    with merge_authority.lock():                                                      # as the merge host holds it
+        t = threading.Thread(target=lambda: (merge_authority.withdraw_unused(), done.set()))
+        t.start()
+        assert not done.wait(0.3)
+        assert ex.grant_denial(db, task, SHA) == "merge_grant_revoked"                 # but already seen by a last check
+    t.join(10)
+    assert done.is_set()

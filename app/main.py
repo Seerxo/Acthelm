@@ -50,24 +50,27 @@ _FOUNDER_ONLY_TASK_STATES = (
 MERGE_WITHDRAW_RETRY_S = 5
 
 
+_withdrawing = threading.Event()                      # /health is 503 while set
+
+
 def _withdraw_merge_grants() -> None:
-    """No merge authorization outlives the API process that gave it (merge_authority.withdraw_unused). While the ledger
-    cannot be written this API issues none either; tried again until it can."""
+    """No merge authorization outlives the API process that gave it (merge_authority.withdraw_unused). Tried until it is
+    done; until then /health fails, so a release is not accepted while an old authorization may still be used."""
     while merge_authority.provisioned():
         try:
             if n := merge_authority.withdraw_unused():
                 logging.getLogger("company.api").warning("%s unused merge authorization(s) withdrawn at start", n)
-            return
+            break
         except merge_authority.Unavailable as exc:
             logging.getLogger("company.api").error("unused merge authorizations not withdrawn yet (%s)", exc)
             time.sleep(MERGE_WITHDRAW_RETRY_S)
+    _withdrawing.clear()
 
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
-    first = threading.Thread(target=_withdraw_merge_grants, name="withdraw-merge-grants", daemon=True)
-    first.start()
-    first.join(10)                                    # done before the first request, unless the ledger is unavailable
+    _withdrawing.set()                                # before the first request; the Desk is served meanwhile
+    threading.Thread(target=_withdraw_merge_grants, name="withdraw-merge-grants", daemon=True).start()
     yield
 
 
@@ -226,6 +229,8 @@ def pwa_asset(request: Request) -> FileResponse:
 def health(db: Session = Depends(get_db)) -> dict:
     """Liveness plus a real database round-trip — §130, a 200 must mean something."""
     db.execute(select(1))
+    if _withdrawing.is_set():
+        raise HTTPException(503, "merge authorizations of the previous API process are not withdrawn yet")
     return {"status": "ok", "environment": settings.environment,
             "utc": datetime.now(timezone.utc).isoformat()}
 

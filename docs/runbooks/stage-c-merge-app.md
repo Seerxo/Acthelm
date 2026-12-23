@@ -200,9 +200,9 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
 6. After EVERY release, run the same command with the new deployed sha: a release does not recreate the merge host. Until
    you do, it merges nothing the new release authorizes: each authorization is signed with the API's release, the host refuses
    another than its own, and the Desk says so (`merge_host_other_release`). It still records merges already made and checks
-   `main`. An authorization given before the release is withdrawn in the ledger when the new API starts, before it answers a
-   request, so the old host cannot use it either: authorize again. (Every start of the API does this; while the ledger
-   cannot be written, it tries again every few seconds and gives no authorization either.)
+   `main`. An authorization given before the release is withdrawn in the ledger when the new API starts, so the old host cannot
+   use it either: authorize again. Every start of the API does this, and `/health` answers 503 until it is done and no merge
+   call is under way, so a release is accepted only after it.
 
 ## Known limits (accepted for V1)
 
