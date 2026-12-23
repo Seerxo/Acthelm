@@ -47,7 +47,7 @@ log = logging.getLogger("company.stage_c_merge_executor")
 
 FLAG = "ENABLE_STAGE_C_MERGE_EXECUTOR"
 GRANT_KEY_ENV, GRANT_KEY_MIN = "STAGE_C_MERGE_GRANT_KEY", 32
-SIGNED = ("task_key", "action", "pr_number", "head_sha", "issued_at", "expires_at", "issued_by")
+SIGNED = ("task_key", "action", "pr_number", "head_sha", "issued_at", "expires_at", "issued_by", "release")
 KEY_PREFIX = "stage-c-merge-grant:"
 ACTION = "stage_c.merge"
 GRANT_MAX_TTL = timedelta(minutes=30)
@@ -158,6 +158,12 @@ def _login_proof(signature, login) -> str | None:
     return _mac("acthelm-stage-c-merger-login-v1", signature, login)
 
 
+def _release() -> str | None:
+    """The release this process runs, as the deploy names it, or None when that is not a full commit."""
+    sha = os.environ.get("COMPANY_OS_GIT_SHA", "")
+    return sha if _SHA.fullmatch(sha) else None
+
+
 def _signed(v: dict, number: int | None) -> bool:
     """The grant is exactly what the API signed, for this PR."""
     want, got = _signature(v), v.get("signature")
@@ -207,7 +213,9 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
                          "grant is accepted (merge the PR yourself, or close it and continue in a new task)")
     value = {"task_key": task.key, "action": ACTION, "head_sha": head, "issued_at": now.isoformat(),
              "expires_at": (now + ttl).isoformat(), "issued_by": founder, "consumed_at": None, "revoked_at": None,
-             "pr_number": _number(task)}
+             "pr_number": _number(task), "release": _release()}
+    if value["release"] is None:
+        raise ValueError("the merge authorization cannot name its release: COMPANY_OS_GIT_SHA is not set on the API")
     value["signature"] = _signature(value)
     if value["signature"] is None or value["pr_number"] is None:
         raise ValueError(f"the merge authorization cannot be signed: {GRANT_KEY_ENV} is not set on the API, or the task "
@@ -329,11 +337,14 @@ def _revoke_row(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
 
 
 SIGNATURE_INVALID = "merge_grant_signature_invalid"
+OTHER_RELEASE = "merge_host_other_release"             # a release does not recreate the merge host: it merges nothing until then
 _ALTERED = "the merge authority ledger says otherwise than the database: the database record may have been altered"
 _USED = ("the merge authority ledger says this authorization was used: the merge host stopped while using it, or the database "
          "record was altered. Authorize the merge again")
 UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify: it was not written by the API, or the API "
              f"and the merge host have different {GRANT_KEY_ENV} values",
+             OTHER_RELEASE: "the merge host does not run the release of the API that signed this authorization. Recreate the "
+             "merge host (docs/runbooks/stage-c-merge-app.md, step 6)",
              "merge_authority_unavailable": f"the merge host cannot read the merge authority directory "
              f"({merge_authority.DIR_ENV})", "merge_grant_not_issued": _ALTERED, "merge_grant_revoked": _ALTERED,
              "merge_grant_consumed": _USED}             # a live-looking row (tick skips rows that say spent or revoked)
@@ -367,6 +378,8 @@ def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None
         return "merge_grant_consumed"
     if now >= expires:
         return "merge_grant_expired"
+    if _release() is None or v.get("release") != _release():
+        return OTHER_RELEASE
     return merge_authority.denial(task.key, v["signature"], _number(task), head) or merge_review.denial(task, _number(task), head)
 
 

@@ -123,6 +123,12 @@ def test_merge_host_own_uid_and_pid_ns():
     assert "10004" not in DOCKERFILE and "WORKER_UID = 10001" in (ROOT / "scripts/company-coder-launch").read_text()
 
 
+def test_merge_host_and_api_know_their_release():
+    """The host refuses an authorization signed under another release (stage_c_merge_executor.OTHER_RELEASE)."""
+    for name in ("company-api", "company-stage-c-merge"):
+        assert COMPOSE["services"][name]["environment"]["COMPANY_OS_GIT_SHA"] == "${COMPANY_OS_GIT_SHA:-}", name
+
+
 def test_worker_not_on_the_review_network():
     """The merge host asks its reviewers over a network the worker cannot reach (blocker A)."""
     on = {n for n, svc in COMPOSE["services"].items() if "merge-review-net" in (svc.get("networks") or [])}

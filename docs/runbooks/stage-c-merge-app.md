@@ -197,8 +197,11 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    only the merge host (a restart keeps the old environment), from the release directory:
    `sudo env COMPANY_OS_GIT_SHA=<deployed sha> scripts/compose-bound.sh --profile stage-c-merge up -d --no-deps company-stage-c-merge`
    The page then shows "Enabled". Without a grant nothing is merged.
-6. After EVERY release, run the same command with the new deployed sha: a release does not recreate the merge host, which
-   would otherwise go on with the old code and environment.
+6. After EVERY release, run the same command with the new deployed sha: a release does not recreate the merge host. Until
+   you do, it merges nothing the new release authorizes: each authorization is signed with the API's release, the host refuses
+   another than its own, and the Desk says so (`merge_host_other_release`). It still records merges already made and checks
+   `main`. An authorization given before the release belongs to the release the host still runs, and stays usable there until
+   it expires (30 minutes at most): revoke it before the release if that is not wanted.
 
 ## Known limits (accepted for V1)
 

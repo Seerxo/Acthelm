@@ -197,6 +197,8 @@ services:
       # Verifies the founder's merge grants (the API signs them). Empty = every grant is refused.
       STAGE_C_MERGE_GRANT_KEY: ${STAGE_C_MERGE_GRANT_KEY:-}
       STAGE_C_MERGE_AUTHORITY_DIR: /run/stage-c-merge-authority
+      # The release this process runs: a merge authorization signed by an API of another release is refused.
+      COMPANY_OS_GIT_SHA: ${COMPANY_OS_GIT_SHA:-}
       # The host's own review of each head (app/merge_review.py), over merge-review-net: the worker is not on it.
       REASONER_URL: http://company-reasoner:8100
       HOME: /tmp

@@ -13,11 +13,13 @@ from tests.test_c6_app import key_file  # noqa: F401 (fixture)
 
 BOT = "acthelm-stagec-merge[bot]"
 FUTURE = datetime.now(timezone.utc) + timedelta(minutes=50)
+RELEASE = "7" * 40
 
 
 @pytest.fixture(autouse=True)
 def _grant_key(monkeypatch, tmp_path):
     monkeypatch.setenv("STAGE_C_MERGE_GRANT_KEY", "k" * 48)
+    monkeypatch.setenv("COMPANY_OS_GIT_SHA", RELEASE)
     (tmp_path / "authority").mkdir(mode=0o700)
     monkeypatch.setattr(ex, "read_base", lambda number, head, token: "e" * 40)     # main's tip, as reviewed
     monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "authority"))
@@ -2306,3 +2308,61 @@ def test_malformed_database_rows_keep_the_ledger_warnings(ready, monkeypatch):
     assert [i["title"] for i in items] == ["ledger", "The merge records in the database are malformed"]
     items[1]["since"] = "2026-12-22T00:00:00+00:00"                  # a number beside a text never breaks the list
     assert len([i for i in desk.needs_you([], [], [], {}, None, False, merge_attention=items) if i["kind"] == "SECURITY"]) == 2
+
+
+@pytest.mark.parametrize("host_release", ["8" * 40, "", "7" * 7])
+def test_a_host_of_another_release_merges_nothing(host, monkeypatch, host_release):
+    """A release does not recreate the merge host: the old one must not merge what the new release authorizes."""
+    db, task, gh = host
+    _grant(db, task)
+    monkeypatch.setenv("COMPANY_OS_GIT_SHA", host_release)
+    _tick(db, gh)
+    assert gh.calls == [] and ex.grant_denial(db, task, SHA) == "merge_host_other_release"
+    assert ex._grant_row(db, task.key).value["consumed_at"] is None                   # nothing is spent
+    (item,) = [i for i in ex.attention(db) if i["kind"] == "merge_refused"]
+    assert "Recreate the merge host" in item["why"]
+    monkeypatch.setenv("COMPANY_OS_GIT_SHA", RELEASE)                                 # recreated: the same grant is used
+    _tick(db, gh)
+    assert len(gh.calls) == 1
+
+
+@pytest.mark.parametrize("api_release", ["", "7" * 7])
+def test_no_grant_without_a_named_release(ready, monkeypatch, api_release):
+    db, task, _ = ready
+    monkeypatch.setenv("COMPANY_OS_GIT_SHA", api_release)
+    with pytest.raises(ValueError, match="COMPANY_OS_GIT_SHA"):
+        _grant(db, task)
+    db.rollback()
+    assert ex._grant_row(db, task.key) is None
+
+
+def test_the_release_of_a_grant_is_signed(ready, monkeypatch):
+    db, task, _ = ready
+    _grant(db, task)
+    row = ex._grant_row(db, task.key)
+    row.value = {**row.value, "release": "8" * 40}
+    db.commit()
+    monkeypatch.setenv("COMPANY_OS_GIT_SHA", "8" * 40)
+    assert ex.grant_denial(db, task, SHA) == "merge_grant_signature_invalid"
+
+
+def test_a_host_of_another_release_still_records_its_earlier_merge(ready, monkeypatch):
+    db, task, gh = ready
+    _grant(db, task)
+    gh.completes = False                                                              # the call is made, its outcome unknown
+    _run(db, task, gh)
+    assert ex.attempt_of(db, task.key)["state"] == "IN_FLIGHT"
+    monkeypatch.setenv("COMPANY_OS_GIT_SHA", "8" * 40)
+    gh.facts.update(state="closed", merged=True, merged_by=BOT, merge_commit=MERGE)
+    assert _run(db, task, gh)["outcome"] == "MERGED" and len(gh.calls) == 1
+
+
+def test_two_unnamed_releases_are_not_the_same_release(ready, monkeypatch):
+    db, task, _ = ready
+    _grant(db, task)
+    row = ex._grant_row(db, task.key)
+    unnamed = {**row.value, "release": None}
+    row.value = {**unnamed, "signature": ex._signature(unnamed)}                      # even signed
+    db.commit()
+    monkeypatch.setenv("COMPANY_OS_GIT_SHA", "")
+    assert ex.grant_denial(db, task, SHA) == "merge_host_other_release"

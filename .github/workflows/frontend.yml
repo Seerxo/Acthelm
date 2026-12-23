@@ -34,10 +34,11 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci --prefix desk
       # app/static in git is frozen at an old build and never enters the image, which builds it from desk/
-      # (tests/test_desk_image_bundle.py). So the build must succeed and write the page; the copy in git is not compared.
-      # A file the build leaves that git does not know still fails.
+      # (tests/test_desk_image_bundle.py). So the build must succeed and write the page, and the copy in git must
+      # stay exactly the frozen one (its tree id). A file the build leaves that git does not know still fails.
       - name: Build Founder Desk
         run: |
+          test "$(git rev-parse HEAD:app/static)" = fb4c8fb9bf3e7e14ba3ea2cfcd893606dab60f91
           rm app/static/desk.html
           npm run build --prefix desk
           test -s app/static/desk.html
