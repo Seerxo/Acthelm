@@ -18,7 +18,8 @@ These are JSON written by the merge host, and their content counts:
   <task>.<head>.review-try          replaced each try: why that head has no verdict yet, and how often and when each provider was asked
   token.<id>                        a GitHub token that may still be valid (no token material); replaced, removed on revocation.
                                     Written before a merge token is minted, but for a read token only when its revocation
-                                    fails: a host killed between the two leaves no record of it (read-only, up to one hour)
+                                    fails or its request got no usable answer: a host killed while it holds one leaves no
+                                    record of it (read-only, up to one hour)
   main.state                        replaced each check: main as the merge host saw it (app/main_watch.py)
   host.state, reviews.state         replaced each pass: the merge loop's heartbeat, and the rows each loop could not handle
 Two directories, so that the kernel separates who may write what (docs/runbooks/stage-c-merge-app.md):
