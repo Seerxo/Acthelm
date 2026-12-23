@@ -33,6 +33,7 @@
   },
   "baseline": {
    "checked": "1111111111111111111111111111111111111111",
+   "found": 7,
    "head": "2222222222222222222222222222222222222222"
   },
   "call": {
@@ -103,7 +104,7 @@
      "why": "last checked 111111111111, now 222222222222: rewritten, or too many commits to follow. Nothing on main is checked until you accept that head",
      "affected": null,
      "since": "2026-12-22T22:07:42+00:00",
-     "evidence": "main_baseline 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222",
+     "evidence": "main_baseline 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 7",
      "action": "Review every commit on main since the last checked one on GitHub, then accept the head here",
      "target": {
       "page": "health",

@@ -91,7 +91,7 @@ export function AgentsSwitch({ className, iconOnPhone }: { className?: string; i
   }
   const label = paused ? "Resume agents" : "Pause agents"
   return (
-    <Confirm title={`${paused ? "Resume" : "Pause"} autonomous agents?`} action={paused ? "Resume agents" : "Pause agents"} destructive={!paused}
+    <Confirm key={String(paused)} title={`${paused ? "Resume" : "Pause"} autonomous agents?`} action={paused ? "Resume agents" : "Pause agents"} destructive={!paused}
       description={<p>{paused ? "Agents may pick up READY work again. Resuming needs your verified founder sign-in." : "Autonomous execution stops; queued work waits."} Production services keep running either way.</p>}
       onConfirm={() => void flip()}>
       <Button variant={paused ? "default" : "outline"} disabled={busy} aria-label={iconOnPhone ? label : undefined}
@@ -268,7 +268,7 @@ export function MarkReady({ taskKey, status, codeWrite, note }: { taskKey: strin
 
 /** The founder's answer to a main-watch warning (Needs you): a commit they reviewed, main's current head as the new
  *  start, or the outcome of a merge call. It is recorded and cannot be taken back, so the exact commit is shown before it is sent. */
-export function AnswerMainWatch({ change, base, call }: { change: { commit: string; found: number } | null; base: { checked: string; head: string } | null; call: MainCall | null }) {
+export function AnswerMainWatch({ change, base, call }: { change: { commit: string; found: number } | null; base: { checked: string; head: string; found: number } | null; call: MainCall | null }) {
   const { act } = useDesk()
   const [busy, setBusy] = useState(false)
   const sha = change?.commit ?? base?.head ?? call?.head ?? ""

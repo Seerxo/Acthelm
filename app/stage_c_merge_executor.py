@@ -756,20 +756,23 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
         v = row.value if isinstance(row.value, dict) else {}
         a = v.get("attempt") if isinstance(v.get("attempt"), dict) and v.get("consumed_at") is not None else None
         refusal = v.get("last_refusal") if isinstance(v.get("last_refusal"), dict) else None
-        if (not a and refusal and not v.get("revoked_at") and v.get("consumed_at") is None
-                and (_utc(v.get("expires_at")) or now) > now):
+        unused = (not a and refusal and v.get("consumed_at") is None and (_utc(v.get("expires_at")) or now) > now)
+        uncalled = a and a.get("state") == "NOT_MERGED" and a.get("no_call") is True
+        task = None                                                 # only while the task can still be merged at that head:
+        if (unused or uncalled) and not v.get("revoked_at") and isinstance(v.get("task_key"), str):   # the Desk offers it then
+            task = db.scalar(select(models.Task).where(models.Task.key == v.get("task_key")))
+        ready = (task is not None and task.status == enums.TaskStatus.REVIEW
+                 and ready_head(task) == (a.get("head") if uncalled else v.get("head_sha")))
+        if unused and ready:
             out.append({"task": v.get("task_key"), "kind": "merge_refused",
                         "title": f"{v.get('task_key')}: merge authorized, not made",
                         "why": f"{refusal.get('outcome')}: {refusal.get('reason') or 'see the merge host log'}",
                         "since": refusal.get("at"),
                         "action": "The merge host retries until the authorization expires; fix the cause, or revoke it"})
-        if (a and a.get("state") == "NOT_MERGED" and a.get("no_call") is True and not v.get("revoked_at")
-                and isinstance(v.get("task_key"), str)):            # malformed: the database would refuse the query
-            task = db.scalar(select(models.Task).where(models.Task.key == v.get("task_key")))
-            if task is not None and task.status == enums.TaskStatus.REVIEW and ready_head(task) == a.get("head"):
-                out.append({"task": task.key, "kind": "merge_refused", "title": f"{task.key}: merge authorized, not made",
-                            "why": f"{a.get('reason')}. The authorization is used up", "since": a.get("settled_at"),
-                            "action": "Authorize the merge again on the task once the cause is gone"})
+        if uncalled and ready:
+            out.append({"task": task.key, "kind": "merge_refused", "title": f"{task.key}: merge authorized, not made",
+                        "why": f"{a.get('reason')}. The authorization is used up", "since": a.get("settled_at"),
+                        "action": "Authorize the merge again on the task once the cause is gone"})
         if not a or a.get("state") not in ATTEMPT_OPEN:
             continue
         started, key, head = _utc(a.get("started_at")), v.get("task_key"), str(a.get("head"))[:12]
@@ -1008,7 +1011,7 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
     if facts.get("merged"):                                      # not our attempt: the Stage C worker records it
         db.rollback()
         return {"outcome": "MERGED_ELSEWHERE"}
-    if (denial := grant_denial(db, task, head, now) or _paused(db)) is not None:
+    if (denial := grant_denial(db, task, head, now)) is not None:
         return {"outcome": "NO_AUTHORITY", "reason": denial}
     try:
         task = gate.task_for_pr(db, number, facts)
@@ -1039,8 +1042,9 @@ def _execute(db: Session, task: models.Task, *, notes: dict, facts_fn=None, merg
         if _now(now) + stage_c_merge_app.TOKEN_MIN_LEFT >= expires:
             _heartbeat(now, app_cooldown_until=(_now(now) + APP_COOLDOWN).isoformat())
             return {"outcome": "APP_AUTH_FAILED", "reason": "the installation token is about to expire"}
-        if (early := _moved(key, number, head, app_token, base_fn)) is not None:
+        if (early := _moved(key, number, head, app_token, base_fn) or _paused(db)) is not None:
             return {"outcome": "REFUSED", "reason": early}       # nothing is spent
+        # Spent first on purpose, so it can never be used twice; a refusal below settles as no call, and a new one is accepted.
         spend_id = secrets.token_hex(8)                          # binds this pass to the grant and attempt it spends
         try:
             denial = _spend(db, task, head, now, login, receipt["authorization_id"], spend_id)

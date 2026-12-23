@@ -62,7 +62,7 @@ FOUNDER_SCOPE = [("POST", r"/control/agents"), ("POST", r"/tasks/[A-Za-z0-9_-]+/
                  ("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke"), ("POST", r"/main-watch/acknowledge"),
                  ("POST", r"/main-watch/baseline"), ("POST", r"/main-watch/call"),
                  # Read-only: the merge host's own reviews and merge outcomes of one task.
-                 ("GET", r"/tasks/TASK-[0-9]+/merge"),
+                 ("GET", r"/tasks/TASK-[0-9]+/merge"),   # the handler requires the founder in every mode
                  # Goals steer the business reconciler; the handlers require the founder (no operator path).
                  ("POST", r"/goals"), ("PATCH", r"/goals/[0-9]+")]
 SCOPES = {"desk": DESK, "youtube": YOUTUBE}

@@ -25,6 +25,9 @@ CHECKPOINT = "main-guard"
 MAX_WALK, MAX_PAGES = 50, 10                    # commits per page, pages: branch commits of a merge count too
 
 
+AGAIN = "on main again after it was taken off main"
+
+
 class Degraded(Exception):
     pass
 
@@ -37,9 +40,11 @@ class Unlinked(Degraded):
         self.head = head
 
 
-def check(fetch, last_head: str | None, app_merge=None) -> tuple[str, list[str]]:
+def check(fetch, last_head: str | None, app_merge=None, judged: list | None = None) -> tuple[str, list[str]]:
     """(current head, problems: each starts with the full commit). fetch(path) -> parsed JSON, raising on any HTTP or network error.
-    app_merge(login, number, head): whether the merge host made that merge (the ledger, in app/main_watch.py); without it, founder only."""
+    app_merge(login, number, head): whether the merge host made that merge (the ledger, in app/main_watch.py); without it, founder only.
+    judged: the commits earlier checks found on main; the new ones are added. One of them found again was taken off main and
+    put back, which no merge excuses a second time."""
     commits = fetch(f"/repos/{REPOSITORY}/commits?sha={BRANCH}&per_page={MAX_WALK}")
     if not isinstance(commits, list) or not commits:
         raise Degraded("no commits returned for main")
@@ -63,6 +68,9 @@ def check(fetch, last_head: str | None, app_merge=None) -> tuple[str, list[str]]
         sha = (commit.get("parents") or [{}])[0].get("sha")
     problems = []
     for sha in reversed(chain):
+        if sha in (judged or ()):
+            problems.append(f"{sha}: {AGAIN}")
+            continue
         pulls = fetch(f"/repos/{REPOSITORY}/commits/{sha}/pulls")
         merged = [p for p in pulls if p.get("merge_commit_sha") == sha and p.get("merged_at")
                   and (p.get("base") or {}).get("ref") == BRANCH]      # merged into another branch, then pushed here: a push
@@ -73,6 +81,8 @@ def check(fetch, last_head: str | None, app_merge=None) -> tuple[str, list[str]]
         who = ((pr.get("merged_by") or {}).get("login")) or "unknown"
         if who not in FOUNDERS and not (app_merge and app_merge(who, pr.get("number"), (pr.get("head") or {}).get("sha"))):
             problems.append(f"{sha}: PR #{pr.get('number')} merged by {who}, not the founder")
+    if judged is not None:
+        judged += [sha for sha in reversed(chain) if sha not in judged]
     return head, problems
 
 

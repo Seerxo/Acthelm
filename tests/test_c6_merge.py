@@ -602,6 +602,32 @@ def test_worker_defers_open_attempt(ready):
     assert ex.attempt_of(db, task.key)["state"] == "IN_FLIGHT"           # nothing but the executor settles it
 
 
+def test_the_worker_leaves_a_started_merge_to_the_host(host, monkeypatch):
+    """The real worker pass while GitHub already shows the App's merge: it must not judge it with the founder-only rule."""
+    from app import stage_c_ci, stage_c_worker
+    db, task, _ = host
+    gh = GitHub(_ready()[2], rc=124, completes=False)
+    _grant(db, task)
+    assert _run(db, task, gh)["outcome"] == "UNKNOWN"
+    gh.facts.update(state="closed", merged=True, merged_by=BOT, merge_commit=MERGE)
+    monkeypatch.setattr(stage_c_worker, "admission", lambda *a, **k: None)
+    monkeypatch.setattr(stage_c_ci, "gh_facts", lambda *a, **k: gh.read(7))
+    assert {"task": task.key, "outcome": "WAITING", "reason": "merge_attempt_open"} in stage_c_worker.reconcile(db)
+    assert db.get(models.Task, task.id).status == enums.TaskStatus.REVIEW
+    assert [o["outcome"] for o in _tick(db, gh)] == ["MERGED"]
+
+
+def test_a_refusal_is_not_shown_once_the_task_left_review(ready):
+    """The Desk offers no Revoke then, and the host cannot use the authorization."""
+    db, task, _ = ready
+    _grant(db, task)
+    ex._note_refusal(db, task.key, "REFUSED", "CI failed", None)
+    assert [i["kind"] for i in ex.attention(db)] == ["merge_refused"]
+    task.status = enums.TaskStatus.BLOCKED
+    db.commit()
+    assert ex.attention(db) == []
+
+
 def test_api_reports_host_state(ready):
     db, task, gh = ready
     now = datetime.now(timezone.utc)
@@ -2287,14 +2313,15 @@ def test_the_longest_untried_head_is_reviewed_first(ready, tmp_path, monkeypatch
 
 
 def test_accept_baseline_route_is_the_founders(env):   # noqa: F811
-    body = {"checked": "a" * 40, "head": "b" * 40}
+    body = {"checked": "a" * 40, "head": "b" * 40, "found": 7}
     for label, headers, host in CALLERS:
         assert _c(host=host).post("/main-watch/baseline", json=body, headers=headers).status_code in (401, 403), label
     assert _founder().post("/main-watch/baseline", json=body, headers=ASSERT).status_code == 409           # not reported
-    merge_authority.write_state({"head": "a" * 40, "unlinked": "b" * 40})
-    assert _founder().post("/main-watch/baseline", json={**body, "head": "c" * 40}, headers=ASSERT).status_code == 409
+    merge_authority.write_state({"head": "a" * 40, "unlinked": "b" * 40, "unlinked_found": 7})
+    for other in ({"head": "c" * 40}, {"found": 8}):
+        assert _founder().post("/main-watch/baseline", json={**body, **other}, headers=ASSERT).status_code == 409
     assert _founder().post("/main-watch/baseline", json=body, headers=ASSERT).status_code == 200
-    assert merge_authority.baselines("a" * 40) == {"b" * 40}
+    assert merge_authority.baselines() == {("a" * 40, "b" * 40, 7)}
 
 
 def test_a_call_outcome_is_put_away_by_the_founder_only(env):   # noqa: F811
@@ -2360,22 +2387,30 @@ def test_a_spent_grant_of_another_task_does_not_replace_a_revoked_one(ready):
     assert gh.calls == [] and out["reason"] == "merge_grant_replaced"
 
 
-@pytest.mark.parametrize("at", [1, 2], ids=["before-spend", "before-call"])
+@pytest.mark.parametrize("at", ["facts", "mint", "late"])
 def test_a_pause_during_the_pass_stops_the_merge(ready, at):
     from app import control
     db, task, gh = ready
     _grant(db, task)
     reads = []
 
+    def pause():
+        db.merge(models.ControlState(key=control._PAUSE_KEY, value={"paused": True}, updated_by="founder"))
+        db.commit()
+
     def read(number):
         reads.append(number)
-        if len(reads) == at:
-            db.merge(models.ControlState(key=control._PAUSE_KEY, value={"paused": True}, updated_by="founder"))
-            db.commit()
+        if len(reads) == {"facts": 1, "late": 2}.get(at):
+            pause()
         return gh.read(number)
-    out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
+
+    def mint():
+        if at == "mint":
+            pause()
+        return gh.mint()
+    out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=mint, revoke_fn=gh.revoke, sleep=lambda s: None)
     assert gh.calls == [] and merge_authority.calls() == set() and out["reason"] == "agents are paused"
-    assert (ex._grant_row(db, task.key).value["consumed_at"] is None) == (at == 1)          # paused before: still usable
+    assert (ex._grant_row(db, task.key).value["consumed_at"] is None) == (at != "late")      # nothing spent: still usable
 
 
 @pytest.mark.parametrize("host_release", ["8" * 40, "", "7" * 7])

@@ -31,7 +31,7 @@ class GitHub:
         p = self.prs[n]
         return {"number": n, "merged": bool(p.get("merge")), "state": p.get("state", "closed"), "head": {"sha": p["head"]},
                 "base": {"ref": p.get("base", "main")},
-                "merged_by": {"login": p.get("by")}, "merge_commit_sha": p.get("merge"), "merged_at": "t"}
+                "closed_at": p.get("closed_at"), "merged_by": {"login": p.get("by")}, "merge_commit_sha": p.get("merge"), "merged_at": "t"}
 
 
 @pytest.fixture
@@ -203,7 +203,7 @@ def test_a_commit_taken_off_main_and_pushed_again_is_shown_again(ledger, checked
     main_watch.run(GitHub([bad, sha(1)], {}), BOT, t[0])
     main_watch.acknowledge(bad, us(t[0]))
     main_watch.run(GitHub([sha(1)], {}), BOT, t[1])                                          # the founder reset main
-    main_watch.accept(bad, sha(1))
+    main_watch.accept(bad, sha(1), us(t[1]))
     if checked_between:
         assert main_watch.run(GitHub([sha(1)], {}), BOT, t[2])["problems"] == 0
     assert _titles(t[2]) == []
@@ -211,6 +211,60 @@ def test_a_commit_taken_off_main_and_pushed_again_is_shown_again(ledger, checked
     assert [i["kind"] for i in main_watch.attention(t[3])] == [f"main_change {bad} {us(t[3])}"]
     main_watch.run(GitHub([bad, sha(1)], {}), BOT, t[4])                                     # found once, not on every pass
     assert len(_titles(t[4])) == 1
+
+
+@pytest.mark.parametrize("by", [BOT, "semihbugrasezer"])
+def test_a_removed_merge_pushed_again_is_shown(ledger, by):
+    """A merge excuses its commit on main once: not after the founder took it off main."""
+    merge_authority.record_call(7, sha(70))
+    on, off = GitHub([sha(2), sha(1)], {7: {"merge": sha(2), "by": by, "head": sha(70)}}), GitHub([sha(1)], {
+        7: {"merge": sha(2), "by": by, "head": sha(70)}})
+    t = [NOW + timedelta(minutes=10 * n) for n in range(4)]
+    assert main_watch.run(on, BOT, t[0])["problems"] == 0
+    main_watch.run(off, BOT, t[1])
+    main_watch.accept(sha(2), sha(1), us(t[1]))
+    assert main_watch.run(off, BOT, t[2])["problems"] == 0 and _titles(t[2]) == []
+    assert main_watch.run(on, BOT, t[3])["problems"] == 1
+    assert [i["kind"] for i in main_watch.attention(t[3])] == [f"main_change {sha(2)} {us(t[3])}"]
+
+
+@pytest.mark.parametrize("between", [[], [sha(33), sha(32)]], ids=["not-accepted", "accepted-then-rewritten"])
+def test_a_removed_commit_put_back_before_the_rewrite_is_settled_is_shown(ledger, between):
+    bad, t = sha(9 << 120), [NOW + timedelta(minutes=10 * n) for n in range(5)]
+    main_watch.run(GitHub([bad, sha(1)], {}), BOT, t[0])
+    main_watch.acknowledge(bad, us(t[0]))
+    main_watch.run(GitHub([sha(1)], {}), BOT, t[1])
+    if between:
+        main_watch.accept(bad, sha(1), us(t[1]))
+        assert main_watch.run(GitHub(between, {}), BOT, t[2]) == {"error": "Unlinked"}
+    assert main_watch.run(GitHub([bad, sha(1)], {}), BOT, t[3])["problems"] == 1
+    assert [i["kind"] for i in main_watch.attention(t[3])] == [f"main_change {bad} {us(t[3])}"]
+    main_watch.acknowledge(bad, us(t[3]))
+    assert main_watch.run(GitHub([bad, sha(1)], {}), BOT, t[4])["problems"] == 0 and _titles(t[4]) == []
+
+
+def test_an_answer_does_not_survive_another_rewrite(ledger):
+    """Accepted, rewritten to something else before the next check, and back: asked again."""
+    t = [NOW + timedelta(minutes=10 * n) for n in range(4)]
+    for n, head in ((1, sha(12)), (2, sha(22)), (3, sha(12))):
+        assert main_watch.run(GitHub([head], {}), BOT, t[n]) == {"error": "Unlinked"}
+        assert [i["kind"] for i in main_watch.attention(t[n])] == [f"main_baseline {sha(1)} {head} {us(t[n])}"]
+        if n == 1:
+            main_watch.accept(sha(1), head, us(t[1]))
+
+
+def test_the_same_rewrite_made_again_is_asked_again(ledger):
+    long, short = GitHub([sha(2), sha(1)], {7: {"merge": sha(2), "by": "semihbugrasezer", "head": sha(70)}}), GitHub([sha(1)], {})
+    t = [NOW + timedelta(minutes=10 * n) for n in range(6)]
+    main_watch.run(long, BOT, t[0])
+    main_watch.run(short, BOT, t[1])
+    main_watch.accept(sha(2), sha(1), us(t[1]))
+    main_watch.run(short, BOT, t[2])
+    main_watch.run(long, BOT, t[3])                                                          # put back, and reviewed
+    main_watch.acknowledge(sha(2), us(t[3]))
+    for at in t[4:]:                                                                         # rewritten the same way again
+        assert main_watch.run(short, BOT, at) == {"error": "Unlinked"}
+        assert [i["kind"] for i in main_watch.attention(at)] == [f"main_baseline {sha(2)} {sha(1)} {us(t[4])}"]
 
 
 def test_a_pr_closed_a_second_time_is_shown_a_second_time(ledger):
@@ -223,6 +277,9 @@ def test_a_pr_closed_a_second_time_is_shown_a_second_time(ledger):
     main_watch.run(GitHub([sha(1)], {7: {"head": sha(70), "state": "open"}}), BOT, t[2])
     main_watch.run(closed, BOT, t[3])
     assert [i["kind"] for i in main_watch.attention(t[3])] == [f"main_call 7 {sha(70)} closed {us(t[3])}"]
+    later = NOW + timedelta(minutes=40)                                                      # reopened and closed in between
+    main_watch.run(GitHub([sha(1)], {7: {"head": sha(70), "closed_at": "later"}}), BOT, later)
+    assert [i["kind"] for i in main_watch.attention(later)] == [f"main_call 7 {sha(70)} closed {us(later)}"]
 
 
 def test_a_long_move_of_main_is_followed_page_by_page(ledger):
@@ -235,16 +292,16 @@ def test_the_founder_accepts_a_rewritten_main(ledger):
     new, prs = [sha(12), sha(11), sha(10)], {}
     assert main_watch.run(GitHub(new, prs), BOT, NOW) == {"error": "Unlinked"}
     item = main_watch.attention(NOW)[0]
-    assert item["kind"] == f"main_baseline {sha(1)} {sha(12)}" and merge_authority.read_state()["head"] == sha(1)
+    assert item["kind"] == f"main_baseline {sha(1)} {sha(12)} {AT}" and merge_authority.read_state()["head"] == sha(1)
 
     def down(path):
         raise RuntimeError("502")
     main_watch.run(down, BOT, NOW)
     assert main_watch.attention(NOW)[0]["kind"] == item["kind"]                              # a GitHub error does not hide it
-    for checked, head in ((sha(1), sha(11)), (sha(2), sha(12))):
+    for other in ((sha(1), sha(11), AT), (sha(2), sha(12), AT), (sha(1), sha(12), AT + 1)):
         with pytest.raises(ValueError):
-            main_watch.accept(checked, head)
-    main_watch.accept(sha(1), sha(12))
+            main_watch.accept(*other)
+    main_watch.accept(sha(1), sha(12), AT)
     assert _titles() == []
     moved = GitHub([sha(13), *new], prs)                                                     # moved again meanwhile
     assert main_watch.run(moved, BOT, NOW)["problems"] == 1                                  # judged after the accepted head

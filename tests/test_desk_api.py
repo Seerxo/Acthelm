@@ -47,7 +47,7 @@ def test_contract(env, monkeypatch, tmp_path):  # noqa: F811
     c6._reviewed()
     now = datetime.now(timezone.utc).isoformat()
     merge_authority.record_call(8, "4" * 40)
-    merge_authority.write_state({"head": "1" * 40, "unlinked": "2" * 40, "checked_at": now, "failed_at": now,
+    merge_authority.write_state({"head": "1" * 40, "unlinked": "2" * 40, "unlinked_found": 7, "checked_at": now, "failed_at": now,
                                  "merges": {f"8.{'4' * 40}": {"state": "CLOSED", "found": 6}},
                                  "problems": [{"found": 5, "commit": "3" * 40, "what": "a direct push", "at": now}]})
     got = {}

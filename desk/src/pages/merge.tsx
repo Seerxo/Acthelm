@@ -91,7 +91,7 @@ export function MergePanel({ taskKey, status, context }: { taskKey: string; stat
         {said && <p role="status" className="text-[13px] [overflow-wrap:anywhere]">{said}</p>}
         {head !== null && problem && <p role={evidence === undefined ? "status" : undefined}
           className={evidence === undefined ? "text-[13px] text-muted-foreground" : "text-[13px] text-warning"}>{problem}</p>}
-        {head !== null && <label className="grid gap-1.5 text-[13px] font-medium">Type the exact head to confirm
+        {head !== null && <label className="grid gap-1.5 text-[13px] font-medium">Type the exact head to confirm. The authorization is valid for 15 minutes
           <Input id="merge-typed" className="font-mono font-normal" value={typed} onChange={e => setTyped(e.target.value)} autoComplete="off" spellCheck={false} />
         </label>}
         <div className="flex flex-wrap gap-2 max-sm:[&>*]:flex-1">

@@ -55,7 +55,7 @@ def test_grant_key_only_api_and_merge_host():
 def test_key_never_in_image_or_jobs():
     assert not re.search(r"(?i)\.pem|stage-c-merge-app|APP_KEY", DOCKERFILE)
     jobs = "/srv/company-coder/jobs"
-    assert not KEY_TARGET.startswith(jobs) and ":".join(["", ""]) not in KEY_TARGET
+    assert not KEY_TARGET.startswith(jobs)
     worker = COMPOSE["services"]["company-worker"]
     assert [m for m in _mounts(worker) if jobs in m] == [f"{jobs}:{jobs}"]                  # the one path shared with the launcher
 

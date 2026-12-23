@@ -329,9 +329,11 @@ class MainAcknowledge(BaseModel):
 
 
 class MainBaseline(BaseModel):
-    """main's last checked commit, and the head the founder accepts in place of a history that leads back to it."""
+    """main's last checked commit, and the head the founder accepts in place of a history that leads back to it; `found`: when that
+    rewrite was reported."""
     checked: str = Field(pattern=r"^[0-9a-f]{40}$")
     head: str = Field(pattern=r"^[0-9a-f]{40}$")
+    found: int = Field(ge=0, lt=10**16)             # when the warning was found: it names one finding, not every later one
 
 
 class MainCallOutcome(BaseModel):

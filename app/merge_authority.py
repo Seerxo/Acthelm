@@ -10,7 +10,8 @@ are not changed or removed by this code; that one exists is the statement:
   pr-<number>.<head>.called         written before it: the PR and head that call names
   pr-<number>.<head>.<outcome>-<found>.seen   the founder has seen that outcome of this call: closed, other_base, late (API)
   main.<commit>.<found>.acknowledged          the founder reviewed that commit on main (API). <found>: when it was found
-  main.<checked>.<head>.baseline    the founder accepted <head> as main after the checked commit <checked> (API)
+  main.<checked>.<head>.<found>.baseline  the founder accepted <head> as main after the checked commit <checked>, a
+                                    rewrite found at <found> (API)
 These are JSON written by the merge host, and their content counts:
   <task>.<head>.<provider>.review   the verdict the merge host itself obtained for that head (app/merge_review.py); not replaced
   <task>.<head>.review-try          replaced each try: why that head has no verdict yet, and how often and when each provider was asked
@@ -42,7 +43,7 @@ _SEEN = re.compile(r"^pr-(\d{1,9})\.([0-9a-f]{40})\.(closed|other_base|late)-(\d
 STATE, HOST_STATE, REVIEWS_STATE = "main.state", "host.state", "reviews.state"
 _TOKEN = re.compile(r"^token\.([0-9a-f]{16})$")
 _ACK = re.compile(r"^main\.([0-9a-f]{40})\.(\d{1,20})\.acknowledged$")
-_BASELINE = re.compile(r"^main\.([0-9a-f]{40})\.([0-9a-f]{40})\.baseline$")
+_BASELINE = re.compile(r"^main\.([0-9a-f]{40})\.([0-9a-f]{40})\.(\d{1,20})\.baseline$")
 
 
 class Unavailable(RuntimeError):
@@ -63,7 +64,7 @@ def provisioned() -> bool:
     try:
         return bool(path) and not stat.S_ISCHR(os.stat(path).st_mode)
     except OSError:
-        return True
+        return True                                   # configured but broken: every use of it raises Unavailable
 
 
 def records(task_key: str) -> set[tuple[str, str]]:
@@ -128,15 +129,15 @@ def acknowledged() -> set[tuple[str, int]]:
         os.close(fd)
 
 
-def accept_baseline(checked: str, head: str) -> None:
-    _create(f"main.{checked}.{head}.baseline", _BASELINE)
+def accept_baseline(checked: str, head: str, found: int) -> None:
+    _create(f"main.{checked}.{head}.{found}.baseline", _BASELINE)
 
 
-def baselines(checked: str) -> set[str]:
-    """The heads the founder accepted in place of a history that reaches `checked`."""
+def baselines() -> set[tuple[str, str, int]]:
+    """The rewrites of main the founder accepted: (last checked head, accepted head, when it was found)."""
     fd = _open()
     try:
-        return {m[2] for m in map(_BASELINE.fullmatch, os.listdir(fd)) if m and m[1] == checked}
+        return {(m[1], m[2], int(m[3])) for m in map(_BASELINE.fullmatch, os.listdir(fd)) if m}
     except OSError as exc:
         raise Unavailable(f"the merge authority directory cannot be read ({type(exc).__name__})") from None
     finally:

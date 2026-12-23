@@ -79,8 +79,8 @@ test("only a main change can be acknowledged", () => {
 
 test("a new baseline names both exact commits", () => {
   const c = "c".repeat(40)
-  assert.deepEqual(mainBaseline(`main_baseline ${c} ${H}`), { checked: c, head: H })
-  for (const x of ["main_watch", `main_change ${H}`, `main_baseline ${c}`, `main_baseline None ${H}`, null])
+  assert.deepEqual(mainBaseline(`main_baseline ${c} ${H} 7`), { checked: c, head: H, found: 7 })
+  for (const x of ["main_watch", `main_change ${H}`, `main_baseline ${c} ${H}`, `main_baseline None ${H} 7`, null])
     assert.equal(mainBaseline(x), null)
 })
 

@@ -73,9 +73,9 @@ export const mainChange = (evidence: unknown): { commit: string; found: number }
 }
 
 /** The checked commit and the head a "history does not lead back" warning names, so the founder can accept that head. */
-export const mainBaseline = (evidence: unknown): { checked: string; head: string } | null => {
-  const m = typeof evidence === "string" ? /^main_baseline ([0-9a-f]{40}) ([0-9a-f]{40})$/.exec(evidence) : null
-  return m ? { checked: m[1], head: m[2] } : null
+export const mainBaseline = (evidence: unknown): { checked: string; head: string; found: number } | null => {
+  const m = typeof evidence === "string" ? /^main_baseline ([0-9a-f]{40}) ([0-9a-f]{40}) ([0-9]{1,16})$/.exec(evidence) : null
+  return m ? { checked: m[1], head: m[2], found: Number(m[3]) } : null
 }
 
 export type MainCall = { pr: number; head: string; outcome: "closed" | "other_base" | "late"; found: number }

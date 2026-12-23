@@ -120,7 +120,8 @@ without any grant, and it owns the directory: a compromised merge host could mer
 check of main (`app/main_watch.py`) would then prove nothing. What remains against it is outside it: the rules GitHub
 enforces on `main` for the App, `app/main_guard.py` in the worker (a Telegram message for every merge the founder did not
 make), and the release gateway and the founder's signature before anything reaches production. That is why it runs no
-repository or model content and shares its uid, key and mounts with no other service.
+repository or model content and shares its uid and App key with no other service, and the
+ledger directory only with the API.
 
 The directory is 10004:10004 0700. The merge host is uid 10004; the API container runs as root with default capabilities, so
 it can write there (`tests/test_stage_c_merge_isolation.py` holds it to that). Issuing, revoking and the merge call each hold
@@ -191,6 +192,9 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    all changes since the last run; the Desk names the PRs. Any change you did not authorize is an incident. The merge host's own check reports in the Desk, from the ledger.
    After a rewrite of `main`, accepting the new head in the Desk moves the merge host's check only: `app.main_guard` stays
    degraded (events in the Desk, no Telegram) until its `main-guard` row in `control_state` is deleted and it starts anew.
+   Delete it right after accepting: if the old head is pushed again first, that check is content with it and only the merge
+   host's reports it. That one remembers the last 1000 commits it found on `main`, none from before its first check: an
+   older merge of yours taken off `main` and pushed again is still taken for yours.
 4. MANDATORY before the merge host is enabled: a ruleset on `main` that requires status checks with "Require branches to be
    up to date before merging" and has an EMPTY bypass list. GitHub, not this code, refuses a merge once `main` has moved;
    without the rule the merge host merges nothing. Check it:

@@ -14,6 +14,7 @@ from app import main_guard, merge_authority, merge_review
 
 STALE = timedelta(minutes=45)
 REVIEWS_STALE = timedelta(minutes=30)             # for one head: two reviewers of up to 6 minutes, 5 after the last pass
+JUDGED = 1000                                   # commits already found on main; a check follows fewer than this
 KEEP = 500                                      # unacknowledged changes; more stop the check instead of dropping one
 
 
@@ -25,7 +26,11 @@ def run(fetch, app_login: str, now: datetime) -> dict:
     def ours(who, number, sha) -> bool:                  # the ledger is read after GitHub: a call precedes its merge
         return who == app_login and (number, sha) in merge_authority.calls()
     try:
-        head, problems = _check(fetch, old, ours)
+        start, judged = _start(old), list(old.get("judged") or [])
+        head, problems = main_guard.check(fetch, start, ours, judged)
+        if old.get("unlinked") and start == old.get("head"):       # main had left this head, unanswered, and is back on it
+            problems.insert(0, f"{start}: {main_guard.AGAIN}")
+        judged += [sha for sha in (start or head,) if sha not in judged]
         made = merge_authority.calls()
         merges = dict(old.get("merges") or {})
         for number, sha in sorted(made):
@@ -33,9 +38,11 @@ def run(fetch, app_login: str, now: datetime) -> dict:
             if (merges.get(key) or {}).get("state") != "MERGED":
                 was, merges[key] = merges.get(key) or {}, _outcome(fetch, number, sha)
                 before = was.get("state")
-                merges[key]["found"] = was.get("found") if before == merges[key]["state"] else found
+                same = (before, was.get("at")) == (merges[key]["state"], merges[key].get("at"))      # closed again: new
+                merges[key]["found"] = was.get("found") if same else found
                 # Not merged when last seen, merged now, and not by the founder: the call completed after the Desk had
-                # shown it as unproven, perhaps after the founder gave it up.
+                # shown it as unproven, perhaps after the founder gave it up. A check
+                # that read the PR between the call and GitHub's merge says so too: one warning too many, never one too few.
                 if (merges[key]["state"] == "MERGED" and before in ("OPEN", "CLOSED")
                         and merges[key]["by"] not in main_guard.FOUNDERS):
                     merges[key]["late"] = True
@@ -49,22 +56,21 @@ def run(fetch, app_login: str, now: datetime) -> dict:
     except Exception as exc:  # noqa: BLE001 - any failure is recorded
         return failed(exc, now)
     state = {"head": head, "checked_at": now.isoformat(), "error": None, "merges": merges,
-             "problems": kept}
+             "problems": kept, "judged": judged[-JUDGED:]}
     merge_authority.write_state(state)
     return {"head": head, "problems": len(problems)}
 
 
-def _check(fetch, old: dict, ours) -> tuple[str, list[str]]:
-    """main_guard.check from the last checked head. Once main no longer led back to it, only from a head the founder accepted
-    in its place (merge_authority.accept_baseline): the old head pushed again is then a change like any other. What came
-    after that head is judged as always."""
-    accepted = sorted(merge_authority.baselines(old["head"])) if old.get("unlinked") else []
-    for start in accepted[:-1]:
-        try:
-            return main_guard.check(fetch, start, ours)
-        except main_guard.Unlinked:
-            continue
-    return main_guard.check(fetch, accepted[-1] if accepted else old.get("head"), ours)
+def _baseline(state: dict) -> tuple | None:
+    """The rewrite of main the last check reported: (last checked head, main's head then, when it was found), or None."""
+    return (state.get("head"), state["unlinked"], state.get("unlinked_found")) if state.get("unlinked") else None
+
+
+def _start(old: dict) -> str | None:
+    """Where the next check starts: the last checked head, or, once the founder accepted the rewrite reported now, the head
+    accepted in its place. The old head pushed again is then a change like any other."""
+    reported = _baseline(old)
+    return reported[1] if reported and reported in merge_authority.baselines() else old.get("head")
 
 
 def _outcome(fetch, number: int, sha: str) -> dict:
@@ -75,25 +81,26 @@ def _outcome(fetch, number: int, sha: str) -> dict:
         return {"state": "MERGED_OTHER_BASE" if into != main_guard.BRANCH else "MERGED" if now_at == sha else "MERGED_OTHER_HEAD",
                 "commit": pr.get("merge_commit_sha"),
                 "by": (pr.get("merged_by") or {}).get("login"), "at": pr.get("merged_at")}
-    return {"state": "OPEN" if pr.get("state") == "open" else "CLOSED"}
+    return {"state": "OPEN"} if pr.get("state") == "open" else {"state": "CLOSED", "at": pr.get("closed_at")}
 
 
 def failed(exc: Exception, now: datetime, unlinked: str | None = None) -> dict:
     """The check did not complete: checked_at stays, so the Desk shows it once it is stale. `unlinked`: main now, when its
     history does not lead back to the last checked head; only the founder can accept it as the new start."""
     old = merge_authority.read_state() or {}
+    again = unlinked in (None, old.get("unlinked"))              # the same rewrite, still there: found once
     merge_authority.write_state({**old, "error": type(exc).__name__, "failed_at": now.isoformat(),
-                                 "unlinked": unlinked or old.get("unlinked")})
+                                 "unlinked": unlinked or old.get("unlinked"),
+                                 "unlinked_found": old.get("unlinked_found") if again else int(now.timestamp() * 1_000_000)})
     return {"error": type(exc).__name__}
 
 
-def accept(checked: str, head: str) -> None:
-    """The founder accepts `head` in place of a history that leads back to `checked`: exactly the pair the last check
-    reported, or ValueError."""
-    state = merge_authority.read_state() or {}
-    if (state.get("head"), state.get("unlinked")) != (checked, head):
+def accept(checked: str, head: str, found: int) -> None:
+    """The founder accepts `head` in place of a history that leads back to `checked`: exactly the rewrite the last check
+    reported, found at `found`, or ValueError. The same rewrite made again later must be accepted again."""
+    if _baseline(merge_authority.read_state() or {}) != (checked, head, found):
         raise ValueError("main's last check did not report that head; reload and review it again")
-    merge_authority.accept_baseline(checked, head)
+    merge_authority.accept_baseline(checked, head, found)
 
 
 def _shown(kind: str) -> None:
@@ -190,7 +197,6 @@ def _review_loop(now: datetime) -> list[dict]:
 def _main(now: datetime) -> list[dict]:
     state, made = merge_authority.read_state() or {}, merge_authority.calls()
     seen = merge_authority.acknowledged()
-    accepted = merge_authority.baselines(str(state.get("head")))
     out = [_item("main changed outside an authorized merge", p.get("what"), p.get("at"),
                  "Review that commit on GitHub; revert it there if it is not yours, then acknowledge it here",
                  f"main_change {p['commit']} {p['found']}") for p in state.get("problems") or []
@@ -202,12 +208,12 @@ def _main(now: datetime) -> list[dict]:
     if not fresh:
         out.append(_item("main is not being checked", f"no completed check in {int(STALE.total_seconds() // 60)} minutes"
                          + (f" ({state['error']})" if state.get("error") else ""), state.get("checked_at"), LOOK))
-    if state.get("unlinked") and state["unlinked"] not in accepted:
+    if (rewrite := _baseline(state)) and rewrite not in merge_authority.baselines():
         out.append(_item("main's history does not lead back to the last checked commit",
                          f"last checked {str(state.get('head'))[:12]}, now {state['unlinked'][:12]}: rewritten, or too many "
                          "commits to follow. Nothing on main is checked until you accept that head", state.get("failed_at"),
                          "Review every commit on main since the last checked one on GitHub, then accept the head here",
-                         f"main_baseline {state.get('head')} {state['unlinked']}"))
+                         f"main_baseline {rewrite[0]} {rewrite[1]} {rewrite[2]}"))
     put_away = merge_authority.seen_outcomes()
     for number, sha in sorted(made):
         merge = (state.get("merges") or {}).get(f"{number}.{sha}") or {}

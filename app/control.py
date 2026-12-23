@@ -154,7 +154,7 @@ def _authorization_denial(db: Session, row, task_key: str, sha: str, now: dateti
             or not (timedelta(0) < expires - issued <= AUTH_MAX_TTL) or issued > now + timedelta(minutes=1)
             or not _issue_audited(db, value)):
         return "stage_c_authorization_invalid"
-    if value.get("consumed_at") is not None:              # spent or expired says so, whatever happened to the files since
+    if value.get("consumed_at") is not None:              # the order picks the reason only: each of these denies
         return "stage_c_authorization_consumed"
     if now >= expires:
         return "stage_c_authorization_expired"

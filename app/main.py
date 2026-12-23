@@ -55,7 +55,8 @@ _withdrawing = threading.Event()                      # /health is 503 while set
 
 def _withdraw_merge_grants() -> None:
     """No merge authorization outlives the API process that gave it (merge_authority.withdraw_unused). Tried until it is
-    done; until then /health fails, so a release is not accepted while an old authorization may still be used."""
+    done; until then /health fails, so a release is not accepted while an old authorization may still be used.
+    Any other error ends this thread with /health still failing."""
     while merge_authority.provisioned():
         try:
             if n := merge_authority.withdraw_unused():
@@ -959,7 +960,7 @@ def accept_main_baseline(body: schemas.MainBaseline, request: Request, db: Sessi
     """The founder accepts main's current head after its history stopped leading back to the last checked commit."""
     who = approval_identity.require_founder(request)
     try:
-        main_watch.accept(body.checked, body.head)
+        main_watch.accept(body.checked, body.head, body.found)
     except ValueError as e:
         raise HTTPException(409, str(e))
     except merge_authority.Unavailable as e:
