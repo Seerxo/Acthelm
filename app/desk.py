@@ -56,6 +56,21 @@ def _clean(text, limit: int | None = None) -> str | None:
     return None if text is None else redact(str(text))[:limit]
 
 
+def _encodable(value):
+    """The same value, with a text UTF-8 cannot carry (a lone surrogate, which JSON in the ledger or the database can hold)
+    written as its escape. One such text would otherwise fail the whole answer. NaN and Infinity need nothing: they are sent as null."""
+    if isinstance(value, dict):
+        return {_encodable(k): _encodable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encodable(v) for v in value]
+    if isinstance(value, str):
+        try:
+            value.encode()
+        except UnicodeEncodeError:
+            return value.encode(errors="backslashreplace").decode()
+    return value
+
+
 def _run(row: models.AgentRun, task_key: str | None = None) -> dict:
     # No raw model summary (`result`): the Desk never shows it.
     return {
@@ -632,7 +647,7 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
     worker_view["last_success_at"] = _iso(max(useful)) if useful else None
     revenue = metrics_store.revenue(db)
     reconciler_execution = reconciler_heartbeat.view(db)
-    return {
+    return _encodable({
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "control": {"agents_paused": paused},
         "worker": worker_view,
@@ -747,7 +762,7 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
                                       task=task_by_id.get(e.task_id))}
             for e in events
         ],
-    }
+    })
 
 
 def _latest_watchdog_observation(event: models.Event, checkpoints: dict) -> dict | None:
