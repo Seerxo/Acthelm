@@ -224,12 +224,14 @@ def withdraw_unused() -> int:
     use one that has not expired.
     As in a revocation, first without waiting, so that a host still waiting for the lock sees it at its last check, then
     under the lock: when this returns, no merge call is under way and no unused grant is left."""
-    early = _void_unused()
+    early = void_unused()
     with lock():
-        return early + _void_unused()
+        return early + void_unused()
 
 
-def _void_unused() -> int:
+def void_unused() -> int:
+    """The first half of withdraw_unused, which waits for nothing: neither the ledger's lock nor the database. A merge call
+    already under way, and a grant issued meanwhile, are left to withdraw_unused."""
     seen = _grants()
     issued = [(t, s) for t, s, kind in sorted(seen) if kind == "issued"]
     for task_key, signature in issued:                # the record that ends this grant is the API's own from here on

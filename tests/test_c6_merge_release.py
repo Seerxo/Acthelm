@@ -460,7 +460,7 @@ def _stop(db, monkeypatch, capsys):
     import json
     from pathlib import Path
     text = (Path(__file__).parents[1] / "scripts/companyctl").read_text()
-    program = text[text.index("import json\nfrom app import control, merge_authority"):].split("\n' ;;")[0]
+    program = text[text.index("import json\nfrom app import control\nfrom app.db import SessionLocal\n\ntry:"):].split("\n' ;;")[0]
     monkeypatch.setattr("app.db.SessionLocal", lambda: contextlib.nullcontext(db))
     with pytest.raises(SystemExit) as stop:
         exec(program, {})

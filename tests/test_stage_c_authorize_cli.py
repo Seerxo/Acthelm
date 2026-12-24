@@ -170,6 +170,18 @@ def test_stop_pauses_agents_and_withdraws_both_authorizations_in_one_command(hos
     assert host("stop").returncode == 0            # idempotent: nothing left to withdraw is not an error
 
 
+def test_the_stop_command_pauses_a_running_release_without_merge_authorizations(host, tmp_path):
+    """Between the installation of the new sources and the switch of the containers, the new command runs in the old API."""
+    old = tmp_path / "old-python"
+    old.write_text(f"#!/bin/sh\nexec {sys.executable} -c \"import sys; sys.modules['app.merge_authority'] = None; "
+                   "sys.argv = ['-c']; exec(sys.stdin.read())\" <<END\n$2\nEND\n")
+    old.chmod(0o755)
+    res = host("stop", FAKE_PYTHON=str(old))
+    assert res.returncode == 3 and '"paused": true' in res.stdout and "no merge authorizations" in res.stdout, res.stderr
+    with Session(host.engine) as db:
+        assert control.agents_paused(db)
+
+
 def test_stop_revokes_even_when_the_pause_fence_is_unavailable(host, tmp_path):
     with Session(host.engine) as db:
         control.issue_standing(db, ["tests/test_metrics.py"], SHA, founder=FOUNDER, days=1, max_per_day=1)

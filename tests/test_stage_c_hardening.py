@@ -642,6 +642,21 @@ def test_codex_answer_after_a_retry_that_succeeded_counts(tmp_path):
         assert r.ok is ok and r.answer_lost is not ok
 
 
+@pytest.mark.parametrize("schema", ["review", "worker"])
+@pytest.mark.parametrize("message", ["You've hit your usage limit", "401 Unauthorized", "something else", "Reconnecting... 1/5 (usage limit reached)"])
+def test_codex_answer_beside_any_other_error_is_refused(tmp_path, message, schema):
+    """Only a reconnect that succeeded is no error; a quota, login or unknown error refuses the answer wherever it stands."""
+    from app import providers
+    error, done = json.dumps({"type": "error", "message": message}), json.dumps({"type": "turn.completed"})
+    retry = json.dumps({"type": "error", "message": "Reconnecting... 2/5"})
+    answer = _final_event(_review_json(["why"]) if schema == "review" else '{"ok": 1}')
+    shape = stage_c_runner.REVIEW_SCHEMA if schema == "review" else {"type": "object"}
+    for events in ([error, answer, done], [answer, error, done], [answer, error, answer, done], [error, retry, answer, done]):
+        r = _codex(tmp_path, lambda *a: (0, "\n".join(events), ""))[0].run("x", shape, cwd="/tmp", timeout_s=5, max_turns=1)
+        assert not r.ok and r.output is None and r.error
+        assert r.health == (providers.Health.QUOTA_EXHAUSTED if "limit" in message else r.health)
+
+
 @pytest.mark.parametrize("between", ["", json.dumps({"type": "error", "message": "Reconnecting... 1/5"})])
 def test_codex_with_two_different_verdicts_returns_neither(tmp_path, between):
     """A rejection before a reconnect must not be replaced by the approval after it; the same one twice is one."""

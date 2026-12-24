@@ -663,7 +663,7 @@ class CodexProvider(Provider):
         """Only after the leak check: events and the final message (the last agent_message) to a ProviderResult."""
         if code is None:
             return ProviderResult(self.name, Health.AVAILABLE, error=f"timeout after {timeout_s}s")
-        res, final, failed = ProviderResult(self.name, Health.AVAILABLE, exit_code=code, model=self.model), None, False
+        res, final, refused = ProviderResult(self.name, Health.AVAILABLE, exit_code=code, model=self.model), None, False
         verdicts = set()
         for line in out.splitlines():
             try:
@@ -677,15 +677,19 @@ class CodexProvider(Provider):
                 final = item.get("text")
                 if _answered(str(final), schema):
                     verdicts.add(final)
-            failed = failed or ev.get("type") == "turn.failed"
             if ev.get("type") in ("error", "turn.failed"):
-                res.error = str(ev.get("message") or (ev.get("error") or {}).get("message"))   # bounded below
+                said = str(ev.get("message") or (ev.get("error") or {}).get("message"))         # bounded below
+                # Only codex's own reconnect notice, one that names no quota or login problem, can be recovered from.
+                refusal = ev["type"] == "turn.failed" or not _RECONNECT.match(said) or classify(said) != Health.BROKEN
+                if refusal or not refused:                       # a notice after a refusal does not replace it
+                    res.error = said
+                refused = refused or refusal
             if ev.get("type") == "turn.completed":
                 usage = ev.get("usage") or {}
                 res.input_tokens = usage.get("input_tokens")
                 res.output_tokens = usage.get("output_tokens")
-                if not failed:
-                    res.error = None                             # an error event before it was a retry that succeeded
+                if not refused:
+                    res.error = None                             # it reconnected and finished the turn
         if res.error or code != 0:
             raw, tail = (res.error, False) if res.error else (err.strip() or f"exit {code}", True)
             bounded = raw[-MAX_ERROR_CHARS:] if tail else raw[:MAX_ERROR_CHARS]
@@ -705,6 +709,9 @@ class CodexProvider(Provider):
         else:
             res.error = "codex returned no parseable final message"
         return res
+
+
+_RECONNECT = re.compile(r"Reconnecting\.\.\. [0-9]{1,3}/[0-9]{1,3}(?![0-9])")
 
 
 class RemoteProvider(Provider):

@@ -1370,19 +1370,27 @@ def control_agents(body: schemas.AgentExecutionControl,
     The audit actor is the verified principal, never `body.actor`."""
     who = approval_identity.principal_of(request) if body.paused else approval_identity.require_founder(request)
     stage_c_merge_executor.agents_switched()             # first: an authorization that waits by now is refused, whatever is stored last
+    merges, unstored = body.paused and merge_authority.provisioned(), None
+    if merges:                                           # before the database, which a compromised worker can keep locked
+        with contextlib.suppress(merge_authority.Unavailable):       # said below
+            merge_authority.void_unused()
     try:
         out = control.set_agents_paused(db, body.paused, actor=who.id,
                                         reason=body.reason + ("" if body.actor == who.id else f" [claimed actor: {body.actor[:60]}]"))
     except control.PauseUnavailable as exc:
-        db.rollback()
-        raise HTTPException(503, str(exc)) from exc
-    if body.paused and merge_authority.provisioned():
-        db.rollback()                                    # the pause is committed; hold no connection while waiting for the ledger
+        unstored = str(exc)
+    except SQLAlchemyError as exc:
+        unstored = f"the database is busy or unavailable ({type(exc).__name__}); the change was not stored, retry"
+    if merges or unstored:
+        db.rollback()                                    # a pause is committed by now; hold no connection while waiting for the ledger
+    if merges:
         try:                                             # when this returns, no merge call is under way and none can follow
             merge_authority.withdraw_unused()
         except merge_authority.Unavailable as exc:
-            raise HTTPException(503, f"Agents are paused, but a merge call may still be under way ({exc}). Do not resume: "
+            raise HTTPException(503, f"{unstored or 'Agents are paused'}, but a merge call may still be under way ({exc}). Do not resume: "
                                      "on the host run `sudo companyctl stage-c stop`, or stop company-stage-c-merge") from exc
+    if unstored:
+        raise HTTPException(503, unstored + (". Every unused merge authorization is withdrawn" if merges else ""))
     return out
 
 
