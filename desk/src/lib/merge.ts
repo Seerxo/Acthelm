@@ -147,10 +147,15 @@ export const nextStep = (g: Pick<MergeGrant, "executor" | "expires_at">): string
 export const revokeTitle = (taskKey: string, r: { revoked: boolean }): string =>
   r.revoked ? `${taskKey}: merge authorization revoked` : `${taskKey}: nothing to revoke`
 
+const ATTEMPTS: readonly (string | null)[] = [null, "IN_FLIGHT", "UNRESOLVED", "RETIRED", "MERGED_UNRECORDED", "MERGED", "NOT_MERGED"]
+
 /** What a revocation did (POST /tasks/{key}/merge/revoke). A call already in flight finished before the revocation
- *  landed (they serialize on the grant); its outcome is GitHub's, so it is reported, never assumed. */
+ *  landed (they serialize on the grant); its outcome is GitHub's, so it is reported, never assumed. UNKNOWN: the API
+ *  could not read the attempt after the revocation. */
 export const revokeOutcome = (r: { revoked: boolean; attempt: string | null }): string =>
-  !r.revoked && r.attempt !== "IN_FLIGHT" && r.attempt !== "UNRESOLVED" ? "Nothing to revoke: no live merge authorization for this task."
+  !ATTEMPTS.includes(r.attempt)
+    ? `${r.revoked ? "Merge authorization revoked" : "No live merge authorization was found"}. Whether a merge had already started could not be read: check the PR on GitHub and Needs you.`
+    : !r.revoked && r.attempt !== "IN_FLIGHT" && r.attempt !== "UNRESOLVED" ? "Nothing to revoke: no live merge authorization for this task."
     : r.attempt === null ? "Merge authorization revoked before any merge started."
     : r.attempt === "IN_FLIGHT" || r.attempt === "UNRESOLVED"
       ? "The grant was already spent: a merge call not yet made will not be made; one already made is settled from GitHub, and shown under Needs you until it is."

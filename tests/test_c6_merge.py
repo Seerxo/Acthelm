@@ -276,6 +276,22 @@ def test_api_revoke_reports_a_call_only_the_ledger_knows(env, monkeypatch):   # 
     assert r.json() == {"revoked": False, "attempt": "IN_FLIGHT"}
 
 
+def test_api_revoke_says_revoked_when_the_attempt_cannot_be_read(env, monkeypatch):   # noqa: F811
+    """The revocation is durable by then: a database or ledger that fails afterwards does not turn it into an error, nor
+    into "before any merge started"."""
+    from sqlalchemy.exc import OperationalError
+
+    def fails(exc):
+        return lambda *a: (_ for _ in ()).throw(exc)
+    monkeypatch.setattr(merge_authority, "records", fails(merge_authority.Unavailable("disk")))
+    for revoked in (True, False):
+        monkeypatch.setattr(ex, "revoke_grant", lambda *a, **k: revoked)
+        for attempt_of in (lambda *a: None, fails(OperationalError("select", {}, Exception("gone")))):     # the ledger, the database
+            monkeypatch.setattr(ex, "attempt_of", attempt_of)
+            r = _founder().post("/tasks/TASK-0045/merge/revoke", headers=ASSERT)
+            assert (r.status_code, r.json()) == (200, {"revoked": revoked, "attempt": "UNKNOWN"})
+
+
 def test_the_route_passes_the_arrival_of_the_request(env, monkeypatch):   # noqa: F811
     """Taken before the route's first database read, which can stall."""
     import time

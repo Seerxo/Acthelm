@@ -52,6 +52,11 @@ test("a revocation reports what happened to a merge already started, never assum
   assert.match(revokeOutcome({ revoked: true, attempt: "MERGED" }), /already completed/)
   assert.match(revokeOutcome({ revoked: true, attempt: "NOT_MERGED" }), /was not made/)
   assert.match(revokeOutcome({ revoked: false, attempt: null }), /Nothing to revoke/)
+  // Revoked, but the API could not read the attempt (or names a state this Desk does not know): neither "not started" nor "not made".
+  for (const attempt of ["UNKNOWN", "NEW_STATE"]) {
+    assert.match(revokeOutcome({ revoked: true, attempt }), /^Merge authorization revoked\. Whether a merge had already started could not be read/)
+    assert.match(revokeOutcome({ revoked: false, attempt }), /^No live merge authorization was found\. Whether a merge had already started could not be read/)
+  }
 })
 
 test("a merge is offered only with the merge host's reviews of this very head", () => {

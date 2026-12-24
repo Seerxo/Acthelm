@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from starlette._utils import get_route_path
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
@@ -1024,18 +1024,23 @@ def revoke_merge(key: str, request: Request, db: Session = Depends(get_db)) -> d
     who = approval_identity.principal_of(request)
     try:
         revoked = stage_c_merge_executor.revoke_grant(db, key, actor=who.id)
-        attempt = stage_c_merge_executor.attempt_of(db, key) or {}
-        state = attempt.get("state")
-        if state in (None, "NOT_MERGED") and any(kind == "called" for _, kind in merge_authority.records(key)):
-            state = "IN_FLIGHT"                       # the row does not know it, but the ledger holds a merge call
-        # A revocation stops any merge call not yet made. One already in flight finished before this returned (they
-        # serialize on the grant); its outcome is GitHub's and is shown here, never assumed.
-        return {"revoked": revoked, "attempt": "RETIRED" if attempt.get("retired_at") and state in
-                stage_c_merge_executor.ATTEMPT_OPEN else state}
     except PermissionError:
         raise HTTPException(403, "only the founder or a host operator may revoke a merge grant")
     except stage_c_merge_executor.merge_authority.Unavailable as e:
         raise HTTPException(503, f"the revocation is not durable yet, try again: {e}")
+    try:
+        attempt = stage_c_merge_executor.attempt_of(db, key) or {}
+        state = attempt.get("state")
+        if state in (None, "NOT_MERGED") and any(kind == "called" for _, kind in merge_authority.records(key)):
+            state = "IN_FLIGHT"                       # the row does not know it, but the ledger holds a merge call
+    except (SQLAlchemyError, merge_authority.Unavailable) as e:
+        # What was revoked stays revoked: said as that, with an attempt that is not known, never as "none".
+        log.error("merge attempt of %r not read after its revocation (%s)", key, type(e).__name__)
+        return {"revoked": revoked, "attempt": "UNKNOWN"}
+    # A revocation stops any merge call not yet made. One already in flight finished before this returned (they
+    # serialize on the grant); its outcome is GitHub's and is shown here, never assumed.
+    return {"revoked": revoked, "attempt": "RETIRED" if attempt.get("retired_at") and state in
+            stage_c_merge_executor.ATTEMPT_OPEN else state}
 
 
 @app.post("/tasks/{key}/run-report", status_code=201)
