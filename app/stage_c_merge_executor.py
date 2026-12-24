@@ -35,6 +35,7 @@ import secrets
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError, SQLAlchemyError, TimeoutError as PoolTimeout
@@ -1455,6 +1456,13 @@ def _review_waiting(db: Session, reviewers: dict, diff_fn, now, problems: list) 
         _rollback(db)
         log.warning("no review for %s (%s)", key, type(exc).__name__)
         problems.append(_problem(key, exc))
+
+    def paused() -> bool:
+        """Read right before each model call, and its transaction ended: none is open while a review runs."""
+        try:
+            return control.agents_paused(db)
+        finally:
+            _rollback(db)
     waiting, last = [], None
     for task_id, key in db.execute(select(models.Task.id, models.Task.key).where(
             models.Task.status == enums.TaskStatus.REVIEW).order_by(models.Task.id)).all():
@@ -1473,10 +1481,14 @@ def _review_waiting(db: Session, reviewers: dict, diff_fn, now, problems: list) 
             task = db.get(models.Task, task_id, populate_existing=True)     # an earlier review took minutes: review what it says now
             if ready_head(task) != head or _number(task) != number:
                 continue
+            # A review takes minutes, and a transaction left open for that long blocks a migration. The reviewers get a copy of
+            # the task's text; whether it is still the task's text is judged again before a grant and a merge (merge_review.denial).
+            asked = SimpleNamespace(key=task.key, title=task.title, objective=task.objective, success_criteria=task.success_criteria)
+            _rollback(db)
             had = set()
             try:
                 had = {p for p in merge_review.PROVIDERS if merge_authority.read_review(key, head, p)}
-                out = merge_review.obtain(task, number, head, checks, diff_fn, reviewers, _now(now), lambda: control.agents_paused(db))
+                out = merge_review.obtain(asked, number, head, checks, diff_fn, reviewers, _now(now), paused)
             except Exception as exc:  # noqa: BLE001 - this head has no review yet; the next one is still tried
                 log.warning("no review for %s (%s)", key, type(exc).__name__)
                 out = {p: f"NO_VERDICT (the change could not be read or recorded: {type(exc).__name__})" for p in merge_review.PROVIDERS}

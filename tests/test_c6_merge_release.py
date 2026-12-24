@@ -172,6 +172,30 @@ def test_a_pause_between_the_two_reviewers_of_a_pass_stops_the_second(ready, tmp
     assert out[first] == "APPROVE" and out[second] == "NOT_ASKED (agents are paused)"
 
 
+def test_no_transaction_is_open_while_a_review_runs(ready, tmp_path, monkeypatch):
+    """A review takes minutes: an open transaction holds the tasks table against a migration for that long."""
+    db, task, _ = ready
+    _drop_reviews(tmp_path)
+    monkeypatch.setattr(stage_c_merge_app, "configured", lambda: True)
+    monkeypatch.setenv(ex.FLAG, "true")
+    seen = []
+
+    def read(number, head):
+        seen.append(("diff", db.in_transaction()))
+        return "e" * 40, "diff"
+
+    def reviewer(provider):
+        def ask(packet):
+            seen.append((provider, db.in_transaction()))
+            return {"verdict": "APPROVE", "fingerprint": packet["fingerprint"]}
+        return ask
+    ex.review_pass(db, {p: reviewer(p) for p in merge_review.PROVIDERS}, diff_fn=read)
+    assert seen == [(step, False) for step in ("diff", *merge_review.PROVIDERS)]
+    assert merge_review.denial(task, 7, SHA) is None                      # the review is of the task's own text
+    task.objective = "something else"
+    assert merge_review.denial(task, 7, SHA) == "merge_review_changed"    # and a text changed meanwhile is still refused
+
+
 def test_the_longest_untried_head_is_reviewed_first(ready, tmp_path, monkeypatch):
     db, task, _ = ready
     _drop_reviews(tmp_path)
