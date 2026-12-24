@@ -40,16 +40,16 @@ import time
 
 DIR_ENV = "STAGE_C_MERGE_AUTHORITY_DIR"
 LOCK_WAIT = 120                                   # longer than the bounded merge call the merge host holds the lock for
-_NAME = re.compile(r"^(TASK-\d{1,6})\.([0-9a-f]{64})\.(issued|void|spent|called)$")
-_REVIEW = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.(claude|codex)\.review$")
-_TRY = re.compile(r"^TASK-\d{1,6}\.[0-9a-f]{40}\.review-try$")
+_NAME = re.compile(r"^(TASK-[0-9]{1,6})\.([0-9a-f]{64})\.(issued|void|spent|called)$")
+_REVIEW = re.compile(r"^TASK-[0-9]{1,6}\.[0-9a-f]{40}\.(claude|codex)\.review$")
+_TRY = re.compile(r"^TASK-[0-9]{1,6}\.[0-9a-f]{40}\.review-try$")
 MAX_REVIEW = 256 * 1024
-_CALL = re.compile(r"^pr-(\d{1,9})\.([0-9a-f]{40})\.called$")
-_SEEN = re.compile(r"^pr-(\d{1,9})\.([0-9a-f]{40})\.(closed|other_base|late)-(\d{1,20})\.seen$")
+_CALL = re.compile(r"^pr-([0-9]{1,9})\.([0-9a-f]{40})\.called$")
+_SEEN = re.compile(r"^pr-([0-9]{1,9})\.([0-9a-f]{40})\.(closed|other_base|late)-([0-9]{1,20})\.seen$")
 STATE, HOST_STATE, REVIEWS_STATE = "main.state", "host.state", "reviews.state"
 _TOKEN = re.compile(r"^token\.([0-9a-f]{16})$")
-_ACK = re.compile(r"^main\.([0-9a-f]{40})\.(\d{1,20})\.acknowledged$")
-_BASELINE = re.compile(r"^main\.([0-9a-f]{40})\.([0-9a-f]{40})\.(\d{1,20})\.baseline$")
+_ACK = re.compile(r"^main\.([0-9a-f]{40})\.([0-9]{1,20})\.acknowledged$")
+_BASELINE = re.compile(r"^main\.([0-9a-f]{40})\.([0-9a-f]{40})\.([0-9]{1,20})\.baseline$")
 
 
 class Unavailable(RuntimeError):
@@ -266,11 +266,18 @@ def _write(name: str, body: dict, *, replace: bool) -> None:
 
 
 def _read(name: str) -> dict | None:
-    """None when it does not exist. An unreadable or malformed record is Unavailable, never "none"."""
+    """None when it does not exist. An unreadable or malformed record is Unavailable, never "none". The merge host can put
+    anything under the name: what is no regular file is refused, and its descriptor closed, before it is read."""
     fd = _open(host=True)
     try:
-        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as handle:
-            body = json.loads(handle.read(MAX_REVIEW + 1))
+        record = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            if not stat.S_ISREG(os.fstat(record).st_mode):
+                raise Unavailable("the record is not a regular file")
+            with os.fdopen(record, "rb", closefd=False) as handle:
+                body = json.loads(handle.read(MAX_REVIEW + 1))
+        finally:
+            os.close(record)
     except FileNotFoundError:
         return None
     except (OSError, ValueError, RecursionError) as exc:

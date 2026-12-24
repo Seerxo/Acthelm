@@ -59,6 +59,32 @@ def test_a_directory_others_could_write_is_refused(one_user, monkeypatch):
             ledger.records("TASK-0001")
 
 
+@pytest.mark.parametrize("kind", ["directory", "fifo", "fifo-with-writer", "link"])
+def test_what_is_no_regular_file_is_refused_and_costs_no_descriptor(one_user, kind):
+    """The merge host owns host/. Leaked descriptors would end with an API that can no longer record a withdrawal."""
+    path, writer = one_user / "host/main.state", None
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "link":
+        path.symlink_to(one_user / "elsewhere")
+    else:
+        os.mkfifo(path)
+        writer = os.open(path, os.O_RDWR) if kind == "fifo-with-writer" else None
+    before = len(os.listdir("/dev/fd"))
+    for _ in range(20):
+        with pytest.raises(ledger.Unavailable):
+            ledger.read_state()
+    assert len(os.listdir("/dev/fd")) == before
+    if writer is not None:
+        os.close(writer)
+
+
+def test_only_ascii_digits_name_a_record(one_user):
+    for key in ("TASK-\u0661", "TASK-\uff11"):
+        with pytest.raises(ledger.Unavailable):
+            ledger.record(key, LIVE, "issued")
+
+
 def _as_merge_host(act) -> None:
     pid = os.fork()
     if pid == 0:

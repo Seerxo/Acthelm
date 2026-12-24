@@ -49,7 +49,7 @@ export const elsewhere = (r: { task: string; head: string }, head: string | null
  *  undefined: the first answer has not arrived. */
 export const reviewProblem = (e: MergeEvidence | null | undefined, head: string | null): string | null => {
   if (e === undefined) return "Reading the merge host's reviews…"
-  if (e === null) return "The merge host's reviews could not be read. Without a merge host, merge the PR yourself (scripts/merge-pr)."
+  if (e === null) return "The merge host's reviews could not be read. Without a merge host, merge the PR yourself (scripts/merge-pr; GitHub refuses it while only the merge App may change main)."
   if (e.head !== head) return "The merge host's reviews of this head could not be read yet."
   if (e.calls.some(c => c.head === head)) return "A merge call for this head is already on record: no new authorization is accepted. Its outcome is shown above."
   switch (e.denial) {
@@ -57,7 +57,7 @@ export const reviewProblem = (e: MergeEvidence | null | undefined, head: string 
     case "merge_review_missing":
       if (e.reviews.some(r => r.why?.startsWith("UNREVIEWABLE"))) return "This change cannot be reviewed: close the PR and continue in a new task."
       if (e.reviews.some(r => r.why?.startsWith("NOT_ASKED (the answer of"))) return "The answer to a review of this commit was lost and may have been a rejection: close the PR and continue in a new task."
-      if (e.host === "disabled") return "The merge host is not enabled or not running, so it reviews nothing: enable it, or merge the PR yourself (scripts/merge-pr)."
+      if (e.host === "disabled") return "The merge host is not enabled or not running, so it reviews nothing: enable it, or merge the PR yourself (scripts/merge-pr; GitHub refuses it while only the merge App may change main)."
       if (e.host === "paused") return "Agents are paused: the merge host reviews this head when they are resumed."
       return "Waiting for the merge host's own reviews of this head."
     case "merge_review_rejected": return "A reviewer rejected this head: it cannot be merged. Close the PR and continue in a new task."
@@ -140,7 +140,7 @@ export const nextStep = (g: Pick<MergeGrant, "executor" | "expires_at">): string
     case "paused": return `${until}, but agents are paused: nothing merges until they are resumed.`
     case "cooling": return `${until}. The merge App failed to authenticate; the host retries in a few minutes.`
     case "github_unreadable": return `${until}, but the merge host cannot read GitHub: nothing merges until it can.`
-    default: return `${until}, but the merge host is not enabled or not running, so it merges nothing: merge the PR yourself (scripts/merge-pr).`
+    default: return `${until}, but the merge host is not enabled or not running, so it merges nothing: merge the PR yourself (scripts/merge-pr; GitHub refuses it while only the merge App may change main).`
   }
 }
 

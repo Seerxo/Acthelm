@@ -250,7 +250,8 @@ def _issue_row(db: Session, task: models.Task, head: str, typed: str, *, founder
     # not (open, retired, merged, unrecorded, unreadable), refuses: a request GitHub received may still complete.
     if (before or {}).get("consumed_at") is not None and not _no_call(before.get("attempt")):
         raise ValueError("an earlier merge of this task has no settled outcome that proves no merge call was made; no new "
-                         "grant is accepted (merge the PR yourself, or close it and continue in a new task)")
+                         "grant is accepted (merge the PR yourself, which GitHub refuses while only the merge App may change "
+                         "main; or close it and continue in a new task)")
     value = {"task_key": task.key, "action": ACTION, "head_sha": head, "issued_at": now.isoformat(),
              "expires_at": (now + ttl).isoformat(), "issued_by": founder, "consumed_at": None, "revoked_at": None,
              "pr_number": _number(task), "release": _release()}
@@ -824,8 +825,8 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
     state = host_state(now)
     host = ("" if state in ("enabled", "cooling") else
             f"The merge host is {state.replace('_', ' ')}: nothing reads this PR until it runs again. ")
-    todo = {"open": "Merge the PR yourself (scripts/merge-pr) and the host records it; or close it, then revoke the merge "
-                    "authorization here to abandon this task and continue in a new one",
+    todo = {"open": "Merge the PR yourself (scripts/merge-pr; GitHub refuses it while only the merge App may change main) "
+                    "and the host records it; or close it, then revoke the merge authorization here to abandon this task and continue in a new one",
             "closed": "The PR is closed, which does not prove the merge cannot complete. Revoke the merge authorization here "
                       "to abandon this task and continue in a new one; do not reopen the PR"}
     for row in db.scalars(select(models.ControlState).where(models.ControlState.key.like(KEY_PREFIX + "%"))
