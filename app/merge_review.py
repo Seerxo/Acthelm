@@ -108,7 +108,7 @@ def denial(task, number: int | None, head: str) -> str | None:
             return "merge_review_interrupted"
         if rejections(head):                                 # again, after interrupted(): one that ended meanwhile is on record now
             return "merge_review_rejected"
-    except merge_authority.Unavailable:
+    except (merge_authority.Unavailable, TypeError, ValueError, AttributeError, KeyError, RecursionError):   # or of another shape
         return "merge_authority_unavailable"
     return None
 

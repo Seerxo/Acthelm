@@ -19,7 +19,7 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
    - GitHub says that the App may not bypass that ruleset (`current_user_can_bypass` is `never`),
    - the PR is still open at that head against `main`, and
    - `main`'s tip is the reviewed base and the branch contains it.
-   Otherwise nothing is spent and the Desk says why. If `main` moved, close the PR and continue in a new task, which starts
+   Otherwise nothing is spent and the Desk says why, also after the authorization expired, until you authorize again or revoke. If `main` moved, close the PR and continue in a new task, which starts
    from the current `main`: a new head pushed to the PR blocks this task (`stage_c_ci.ingest`). Then spend the grant (in the ledger, then in the
    database), authorize again (same authorization id) and, holding the ledger lock and the task's row lock, make the same four
    reads again: a refusal here is settled as "no call". The merge call names the commit and `main`. If `main` moves, a
@@ -51,7 +51,7 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
 - A host that stops after the ledger's spend and before the database commit leaves a grant that looks live and is refused
   (shown in Needs you): authorize the merge again.
 - The Desk shows the merge host's own heartbeat, from the ledger, on the Stage C page ("Merge host") without any grant:
-  enabled, disabled (not enabled, or no heartbeat for 3 minutes; the line says whether it runs), paused (agents paused:
+  enabled, disabled (not enabled, or no heartbeat for 3 minutes, because it does not run or one pass takes longer; the line says which of the two), paused (agents paused:
   nothing runs but the check of `main`, reconciliation included; read again before a grant is spent and once more right before the merge call, which then is
   not made), cooling (an App auth failure: no MERGE token is minted for 5 minutes; reads of open attempts go on) or
   github_unreadable (its last reads failed).
@@ -200,7 +200,7 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    `ENABLE_STAGE_C_MERGE_EXECUTOR=false` and start `company-stage-c-merge` with the command in step 5.
    The scheduled `app.main_guard` check (scripts/company-os.cron) goes on beside it. It alerts by Telegram whenever `main`
    moved by a merge you did not make yourself, so also after a Desk merge. It runs every 15 minutes and sends one message for
-   all changes since the last run; the Desk names the PRs. Any change you did not authorize is an incident. The merge host's own check reports in the Desk, from the ledger.
+   all changes since the last run; the event under Activity in the Desk names the PRs. Any change you did not authorize is an incident. The merge host's own check reports in the Desk, from the ledger.
    After a rewrite of `main`, accepting the new head in the Desk moves the merge host's check only: `app.main_guard` stays
    degraded (events in the Desk, no Telegram) until its `main-guard` row in `control_state` is deleted and it starts anew.
    Delete it right after accepting: if the old head is pushed again first, that check is content with it and only the merge
@@ -222,7 +222,8 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    shows "Merge host: Running, disabled; reads GitHub" with a fresh heartbeat within a minute or two, and Needs you does not
    say "The merge host is not checking main". Both need the App id, installation, key and read permissions to be right; "cannot read
    GitHub" means one of them is not (if GitHub answers a token request with other permissions than the table, it is
-   refused: fix the App's permissions, not the check). Then set `ENABLE_STAGE_C_MERGE_EXECUTOR=true` in the host `.env` and recreate
+   refused: fix the App's permissions, not the check). This proves the read permissions only: a missing `Contents: write` shows at the
+   first merge, which is then not made (`APP_AUTH_FAILED` in Needs you). Then set `ENABLE_STAGE_C_MERGE_EXECUTOR=true` in the host `.env` and recreate
    only the merge host (a restart keeps the old environment), from `/opt/company-os`:
    `sudo env COMPANY_OS_GIT_SHA=<deployed sha> scripts/compose-bound.sh --profile stage-c-merge up -d --no-deps company-stage-c-merge`
    The page then shows "Enabled". Without a grant nothing is merged.
@@ -272,8 +273,9 @@ GitHub. The ledger directory and `STAGE_C_MERGE_GRANT_KEY` stay: `company-api` n
 - While the merge host or the API waits for a stalled database it can hold the ledger's lock. A revocation then answers after 2
   minutes that it is not durable yet: the grants of the task are already withdrawn in the ledger, and an authorization that
   still waits is refused by the API. Try it again until the Desk confirms it.
-- Pausing agents in the Desk, or `companyctl stage-c stop`, also withdraws every unused merge authorization in the ledger and waits
-  for a merge call under way: once it answers without an error, no merge can follow until agents are
+- Pausing agents in the Desk, or `companyctl stage-c stop`, first withdraws every unused merge authorization in the ledger, before it
+  asks the database, which a worker can keep locked. It then waits at most 5 seconds for each lock in the database (an error says that
+  the pause was not stored), withdraws once more and waits for a merge call under way: once it answers without an error, no merge can follow until agents are
   resumed and you authorize again. If the Desk reports an error, do not resume: run `sudo companyctl stage-c stop`, or stop the merge host: `docker stop company-stage-c-merge`. Do the latter too when the API does not
   answer a revocation at all: a worker can use up the API's connections, and an authorization lasts at most 30 minutes.
 - The merge host can also hold that lock for as long as it runs, for example when somebody has taken it over. The API then gives

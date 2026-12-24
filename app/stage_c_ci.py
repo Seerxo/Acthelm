@@ -198,7 +198,9 @@ def _merge_problems(stage: str, facts: dict, base: dict, founder_login: str | No
                     tracked_branch: str | None) -> list[str]:
     login = facts.get("merged_by")
     problems = []
-    if stage != "READY_TO_MERGE":
+    if stage == "ABANDONED":
+        problems.append("merged after the task was abandoned")
+    elif stage != "READY_TO_MERGE":
         problems.append(f"merged at {stage}, before CI passed")
     if not founder_login or login != founder_login:
         problems.append(f"merged by {login or 'unknown'}, not the founder's login")

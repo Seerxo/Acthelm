@@ -55,8 +55,8 @@ test("the attention breakdown and the oldest untouched review come from statuses
 
 test("a code task says what it really waits for", () => {
   const at = (status: string, stage: string, over: Partial<TaskDetail> = {}) => story(detail({ status, context: { write: true, improvement: { stage } }, ...over }))
-  for (const [stage, now] of [["PR_OPEN", /pull request is open/], ["CI", /CI is judging/], ["READY_TO_MERGE", /waits for you/], ["MERGED", /Not in production/],
-    ["VERIFYING", /Live in production/], ["MEASURED", /Finished/], ["ABANDONED", /without a merge/]] as const) assert.match(at("REVIEW", stage).now, now)
+  for (const [stage, now] of [["PR_OPEN", /pull request is open/], ["CI", /CI is judging/], ["READY_TO_MERGE", /Not merged yet/], ["MERGED", /Not in production/],
+    ["VERIFYING", /Live in production/], ["MEASURED", /Finished/], ["ABANDONED", /no merge is recorded/]] as const) assert.match(at("REVIEW", stage).now, now)
   assert.match(story(detail({ status: "REVIEW" })).now, /Not done until/)                 // an ordinary task as before
   assert.match(at("BLOCKED", "CI").next, /Close its pull request/)
   assert.match(at("BLOCKED", "IMPLEMENTING").next, /re-queued/)

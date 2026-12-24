@@ -416,14 +416,18 @@ def improvements(tasks: list) -> list[dict]:
     """Stage C work in flight (stage_c lifecycle on task.context). Later evidence wins."""
     out = []
     for t in tasks:
-        imp = (t.context or {}).get("improvement") or {}
-        if not imp.get("stage") or imp["stage"] in IMPROVEMENT_DONE:
+        try:
+            imp = (t.context or {}).get("improvement") or {}
+            if not imp.get("stage") or imp["stage"] in IMPROVEMENT_DONE:
+                continue
+            ev = {}
+            for step in imp.get("history", []):
+                ev.update(step.get("evidence") or {})
+            at = imp["history"][-1]["at"] if imp.get("history") else None
+        except (TypeError, ValueError, AttributeError, KeyError, IndexError):   # malformed: it hides neither the others nor a warning
             continue
-        ev = {}
-        for step in imp.get("history", []):
-            ev.update(step.get("evidence") or {})
         out.append({"task": t.key, "title": _clean(t.title), "stage": _scalar(imp["stage"]),
-                    "updated_at": imp["history"][-1]["at"] if imp.get("history") else None,
+                    "updated_at": at if isinstance(at, str) else None,
                     **{k: _scalar(ev.get(k))
                        for k in ("repository", "branch", "pr_number", "pr_state",
                                  "ci_state", "failed_check", "repairs",
@@ -484,13 +488,24 @@ def _code_files() -> dict:
         return {}
 
 
+def _merge_item(item: dict) -> dict:
+    """One item with values the answer can always carry: the merge host or the worker wrote what is quoted in it."""
+    from app import main_watch
+    item = main_watch.plain(item, 1)
+    try:
+        datetime.fromisoformat(item.get("since"))
+    except (TypeError, ValueError):
+        item["since"] = None
+    return item
+
+
 def _merge_attention(db: Session) -> list[dict]:
     from app import main_watch, stage_c_merge_executor   # imported here: the executor imports the Stage C modules
     # main_watch reads the ledger only: rows a compromised worker erased or wrote cannot hide its warnings (blocker B).
-    ledger = main_watch.attention()
+    ledger = [_merge_item(i) for i in main_watch.attention()]
     try:
-        return ledger + stage_c_merge_executor.attention(db)
-    except (TypeError, ValueError, AttributeError, KeyError, SQLAlchemyError) as exc:       # malformed rows never take the ledger's warnings down
+        return ledger + [_merge_item(i) for i in stage_c_merge_executor.attention(db)]
+    except (TypeError, ValueError, AttributeError, KeyError, RecursionError, SQLAlchemyError) as exc:       # malformed rows never take the ledger's warnings down
         db.rollback()                                                      # a value PostgreSQL refuses ends the transaction
         return ledger + [{"task": None, "kind": "merge_outcome", "title": "The merge records in the database are malformed",
                           "why": type(exc).__name__, "since": None, "action": "Check the stage-c-merge rows of control_state"}]
@@ -755,7 +770,8 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
              "severity": e.severity.value, "at": _iso(e.occurred_at),
              "notified": e.notified, "notify_reason": e.notify_reason,
              "title": _clean((e.payload or {}).get("title")) or e.event_type,
-             "detail": _clean((e.payload or {}).get("detail") or (e.payload or {}).get("message"), 300),
+             "detail": _clean((e.payload or {}).get("detail") or (e.payload or {}).get("message"),
+                              3000 if e.event_type == "MAIN_UNEXPECTED_CHANGE" else 300),      # it names each PR
              "latest_observation": _latest_watchdog_observation(e, condition_observations),
              "task": task_by_id[e.task_id].key if e.task_id in task_by_id else None,
              "business_unit": unit_of(unit_id=e.business_unit_id, service_id=e.service_id,

@@ -100,7 +100,7 @@ test("a merge call outcome names its PR, exact head and outcome", () => {
 test("the merge host line never calls a stopped or unproven host ready", () => {
   const h = { state: "disabled", running: true, github_read: "ok" } as const
   assert.equal(hostLabel(h), "Running, disabled; reads GitHub")                 // what the setup check waits for
-  assert.equal(hostLabel({ ...h, running: false }), "Not running")
+  assert.equal(hostLabel({ ...h, running: false }), "No heartbeat: not running, or busy for more than 3 minutes")
   assert.match(hostLabel({ ...h, github_read: "failed" }), /cannot read GitHub/)
   assert.match(hostLabel({ ...h, state: "enabled", github_read: null }), /not read yet/)
   assert.equal(hostLabel({ state: "UNKNOWN", running: null, github_read: null }), "Not reported")

@@ -941,6 +941,8 @@ def merge_evidence(key: str, request: Request, db: Session = Depends(get_db)) ->
                 "host": stage_c_merge_executor.host_state()}
     except merge_authority.Unavailable as e:
         raise HTTPException(503, str(e))
+    except (TypeError, ValueError, AttributeError, KeyError, RecursionError) as e:
+        raise HTTPException(503, f"a record of this merge is malformed ({type(e).__name__})")
 
 
 @app.post("/main-watch/acknowledge")

@@ -104,7 +104,7 @@ export const hostLabel = (h: MergeHostView): string => {
     case "paused": return "Paused with the agents"
     case "cooling": return "Waiting after a failed App authentication"
     case "github_unreadable": return "Cannot read GitHub"
-    case "disabled": return h.running !== true ? "Not running" : h.github_read === "ok" ? "Running, disabled; reads GitHub"
+    case "disabled": return h.running !== true ? "No heartbeat: not running, or busy for more than 3 minutes" : h.github_read === "ok" ? "Running, disabled; reads GitHub"
       : h.github_read === "failed" ? "Running, disabled; cannot read GitHub" : "Running, disabled; GitHub not read yet"
     default: return "Not reported"
   }
@@ -140,7 +140,7 @@ export const nextStep = (g: Pick<MergeGrant, "executor" | "expires_at">): string
     case "paused": return `${until}, but agents are paused: nothing merges until they are resumed.`
     case "cooling": return `${until}. The merge App failed to authenticate; the host retries in a few minutes.`
     case "github_unreadable": return `${until}, but the merge host cannot read GitHub: nothing merges until it can.`
-    default: return `${until}, but the merge host is not enabled or not running, so it merges nothing: merge the PR yourself (scripts/merge-pr; GitHub refuses it while only the merge App may change main).`
+    default: return `${until}, but the merge host is not enabled or not running (or busy for more than 3 minutes): enable it, or merge the PR yourself (scripts/merge-pr; GitHub refuses it while only the merge App may change main).`
   }
 }
 

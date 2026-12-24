@@ -249,21 +249,35 @@ def _main(now: datetime) -> list[dict]:
     return out
 
 
+def plain(value, depth: int = 6):
+    """What the Desk is sent of a record another process wrote: a text UTF-8 cannot carry as its escape, and nothing nested
+    deeper than any record is. Either would fail the whole answer, and every warning in it."""
+    if isinstance(value, str):
+        return value.encode(errors="backslashreplace").decode()
+    if isinstance(value, (dict, list)):
+        if not depth:
+            return "(not readable)"
+        return ({str(plain(k)): plain(v, depth - 1) for k, v in value.items()} if isinstance(value, dict)
+                else [plain(v, depth - 1) for v in value])
+    return value
+
+
 def merge_view(task, number: int | None, head: str | None) -> dict:
     """What the founder sees beside the merge button, from the ledger: the host's reviews of this head, the text they
     judged, rejections recorded elsewhere (of this head under other tasks, which count, and of this PR's other heads, which
-    do not), and GitHub's answer for the merge calls of this PR. Raises merge_authority.Unavailable."""
+    do not), and GitHub's answer for the merge calls of this PR. Raises merge_authority.Unavailable, or for a record of another
+    shape what reading it raises."""
     reviews = []
     tried = ((merge_authority.read_try(task.key, head) or {}) if head else {}).get("out") or {}
     for provider in merge_review.PROVIDERS if head else ():
         r = merge_authority.read_review(task.key, head, provider)
         reviews.append({"provider": provider, **({k: r.get(k) for k in ("verdict", "findings", "base", "at", "contract")}
-                                                 if r else {"verdict": None, "why": tried.get(provider)})})
+                                                 if r else {"verdict": None, "why": tried[provider] if isinstance(tried.get(provider), str) else None})})
     merges = (merge_authority.read_state() or {}).get("merges") or {}
     found = [(t, p, head, r) for t, p, r in (merge_review.rejections(head) if head else ()) if t != task.key]
     other = [{"task": t, "provider": p, "head": sha, **{k: r.get(k) for k in ("verdict", "findings", "at")}}
              for t, p, sha, r in found + (merge_review.rejected_heads(number, head) if number else [])]
-    return {"pr": number, "head": head, "reviews": reviews, "rejected_elsewhere": other,
+    return plain({"pr": number, "head": head, "reviews": reviews, "rejected_elsewhere": other,
             "denial": merge_review.denial(task, number, head) if head else None,
             "calls": [{"head": sha, **(merges.get(f"{n}.{sha}") or {"state": "NOT_READ_YET"})}
-                      for n, sha in sorted(merge_authority.calls()) if n == number]}
+                      for n, sha in sorted(merge_authority.calls()) if n == number]})

@@ -38,6 +38,9 @@ production claims here.
   and fails on any byte difference (`frontend.yml`; a copy is in `tests/fixtures/ci_snapshot/`). Its
   `desk-build` meta tag is a 12-hex sha256 of `desk/src` and `desk/index.html`, so every source change also
   changes that tag. (`desk/vite.config.ts`.)
+- **Between releases:** a change of `desk/src` and its rebuilt page can go out in separate releases, because a review packet is
+  bounded. `frontend-tests` is then red until the page is committed; the check is never relaxed for it. The production image is not
+  affected (the `Dockerfile` builds its own page). The merge host requires that check, so no merge from the Desk is possible meanwhile.
 
 ## FACT-04 · Host names and host-installed controls
 

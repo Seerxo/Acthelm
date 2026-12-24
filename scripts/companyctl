@@ -25,7 +25,8 @@ pretty() { python3 -m json.tool 2>/dev/null || cat; }
 
 require_up() {
   if ! docker exec "$API_CONTAINER" curl -sf "$BASE/health" >/dev/null 2>&1; then
-    echo "companyctl: company-api is not answering /health." >&2
+    echo "companyctl: company-api is not answering /health, or not healthy:" >&2
+    docker exec "$API_CONTAINER" curl -s --max-time 5 "$BASE/health" >&2 && echo >&2
     echo "  docker ps --filter name=company-api" >&2
     # The API cannot report that the API is down, so fall back to the host notifier.
     command -v company-notify >/dev/null 2>&1 && \

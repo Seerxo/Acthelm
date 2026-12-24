@@ -63,12 +63,12 @@ export interface Story {
 /** A published code task stays in REVIEW until its end; what it waits for is its Stage C stage. [now, next] */
 const CODE_REVIEW: Record<string, [string, string]> = {
   PR_OPEN: ["The pull request is open", "CI runs on it. If GitHub asks for it, approve the workflow run on the pull request."],
-  CI: ["CI is judging the pull request", "Green CI makes it ready to merge; a failure is repaired, at most twice. If GitHub asks for it, approve the workflow run on the pull request."],
-  READY_TO_MERGE: ["CI passed. The merge waits for you", "Authorize the merge below once the merge host's reviews approve this head."],
+  CI: ["CI is judging the pull request", "Green CI makes it ready to merge; a failure is repaired at most twice, each time under a Stage C authorization. If GitHub asks for it, approve the workflow run on the pull request."],
+  READY_TO_MERGE: ["CI passed. Not merged yet", "The Merge panel below says what it waits for: the merge host, your authorization, or an earlier merge call."],
   MERGED: ["Merged. Not in production yet", "It is verified after a release that contains the merge is live and CI on main passed."],
   VERIFYING: ["Live in production; the verification is being recorded", "Nothing to do."],
   MEASURED: ["Finished: merged, live and verified", "Nothing further."],
-  ABANDONED: ["Ended without a merge", "Nothing further here. The same request can be made again as a new task."],
+  ABANDONED: ["Ended; no merge is recorded here", "Do not reopen its pull request: a merge call made before may still complete, and Needs you then shows it. The same request can be made again as a new task."],
 }
 
 /** The founder-facing explanation of a task, from its detail record. */

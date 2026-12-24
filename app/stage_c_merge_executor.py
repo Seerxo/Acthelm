@@ -304,6 +304,13 @@ def _no_call(attempt) -> bool:
     return isinstance(attempt, dict) and attempt.get("state") == "NOT_MERGED" and attempt.get("no_call") is True
 
 
+def _is_ready(task) -> bool:
+    try:
+        return ready_head(task) is not None
+    except (TypeError, ValueError, AttributeError, KeyError):      # a malformed task retires nothing; the revocation itself goes on
+        return False
+
+
 def _retire(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
     """The founder gives up on an attempt whose PR the host last saw closed: the task becomes ABANDONED. This claims
     nothing about the merge: the attempt stays open for the host, and the abandoned task accepts no grant."""
@@ -311,7 +318,7 @@ def _retire(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
     a = (row.value or {}).get("attempt") or {} if row is not None else {}
     task = db.scalar(select(models.Task).where(models.Task.key == task_key).execution_options(populate_existing=True))
     if (task is None or a.get("state") not in ATTEMPT_OPEN or a.get("pr_state") != "closed" or a.get("merged_on_github")
-            or a.get("retired_at") or ready_head(task) is None):
+            or a.get("retired_at") or not _is_ready(task)):
         db.rollback()
         return False
     now = _now(None).isoformat()
@@ -407,6 +414,7 @@ UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify:
              "merge_review_missing": "the merge host has no approval of this head by both reviewers on record"}
 INVALID = "merge_grant_invalid"                        # not shown by attention(): nothing such a row says can be relied on
 REJECTED = "merge_review_rejected"
+RENEW = {SIGNATURE_INVALID, "merge_grant_not_issued", "merge_grant_revoked", "merge_grant_consumed"}    # no retry can use these
 CLOSE = "A merge call for this PR and head is on record: close the PR and continue in a new task"
 
 
@@ -824,7 +832,7 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
     now, out = _now(now), []
     state = host_state(now)
     host = ("" if state in ("enabled", "cooling") else
-            f"The merge host is {state.replace('_', ' ')}: nothing reads this PR until it runs again. ")
+            f"The merge host is {state.replace('_', ' ')}: no merge is made, retried or settled until it runs again. ")
     todo = {"open": "Merge the PR yourself (scripts/merge-pr; GitHub refuses it while only the merge App may change main) "
                     "and the host records it; or close it, then revoke the merge authorization here to abandon this task and continue in a new one",
             "closed": "The PR is closed, which does not prove the merge cannot complete. Revoke the merge authorization here "
@@ -834,7 +842,8 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
         v = row.value if isinstance(row.value, dict) else {}
         a = v.get("attempt") if isinstance(v.get("attempt"), dict) and v.get("consumed_at") is not None else None
         refusal = v.get("last_refusal") if isinstance(v.get("last_refusal"), dict) else None
-        unused = (not a and refusal and v.get("consumed_at") is None and (_utc(v.get("expires_at")) or now) > now)
+        unused = not a and refusal and v.get("consumed_at") is None
+        expired = unused and (_utc(v.get("expires_at")) or now) <= now
         uncalled = a and a.get("state") == "NOT_MERGED" and a.get("no_call") is True
         task = None                                                 # only while the task can still be merged at that head:
         if (unused or uncalled) and not v.get("revoked_at") and isinstance(v.get("task_key"), str):   # the Desk offers it then
@@ -844,11 +853,14 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
         if unused and ready:
             out.append({"task": v.get("task_key"), "kind": "merge_refused",
                         "title": f"{v.get('task_key')}: merge authorized, not made",
-                        "why": f"{refusal.get('outcome')}: {refusal.get('reason') or 'see the merge host log'}",
+                        "why": ("the authorization expired unused; last refusal: " if expired else "")    # the text is the API's own
+                        + f"{refusal.get('outcome')}: {UNTRUSTED.get(str(refusal.get('outcome'))) or refusal.get('reason') or 'see the merge host log'}",
                         "since": refusal.get("at"),
                         "action": CLOSE if _call_on_record(task, v.get("head_sha")) else
                         "Close the PR and continue in a new task" if refusal.get("outcome") == REJECTED else
-                        "The merge host retries until the authorization expires; fix the cause, or revoke it"})
+                        "Authorize the merge again on the task, or revoke the authorization to put this away"
+                        if expired or refusal.get("outcome") in RENEW else
+                        host + "The merge host retries until the authorization expires; fix the cause, or revoke it"})
         if uncalled and ready:
             out.append({"task": task.key, "kind": "merge_refused", "title": f"{task.key}: merge authorized, not made",
                         "why": f"{a.get('reason')}. The authorization is used up", "since": a.get("settled_at"),
@@ -1332,6 +1344,8 @@ def _one(db: Session, key: str, now, facts_fn, merge_fn, *, may_merge: bool) -> 
     """(result or None, whether it was a live grant rather than an earlier attempt) of one grant row."""
     v = _value(db.scalar(select(models.ControlState).where(models.ControlState.key == key)
                          .execution_options(populate_existing=True)))
+    if key != KEY_PREFIX + str(v.get("task_key")):                  # the API writes a grant under its own task only
+        raise NotAGrant
     task = db.scalar(select(models.Task).where(models.Task.key == v.get("task_key")))
     if task is None:
         raise NotAGrant
@@ -1347,7 +1361,7 @@ def _one(db: Session, key: str, now, facts_fn, merge_fn, *, may_merge: bool) -> 
         denial = grant_denial(db, task, head, now) if head is not None else "merge_grant_head_mismatch"
         if denial in UNTRUSTED and (v.get("last_refusal") or {}).get("outcome") != denial:
             _note_refusal(db, task_key, denial, UNTRUSTED[denial], now)   # not merged under, and the Desk says why
-        if denial == INVALID:
+        if denial == INVALID or denial == SIGNATURE_INVALID and v.get("head_sha") != head:      # attention() drops another head's row
             raise NotAGrant                                       # said from the ledger: the row itself cannot be relied on
         if not may_merge or denial is not None:
             return None, False
