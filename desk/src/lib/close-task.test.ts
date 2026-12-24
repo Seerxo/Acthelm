@@ -29,7 +29,7 @@ test("a code task is never closed over an open pull request or an unsettled merg
     for (const stage of ["PR_OPEN", "CI", "READY_TO_MERGE", "MERGED", "VERIFYING"])
       assert.deepEqual(offers(task(status, { context: code(stage, "PR_OPEN") }), false), [false, false], `${status} ${stage}`)
     // A CI repair: back at an early stage, its PR still open.
-    assert.match(closeOffer(task(status, { context: code("IMPLEMENTING", "PR_OPEN", "CI") }), false).why!, /still open/)
+    assert.match(closeOffer(task(status, { context: code("IMPLEMENTING", "PR_OPEN", "CI") }), false).why!, /not recorded yet/)
   }
   for (const error of ["Merge not recorded: merged at CI", "PR_FAILED", "PR_FAILED: read-only x", "STAGE_C_JOB_UNFINISHED: the job directory"])
     assert.deepEqual(offers(task("BLOCKED", { context: code("IMPLEMENTING"), error }), false), [false, false], error)

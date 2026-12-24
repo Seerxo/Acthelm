@@ -27,7 +27,7 @@ function unsettled(t: Task): string | null {
   const history = ctx(t).improvement?.history
   if (stage === null || !Array.isArray(history) || !history.length) return "Its pull request record cannot be read."
   return ["PR_OPEN", "CI", "READY_TO_MERGE"].includes(stage) || history.some(h => h?.stage === "PR_OPEN")
-    ? "Its pull request is still open. Merge it or close it on GitHub first." : null
+    ? "The end of its pull request is not recorded yet. Merge or close it on GitHub; this updates a few minutes later, while agents are running." : null
 }
 
 export interface CloseOffer { accept: boolean; cancel: boolean; /** Why neither is offered, for the founder. */ why: string | null }
