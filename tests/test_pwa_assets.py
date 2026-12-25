@@ -36,7 +36,7 @@ def test_install_assets_have_correct_types_and_no_sensitive_cache():
         assert struct.unpack(">II", icon.content[16:24]) == (size, size)
 
     assert client.get("/icons/other.png").status_code == 401
-    assert client.get("/icons/../desk.html").status_code != 200
+    assert client.get("/icons/../index.html").status_code != 200
     assert client.get("/desk/state").status_code == 401
     assert api_auth.allowed("anonymous", "POST", "/sw.js") is False
 

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build && cp dist/index.html ../app/static/desk.html && cp dist/manifest.webmanifest dist/sw.js ../app/static/ && cp -R dist/icons ../app/static/",
+    "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
     "test": "node --test src/lib/*.test.ts"

@@ -1,9 +1,9 @@
 """The Founder Desk the API serves is built in the image from the reviewed desk/ sources, never taken from git.
 
-app/static in git is frozen at an old build and excluded from the build context; the api stage copies app/static
-only from the `desk` stage, which installs exactly the lockfile (no install scripts) on a digest-pinned node
-image. The real-Docker test proves it on the release archive itself: it alters the git copy of desk.html before
-building, and the image must still hold the desk stage's bytes, file for file.
+app/static in git holds a placeholder page and an old build (desk.html) and is excluded from the build context; the
+api stage copies app/static only from the `desk` stage, which installs exactly the lockfile (no install scripts) on a
+digest-pinned node image. The real-Docker test proves it on the release archive itself: the image holds the desk
+stage's files and no other, and the page tests pass inside it, on the page it serves.
 """
 import hashlib
 import io
@@ -18,7 +18,11 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE = (ROOT / "Dockerfile").read_text()
-SERVED = {"desk.html", "manifest.webmanifest", "sw.js"}   # app/main.py serves these plus icons/
+SERVED = {"index.html", "manifest.webmanifest", "sw.js"}   # app/main.py serves these plus icons/
+PAGE_TESTS = [f"tests/test_desk_data_exposure.py::{name}" for name in (
+    "test_desk_csp_allows_exactly_its_inline_scripts_and_no_inline_handlers",
+    "test_csp_hashes_follow_html_parsing_not_a_tag_regex")] + [
+    "tests/test_pwa_assets.py::test_install_assets_have_correct_types_and_no_sensitive_cache"]
 
 
 def _stage(name: str) -> str:
@@ -45,7 +49,7 @@ def test_the_api_serves_app_static_only_from_the_desk_stage():
     api = _stage("api")
     lines = [line.strip() for line in api.splitlines() if not line.lstrip().startswith("#")]
     copy_app = lines.index("COPY app ./app")
-    from_desk = lines.index("COPY --from=desk /w/app/static ./app/static")
+    from_desk = lines.index("COPY --from=desk /w/desk/dist ./app/static")
     assert from_desk > copy_app                     # the built bundle replaces whatever COPY app brought
     assert sum("app/static" in line for line in lines) == 1
 
@@ -78,14 +82,15 @@ def test_the_image_serves_the_desk_stage_build_not_the_git_copy(tmp_path):
     tarfile.open(fileobj=io.BytesIO(rg.release_archive(ROOT, "HEAD"))).extractall(tmp_path / "ctx", filter="data")
     ctx = tmp_path / "ctx"
     assert (ctx / ".dockerignore").is_file(), "the release archive must ship .dockerignore"
-    tampered = ctx / "app/static/desk.html"
-    tampered.write_bytes(tampered.read_bytes() + b"<!-- not reviewed -->")
-    bad = hashlib.sha256(tampered.read_bytes()).hexdigest()
+    placeholder = hashlib.sha256((ctx / "app/static/index.html").read_bytes()).hexdigest()
     for target in ("desk", "api"):
         subprocess.run(["docker", "build", "-q", "--target", target, "-t", f"desk-image-test:{target}", str(ctx)],
                        check=True, capture_output=True)
-    built = _files("desk-image-test:desk", "/w/app/static")
+    built = _files("desk-image-test:desk", "/w/desk/dist")
     served = _files("desk-image-test:api", "/app/app/static")
     assert SERVED <= set(built) and any(name.startswith("icons/") for name in built), json.dumps(sorted(built))
     assert served == built                           # every served file is the desk stage's, nothing else
-    assert served["desk.html"] != bad                # the altered git copy never reached the image
+    assert served["index.html"] != placeholder
+    out = subprocess.run(["docker", "run", "--rm", "--network=none", "desk-image-test:api", "python", "-m", "pytest", "-q",
+                          "-p", "no:cacheprovider", *PAGE_TESTS], capture_output=True, text=True)
+    assert out.returncode == 0 and f"{len(PAGE_TESTS)} passed" in out.stdout, out.stdout + out.stderr

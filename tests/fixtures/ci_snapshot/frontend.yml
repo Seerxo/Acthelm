@@ -35,10 +35,15 @@ jobs:
         run: npm ci --prefix desk
       - name: Build Founder Desk
         run: npm run build --prefix desk
-      - name: Verify committed production assets
+      - name: Verify committed install files
+        run: diff -r -x index.html -x desk.html desk/dist app/static
+      - name: Compare with the image's own build
         run: |
-          git diff --exit-code -- app/static
-          test -z "$(git ls-files --others --exclude-standard -- app/static)"
+          docker build --target desk -t desk-stage .
+          cid="$(docker create desk-stage)"
+          docker cp "$cid:/w/desk/dist" "$RUNNER_TEMP/image-dist"
+          test -s desk/dist/index.html
+          diff -r desk/dist "$RUNNER_TEMP/image-dist"
       - name: Founder Desk unit tests
         run: npm test --prefix desk
       - name: Founder Desk lint

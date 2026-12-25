@@ -85,7 +85,7 @@ app = FastAPI(
 )
 app.middleware("http")(api_auth.middleware)
 
-_DESK = Path(__file__).resolve().parent / "static" / "desk.html"
+_DESK = Path(__file__).resolve().parent / "static" / "index.html"   # in git a placeholder; the image has the built page
 
 
 class _InlineScripts(HTMLParser):
@@ -206,8 +206,8 @@ def desk() -> HTMLResponse:
     Access assertions authorize only the Desk routes; the browser has no API token.
 
     Still one self-contained file with no CDN, so serving needs no pipeline (§104). Its
-    source is `desk/` (React + shadcn/ui, founder request 2026-10-05); `npm run build` there
-    rewrites this file and CI fails if the committed file does not match the source.
+    source is `desk/` (React + shadcn/ui, founder request 2026-10-05); the image builds
+    it, and CI compares that build with a second one.
     """
     return HTMLResponse(_DESK.read_text(), headers={"cache-control": "no-store"})
 

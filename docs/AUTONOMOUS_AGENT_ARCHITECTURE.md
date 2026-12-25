@@ -29,7 +29,7 @@ Already built and kept unchanged (see `AGENT_EXECUTION.md`, `GAP_ANALYSIS.md`):
 | Deterministic watchdog, heartbeats, Telegram with dedupe | `app/watchdog.py`, `app/notify.py` |
 | Global pause (agents only, never production) | `app/control.py` |
 | Attended inner loop: herdr control center (worktrees, reviewers, fingerprint approval) | laptop |
-| Founder Desk (web, behind Cloudflare Access) | `app/static/desk.html` |
+| Founder Desk (web, behind Cloudflare Access) | `desk/`, built in the image |
 
 ## 2. Gap analysis
 

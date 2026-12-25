@@ -34,14 +34,14 @@ production claims here.
 
 ## FACT-03 · Desk build
 
-- **Fact:** `app/static/desk.html` is the build output of `desk/` (outside the deployed paths). CI rebuilds it
-  and fails on any byte difference (`frontend.yml`; a copy is in `tests/fixtures/ci_snapshot/`). Its
-  `desk-build` meta tag is a 12-hex sha256 of `desk/src` and `desk/index.html`, so every source change also
+- **Fact:** the Desk is built from `desk/` in the image (`Dockerfile`, stage `desk`); its built page is not in git. CI builds it on
+  the runner and in that stage and fails on any difference between the two (`frontend.yml`; a copy is in
+  `tests/fixtures/ci_snapshot/`). Its `desk-build` meta tag is a 12-hex sha256 of `desk/src` and `desk/index.html`, so every source change also
   changes that tag. (`desk/vite.config.ts`.)
-- **Now:** the committed page does not match `desk/src`, since before release #17, so `frontend-tests` is already red, and it stays
-  red until a release commits a page that matches. No pull request can pass its checks before that: no code task may be
-  authorized. The production image is not affected (the `Dockerfile` builds its own page). The merge host
-  requires that check too, so no merge from the Desk is possible meanwhile.
+- **What that does not give:** git no longer holds the text of the page that ships, so a diff shows only its sources and lockfile. The
+  release host builds its own image, and no check compares that page with CI's; the release is bound to it by image ID (FACT-02).
+- **In `app/static`:** `index.html` is a placeholder for tests and `desk.html` is an old build that nothing serves. Neither enters the
+  image (`.dockerignore`). The manifest, `sw.js` and icons are copies of `desk/public`, and CI compares them.
 
 ## FACT-04 · Host names and host-installed controls
 

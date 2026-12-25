@@ -115,7 +115,7 @@ flowchart LR
 | Stage C | `app/stage_c.py`, `app/stage_c_worker.py`, `app/stage_c_runner.py`, `app/stage_c_ci.py` and the other `stage_c` modules | Isolated coding, offline checks, independent review, fork PR, CI observation |
 | Merge host | `app/stage_c_merge_host.py`, `app/stage_c_merge_executor.py`, `app/merge_authority.py` | Off by default: merges the exact head the founder authorized in the Desk, as a GitHub App |
 | Release gateway | `app/release_gateway.py`, `app/release_gateway_service.py`, `app/release_host.py`, `app/review_signer.py` | Signed, host-verified releases |
-| Founder Desk | `desk/` (React + Vite), built into `app/static/` | The web UI |
+| Founder Desk | `desk/` (React + Vite), built in the image | The web UI |
 | Agents | `agents/` | Agent identities, permissions, cost and release policy |
 
 The `release`, `stage-c` and `stage-c-merge` Compose profiles are not started by a plain `docker compose up`,
@@ -196,7 +196,7 @@ pre-publication stop (`tests/test_stage_c_state.py`).
 
 ## Founder Desk
 
-The Founder Desk is a React single-page app in `desk/`, built into `app/static/desk.html` and served by
+The Founder Desk is a React single-page app in `desk/`, built in the image and served by
 the API at `/`. It shows the system's real state from the database: tasks and their evidence,
 approvals, agents, automation, projects, growth and finance metrics, incidents, activity and memory.
 Founder-only decisions and issuing Stage C authorizations require a verified founder identity; the host
@@ -286,7 +286,10 @@ python -m scripts.seed --fresh-install
 mkdir -p .merge-ledger/host && chmod 700 .merge-ledger .merge-ledger/host
 export STAGE_C_MERGE_AUTHORITY_DIR="$PWD/.merge-ledger"
 
-# 5. Run the API
+# 5. Build the Desk. Git holds only a placeholder page: do not commit the copy
+npm ci --prefix desk && npm run build --prefix desk && cp -R desk/dist/. app/static/
+
+# 6. Run the API
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -297,8 +300,7 @@ Then open:
 - `http://127.0.0.1:8000/health`: a health check
 
 `scripts/seed.py` creates a small fictional company so the Desk has something to show. Replace it with
-your own organisation. To rebuild the Desk after changing `desk/`, run `npm ci --prefix desk` and
-`npm run build --prefix desk`.
+your own organisation. After changing `desk/`, repeat step 5 and restart the API. The production image builds its own Desk.
 
 The worker, the coder and the release components need provider logins, container isolation and a
 host setup that this quickstart does not create. Read [docs/CODER_RUNTIME.md](docs/CODER_RUNTIME.md)
@@ -410,7 +412,7 @@ Every workflow runs on GitHub-hosted `ubuntu-24.04` runners with a read-only tok
 | Workflow | Purpose | Required |
 |---|---|---|
 | `python-tests` | Backend suite and PostgreSQL, concurrency and crash-recovery tests | yes |
-| `frontend` (`frontend-tests`) | Desk build, tests and lint, and a check that the built bundle is committed | yes |
+| `frontend` (`frontend-tests`) | Desk build, tests and lint, and a comparison with the image's own Desk build | yes |
 | `secret-scan` (`trufflehog`) | TruffleHog over the pull request's commits and every push to `main` | yes |
 | `dependency-scan` | OSV scan of Python and npm dependencies | no |
 | `workflow-lint` | zizmor and actionlint | no |
