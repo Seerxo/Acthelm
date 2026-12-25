@@ -349,8 +349,10 @@ def approved_review(db: Session, task: models.Task, diff: bytes | None = None) -
 def review(db: Session, task: models.Task, diff: bytes, reviewer: Reviewer,
            reviewer_provider: str, *, before_write: Callable[[], None] | None = None) -> dict:
     """Independent review of the exact diff the runner tested. Outcomes: NOT_INDEPENDENT,
-    TAMPERED, REVIEW_FAILED (no verdict; stays at INDEPENDENT_REVIEW), REJECTED (back to
-    IMPLEMENTING with findings), APPROVED (approval of fingerprint F recorded on the task).
+    TAMPERED, REVIEW_FAILED (the reviewer gave no answer; stays at INDEPENDENT_REVIEW and may be asked
+    again), REVIEW_ANSWER_LOST (it answered, or may have, and there is no usable verdict: never asked again
+    without the founder, because a later approval would replace what may have been a rejection), REJECTED (back
+    to IMPLEMENTING with findings), APPROVED (approval of fingerprint F recorded on the task).
 
     The reviewer gets a packet of plain data (no directory, no tools): task objective,
     success criteria, F, the check summary and the diff text. An approval counts only if it
@@ -383,13 +385,16 @@ def review(db: Session, task: models.Task, diff: bytes, reviewer: Reviewer,
     contract_hash = _review_contract(task)
     try:
         verdict = reviewer(packet)
+    except AnswerLost as e:
+        return {"outcome": "REVIEW_ANSWER_LOST", "detail": _redact(f"{type(e).__name__}: {e}")}
     except Exception as e:
         # Provider errors carry model and CLI text: masked like any other output before the history keeps them.
         return {"outcome": "REVIEW_FAILED", "detail": _redact(f"{type(e).__name__}: {e}")}
     if (not isinstance(verdict, dict) or verdict.get("verdict") not in ("APPROVE", "REJECT")
-            or verdict.get("fingerprint") != fingerprint):
-        # No valid verdict about these bytes: neither an approval nor grounds to rework the code.
-        return {"outcome": "REVIEW_FAILED", "detail": "reviewer gave no valid verdict on this fingerprint"}
+            or verdict.get("fingerprint") != fingerprint or not isinstance(verdict.get("findings") or [], list)):
+        # An answer, but no valid verdict about these bytes: neither an approval nor grounds to rework the code, and it
+        # may be a rejection that names F wrongly.
+        return {"outcome": "REVIEW_ANSWER_LOST", "detail": "reviewer gave no valid verdict on this fingerprint"}
     if before_write:
         before_write()
     # Model output persisted to the history and fed back to the next coder: masked like every other output.
@@ -413,14 +418,22 @@ def review(db: Session, task: models.Task, diff: bytes, reviewer: Reviewer,
     return {"outcome": "APPROVED", "fingerprint": fingerprint, "findings": findings}
 
 
+class AnswerLost(RuntimeError):
+    """The reviewer gave an answer, or may have, that did not arrive here: it may have been a rejection."""
+
+
 def provider_reviewer(provider: providers.Provider, timeout_s: int = 300) -> Reviewer:
     """A Stage B provider as reviewer: no tools, an empty scratch directory, structured output."""
     def call(packet: dict) -> dict:
-        with tempfile.TemporaryDirectory(prefix="stage-c-review-") as scratch:
+        scratch = tempfile.mkdtemp(prefix="stage-c-review-")
+        try:
             result = provider.run(REVIEW_PROMPT + json.dumps(packet), REVIEW_SCHEMA, cwd=scratch,
                                   timeout_s=timeout_s, max_turns=1)
+        finally:   # not TemporaryDirectory: in Python 3.12.15 it recurses until RecursionError here, and the answer is gone
+            shutil.rmtree(scratch, ignore_errors=True)
         if not result.ok:
-            raise RuntimeError(f"{result.provider}: {result.health.value}: {result.error or ''}")
+            raise (AnswerLost if result.answer_lost or result.output is not None else RuntimeError)(
+                f"{result.provider}: {result.health.value}: {result.error or ''}")
         return result.output
     return call
 
@@ -1268,7 +1281,7 @@ def _pytest_passed(summary: str) -> bool:
     return bool(_PYTEST_PASSED.search(summary)) and not _PYTEST_FAILED.search(summary)
 
 
-def launcher_checks(repo: str, timeout_s: int = 1200, poll_s: float = 5.0, sleep=time.sleep) -> Checks:
+def launcher_checks(repo: str, timeout_s: int = 1700, poll_s: float = 5.0, sleep=time.sleep) -> Checks:
     def call(directory: Path) -> dict:
         try:
             result = _launch(Path(directory).parent, {"kind": "checks", "repo": repo, "timeout_s": timeout_s},

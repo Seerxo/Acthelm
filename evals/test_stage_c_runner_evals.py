@@ -217,8 +217,8 @@ def test_bytes_other_than_the_tested_diff_are_not_reviewed(env):
 def test_only_a_valid_verdict_on_this_fingerprint_counts(env, name, reviewer):
     db, task, diff, _ = _ready(env)
     out = stage_c_runner.review(db, task, diff, reviewer, "claude")
-    # Break caught: a stale, garbled or failed review is read as approval.
-    assert out["outcome"] == "REVIEW_FAILED", name
+    # Break caught: a stale, garbled or failed review is read as approval; an answer that arrived is asked for again.
+    assert out["outcome"] == ("REVIEW_FAILED" if name == "crash" else "REVIEW_ANSWER_LOST"), name
     assert "approval" not in task.context["improvement"] and _stage(task) == "INDEPENDENT_REVIEW"
 
 

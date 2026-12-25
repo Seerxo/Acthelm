@@ -3,6 +3,7 @@ import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
 import yaml
 
 from app import providers, reasoner
@@ -49,6 +50,25 @@ def test_a_remote_run_returns_the_same_result_the_local_cli_would():
         assert RemoteProvider("codex", url, environ={}).health_check()[0] == Health.DISABLED
     finally:
         srv.shutdown()
+
+
+@pytest.mark.parametrize("fail", [
+    UnicodeDecodeError("utf-8", b"x", 0, 1, "cut off"),                                      # raised by the runner, after the CLI ran
+    (0, '{"usage": 5, "structured_output": {"verdict": "REJECT"}}', "")])                    # raised by parsing the answer
+def test_a_claude_run_that_raises_after_an_answer_counts_as_a_lost_answer(fail):
+    """It may have been a rejection."""
+    def runner(*a):
+        if isinstance(fail, Exception):
+            raise fail
+        return fail
+    claude = providers.ClaudeCodeProvider(environ={"CLAUDE_CODE_OAUTH_TOKEN": "a"}, runner=runner)
+    claude.health_check = lambda: (Health.AVAILABLE, None)
+    srv, url = _serve({"claude": claude})
+    try:
+        res = RemoteProvider("claude", url, environ={})._run("p", {"required": ["verdict"]}, cwd="/", timeout_s=5, max_turns=1)
+    finally:
+        srv.shutdown()
+    assert res.output is None and res.answer_lost is True
 
 
 def test_an_unreachable_reasoner_is_capacity_not_a_task_failure():

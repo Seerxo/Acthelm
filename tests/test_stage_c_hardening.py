@@ -585,6 +585,100 @@ def test_codex_final_message_comes_from_the_event_stream(tmp_path):
     assert r.ok and r.output == {"verdict": "REJECT", "fingerprint": "f", "findings": ["looks fine"]}
 
 
+FAILED = json.dumps({"type": "turn.failed", "error": {"message": "stream disconnected"}})
+
+
+@pytest.mark.parametrize("code,after,leak", [(None, "", False), (0, FAILED, False), (1, "", False), (0, "", True)],
+                         ids=["killed at the timeout", "turn failed after it", "exit code", "withheld for a credential"])
+@pytest.mark.parametrize("said", [True, False])
+def test_codex_says_when_it_had_an_answer_that_it_does_not_return(tmp_path, code, after, leak, said):
+    """A finished review that ends badly may be a rejection, also when its last message is not a verdict."""
+    message = _review_json([REFRESH_TOKEN if leak else "why"]) if said else ("Looking at `def f() {`. " + (REFRESH_TOKEN if leak else ""))
+    p, _ = _codex(tmp_path, lambda *a: (code, _final_event(message) + "\n" + after, ""))
+    r = p.run("review", stage_c_runner.REVIEW_SCHEMA, cwd="/tmp", timeout_s=5, max_turns=1)
+    assert r.output is None and r.answer_lost
+
+
+@pytest.mark.parametrize("exc,lost", [(OSError("no such file"), False), (UnicodeDecodeError("utf-8", b"x", 0, 1, "bad"), True)])
+def test_codex_output_that_could_not_be_read_may_have_held_an_answer(tmp_path, exc, lost):
+    def run(*a):
+        raise exc
+    r = _codex(tmp_path, run)[0].run("review", stage_c_runner.REVIEW_SCHEMA, cwd="/tmp", timeout_s=5, max_turns=1)
+    assert r.output is None and r.answer_lost is lost
+
+
+@pytest.mark.parametrize("line", [_final_event('{"verdict": "REJECT", "findings": ["why"]}')[:-20],
+                                  _final_event('Here it is:\n```json\n{"verdict": "REJECT"}\n```')], ids=["cut off", "fenced"])
+def test_codex_answer_in_an_unusual_shape_still_counts_as_given(tmp_path, line):
+    r = _codex(tmp_path, lambda *a: (None, line, ""))[0].run("review", stage_c_runner.REVIEW_SCHEMA, cwd="/tmp", timeout_s=5, max_turns=1)
+    assert r.output is None and r.answer_lost
+
+
+def test_codex_answer_survives_as_lost_when_the_cleanup_raises(tmp_path, monkeypatch):
+    from app import providers
+
+    def broken(d):
+        raise RuntimeError("cleanup")
+    monkeypatch.setattr(providers, "_cleanup_codex_run", broken)
+    r = _codex(tmp_path, _answers(_review_json(["why"])))[0].run("review", stage_c_runner.REVIEW_SCHEMA, cwd="/tmp", timeout_s=5, max_turns=1)
+    assert r.output is None and r.answer_lost and r.error == providers.CODEX_UNGUARDED
+
+
+def test_codex_answer_withheld_by_a_failed_cleanup_is_reported_as_lost(tmp_path, monkeypatch):
+    from app import providers
+    p, _ = _codex(tmp_path, _answers(_review_json(["why"])))
+    real = providers._cleanup_codex_run
+    monkeypatch.setattr(providers, "_cleanup_codex_run", lambda d: real(d) or "cleanup failed")
+    r = p.run("review", stage_c_runner.REVIEW_SCHEMA, cwd="/tmp", timeout_s=5, max_turns=1)
+    assert r.output is None and r.answer_lost
+
+
+def test_codex_answer_after_a_retry_that_succeeded_counts(tmp_path):
+    retry, done = json.dumps({"type": "error", "message": "Reconnecting... 1/5"}), json.dumps({"type": "turn.completed"})
+    for events, ok in (([retry, _final_event(_review_json(["why"])), done], True), ([FAILED, _final_event(_review_json(["why"])), done], False),
+                       ([_final_event(_review_json(["why"])), retry], False)):
+        r = _codex(tmp_path, lambda *a: (0, "\n".join(events), ""))[0].run("review", stage_c_runner.REVIEW_SCHEMA, cwd="/tmp", timeout_s=5,
+                                                                          max_turns=1)
+        assert r.ok is ok and r.answer_lost is not ok
+
+
+@pytest.mark.parametrize("schema", ["review", "worker"])
+@pytest.mark.parametrize("message", ["You've hit your usage limit", "401 Unauthorized", "something else", "Reconnecting... 1/5 (usage limit reached)"])
+def test_codex_answer_beside_any_other_error_is_refused(tmp_path, message, schema):
+    """Only a reconnect that succeeded is no error; a quota, login or unknown error refuses the answer wherever it stands."""
+    from app import providers
+    error, done = json.dumps({"type": "error", "message": message}), json.dumps({"type": "turn.completed"})
+    retry = json.dumps({"type": "error", "message": "Reconnecting... 2/5"})
+    answer = _final_event(_review_json(["why"]) if schema == "review" else '{"ok": 1}')
+    shape = stage_c_runner.REVIEW_SCHEMA if schema == "review" else {"type": "object"}
+    for events in ([error, answer, done], [answer, error, done], [answer, error, answer, done], [error, retry, answer, done]):
+        r = _codex(tmp_path, lambda *a: (0, "\n".join(events), ""))[0].run("x", shape, cwd="/tmp", timeout_s=5, max_turns=1)
+        assert not r.ok and r.output is None and r.error
+        assert r.health == (providers.Health.QUOTA_EXHAUSTED if "limit" in message else r.health)
+
+
+@pytest.mark.parametrize("between", ["", json.dumps({"type": "error", "message": "Reconnecting... 1/5"})])
+def test_codex_with_two_different_verdicts_returns_neither(tmp_path, between):
+    """A rejection before a reconnect must not be replaced by the approval after it; the same one twice is one."""
+    def run(second):
+        events = [_final_event(_review_json(["why"])), between, _final_event(second), json.dumps({"type": "turn.completed"})]
+        return _codex(tmp_path, lambda *a: (0, "\n".join(events), ""))[0].run("review", stage_c_runner.REVIEW_SCHEMA, cwd="/tmp",
+                                                                              timeout_s=5, max_turns=1)
+    changed = run(json.dumps({"verdict": "APPROVE", "fingerprint": "f", "findings": []}))
+    assert changed.output is None and changed.answer_lost
+    without = run('{"ok": 1}')
+    assert without.output is None and without.answer_lost
+    assert run(_review_json(["why"])).output["verdict"] == "REJECT"
+
+
+@pytest.mark.parametrize("event_", [{"type": "turn.failed", "error": {"message": "Reconnecting... 5/5"}},
+                                    {"type": "error", "message": "Reconnecting... 1/5000"}], ids=["failed-turn", "number"])
+def test_codex_what_only_looks_like_a_reconnect_refuses_the_answer(tmp_path, event_):
+    events = [json.dumps(event_), _final_event(_review_json(["why"])), json.dumps({"type": "turn.completed"})]
+    r = _codex(tmp_path, lambda *a: (0, "\n".join(events), ""))[0].run("x", stage_c_runner.REVIEW_SCHEMA, cwd="/tmp", timeout_s=5, max_turns=1)
+    assert not r.ok and r.output is None and r.answer_lost
+
+
 def _escaped(text: str) -> str:
     return "".join(f"\\u{ord(c):04x}" for c in text)
 
@@ -887,7 +981,7 @@ def test_a_codex_leak_reaches_review_only_as_the_fixed_refusal(tmp_path, where):
     p, _ = _codex(tmp_path, _answers(final, events, err))
     p.health_check = lambda: (providers.Health.AVAILABLE, None)
     out = stage_c_runner.review(db, task, diff, stage_c_runner.provider_reviewer(p), "codex")
-    assert out["outcome"] == "REVIEW_FAILED" and providers.CODEX_LEAK in out["detail"]
+    assert out["outcome"] == "REVIEW_ANSWER_LOST" and providers.CODEX_LEAK in out["detail"]   # its verdict was withheld
     assert REFRESH_TOKEN[10:40] not in json.dumps(task.context) and "findings" not in out
 
 

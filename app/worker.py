@@ -45,7 +45,7 @@ BACKOFF = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=30))
 # worker (container restart, OOM). Saved results resume finalization; otherwise the task is requeued.
 STALE_AFTER = timedelta(seconds=RUN_TIMEOUT_S + 300)
 # A tick that makes no progress this long is a hang: exit so docker restarts the worker (app/liveness.py).
-# Longer than the longest legitimate tick (a Stage C attempt may hold one for up to an hour).
+# Longer than the longest legitimate tick (a Stage C attempt may hold one for up to stage_c_worker.RUN_WINDOW).
 HANG_EXIT_S = float(os.environ.get("WORKER_HANG_EXIT_S", "7200"))
 RESULT_CLAIM_TTL = timedelta(minutes=5)
 MAX_RESULT_FINALIZATIONS = 3
@@ -365,7 +365,7 @@ def release_external_waits(db: Session, specs: dict) -> list[str]:
                 continue
             condition, since = parsed
             reason, _ = _admission_gate(db, task, specs, require_ready=False)
-            if reason is not None:
+            if reason is not None or stage_c_worker.review_answer_lost(db, task):      # that is the founder's decision
                 continue
             project = db.get(models.Project, task.project_id) if task.project_id else None
             if project and project.status != enums.ProjectStatus.ACTIVE:
@@ -435,7 +435,7 @@ def release_dependency_waits(db: Session) -> list[str]:
             .execution_options(populate_existing=True)).all()
         for task in parked:
             ctx = task.context if isinstance(task.context, dict) else {}
-            if ctx.get("release_on_dependencies") is not True:
+            if ctx.get("release_on_dependencies") is not True or stage_c_worker.review_answer_lost(db, task):
                 continue
             project = db.get(models.Project, task.project_id) if task.project_id else None
             if project and project.status != enums.ProjectStatus.ACTIVE:
@@ -737,7 +737,7 @@ def recover_stale(db: Session, specs: dict | None = None) -> list[str]:
         models.AgentRun.status == enums.AgentRunStatus.STARTED,
         models.AgentRun.provider.in_(WORKER_PROVIDERS))).scalars().all()
     for run in runs:
-        run_cutoff = _now() - timedelta(hours=1) if (run.tool_calls or {}).get("stage_c") else cutoff
+        run_cutoff = _now() - stage_c_worker.RUN_WINDOW if (run.tool_calls or {}).get("stage_c") else cutoff
         if _aware(run.started_at) > run_cutoff:
             continue
         if not (run.tool_calls or {}).get("stage_c") and "result_checkpoint" in (run.tool_calls or {}):

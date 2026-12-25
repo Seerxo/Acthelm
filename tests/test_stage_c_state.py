@@ -881,3 +881,14 @@ def test_an_attempt_already_running_is_not_stopped_by_a_revoke_current_behaviour
     t.status = enums.TaskStatus.READY
     s.commit()
     assert worker._eligible(s, t, SPECS)[0] == "stage_c_authorization_missing"
+
+
+def test_a_lost_review_answer_has_its_own_outcome_and_failure_code(env, monkeypatch):
+    heartbeat(monkeypatch)
+    with db(env) as s:
+        green(s)
+        control.issue_standing(s, [PATH], SHA, founder=FID)
+        task(s, status=enums.TaskStatus.BLOCKED, history=[h("INDEPENDENT_REVIEW")], error=stage_c_worker.REVIEW_ANSWER_LOST_TEXT,
+             run_status=enums.AgentRunStatus.FAILED, tool_calls={"stage_c": True, "outcome": "REVIEW_ANSWER_LOST"})
+    out = get(env)
+    assert out["tasks"][0]["failure_category"] == out["tasks"][0]["last_outcome"] == "REVIEW_ANSWER_LOST"

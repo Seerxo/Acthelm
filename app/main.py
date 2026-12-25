@@ -760,10 +760,13 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     db.refresh(task, with_for_update=True)
     if task.status in _FOUNDER_ONLY_TASK_STATES:
         who = approval_identity.require_founder(request)  # a closed or reviewed task is changed by the founder only
+    if ((task.error or "").startswith(stage_c_worker.REVIEW_ANSWER_LOST) or body.status == enums.TaskStatus.READY) \
+            and stage_c_worker.review_answer_lost(db, task):
+        who = approval_identity.require_founder(request)  # so is one whose lost review answer may have been a rejection
     # Worker-recorded error markers are facts: a status caller may neither write one nor overwrite one (erasing a
     # "PR closed" marker would turn a closed PR's task back into a retryable repair).
     reserved = (stage_c_worker.REPAIR_INTERRUPTED, stage_c_worker.JOB_UNFINISHED, stage_c_ci.MERGE_NOT_RECORDED,
-                stage_c_worker.PR_CLOSED, "PR_FAILED", "superseded:")
+                stage_c_worker.PR_CLOSED, stage_c_worker.REVIEW_ANSWER_LOST, "PR_FAILED", "superseded:")
     if body.error and (body.error.startswith(reserved) or (task.error or "").startswith(reserved)):
         db.rollback()
         raise HTTPException(422, "that error marker is recorded by the worker, not set through the status route")
@@ -955,6 +958,8 @@ def report_run(key: str, body: schemas.RunReport, db: Session = Depends(get_db),
         requeue_refusal = (None if _may_requeue(who) else "only the founder or a host operator may re-queue a task") \
             or (None if who.is_founder or not stage_c_worker.blocked_repair(db, task)
                 else "re-coding a stopped CI repair is the founder's decision") \
+            or (None if who.is_founder or not stage_c_worker.review_answer_lost(db, task)
+                else "a new review after a lost answer is the founder's decision") \
             or worker.ready_refusal(db, task)
 
     before = redact_data(audit.snapshot(task))

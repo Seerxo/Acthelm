@@ -53,6 +53,9 @@ ACCEPTANCE_CHECKS = {"image_build", "egress", "launcher", "permissions", "direct
 RUNTIME_READINESS_KEY = "stage-c-runtime-readiness"
 RUNTIME_READINESS_MAX_AGE = timedelta(minutes=15)
 PUBLICATION_PROBES = 3
+# How long one Stage C attempt can take: the coder, the checks and the reviews at their ceilings with every wait between them
+# (tests/test_coder_launch.py adds them up). Its lease lasts this long, and a run older than this was lost (worker.recover_stale).
+RUN_WINDOW = timedelta(minutes=75)
 PUBLICATION_COOLDOWN = timedelta(minutes=5)
 
 
@@ -187,7 +190,8 @@ def recover_interrupted(db, task, run):
     """A Stage C run whose worker died (restart, crash, disarm) is an infrastructure interruption,
     not a coding failure: no retry is spent, nothing is published, no model is called and no job
     artifact is deleted. Before review the attempt is ABANDONED (its bytes and base are unproven);
-    only an exact tested fingerprint at INDEPENDENT_REVIEW may resume, because review() re-checks it.
+    only an exact tested fingerprint at INDEPENDENT_REVIEW may resume, because review() re-checks it, and
+    only if the reviewer was not asked yet or its approval is recorded: else the task is BLOCKED (REVIEW_ANSWER_LOST).
     A CI repair of an already published PR is never abandoned: it is BLOCKED (REPAIR_INTERRUPTED) with
     its PR still reconciled, and nothing is re-coded until the founder decides."""
     from app import worker
@@ -200,7 +204,9 @@ def recover_interrupted(db, task, run):
     stage = imp.get("stage")
     history = imp.get("history") or []
     task.error = run.error
-    if stage in (None, "INDEPENDENT_REVIEW"):
+    if stage == "INDEPENDENT_REVIEW" and run.tool_calls.get("reviewer_asked") and not stage_c_runner.approved_review(db, task):
+        task.status, task.error = enums.TaskStatus.BLOCKED, REVIEW_ANSWER_LOST_TEXT
+    elif stage in (None, "INDEPENDENT_REVIEW"):
         task.status = enums.TaskStatus.READY
     elif stage in ("PR_OPEN", "CI", "READY_TO_MERGE", "MERGED", "VERIFYING"):
         task.status = enums.TaskStatus.REVIEW  # published: reconcile() owns it, never abandon a PR
@@ -232,6 +238,27 @@ def recover_interrupted(db, task, run):
 
 
 JOB_UNFINISHED = "STAGE_C_JOB_UNFINISHED:"
+REVIEW_ANSWER_LOST = "REVIEW_ANSWER_LOST:"
+REVIEW_ANSWER_LOST_TEXT = (
+    f"{REVIEW_ANSWER_LOST} the reviewer was asked about this change, but no usable answer was recorded. It may have been a "
+    "rejection, so the reviewer is not asked again automatically and nothing from this attempt was published. Only the "
+    "founder can continue: Mark READY has the same change reviewed again, and needs a coding authorization that is still "
+    "valid (give a new one first if it was used or has expired). Otherwise leave the task blocked; nothing more happens to it.")
+
+
+def review_answer_lost(db, task) -> bool:
+    """The tested change waits for a review whose answer was lost: asking again is the founder's decision. The task's marker
+    says so, or its latest Stage C run: someone may have changed the task while the reviewer was answering, and the worker then
+    leaves the task as it is. A run whose reviewer gave no answer (REVIEW_FAILED) lost none."""
+    imp = (task.context if isinstance(task.context, dict) else {}).get("improvement")
+    if not isinstance(imp, dict) or imp.get("stage") != "INDEPENDENT_REVIEW":
+        return False
+    if (task.error or "").startswith(REVIEW_ANSWER_LOST):
+        return True
+    last = next((c for c in db.scalars(select(models.AgentRun.tool_calls).where(models.AgentRun.task_id == task.id)
+                                       .order_by(models.AgentRun.id.desc())) if isinstance(c, dict) and c.get("stage_c")), {})
+    return (last.get("reviewer_asked") is True and last.get("outcome") != "REVIEW_FAILED"
+            and not stage_c_runner.approved_review(db, task))
 
 
 def unfinished_job(task) -> bool:
@@ -304,7 +331,7 @@ def execute(db, task, spec, usable):
         nonlocal calls
         calls += int(started)
         db.commit()  # the founder's takeover waits until the coder process has started
-    calls, out = 0, {"outcome": "FAILED"}
+    calls, asked, out = 0, False, {"outcome": "FAILED"}
     try:
         repository = f"https://github.com/{REPOSITORY}.git"
         # Task branches go to the configured publish fork (B5: the agent only reads REPOSITORY), else REPOSITORY.
@@ -357,7 +384,7 @@ def execute(db, task, spec, usable):
                     sleep=wait, before_enqueue=before_coder_enqueue, after_start=after_coder_start)
                 out = stage_c_runner.run(db, task, job, coder_call,
                                         stage_c_runner.launcher_checks("sez-company", sleep=wait), jobs_root(),
-                                        ttl=timedelta(hours=1), before_write=before_task_write)
+                                        ttl=RUN_WINDOW, before_write=before_task_write)
                 if out["outcome"] == "OWNER_CHANGED":
                     raise PublishedPRRefused(out["detail"])
             if (out["outcome"] == "READY_FOR_REVIEW" and reviewer is None
@@ -375,8 +402,12 @@ def execute(db, task, spec, usable):
                     else:
                         reviewer_call = stage_c_runner.provider_reviewer(reviewer)
                         def review(packet):
-                            nonlocal calls
-                            calls += 1
+                            nonlocal calls, asked
+                            calls, asked = calls + 1, True
+                            # Committed before the question: a worker that dies from here on leaves a run that says an
+                            # answer may exist (recover_interrupted).
+                            run.tool_calls = {**run.tool_calls, "reviewer_asked": True}
+                            db.commit()
                             return reviewer_call(packet)
                         out = stage_c_runner.review(db, task, diff, review, reviewer.name,
                                                     before_write=before_task_write)
@@ -436,6 +467,8 @@ def execute(db, task, spec, usable):
     run.estimated_cost_usd = 0
     run.tool_calls = {"stage_c": True, "model_calls": calls, "outcome": outcome,
                       "company_os_git_sha": os.environ.get("COMPANY_OS_GIT_SHA")}
+    if asked:                # kept: the task may have been changed meanwhile, and then does not say it (review_answer_lost)
+        run.tool_calls["reviewer_asked"] = True
     if out.get("privacy"):   # categories, paths and line numbers only; never the matched text
         run.tool_calls["privacy"] = out["privacy"]
     if outcome == "CODER_FAILED":
@@ -446,6 +479,7 @@ def execute(db, task, spec, usable):
         run.tool_calls["failure_class"] = "LAUNCHER"
     capacity = (run.tool_calls["failure_class"] if outcome == "CODER_FAILED" else
                 providers.classify(out.get("detail", "")).value)
+    # REVIEW_ANSWER_LOST is never a capacity failure, whatever its text says: that would make the task READY again.
     capacity_failure = outcome in ("CODER_FAILED", "REVIEW_FAILED") and capacity in {
         providers.Health.AUTH_REQUIRED.value, providers.Health.QUOTA_EXHAUSTED.value, providers.Health.RATE_LIMITED.value}
     if capacity_failure:
@@ -531,6 +565,8 @@ def execute(db, task, spec, usable):
             task.retry_count += 1   # the attempt was spent; the block keeps the next one from repeating it
             task.status = enums.TaskStatus.BLOCKED
             task.error = "CHECKS_REPEATED: the same tests failed in consecutive attempts; see the task's failures"
+        elif owns_attempt and outcome == "REVIEW_ANSWER_LOST":
+            task.status, task.error = enums.TaskStatus.BLOCKED, REVIEW_ANSWER_LOST_TEXT   # no retry, no other reviewer
         elif owns_attempt and outcome in ("RUNTIME_ERROR", "PR_FAILED", "PUSH_FAILED", "DRIFT", "LEASE_LOST",
                                           stage_c_runner.PRIVACY_BLOCKED, stage_c_runner.PRIVACY_ERROR):
             task.status, task.error = enums.TaskStatus.BLOCKED, outcome
