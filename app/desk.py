@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import median
 
 from sqlalchemy import String, cast, func, inspect, or_, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 import yaml
@@ -56,7 +57,7 @@ def _clean(text, limit: int | None = None) -> str | None:
 
 
 def _encodable(value):
-    """The same value, with a text UTF-8 cannot carry (a lone surrogate, which JSON in the database can hold)
+    """The same value, with a text UTF-8 cannot carry (a lone surrogate, which JSON in the ledger or the database can hold)
     written as its escape. One such text would otherwise fail the whole answer. NaN and Infinity need nothing: they are sent as null."""
     if isinstance(value, dict):
         return {_encodable(k): _encodable(v) for k, v in value.items()}
@@ -271,7 +272,7 @@ def provider_health(w: dict, now: datetime) -> dict[str, str]:
 def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
               now: datetime | None = None, affected: dict | None = None,
               reconciler: dict | None = None, notifications=(),
-              recovery_events=(), backup_verified: bool = False) -> list[dict]:
+              recovery_events=(), backup_verified: bool = False, merge_attention=()) -> list[dict]:
     now = now or datetime.now(timezone.utc)
     items = []
 
@@ -298,6 +299,9 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
                 "Telegram may have accepted this alert; automatic retries are stopped to avoid duplicates.",
                 "notification", n.attempted_at, f"event {n.event_id} · {n.delivery_status}",
                 "Inspect the event and retry with verified founder identity if needed", "activity")
+    for m in merge_attention:   # _merge_attention: unrevoked tokens, unsettled merges, main
+        add("SECURITY", m.get("level", "critical"), m["title"], m["why"], m["task"], m.get("since"), m["kind"], m["action"],
+            "tasks" if m["task"] else "approvals", m["task"])      # its answer (acknowledge, accept) is on Approvals
     for event in recovery_events:
         pending = event.notify_reason == "recovery delivery pending"
         add("SECURITY", "critical", "Recovery alert delivery needs review",
@@ -488,6 +492,29 @@ def _code_files() -> dict:
         return {}
 
 
+def _merge_item(item: dict) -> dict:
+    """One item with values the answer can always carry: the merge host or the worker wrote what is quoted in it."""
+    from app import main_watch
+    item = main_watch.plain(item, 1)
+    try:
+        datetime.fromisoformat(item.get("since"))
+    except (TypeError, ValueError):
+        item["since"] = None
+    return item
+
+
+def _merge_attention(db: Session) -> list[dict]:
+    from app import main_watch, stage_c_merge_view   # imported here: it imports the Stage C modules
+    # main_watch reads the ledger only: rows a compromised worker erased or wrote cannot hide its warnings (blocker B).
+    ledger = [_merge_item(i) for i in main_watch.attention()]
+    try:
+        return ledger + [_merge_item(i) for i in stage_c_merge_view.attention(db)]
+    except (TypeError, ValueError, AttributeError, KeyError, RecursionError, SQLAlchemyError) as exc:       # malformed rows never take the ledger's warnings down
+        db.rollback()                                                      # a value PostgreSQL refuses ends the transaction
+        return ledger + [{"task": None, "kind": "merge_outcome", "title": "The merge records in the database are malformed",
+                          "why": type(exc).__name__, "since": None, "action": "Check the stage-c-merge rows of control_state"}]
+
+
 def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
     agents = list(db.execute(select(models.Agent).where(
         models.Agent.key.in_(specs)
@@ -650,6 +677,7 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
                                notifications=notification_attention,
                                recovery_events=recovery_attention,
                                backup_verified=company_backup_verified,
+                               merge_attention=_merge_attention(db),
                                affected={i.key: " · ".join(x for x in (
                                    (unit_by_id.get(service_by_id[i.service_id].business_unit_id).name
                                     if i.service_id in service_by_id

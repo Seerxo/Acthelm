@@ -29,7 +29,7 @@ Stage C's pre-push privacy gate is a separate publication control, not release a
 outgoing history and public text before a fork push or missing-PR creation, with fail-closed errors
 and exact-SHA binding (`app/stage_c_runner.py`, `tests/test_stage_c_privacy_gate.py`). Its overlap
 thresholds and residual limits are documented in [SECURITY.md](../../SECURITY.md#security-layers-are-separate).
-Stage C never merges or deploys; auto-merge remains off. This gate changes none of the signing rules below.
+Stage C never deploys, and merges only a head the founder authorized in the Desk (off by default); auto-merge remains off. This gate changes none of the signing rules below.
 
 ## Keys and when the founder is involved
 

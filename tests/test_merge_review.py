@@ -319,6 +319,37 @@ def test_only_a_request_that_reached_no_model_counts_as_not_answered(error, lost
     assert isinstance(failed.value, stage_c_runner.AnswerLost) is lost
 
 
+def _listed(tmp_path):
+    """The runbook's command, on this ledger."""
+    import re
+    import subprocess
+    from pathlib import Path
+    runbook = (Path(__file__).resolve().parents[1] / "docs/runbooks/stage-c-merge-app.md").read_text()
+    command = re.search(r"`sudo (grep -rlE [^`]*)`", runbook)[1].replace("/var/lib/acthelm-merge-authority", str(tmp_path))
+    return subprocess.run(command, shell=True, capture_output=True, text=True).stdout.split()
+
+
+@pytest.mark.parametrize("claude,codex", [("APPROVE", "APPROVE"), ("REJECT", "APPROVE"), ("APPROVE", "REJECT")])
+def test_the_runbooks_list_names_a_review_only_while_it_runs(task, tmp_path, monkeypatch, claude, codex):
+    _restart(monkeypatch)
+    during = []
+
+    def ask(verdict):
+        return lambda p: during.append(_listed(tmp_path)) or {"verdict": verdict, "fingerprint": p["fingerprint"]}
+    _obtain(task, ask(claude), ask(codex))
+    assert all(len(names) == 1 for names in during) and during and _listed(tmp_path) == []
+
+
+def test_the_runbooks_list_is_empty_again_after_a_kept_rejection_is_written(task, tmp_path, monkeypatch):
+    _restart(monkeypatch)
+    with monkeypatch.context() as m, pytest.raises(merge_authority.Unavailable):
+        m.setattr(merge_authority, "write_review", lambda *a: (_ for _ in ()).throw(merge_authority.Unavailable("disk full")))
+        _obtain(task, _says("REJECT"), _says("APPROVE"))
+    assert len(_listed(tmp_path)) == 1
+    merge_review.write_kept()
+    assert _listed(tmp_path) == [] and merge_review.denial(task, 7, HEAD) == "merge_review_rejected"
+
+
 def test_a_verdict_counts_when_only_its_closing_note_fails(task, monkeypatch):
     _restart(monkeypatch)
     real, writes = merge_authority.write_try, []

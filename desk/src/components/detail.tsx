@@ -19,6 +19,7 @@ import {
   AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
 } from "@/components/ui/alert-dialog"
 import { ErrorBoundary } from "@/components/error-boundary"
+import { MergePanel } from "@/pages/merge"
 import { checkAgentDetail, checkTaskDetail } from "@/lib/validate"
 import { canOfferReady, isCodeWrite, readyNote } from "@/lib/ready"
 import { AuthorizeStageC, MarkReady } from "@/components/controls"
@@ -175,6 +176,7 @@ function TaskBody({ t }: { t: TaskDetail }) {
   return (
     <div className="grid min-w-0 grid-cols-1 gap-6">
       <StandsNow t={t} />
+      <MergePanel taskKey={t.key} status={t.status} context={t.context} />
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted-foreground">
         <Tag tone={priorityTone(t.priority)}>{t.priority}</Tag>
         <span>{t.risk.toLowerCase()} risk</span>
@@ -348,7 +350,7 @@ export function DetailSheet() {
       <SheetContent side={narrow ? "bottom" : "right"}
         className={narrow ? "max-h-[88dvh] overflow-y-auto rounded-t-2xl" : "overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl"}
         onCloseAutoFocus={returnFocus}>
-        <SheetHeader className="sticky top-0 z-10 gap-1 border-b bg-popover/95 px-5 pt-5 pb-4 backdrop-blur-xl">
+        <SheetHeader className="sticky top-0 z-20 gap-1 border-b bg-popover/95 px-5 pt-5 pb-4 backdrop-blur-xl">
           <SheetDescription className="flex items-center gap-1.5 font-mono text-xs">{(body?.kind ?? detail?.kind) === "agent" ? "Agent · " : ""}{key}
             {key && <CopyKey value={key} />}</SheetDescription>
           <SheetTitle className="pr-6 text-[17px] leading-snug font-semibold tracking-tight">{title}</SheetTitle>

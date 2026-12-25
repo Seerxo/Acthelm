@@ -40,7 +40,8 @@ production claims here.
   changes that tag. (`desk/vite.config.ts`.)
 - **Now:** the committed page does not match `desk/src`, since before release #17, so `frontend-tests` is already red, and it stays
   red until a release commits a page that matches. No pull request can pass its checks before that: no code task may be
-  authorized. The production image is not affected (the `Dockerfile` builds its own page).
+  authorized. The production image is not affected (the `Dockerfile` builds its own page). The merge host
+  requires that check too, so no merge from the Desk is possible meanwhile.
 
 ## FACT-04 · Host names and host-installed controls
 

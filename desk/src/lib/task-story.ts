@@ -2,7 +2,7 @@
 // status, owner, timestamps, error, supervisor verdict and dependencies; nothing is invented and nothing is promoted
 // (REVIEW is never "done", queued is never "running", a missing reason says it is missing).
 import type { TaskDetail, TaskRow, Tone } from "./api"
-import { isCodeWrite, prEnded, reviewLost, stoppedMerged, stoppedWithPr } from "./ready.ts"
+import { improvementStage, isCodeWrite, prEnded, reviewLost, stoppedMerged, stoppedWithPr } from "./ready.ts"
 
 /** Founder-facing groups, in the order the Work page shows them. */
 export type Group = "attention" | "running" | "review" | "next" | "waiting" | "backlog" | "closed"
@@ -60,6 +60,17 @@ export interface Story {
   founder: ("approve" | "assign" | "follow-up")[]
 }
 
+/** A published code task stays in REVIEW until its end; what it waits for is its Stage C stage. [now, next] */
+const CODE_REVIEW: Record<string, [string, string]> = {
+  PR_OPEN: ["The pull request is open", "CI runs on it. If GitHub asks for it, approve the workflow run on the pull request."],
+  CI: ["CI is judging the pull request", "Green CI makes it ready to merge; a failure is repaired at most twice, each time under a Stage C authorization. If GitHub asks for it, approve the workflow run on the pull request."],
+  READY_TO_MERGE: ["CI passed. Not merged yet", "The Merge panel below says what it waits for: the merge host, your authorization, or an earlier merge call."],
+  MERGED: ["Merged. Not in production yet", "It is verified after a release that contains the merge is live and CI on main passed."],
+  VERIFYING: ["Live in production; the verification is being recorded", "Nothing to do."],
+  MEASURED: ["Finished: merged, live and verified", "Nothing further."],
+  ABANDONED: ["Ended; no merge is recorded here", "Do not reopen its pull request: a merge call made before may still complete, and Needs you then shows it. The same request can be made again as a new task."],
+}
+
 /** The founder-facing explanation of a task, from its detail record. */
 export function story(t: TaskDetail, opts: { paused?: boolean } = {}): Story {
   const waitingOn = t.dependencies.filter(d => d.status !== "DONE")
@@ -75,11 +86,13 @@ export function story(t: TaskDetail, opts: { paused?: boolean } = {}): Story {
     : null
   const tone: Tone = stopped ? "danger" : ["WAITING_APPROVAL", "WAITING_EXTERNAL", "REVIEW"].includes(t.status) ? "warning"
     : t.status === "IN_PROGRESS" ? "info" : "neutral"
+  const review = t.status === "REVIEW" ? CODE_REVIEW[improvementStage(t.context) ?? ""] : undefined
   const again = isCodeWrite(t) && t.status === "READY" && lastRun !== undefined
-  const now = t.status === "BLOCKED" ? "Stopped. It will not continue on its own"
+  const now = review ? review[0] : t.status === "BLOCKED" ? "Stopped. It will not continue on its own"
     : t.status === "FAILED" ? "Failed. It will not retry on its own"
     : nextLine({ status: t.status, agent: t.assigned_agent }, { paused: opts.paused })
-  const next = prEnded(t) === "closed" ? "Its pull request is closed, so this task is over. The same request can be made again as a new task."
+  const next = review ? review[1]
+    : prEnded(t) === "closed" ? "Its pull request is closed, so this task is over. The same request can be made again as a new task."
     : prEnded(t) === "merged" ? "Review that merge on GitHub and revert it there if it is unwanted. This task runs no more code; the same request can be made again as a new task."
     : stoppedMerged(t) === "ci" ? "Its change is merged, and CI then failed on main: repair or revert it on GitHub. This task runs no more code; the same request can be made again as a new task."
     : stoppedMerged(t) === "other" ? "Its change is merged. This task runs no more code; repair or revert the change on GitHub if it is needed."

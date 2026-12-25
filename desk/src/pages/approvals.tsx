@@ -1,13 +1,14 @@
 // The founder's one decision inbox. First the approvals the Desk can decide here (POST /approvals/{key}); then every
 // other thing that needs the founder (needs_you), each with the place it is resolved. Opening never approves; HIGH and
 // CRITICAL grants need the verified founder session (the API refuses others) and a typed confirmation.
+import { mainBaseline, mainCall, mainChange } from "@/lib/merge"
 import { CircleCheck, ShieldAlert } from "lucide-react"
 import type { Approval, Need, Tone } from "@/lib/api"
 import { ago, humanize, humanizeTokens, when } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { useData, useDesk } from "@/state"
 import { Dot, EmptyState, Facts, PageHeader, Panel, PanelRow, FigureStrip, Status } from "@/components/desk"
-import { ApprovalDecision, HIGH_RISK, RetryDelivery } from "@/components/controls"
+import { AnswerMainWatch, ApprovalDecision, HIGH_RISK, RetryDelivery } from "@/components/controls"
 import { needAction, useOpenNeed } from "@/lib/needs"
 import { retryEventId } from "@/lib/needs-pure"
 import { approvalSummary } from "@/lib/approvals"
@@ -56,9 +57,15 @@ function NeedRow({ n }: { n: Need }) {
       </span>}
       trail={<span className="hidden h-8 items-center rounded-md border px-2.5 text-xs font-medium text-foreground sm:inline-flex">{needAction(n)}</span>} />
   )
-  if (retry === null) return row
-  // The retry sits beside the row (a button inside the row's button would be invalid and unreachable).
-  return <div className="flex items-center gap-2 pr-3 max-sm:flex-wrap max-sm:pb-3 max-sm:pl-11"><div className="min-w-0 flex-1 max-sm:-ml-11 max-sm:basis-[calc(100%+2.75rem)]">{row}</div><RetryDelivery eventId={retry} compact /></div>
+  const change = mainChange(n.evidence)
+  const base = mainBaseline(n.evidence)
+  const call = mainCall(n.evidence)
+  const control = retry !== null ? <RetryDelivery key={retry} eventId={retry} compact /> : change !== null || base !== null || call !== null ? <AnswerMainWatch key={n.evidence} change={change} base={base} call={call} /> : null
+  if (control === null) return row
+  // key: the list refreshes under an open dialog; for another commit or event that dialog closes instead of changing its
+  // subject, so what is confirmed is always what was opened.
+  // The control sits beside the row (a button inside the row's button would be invalid and unreachable).
+  return <div className="flex items-center gap-2 pr-3 max-sm:flex-wrap max-sm:pb-3 max-sm:pl-11"><div className="min-w-0 flex-1 max-sm:-ml-11 max-sm:basis-[calc(100%+2.75rem)]">{row}</div>{control}</div>
 }
 
 export function ApprovalsPage() {
@@ -89,7 +96,7 @@ export function ApprovalsPage() {
         {others === null
           ? <Panel title="Also needs you"><PanelRow title="Attention queue not reported" meta="This API version does not report it. Check incidents and system status directly." lead={<Dot tone="warning" />} /></Panel>
           : others.length > 0 && <Panel title="Also needs you" count={others.length} description="Resolved where each item points; nothing here is decided by opening it">
-              {others.map((n, i) => <NeedRow key={`${n.kind}-${n.title}-${i}`} n={n} />)}
+              {others.map((n, i) => <NeedRow key={`${n.kind}-${n.title}-${n.evidence}-${i}`} n={n} />)}
             </Panel>}
       </>}
   </>

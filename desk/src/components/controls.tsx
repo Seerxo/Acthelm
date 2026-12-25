@@ -4,6 +4,7 @@
 import { useState } from "react"
 import { AlertTriangle, Check, Loader2, Pause, Play, RotateCw, ShieldCheck, ShieldOff, X } from "lucide-react"
 import type { Approval } from "@/lib/api"
+import { CALL_SEEN, type MainCall } from "@/lib/merge"
 import { standingRevokeMessage } from "@/lib/stage-c"
 import { acceptancePreview, confirmedGrantRequest, grantPreview, scopeChanged, type GrantPreview } from "@/lib/stage-c-grant"
 import { cn } from "@/lib/utils"
@@ -265,4 +266,28 @@ export function MarkReady({ taskKey, status, codeWrite, note }: { taskKey: strin
     </Confirm>
     {refused && <p role="alert" className="order-last basis-full text-[13px] text-destructive [overflow-wrap:anywhere]">READY not confirmed: {refused}</p>}
   </>
+}
+
+/** The founder's answer to a main-watch warning (Needs you): a commit they reviewed, main's current head as the new
+ *  start, or the outcome of a merge call. It is recorded and cannot be taken back, so the exact commit is shown before it is sent. */
+export function AnswerMainWatch({ change, base, call }: { change: { commit: string; found: number } | null; base: { checked: string; head: string; found: number } | null; call: MainCall | null }) {
+  const { act } = useDesk()
+  const [busy, setBusy] = useState(false)
+  const sha = change?.commit ?? base?.head ?? call?.head ?? ""
+  const send = () => {
+    setBusy(true)
+    void (change !== null ? act("/main-watch/acknowledge", change, `Commit ${sha.slice(0, 12)} acknowledged`)
+      : call !== null ? act("/main-watch/call", call, `PR #${call.pr} acknowledged`)
+      : act("/main-watch/baseline", base, `Head ${sha.slice(0, 12)} accepted`)).finally(() => setBusy(false))
+  }
+  return (
+    <Confirm title={change !== null ? "Acknowledge this commit?" : call !== null ? `Acknowledge the outcome of PR #${call.pr}?` : "Accept this head of main?"} action={base === null ? "Acknowledge" : "Accept head"} onConfirm={send}
+      description={<><p>{change !== null ? "Do this only after you reviewed the commit on GitHub. The warning comes back only if that commit is pushed to main again."
+        : call !== null ? CALL_SEEN[call.outcome]
+        : "Do this only after you reviewed every commit on main since the last checked one. Checks of main go on from this head."}</p>
+        <p className="font-mono text-xs break-all text-foreground">{sha}</p></>}>
+      <Button size="sm" variant="outline" disabled={busy} className="h-8 px-2.5 text-xs">{busy ? <Loader2 className="animate-spin" /> : <Check />}
+        {base === null ? "Acknowledge" : "Accept head"}</Button>
+    </Confirm>
+  )
 }

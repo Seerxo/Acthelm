@@ -132,7 +132,7 @@ def test_a_long_message_says_that_it_was_cut(db):
     main_guard.run(db, GitHub([sha(n) for n in range(31, 0, -1)], {}))     # 30 pushes
     (_, message), = events(db)
     shown, note = message.split(" ... (")
-    whole = "; ".join(f"{sha(n)}: on main without a pull request merged into it (direct push)" for n in range(2, 32))
+    whole = main_guard.APP_MERGE + "; ".join(f"{sha(n)}: on main without a pull request merged into it (direct push)" for n in range(2, 32))
     assert whole.startswith(shown) and note == f"{len(whole) - len(shown)} more characters not shown)"
     assert main_guard.MAX_DETAIL - 60 < len(message) <= main_guard.MAX_DETAIL
     main_guard._record(db, "MAIN_GUARD_DEGRADED", main_guard.enums.Severity.MEDIUM, "t", "x" * main_guard.MAX_DETAIL)
@@ -172,8 +172,22 @@ def test_the_schedule_is_unconditional():
     assert line.split("root", 1)[1].split(">>")[0].strip() == "docker exec company-worker python -m app.main_guard"
 
 
+def test_a_merge_by_the_app_always_alerts(db):
+    """Whatever the database says: a worker can write any row, so none excuses a merge the founder did not make."""
+    head = sha(77)
+    db.add(models.ControlState(key="stage-c-merge-grant:TASK-1", updated_by="t", value={
+        "consumed_at": "2026-12-23T00:00:00Z", "pr_number": 10,
+        "attempt": {"state": "MERGED", "head": head, "merger_login": "acthelm-stagec-merge[bot]"}}))
+    db.commit()
+    main_guard.run(db, GitHub([sha(1)], {}))
+    assert main_guard.run(db, GitHub([sha(2), sha(1)], {10: (sha(2), "acthelm-stagec-merge[bot]")}))["status"] == "ALERT"
+    (_, message), = events(db)
+    assert "merged by acthelm-stagec-merge[bot]" in message and "expected only if you just authorized it" in message
+    assert db.sent == ["MAIN_UNEXPECTED_CHANGE"]
+
+
 def test_an_app_merge_does_not_use_up_the_alert(db, monkeypatch):
-    """Through the real notifier: two merges by a bot and then a direct push are three messages, each head once."""
+    """Through the real notifier: a Desk merge, another one and then a direct push are three messages, each head once."""
     class Telegram:
         configured, sent = True, 0
 

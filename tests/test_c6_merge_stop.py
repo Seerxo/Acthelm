@@ -7,7 +7,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app import control, merge_authority, merge_authority as ledger, models, schemas, stage_c_merge_executor as ex, stage_c_merge_grant as grants
+from app import control, merge_authority, merge_authority as ledger, models, schemas, stage_c_merge_executor as ex, stage_c_merge_grant as grants, stage_c_merge_view as view
 from tests.test_c6_merge import GitHub, _base, _grant, _grant_key, _pg_engine, _run, _tick, host, ready  # noqa: F401 (fixtures)
 from tests.test_emergency_stop import STOP, _stop, _unavailable
 from tests.test_founder_authorization import ASSERT, CALLERS, FID, _c, _founder, env  # noqa: F401 (fixture)
@@ -33,7 +33,8 @@ def test_an_api_start_withdraws_every_unused_grant(host, tmp_path):
     assert not (ledger / f"TASK-0999.{used}.void").exists()                           # its call is on record: left as it is
     _tick(db, gh)
     assert gh.calls == [] and ex.grant_denial(db, task, SHA) == "merge_grant_revoked"
-    assert "Authorize the merge again" in grants._grant_row(db, task.key).value["last_refusal"]["reason"]
+    (item,) = [i for i in view.attention(db) if i["kind"] == "merge_refused"]
+    assert "Authorize the merge again" in item["why"]
     _grant(db, task)
     _tick(db, gh)
     assert len(gh.calls) == 1

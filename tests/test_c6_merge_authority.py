@@ -70,7 +70,7 @@ def test_app_merge_needs_recorded_call(host, tmp_path):
     gh.completes = True
     gh.merge(7, SHA, "someone else holding an App token")
     assert _run(db, task, gh)["outcome"] == "UNRECORDED"
-    assert "improvement.merge_completed" not in _actions(db)
+    assert "improvement.merge_completed" not in _actions(db) and _shown(db)          # shown to the founder
     called.touch()
     row = ex._grant_row(db, task.key)                                                      # another account, named as the App
     row.value = {**row.value, "attempt": {**row.value["attempt"], "merger_login": "intruder"}}

@@ -1,6 +1,6 @@
 """C6: the Stage C merge executor. It merges a READY_TO_MERGE Stage C PR ONLY under the founder's merge authorization for that
 exact head (app/stage_c_merge_grant.py), through the existing merge gate, and records the result the same way scripts/merge-pr does.
-The API gives such an authorization (POST /tasks/{key}/merge); the Desk has no page for it yet.
+The Desk's Merge panel gives such an authorization (POST /tasks/{key}/merge).
 
 Authority (any miss refuses; nothing here widens the founder's merge default):
   0. the merge host's own review of that head, kept in the merge authority ledger (merge_review);
@@ -65,7 +65,7 @@ _USED = ("the merge authority ledger says this authorization was used: the merge
 UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify: it was not written by the API, or the API "
              f"and the merge host have different {GRANT_KEY_ENV} values",
              OTHER_RELEASE: "the merge host does not run the release of the API that signed this authorization. Recreate the "
-             "merge host",
+             "merge host (docs/runbooks/stage-c-merge-app.md, step 6)",
              "merge_authority_unavailable": f"the merge host cannot read the merge authority directory "
              f"({merge_authority.DIR_ENV})", "merge_grant_not_issued": _ALTERED, "merge_grant_revoked": _WITHDRAWN,
              "merge_grant_consumed": _USED,             # a live-looking row (tick skips rows that say spent or revoked)

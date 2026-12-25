@@ -5,7 +5,9 @@ Production is protected by the release gateway, never by this alarm. A GitHub lo
 a person either; this only tells the founder that `main` moved in a way he did not make through a reviewed PR.
 
 Walks `main`'s first-parent chain from the last checked head. Each commit must be the merge (or squash) commit of a
-merged PR whose `merged_by` is the founder; anything else is MAIN_UNEXPECTED_CHANGE (critical, Telegram). When the
+merged PR whose `merged_by` is the founder; anything else is MAIN_UNEXPECTED_CHANGE (critical, Telegram). A merge by the merge
+App is reported too: nothing the worker can read proves the founder authorized it, so it is to be compared
+with the authorization given in the Desk. app/main_watch.py checks it against the merge authority ledger, in the merge host. When the
 check cannot run (no token, GitHub error, history rewritten or too long) it reports MAIN_GUARD_DEGRADED instead of
 staying silent. Read-only on GitHub. Runs in company-worker from host cron:
     docker exec company-worker python -m app.main_guard
@@ -22,6 +24,7 @@ BRANCH = "main"
 FOUNDERS = frozenset({"semihbugrasezer"})
 CHECKPOINT = "main-guard"
 PR_SHOWN_AFTER = 30                             # seconds: GitHub shows a PR as merged shortly after its merge is on main
+APP_MERGE = "A merge by the merge App is expected only if you just authorized it in the Desk. "     # first: a long message is cut
 MAX_DETAIL = 1500                               # characters of a message; a longer one says how much was cut
 MAX_WALK, MAX_PAGES = 50, 10                    # commits per page, pages: branch commits of a merge count too
 
@@ -118,7 +121,7 @@ def run(db, fetch) -> dict:
     if problems:
         _record(db, "MAIN_UNEXPECTED_CHANGE", enums.Severity.HIGH,
                 f"Seerxo/Acthelm main changed outside a founder-merged PR ({len(problems)})",
-                "; ".join(problems),
+                APP_MERGE + "; ".join(problems),
                 condition=f"main:{head}")
     if row is None:
         db.add(models.ControlState(key=CHECKPOINT, value={"head": head}, updated_by="main-guard"))

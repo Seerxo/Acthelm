@@ -5,7 +5,7 @@ import time
 import pytest
 from sqlalchemy import select
 
-from app import merge_authority, merge_review, models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_grant as grants, stage_c_merge_reader as reader
+from app import merge_authority, merge_review, models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_view as view, stage_c_merge_grant as grants, stage_c_merge_reader as reader
 from tests.test_founder_authorization import ASSERT, CALLERS, FID, _c, _founder, env  # noqa: F401 (fixture)
 from tests.test_stage_c_merge_gate import MERGE, SHA, _ready, _same_repository_publishing  # noqa: F401 (fixture)
 from tests.test_c6_merge import (  # noqa: F401 (fixtures)
@@ -125,7 +125,8 @@ def test_a_host_of_another_release_merges_nothing(host, monkeypatch, host_releas
     _tick(db, gh)
     assert gh.calls == [] and ex.grant_denial(db, task, SHA) == "merge_host_other_release"
     assert ex._grant_row(db, task.key).value["consumed_at"] is None                   # nothing is spent
-    assert "Recreate the merge host" in ex._grant_row(db, task.key).value["last_refusal"]["reason"]
+    (item,) = [i for i in view.attention(db) if i["kind"] == "merge_refused"]
+    assert "Recreate the merge host" in item["why"]
     monkeypatch.setenv("COMPANY_OS_GIT_SHA", RELEASE)                                 # recreated: the same grant is used
     _tick(db, gh)
     assert len(gh.calls) == 1

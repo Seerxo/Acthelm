@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app import enums, merge_authority, merge_review, models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_grant as grants, stage_c_merge_reader as reader, stage_c_merge_gate as gate
+from app import desk, enums, merge_authority, merge_review, models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_view as view, stage_c_merge_grant as grants, stage_c_merge_reader as reader, stage_c_merge_gate as gate
 from tests.test_c6_merge_grant import _refused
 from tests.test_founder_authorization import FID, _c, env  # noqa: F401 (fixture)
 from tests.test_stage_c_merge_gate import MERGE, SHA, _ready, _same_repository_publishing  # noqa: F401 (fixture)
@@ -30,7 +30,7 @@ def test_crash_token_survives_settlement(ready, tmp_path):
     db.commit()
     for record in (tmp_path / "authority/host").glob("*.called"):                                 # as if no call had been made
         record.unlink()
-    assert [i["kind"] for i in _shown(db, now=later)] == ["merge_token"]   # still shown after settling
+    assert [i["kind"] for i in _shown(db, now=later)] == ["merge_token", "merge_refused"]   # still shown after settling, with the used-up grant
     _grant(db, task, now=later)                                                          # a new grant replaces the attempt
     assert [i["kind"] for i in _shown(db, now=later)] == ["merge_token"]          # ... and it is still shown
     still = t0 + stage_c_merge_app.TOKEN_MAX_LIFETIME + timedelta(seconds=1)       # GitHub's hour may start later
@@ -341,6 +341,7 @@ def test_crash_points(monkeypatch, tmp_path):
         row.value = live                                                               # the worker undoes the spend
         db.commit()
         assert _tick(db, gh) == [] and gh.calls == [], step
+        assert "uthorize the merge again" in str(_shown(db)) or step not in ("spent", "read")
         row = ex._grant_row(db, task.key)
         row.value = kept
         db.commit()
@@ -411,7 +412,7 @@ def test_malformed_rows(host, monkeypatch, tmp_path):
     _grant(db, task)
     out = _tick(db, gh)                                    # the gate itself refuses while a publication is unreadable
     assert [(o["task"], o["outcome"]) for o in out] == [("TASK-0070", "REFUSED")]
-    assert "TASK-0001 has unreadable" in out[0]["reason"]
+    assert "TASK-0001 has unreadable" in out[0]["reason"] and "TASK-0001 has unreadable" in str(_shown(db))
     _drop_reviews(tmp_path)
     reviewers = {p: lambda packet: {"verdict": "APPROVE", "fingerprint": packet["fingerprint"]} for p in merge_review.PROVIDERS}
     read = lambda n, h: ("e" * 40, "diff")                                                                 # noqa: E731
@@ -426,6 +427,7 @@ def test_malformed_rows(host, monkeypatch, tmp_path):
     db.commit()
     assert [o["outcome"] for o in _tick(db, gh)][-1] == "MERGED" and len(gh.calls) == 1
     assert all(f"{ex.KEY_PREFIX}TASK-000{n}" in str(_shown(db)) for n in (0, 1))
+    assert desk._merge_attention(db)
 
     def full(*a, **k):
         raise merge_authority.Unavailable("disk full")
@@ -451,17 +453,14 @@ def test_a_grant_that_cannot_be_used_is_shown(host, change):
     db.commit()
     for _ in range(2):
         assert _tick(db, gh) == [] and gh.calls == []
-        if change in ("objective", "rejected"):
-            why = grants._grant_row(db, task.key).value["last_refusal"]["reason"]
-        else:
-            (item,) = [i for i in _shown(db) if i["kind"] == "merge_host"]
-            why = item["why"]
+        (item,) = [i for i in _shown(db) if i["kind"] in ("merge_refused", "merge_host")]
         assert ("changed after" if change == "objective" else "only a changed diff is reviewed anew" if change == "rejected" else
-                "not an authorization the API issued") in why
+                "not an authorization the API issued") in item["why"]
+        assert change != "rejected" or item["action"] == view.REFUSED_CHANGE
 
 
 def test_a_call_record_that_failed_half_way_names_the_way_out(ready, monkeypatch):
-    """The ledger names the PR and head, but no call was made: the API accepts no new grant, and says what to do."""
+    """The ledger names the PR and head, but no call was made: the API accepts no new grant, so none is advised."""
     db, task, gh = ready
     record = merge_authority.record
 
@@ -473,8 +472,8 @@ def test_a_call_record_that_failed_half_way_names_the_way_out(ready, monkeypatch
     _grant(db, task)
     _run(db, task, gh)
     assert gh.calls == [] and merge_authority.calls() == {(7, SHA)}
-    with pytest.raises(ValueError, match="for this PR at this head.*close the PR"):
-        _grant(db, task)
+    (item,) = [i for i in _shown(db) if i["kind"] == "merge_refused"]
+    assert item["action"] == view.CLOSE
 
 
 def test_founder_merge_settles_unresolved(host):
@@ -487,6 +486,10 @@ def test_founder_merge_settles_unresolved(host):
     assert [o["outcome"] for o in _tick(db, gh)] == ["MERGED"] and _shown(db) == []
 
 
+def _late(db):
+    return _shown(db, now=datetime.now(timezone.utc) + ex.STALE_IN_FLIGHT + timedelta(seconds=5))
+
+
 def test_retire_closed_attempt(host):
     """Recovery 2, all in the Desk: close the PR, revoke. The task is abandoned and never accepts a grant; the host keeps
     watching, so a reopened PR and a late merge are both shown again."""
@@ -497,19 +500,23 @@ def test_retire_closed_attempt(host):
     assert grants._retire(db, task.key, actor=FID, reason="x") is False                    # re-checked under the lock too
     gh.facts["state"] = "closed"
     _tick(db, gh)
+    assert "does not prove" in _late(db)[0]["action"] and "Revoke the merge authorization" in _late(db)[0]["action"]
     assert grants.revoke_grant(db, task.key, actor=FID) is True                            # already revoked: now retires it
     a = ex.attempt_of(db, task.key)
-    assert a["retired_at"] and a["state"] in ex.ATTEMPT_OPEN
+    assert a["retired_at"] and a["state"] in ex.ATTEMPT_OPEN and _late(db) == []
     assert task.context["improvement"]["stage"] == "ABANDONED" and "stage-c.merge-attempt.retired" in _actions(db)
     with pytest.raises(ValueError):
         _grant(db, task)
     _tick(db, gh)
+    assert _late(db) == []
     gh.facts["state"] = "open"
     _tick(db, gh)
+    assert "reopened" in _late(db)[0]["title"]
     _merge_lands(gh)
     assert [o["outcome"] for o in _tick(db, gh)] == ["UNRECORDED"] and len(gh.calls) == 1
-    assert not grants.revoke_grant(db, task.key, actor="operator:host")      # not a host operator's to put away
-    assert grants.revoke_grant(db, task.key, actor=FID) is True        # acknowledged
+    assert "merged on GitHub, not recorded" in _late(db)[0]["title"] and "acknowledges" in _late(db)[0]["action"]
+    assert not grants.revoke_grant(db, task.key, actor="operator:host") and _late(db)      # not a host operator's to put away
+    assert grants.revoke_grant(db, task.key, actor=FID) is True and _late(db) == []        # acknowledged
 
 
 def test_operator_cannot_retire(host):

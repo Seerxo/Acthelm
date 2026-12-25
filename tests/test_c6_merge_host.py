@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from app import enums, models, stage_c_merge_executor as ex, stage_c_merge_grant as grants, stage_c_merge_gate as gate
+from app import enums, models, stage_c_merge_executor as ex, stage_c_merge_view as view, stage_c_merge_grant as grants, stage_c_merge_gate as gate
 from tests.test_c6_app import key_file  # noqa: F401 (fixture)
 from tests.test_founder_authorization import FID, env  # noqa: F401 (fixture)
 from tests.test_stage_c_merge_gate import MERGE, SHA, _ready, _same_repository_publishing  # noqa: F401 (fixture)
@@ -37,9 +37,11 @@ def test_unreadable_after_spend_settles_no_call(ready):
     out = ex.execute(db, task, facts_fn=read, merge_fn=gh.merge, mint_fn=gh.mint, revoke_fn=gh.revoke, sleep=lambda s: None)
     assert out["outcome"] == "REFUSED" and "unreadable" in out["reason"] and gh.calls == []
     assert ex.attempt_of(db, task.key)["state"] == "NOT_MERGED"
+    (item,) = view.attention(db)                                    # said, with what to do; a new grant ends it
+    assert item["task"] == task.key and "used up" in item["why"] and "Authorize the merge again" in item["action"]
     assert gh.revoked == ["ghs_one_merge_token"]
     _grant(db, task)                                              # settled: the founder may grant again
-    assert grants.grant_denial(db, task, SHA) is None
+    assert view.attention(db) == []
 
 
 def test_error_without_spend_keeps_slot(host, monkeypatch):
@@ -72,8 +74,8 @@ def test_unrecorded_merge_says_so(ready, monkeypatch):
     gh.facts.update(state="closed", merged=True, merged_by=BOT, merge_commit=MERGE)
     monkeypatch.setattr(gate, "complete", lambda *a, **k: (_ for _ in ()).throw(ValueError("eligibility refused")))
     assert _run(db, task, gh)["outcome"] == "UNRECORDED"
-    a = ex.attempt_of(db, task.key)
-    assert a["merged_on_github"] is True and "eligibility refused" in a["last_error"]
+    item = _shown(db)[0]
+    assert item["title"].endswith("merged on GitHub, not recorded") and "eligibility refused" in item["why"]
     assert len(gh.calls) == 1                                       # never merged again
 
 
@@ -234,8 +236,10 @@ def test_refusal_of_live_grant_is_shown(host, monkeypatch):
     _grant(db, task)
     monkeypatch.setattr(gate, "authorize", lambda *a, **k: (_ for _ in ()).throw(ValueError("merge refused: CI failed")))
     assert [o["outcome"] for o in _tick(db, gh)] == ["REFUSED"]
-    refusal = ex._grant_row(db, task.key).value["last_refusal"]
-    assert "CI failed" in refusal["reason"] and gh.calls == []
+    item = [i for i in _shown(db) if i["kind"] == "merge_refused"][0]
+    assert "CI failed" in item["why"] and gh.calls == []
+    grants.revoke_grant(db, task.key, actor=FID)
+    assert _shown(db) == []                                          # a revoked grant is no longer pending
 
 
 def test_ingest_refusal_keeps_attempt_open(ready, monkeypatch):
@@ -247,7 +251,8 @@ def test_ingest_refusal_keeps_attempt_open(ready, monkeypatch):
     out = _run(db, task, gh)
     a = ex.attempt_of(db, task.key)
     assert out["outcome"] == "UNRECORDED" and a["state"] == "IN_FLIGHT" and a["merged_on_github"] is True
-    assert "MERGE_UNVERIFIED" in a["last_error"] and len(gh.calls) == 1
+    assert _shown(db)[0]["title"].endswith("merged on GitHub, not recorded") and len(gh.calls) == 1
+    assert f"the PR of the merge call for {SHA[:12]} merged" in _shown(db)[0]["why"]   # perhaps at another head: not claimed
 
 
 def test_pg_grant_during_call_no_deadlock():

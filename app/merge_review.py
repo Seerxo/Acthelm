@@ -208,7 +208,7 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
     fp = fingerprint(number, base, head, asked, diff)
     change = digest(diff)
     rejected, lost = rejections(head, change), interrupted(head, change)
-    if rejected or lost:                                         # for main_watch.merge_view, which lists what refuses this change (known_change)
+    if rejected or lost:                                         # for the Desk, which lists what refuses this change (known_change)
         merge_authority.write_try(task.key, head, {**(merge_authority.read_try(task.key, head) or {}), "diff": change})
     if rejected:
         return {**out, **{p: f"NOT_ASKED (the same change was rejected under {rejected[0][0]}, PR #{rejected[0][2].get('pr')})" for p in todo}}

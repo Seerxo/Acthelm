@@ -1,6 +1,6 @@
 """The founder's merge authorization for one exact head (a merge grant): issue it, withdraw it, and say why one does not count.
 
-The founder gives and withdraws it through the API (POST /tasks/{key}/merge and /merge/revoke); the merge executor uses it
+The founder gives and withdraws it in the Desk (POST /tasks/{key}/merge and /merge/revoke); the merge executor uses it
 (app/stage_c_merge_executor.py).
 
 A grant names one task, PR and head; it is short-lived (at most 30 minutes), audited, and spent once. It is its own

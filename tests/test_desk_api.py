@@ -11,8 +11,10 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import control, enums, main, models, stage_c_worker
+from app import control, enums, main, merge_authority, models, stage_c_worker
+from tests import test_c6_merge as c6
 from tests.test_founder_authorization import ASSERT, FID, SHA as DEPLOYED, _founder, env  # noqa: F401 (fixture)
+from tests.test_stage_c_merge_gate import _ready, _same_repository_publishing  # noqa: F401 (autouse)
 
 FIXTURE = Path(__file__).parent.parent / "desk/src/lib/desk.contract.json"
 SENT = json.loads(FIXTURE.read_text())["sent"]
@@ -28,30 +30,26 @@ def _seed(engine, monkeypatch):
         db.commit()
 
 
-def _pg_engine():
-    import os
-    from sqlalchemy import create_engine
-    from sqlalchemy.engine import make_url
-    url = os.environ.get("EXTERNAL_RELEASE_TEST_DATABASE_URL")
-    if not url:
-        if os.environ.get("GITHUB_ACTIONS") == "true":
-            pytest.fail("CI requires the disposable PostgreSQL URL; skipping is forbidden")
-        pytest.skip("disposable PostgreSQL URL not supplied")
-    if make_url(url).database != "company_external_release_test":
-        pytest.fail("Only the disposable external-release test database is allowed")
-    engine = create_engine(url, pool_size=4)
-    models.Base.metadata.drop_all(engine)
-    return engine
-
-
 def _call(path, body=None):
     r = _founder().get(path, headers=ASSERT) if body is None else _founder().post(path, json=body, headers=ASSERT)
     return r.status_code, r.json()
 
 
-def test_contract(env, monkeypatch):  # noqa: F811
+def test_contract(env, monkeypatch, tmp_path):  # noqa: F811
     engine = env[0]
     _seed(engine, monkeypatch)
+    (tmp_path / "ledger/host").mkdir(mode=0o700, parents=True)
+    monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "ledger"))
+    monkeypatch.setenv("STAGE_C_MERGE_GRANT_KEY", "k" * 48)
+    db, _, _ = _ready(engine)
+    db.commit()
+    db.close()
+    c6._reviewed()
+    now = datetime.now(timezone.utc).isoformat()
+    merge_authority.record_call(8, "4" * 40)
+    merge_authority.write_state({"head": "1" * 40, "unlinked": "2" * 40, "unlinked_found": 7, "checked_at": now, "failed_at": now,
+                                 "merges": {f"8.{'4' * 40}": {"state": "CLOSED", "found": 6}},
+                                 "problems": [{"found": 5, "commit": "3" * 40, "what": "a direct push", "at": now}]})
     got = {}
 
     def step(name, status, path, body=None, keep=lambda a: a):
@@ -61,7 +59,8 @@ def test_contract(env, monkeypatch):  # noqa: F811
         return answer
     step("state", 200, "/desk/state", keep=lambda a: {
         "runtime": {k: {"git_sha": a["runtime"][k]["git_sha"]} for k in ("api", "worker")},
-        "catalog": {"code_files": a["catalog"]["code_files"]}})
+        "catalog": {"code_files": a["catalog"]["code_files"]},
+        "needs_you": [n for n in a["needs_you"] if str(n["evidence"]).startswith("main_")]})
     key = step("created", 201, "/desk/command", SENT["create"])["key"]
     detail = step("code_task", 200, f"/tasks/{key}")
     assert detail["context"]["stage_c"] == {"paths": SENT["create"]["code_paths"]}      # nothing else of that scope
@@ -69,6 +68,17 @@ def test_contract(env, monkeypatch):  # noqa: F811
     assert stage_c["runtime"]["acceptance"]["valid"] is not True
     step("accepted", 201, "/stage-c/acceptance", SENT["accept"])
     assert step("authorized", 201, "/stage-c/authorization", SENT["authorize"])["paths"] == detail["context"]["stage_c"]["paths"]
+    step("merge_task", 200, "/tasks/TASK-0070")
+    step("merge", 200, "/tasks/TASK-0070/merge")
+    step("granted", 202, "/tasks/TASK-0070/merge", SENT["merge"])
+    step("revoked", 200, "/tasks/TASK-0070/merge/revoke", {})
+    with Session(engine) as db:                                     # nothing is live any more
+        db.delete(db.scalar(select(models.ControlState).where(models.ControlState.key == c6.ex.KEY_PREFIX + "TASK-0070")))
+        db.commit()
+    step("nothing_revoked", 200, "/tasks/TASK-0070/merge/revoke", {})
+    step("acknowledged", 200, "/main-watch/acknowledge", SENT["acknowledge"])
+    step("baseline", 200, "/main-watch/baseline", SENT["baseline"])
+    step("call_outcome", 200, "/main-watch/call", SENT["call"])
     # An ordinary request with the same text is active: the code task cannot join it, nor can another one be created.
     active = _call("/desk/command", {"text": SENT["create"]["text"]})[1]["key"]
     assert active in step("not_ready", 409, f"/tasks/{key}/status", {"status": "READY", "actor": "founder"})["detail"]
@@ -87,7 +97,7 @@ def test_dup(env, monkeypatch, pg):  # noqa: F811
     it is done or cancelled the same request can be created and made READY."""
     engine = env[0]
     if pg:
-        engine = _pg_engine()
+        engine = c6._pg_engine()
         models.Base.metadata.create_all(engine)
 
         def get_db():

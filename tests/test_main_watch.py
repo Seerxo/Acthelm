@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import main_guard, main_watch, merge_authority, stage_c_merge_reader as reader
+from app import desk, main_guard, main_watch, merge_authority, stage_c_merge_reader as reader, stage_c_merge_view
 
 BOT, NOW = "acthelm-stagec-merge[bot]", datetime(2026, 12, 22, tzinfo=timezone.utc)
 sha = lambda n: f"{n:040x}"                                                                  # noqa: E731
@@ -158,6 +158,27 @@ def test_a_malformed_record_is_a_warning_and_hides_no_other(ledger, body):
     (ledger / "host/main.state").write_text(body)
     titles = _titles()
     assert "The merge authority records cannot be read" in titles and "TASK-0001: merge token may be unrevoked" in titles
+
+
+def test_a_merge_host_that_was_never_started_is_a_warning(tmp_path, monkeypatch):
+    """The state right after the release that brings the ledger: said, but not as an alarm. One that stopped is an alarm."""
+    (tmp_path / "ledger/host").mkdir(parents=True, mode=0o700)
+    (tmp_path / "ledger").chmod(0o700)
+    monkeypatch.setenv("STAGE_C_MERGE_AUTHORITY_DIR", str(tmp_path / "ledger"))
+    (item,) = main_watch.attention(NOW)
+    assert item["title"] == "The merge host is not checking main" and "Expected until" in item["action"]
+    assert [i["level"] for i in desk.needs_you([], [], [], {}, None, False, NOW, merge_attention=[item])
+            if i["title"] == item["title"]] == ["warning"]
+    merge_authority.write_state({"head": "a" * 40, "checked_at": (NOW - timedelta(hours=2)).isoformat()})
+    assert main_watch.attention(NOW)[0]["level"] == "critical"
+
+
+def test_the_desk_reads_it_without_the_database(ledger, monkeypatch):
+    monkeypatch.setattr(stage_c_merge_view, "attention", lambda db: [])                                      # every row erased
+    items = desk._merge_attention(None)
+    assert [i["title"] for i in items] == ["The merge host is not checking main"]                      # NOW is long past
+    shown = desk.needs_you([], [], [], {}, None, False, NOW, merge_attention=items)
+    assert [i["target"] for i in shown if i["title"] == "The merge host is not checking main"] == [{"page": "approvals", "key": None}]
 
 
 def test_the_worker_guard_still_accepts_only_the_founder():

@@ -8,7 +8,8 @@ emails, tokens) never leaves this module. Missing evidence is null, never false,
 What the API cannot see is reported as NOT_VERIFIED: the host facts behind the preflight (launcher, images, egress,
 coder logins) are proven on the host and reach the database only as the watchdog's fresh readiness row; the
 worker's control plane (jobs directory, mirror, GitHub token) only through its heartbeat (autonomy.stage == "C").
-PR and CI state are the last recorded evidence, not a live GitHub read.
+PR and CI state are the last recorded evidence, not a live GitHub read. The merge host's state is its own heartbeat, read
+from the merge authority ledger and not from the database.
 """
 import os
 import re
@@ -16,7 +17,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
-from app import approval_identity, control, enums, models, stage_c, stage_c_ci, stage_c_worker, worker
+from app import approval_identity, control, enums, models, stage_c, stage_c_ci, stage_c_merge_view, stage_c_worker, worker
 
 VERSION = 1
 MAX_TASKS = 20
@@ -331,6 +332,13 @@ def _metrics(tasks, runs, truncated):
 
 
 # --------------------------------------------------------------------------- state
+def _merge_host(now) -> dict:
+    v = stage_c_merge_view.host_view(now)
+    return {"state": v["state"], "running": v["running"], "heartbeat_at": _ts(v["heartbeat_at"]),
+            "github_read": v["github_read"] if v["github_read"] in ("ok", "failed") else None,
+            "github_read_at": _ts(v["github_read_at"])}
+
+
 def _derive(runtime, one_task, standing, tasks) -> tuple[str, list[str]]:
     b = []
     if runtime["api_sha"] is None:
@@ -419,5 +427,6 @@ def build(db, now: datetime | None = None) -> dict:
     state, blockers = _derive(runtime, one_task, standing, tasks)
     return {"version": VERSION, "generated_at": now.isoformat(), "state": state, "blockers": blockers,
             "next_action": _next_action(blockers), "last_ready_pr": _last_ready_pr(db), "runtime": runtime,
+            "merge_host": _merge_host(now),
             "authorizations": {"one_task": one_task, "standing": standing},
             "tasks": tasks, "metrics": _metrics(all_tasks, runs, truncated)}

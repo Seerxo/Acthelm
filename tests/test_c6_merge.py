@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from app import enums, merge_authority, models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_gate as gate, stage_c_merge_grant as grants, stage_c_merge_reader as reader
+from app import enums, merge_authority, models, stage_c_merge_app, stage_c_merge_executor as ex, stage_c_merge_view as view, stage_c_merge_gate as gate, stage_c_merge_grant as grants, stage_c_merge_reader as reader
 from tests.test_c6_merge_grant import DIFF, RELEASE, _drop_reviews, _grant, _grant_key, _pg_engine, _reviewed  # noqa: F401 (fixture)
 from tests.test_founder_authorization import ASSERT, CALLERS, FID, _c, _founder, env  # noqa: F401 (fixture)
 from tests.test_stage_c_merge_gate import MERGE, SHA, _ready, _same_repository_publishing  # noqa: F401 (autouse)
@@ -57,9 +57,9 @@ def _run(db, task, gh, mint=None):
 
 
 def _shown(db, now=None):
-    """What the ledger says of the merges (main_watch.attention)."""
+    """What the Desk shows of the merges: from the ledger, then from the database (desk._merge_attention)."""
     from app import main_watch
-    return [i for i in main_watch.attention(now) if i["kind"] != "main_watch"]
+    return [i for i in main_watch.attention(now) if i["kind"] != "main_watch"] + view.attention(db, now)
 
 
 def _tokens(now):
@@ -325,15 +325,18 @@ def test_unsettled_attempt_goes_unresolved(host):
     _grant(db, task, now=t0)
     assert ex.execute(db, task, facts_fn=read, merge_fn=merge, mint_fn=gh.mint, revoke_fn=gh.revoke,
                       sleep=lambda s: None, now=t0)["outcome"] == "UNKNOWN"
+    assert _shown(db, now=t0) == []                                              # still within one bounded call
+    assert [a["kind"] for a in _shown(db, now=t0 + ex.STALE_IN_FLIGHT + timedelta(seconds=1))] == ["merge_outcome"]
     late = t0 + ex.RECONCILE_WINDOW + timedelta(minutes=1)
     assert [o["outcome"] for o in ex.tick(db, facts_fn=read, merge_fn=merge, now=late)] == ["UNRESOLVED"]
     assert ex.attempt_of(db, task.key)["state"] == "UNRESOLVED" and len(gh.calls) == 1
+    assert "unresolved" in _shown(db)[0]["title"]
     with pytest.raises(ValueError, match="no settled outcome"):
         _grant(db, task)                                                               # never overwrites the evidence
     down["on"] = False
     gh.facts.update(state="closed", merged=True, merged_by="semihbugrasezer", merge_commit=MERGE)  # founder merged it
     out = ex.tick(db, facts_fn=read, merge_fn=merge, now=late)                         # UNRESOLVED is still reconciled
-    assert [o["outcome"] for o in out] == ["MERGED"] and len(gh.calls) == 1
+    assert [o["outcome"] for o in out] == ["MERGED"] and len(gh.calls) == 1 and _shown(db) == []
 
 
 def test_open_pr_never_assumed_unmerged(host):
@@ -538,7 +541,6 @@ def test_unrevoked_refused_token_shown(host):
     finally:
         stage_c_merge_app.installation_token = monkeypatch_mint
     assert len(mints) == 1 and gh.calls == []
-    assert [a["kind"] for a in _shown(db)] == ["merge_token"]
-    assert "NOT revoked" in ex._grant_row(db, task.key).value["last_refusal"]["reason"]       # and why nothing merged
+    assert [a["kind"] for a in _shown(db)] == ["merge_token", "merge_refused"]    # and why nothing merged
     assert "improvement.merge_executor.token_revoke_failed" in _actions(db)
     assert ex.grant_denial(db, task, SHA) is None                          # the grant was never spent

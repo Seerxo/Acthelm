@@ -3,8 +3,8 @@
 app/main_guard.py runs in the worker, on its own schedule, and alerts by Telegram on every merge the founder did not make
 himself; its checkpoint is in the shared database. Here the same check runs a second time, in the merge host (run). Its
 checkpoint, its findings and the outcome of every merge call are kept in the merge authority ledger, which the worker cannot
-write. merge_view() reads them for the founder (GET /tasks/{key}/merge). attention() names what needs the founder, with the GitHub
-tokens that may still be valid and the rows the merge host could not handle; the Desk does not show that yet.
+write. attention() and merge_view() read them for the Desk, with the GitHub tokens that may still be valid and the rows the
+merge host could not handle.
 
 The merge App's login is accepted only for a PR and head the ledger holds a call record for. The merge history is GitHub's
 answer for each of those calls; the database's own merge rows are never evidence here."""
