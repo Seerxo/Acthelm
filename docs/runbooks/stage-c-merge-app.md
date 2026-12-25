@@ -275,7 +275,7 @@ GitHub. The ledger directory and `STAGE_C_MERGE_GRANT_KEY` stay: `company-api` n
   still waits is refused by the API. Try it again until the Desk confirms it.
 - Pausing agents in the Desk, or `companyctl stage-c stop`, first withdraws every unused merge authorization in the ledger, before it
   asks the database, which a worker can keep locked. It then waits at most 5 seconds for each lock in the database (an error says that
-  the pause was not stored), withdraws once more and waits for a merge call under way: once it answers without an error, no merge can follow until agents are
+  the pause may not be stored), withdraws once more and waits for a merge call under way: once it answers without an error, no merge can follow until agents are
   resumed and you authorize again. If the Desk reports an error, do not resume: run `sudo companyctl stage-c stop`, or stop the merge host: `docker stop company-stage-c-merge`. Do the latter too when the API does not
   answer a revocation at all: a worker can use up the API's connections, and an authorization lasts at most 30 minutes.
 - The merge host can also hold that lock for as long as it runs, for example when somebody has taken it over. The API then gives

@@ -1382,7 +1382,7 @@ def control_agents(body: schemas.AgentExecutionControl,
     except control.PauseUnavailable as exc:
         unstored = str(exc)
     except SQLAlchemyError as exc:
-        unstored = f"the database is busy or unavailable ({type(exc).__name__}); the change was not stored, retry"
+        unstored = f"the database is busy or unavailable ({type(exc).__name__}); the change may not be stored: check the state and retry"
     if merges or unstored:
         db.rollback()                                    # a pause is committed by now; hold no connection while waiting for the ledger
     if merges:

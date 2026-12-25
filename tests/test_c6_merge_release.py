@@ -489,9 +489,10 @@ def test_the_stop_command_withdraws_the_grants_without_the_database(ready, monke
 
     def down(*a, **kw):
         raise OperationalError("x", {}, Exception("down"))
-    monkeypatch.setattr(control, "revoke_pilot_authorization", down)
+    for name in ("revoke_pilot_authorization", "revoke_standing", "set_agents_paused"):
+        monkeypatch.setattr(control, name, down)
     out, code = _stop(db, monkeypatch, capsys)
-    assert code == 3 and out == {"paused": False, "pause_error": "OperationalError", "merge_grants_withdrawn": 1}
+    assert code == 3 and out == {"paused": False, "merge_grants_withdrawn": 1} | dict.fromkeys(("pilot_error", "standing_error", "pause_error"), "OperationalError")
     assert ex.grant_denial(db, task, SHA) == "merge_grant_revoked"
 
 

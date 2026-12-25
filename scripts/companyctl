@@ -384,15 +384,21 @@ with SessionLocal() as db:
             early = merge_authority.void_unused()
         except merge_authority.Unavailable:
             pass               # said below
-    try:
-        # Revoke first: database only, never blocked by a coder start that holds the pause fence.
-        out["pilot_revoked"] = control.revoke_pilot_authorization(db, actor=actor, reason=reason)
-        out["standing_revoked"] = control.revoke_standing(db, actor=actor, reason=reason)
-        out["paused"] = control.set_agents_paused(db, True, actor=actor, reason=reason)["paused"]
-    except control.PauseUnavailable as error:
-        out["pause_error"] = str(error)
-    except Exception as error:   # the database: the merge authorizations below need only the ledger
-        out["pause_error"] = type(error).__name__
+    # Revoke first: database only, never blocked by a coder start that holds the pause fence. Each step on its own: one that
+    # fails (a row a compromised worker keeps locked) keeps neither the pause nor the withdrawal below from being tried.
+    failed = False
+    for name, step in (("pilot", lambda: out.update(pilot_revoked=control.revoke_pilot_authorization(db, actor=actor, reason=reason))),
+                       ("standing", lambda: out.update(standing_revoked=control.revoke_standing(db, actor=actor, reason=reason))),
+                       ("pause", lambda: out.update(paused=control.set_agents_paused(db, True, actor=actor, reason=reason)["paused"]))):
+        try:
+            step()
+        except Exception as error:
+            failed = True
+            out[name + "_error"] = str(error) if isinstance(error, control.PauseUnavailable) else type(error).__name__
+            try:
+                db.rollback()
+            except Exception:
+                pass
     if merge_authority is None:
         out["merge_grants_withdrawn"], out["merge_error"] = None, "the running release has no merge authorizations"
     else:
@@ -401,7 +407,7 @@ with SessionLocal() as db:
         except merge_authority.Unavailable as error:
             out["merge_grants_withdrawn"], out["merge_error"] = None, str(error)
     print(json.dumps(out))
-    raise SystemExit(0 if out["paused"] and out["merge_grants_withdrawn"] is not None else 3)
+    raise SystemExit(0 if not failed and out["paused"] and out["merge_grants_withdrawn"] is not None else 3)
 ' ;;
       *) echo "companyctl stage-c: preflight [--json] | status | merge-authorize PR SHA | merge-complete PR SHA ID | authorize | revoke | stop" >&2; exit 2 ;;
     esac

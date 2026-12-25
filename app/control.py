@@ -99,7 +99,7 @@ def set_agents_paused(db: Session, paused: bool, *, actor: str, reason: str) -> 
 def _set_agents_paused(db: Session, paused: bool, *, actor: str, reason: str) -> dict:
     _bounded(db)
     row = db.get(models.ControlState, _PAUSE_KEY)
-    before = dict(row.value) if row else {"paused": False}
+    before = {"paused": False} if row is None else dict(row.value) if isinstance(row.value, dict) else None    # malformed: replaced
     if row is None:
         row = models.ControlState(key=_PAUSE_KEY, value={}, updated_by=actor)
         db.add(row)
@@ -110,10 +110,12 @@ def _set_agents_paused(db: Session, paused: bool, *, actor: str, reason: str) ->
         entity_type="control_state", entity_key=_PAUSE_KEY, reason=reason,
         before=before, after=row.value,
     )
-    db.commit()
+    db.flush()
     db.refresh(row)
-    return {"paused": paused, "updated_by": row.updated_by,
-            "updated_at": row.updated_at.isoformat(), "reason": reason}
+    out = {"paused": paused, "updated_by": row.updated_by,
+           "updated_at": row.updated_at.isoformat(), "reason": reason}
+    db.commit()                                          # last: nothing after it can report a stored change as failed
+    return out
 
 
 # --------------------------------------------------------------------------- Stage C attended pilot authorization

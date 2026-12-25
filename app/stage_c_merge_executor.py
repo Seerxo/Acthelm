@@ -859,7 +859,7 @@ def attention(db: Session, now: datetime | None = None) -> list[dict]:
                         "action": CLOSE if _call_on_record(task, v.get("head_sha")) else
                         "Close the PR and continue in a new task" if refusal.get("outcome") == REJECTED else
                         "Authorize the merge again on the task, or revoke the authorization to put this away"
-                        if expired or refusal.get("outcome") in RENEW else
+                        if expired or str(refusal.get("outcome")) in RENEW else
                         host + "The merge host retries until the authorization expires; fix the cause, or revoke it"})
         if uncalled and ready:
             out.append({"task": task.key, "kind": "merge_refused", "title": f"{task.key}: merge authorized, not made",
