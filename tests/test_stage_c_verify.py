@@ -58,8 +58,11 @@ def test_not_verified_until_main_ci_and_the_live_deploy_both_prove_it(facts):
 
 def test_a_red_main_after_merge_blocks_for_the_founder():
     db, t, _ = _merged()
+    t.dedupe_key = "desk:" + "a" * 32
     out = stage_c_verify.step(db, t, {"main_ci": "failure", "live_contains_merge": True}, now=T0)
     assert out["outcome"] == "MAIN_CI_FAILED" and t.status == enums.TaskStatus.BLOCKED and stage(t) == "MERGED"
+    assert t.error.startswith("main CI failed on merge commit")    # the Desk knows this stop by it (ready.ts, stoppedMerged)
+    assert t.dedupe_key is None                                    # its PR is merged; the same request can be made again
     assert stage_c_verify.step(db, t, {"main_ci": "success", "live_contains_merge": True})["outcome"] == "SKIPPED"
 
 

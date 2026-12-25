@@ -12,7 +12,7 @@ test("offered only for stopped or not-yet-released work", () => {
 test("never while an agent run is still open, even if the status says stopped", () => {
   assert.equal(canOfferReady({ status: "BLOCKED", runs: [run("STARTED")] }), false)
   assert.equal(canOfferReady({ status: "BLOCKED", runs: [run("FAILED")] }), true)
-  for (const [stage, offered] of [["PR_OPEN", false], ["CI", false], ["READY_TO_MERGE", false], ["IMPLEMENTING", true]] as const)
+  for (const [stage, offered] of [["PR_OPEN", false], ["CI", false], ["READY_TO_MERGE", false], ["MERGED", false], ["VERIFYING", false], ["IMPLEMENTING", true]] as const)
     assert.equal(canOfferReady({ status: "BLOCKED", runs: [], context: { improvement: { stage } } }), offered, stage)
 })
 

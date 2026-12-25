@@ -5,7 +5,8 @@ Called by the worker control loop for merged tasks. Deterministic, no model call
   MERGED    -> VERIFYING   main CI on the merge commit succeeded AND live code contains it
                            (caller proves both API/worker SHAs). Evidence: verified_at,
                            and the measured metric's baseline at that moment.
-  MERGED    -> (BLOCKED)   main CI on the merge commit failed: a regression on main, Needs You.
+  MERGED    -> (BLOCKED)   main CI on the merge commit failed: a regression on main, Needs You;
+                           the same request can be made again.
   VERIFYING -> MEASURED    no metric named: outcome NOT_MEASURABLE, shown to the founder.
                            metric named: the first reading after verified_at + window_hours,
                            compared with the baseline in the promised direction.
@@ -86,6 +87,7 @@ def step(db: Session, task: models.Task, facts: dict, now: datetime | None = Non
         if facts.get("main_ci") == "failure":
             task.status = enums.TaskStatus.BLOCKED
             task.error = f"main CI failed on merge commit {str(merge)[:7]}: a regression on main"
+            stage_c.release_request(task)              # its PR is merged: nothing revives this task, so the request may be made again
             audit.record(db, actor=ACTOR, action="improvement.blocked", entity_type="task",
                          entity_key=task.key, after={"main_ci": "failure", "merge_commit": merge},
                          task_id=task.id)

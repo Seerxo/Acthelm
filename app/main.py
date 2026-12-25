@@ -5,12 +5,15 @@ to a host port. Public access, when it is ever wanted, goes through Cloudflare A
 plus a tunnel — not through an opened port.
 """
 import base64
+import contextlib
 import hashlib
 import json
 import os
 import re
 import stat
 import logging
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -20,12 +23,13 @@ from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from starlette._utils import get_route_path
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
                  event_router, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, project_profiles, registry,
-                 runreport, schemas, stage_c_ci, stage_c_worker, worker)
+                 runreport, schemas, main_watch, merge_authority, stage_c_ci, stage_c_merge_grant,
+                 stage_c_merge_reader, stage_c_merge_view, stage_c_worker, worker)
 from app.config import settings
 from app.db import get_db
 from app.notify import NotificationService, fingerprint, notifier
@@ -44,7 +48,37 @@ _FOUNDER_ONLY_TASK_STATES = (
     enums.TaskStatus.REVIEW,
 )
 
+MERGE_WITHDRAW_RETRY_S = 5
+
+
+_withdrawing = threading.Event()                      # /health is 503 while set
+
+
+def _withdraw_merge_grants() -> None:
+    """Withdraws every unused merge authorization given before this start (merge_authority.withdraw_unused). Tried until it
+    is done; until then /health fails, so a release is not accepted while an old authorization may still be used.
+    Without the ledger nothing can be withdrawn, and a merge host may still have it: /health fails then too.
+    Any other error ends this thread with /health still failing."""
+    while True:
+        try:
+            if n := merge_authority.withdraw_unused():
+                logging.getLogger("company.api").warning("%s unused merge authorization(s) withdrawn at start", n)
+            break
+        except merge_authority.Unavailable as exc:
+            logging.getLogger("company.api").error("unused merge authorizations not withdrawn yet (%s)", exc)
+            time.sleep(MERGE_WITHDRAW_RETRY_S)
+    _withdrawing.clear()
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    _withdrawing.set()                                # before the first request; the Desk is served meanwhile
+    threading.Thread(target=_withdraw_merge_grants, name="withdraw-merge-grants", daemon=True).start()
+    yield
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     title="Acthelm",
     description="Internal company state, tasks, events, incidents and approvals.",
     version="0.1.0",
@@ -98,6 +132,7 @@ _SECURITY_HEADERS = {"x-content-type-options": "nosniff", "referrer-policy": "no
 
 @app.middleware("http")   # registered last, so outermost: api_auth's 400/401/403 get these headers too
 async def security_headers(request: Request, call_next):
+    request.state.received = time.monotonic()                  # before anything can wait (merge_task)
     response = await call_next(request)
     for name, value in {**_SECURITY_HEADERS, "cache-control": "no-store"}.items():
         response.headers.setdefault(name, value)   # a route's own Cache-Control (PWA assets, SSE) stays
@@ -198,6 +233,8 @@ def pwa_asset(request: Request) -> FileResponse:
 def health(db: Session = Depends(get_db)) -> dict:
     """Liveness plus a real database round-trip — §130, a 200 must mean something."""
     db.execute(select(1))
+    if _withdrawing.is_set():
+        raise HTTPException(503, "earlier merge authorizations are not withdrawn yet, or the merge ledger is not available (see the API log)")
     return {"status": "ok", "environment": settings.environment,
             "utc": datetime.now(timezone.utc).isoformat()}
 
@@ -899,6 +936,120 @@ def _may_requeue(who) -> bool:
     return who.is_founder or who.kind == "operator" or who.id == "service:admin"
 
 
+@app.get("/tasks/{key}/merge")
+def merge_evidence(key: str, request: Request, db: Session = Depends(get_db)) -> dict:
+    """The merge host's own reviews of this task's head and the outcome of its merge calls, from the authority ledger."""
+    approval_identity.require_founder(request)
+    task = _by_key(db, models.Task, key)
+    try:
+        return {**main_watch.merge_view(task, stage_c_merge_reader._number(task), stage_c_merge_reader.ready_head(task)),
+                "host": stage_c_merge_view.host_state()}
+    except merge_authority.Unavailable as e:
+        raise HTTPException(503, str(e))
+    except (TypeError, ValueError, AttributeError, KeyError, RecursionError) as e:
+        raise HTTPException(503, f"a record of this merge is malformed ({type(e).__name__})")
+
+
+@app.post("/main-watch/acknowledge")
+def acknowledge_main(body: schemas.MainAcknowledge, request: Request, db: Session = Depends(get_db)) -> dict:
+    """The founder reviewed a commit the merge host reported on main. Kept in the ledger, so only the API can do it."""
+    who = approval_identity.require_founder(request)
+    audit.record(db, actor=who.id, action="main-watch.acknowledge", entity_type="commit", entity_key=body.commit)
+    db.flush()                                        # the audit row first: an answer in the ledger is final
+    try:
+        main_watch.acknowledge(body.commit, body.found)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    except merge_authority.Unavailable as e:
+        raise HTTPException(503, str(e))
+    db.commit()
+    return {"acknowledged": body.commit}
+
+
+@app.post("/main-watch/baseline")
+def accept_main_baseline(body: schemas.MainBaseline, request: Request, db: Session = Depends(get_db)) -> dict:
+    """The founder accepts main's current head after its history stopped leading back to the last checked commit."""
+    who = approval_identity.require_founder(request)
+    audit.record(db, actor=who.id, action="main-watch.baseline", entity_type="commit", entity_key=body.head,
+                 reason=f"replaces {body.checked}")
+    db.flush()                                        # the audit row first: an answer in the ledger is final
+    try:
+        main_watch.accept(body.checked, body.head, body.found)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    except merge_authority.Unavailable as e:
+        raise HTTPException(503, str(e))
+    db.commit()
+    return {"accepted": body.head}
+
+
+@app.post("/main-watch/call")
+def accept_call_outcome(body: schemas.MainCallOutcome, request: Request, db: Session = Depends(get_db)) -> dict:
+    """The founder has seen this outcome of a merge call. It settles nothing about the merge."""
+    who = approval_identity.require_founder(request)
+    audit.record(db, actor=who.id, action="main-watch.call", entity_type="commit", entity_key=body.head,
+                 reason=f"PR #{body.pr}: {body.outcome}")
+    db.flush()                                        # the audit row first: an answer in the ledger is final
+    try:
+        main_watch.accept_outcome(body.pr, body.head, body.outcome, body.found)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    except merge_authority.Unavailable as e:
+        raise HTTPException(503, str(e))
+    db.commit()
+    return {"seen": body.outcome, "pr": body.pr}
+
+
+@app.post("/tasks/{key}/merge", status_code=202)
+def merge_task(key: str, body: schemas.MergeRequest, request: Request, db: Session = Depends(get_db)) -> dict:
+    """C6: the verified founder authorizes the merge of ONE Stage C task's PR at exactly `head_sha` (typed again, like
+    scripts/merge-pr). This records the founder merge grant only; the merge host's executor merges through the existing
+    merge gate (reviewer APPROVE, exact-head CI, delivery evidence), and only if it holds the merge App credential
+    (ENABLE_STAGE_C_MERGE_EXECUTOR). Otherwise the founder's own merge stays the way."""
+    who = approval_identity.require_founder(request)
+    if _withdrawing.is_set():                         # it would be withdrawn with those of the previous process
+        raise HTTPException(503, "the API is still starting; authorize the merge again in a moment")
+    task = _by_key(db, models.Task, key)
+    if task.key != key:                               # the answer names `key`: what is authorized must be revocable under it
+        raise HTTPException(409, "the database answered with another task; nothing was authorized")
+    try:
+        grant = stage_c_merge_grant.issue_grant(db, task, body.head_sha, body.typed_head, founder=who.id,
+                                                   ttl=timedelta(minutes=body.minutes), received=request.state.received)
+    except PermissionError as e:
+        db.rollback()
+        raise HTTPException(403, str(e))
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(422, str(e))
+    return {"task": key, "state": "MERGE_AUTHORIZED", "head_sha": grant["head_sha"], "expires_at": grant["expires_at"],
+            "issued_by": grant["issued_by"], "executor": stage_c_merge_view.host_state()}
+
+
+@app.post("/tasks/{key}/merge/revoke")
+def revoke_merge(key: str, request: Request, db: Session = Depends(get_db)) -> dict:
+    """Withdrawing merge authority is the safe direction: the founder or a host operator."""
+    who = approval_identity.principal_of(request)
+    try:
+        revoked = stage_c_merge_grant.revoke_grant(db, key, actor=who.id)
+    except PermissionError:
+        raise HTTPException(403, "only the founder or a host operator may revoke a merge grant")
+    except merge_authority.Unavailable as e:
+        raise HTTPException(503, f"the revocation is not durable yet, try again: {e}")
+    try:
+        attempt = stage_c_merge_grant.attempt_of(db, key) or {}
+        state = attempt.get("state")
+        if state in (None, "NOT_MERGED") and any(kind == "called" for _, kind in merge_authority.records(key)):
+            state = "IN_FLIGHT"                       # the row does not know it, but the ledger holds a merge call
+    except (SQLAlchemyError, merge_authority.Unavailable) as e:
+        # What was revoked stays revoked: said as that, with an attempt that is not known, never as "none".
+        log.error("merge attempt of %r not read after its revocation (%s)", key, type(e).__name__)
+        return {"revoked": revoked, "attempt": "UNKNOWN"}
+    # A revocation stops any merge call not yet made. One already in flight finished before this returned (they
+    # serialize on the grant); its outcome is GitHub's and is shown here, never assumed.
+    return {"revoked": revoked, "attempt": "RETIRED" if attempt.get("retired_at") and state in
+            stage_c_merge_grant.ATTEMPT_OPEN else state}
+
+
 @app.post("/tasks/{key}/run-report", status_code=201)
 def report_run(key: str, body: schemas.RunReport, db: Session = Depends(get_db), request: Request = None) -> dict:
     """Record a herdr run against a Company OS task (§4.2).
@@ -1235,12 +1386,29 @@ def control_agents(body: schemas.AgentExecutionControl,
     and stays open to every authorized caller; RESUMING lifts the kill switch and needs the verified founder.
     The audit actor is the verified principal, never `body.actor`."""
     who = approval_identity.principal_of(request) if body.paused else approval_identity.require_founder(request)
+    stage_c_merge_grant.agents_switched()             # first: an authorization that waits by now is refused, whatever is stored last
+    merges, unstored = body.paused and merge_authority.provisioned(), None
+    if merges:                                           # before the database, which a compromised worker can keep locked
+        with contextlib.suppress(merge_authority.Unavailable):       # said below
+            merge_authority.void_unused()
     try:
-        return control.set_agents_paused(db, body.paused, actor=who.id,
-                                         reason=body.reason + ("" if body.actor == who.id else f" [claimed actor: {body.actor[:60]}]"))
+        out = control.set_agents_paused(db, body.paused, actor=who.id,
+                                        reason=body.reason + ("" if body.actor == who.id else f" [claimed actor: {body.actor[:60]}]"))
     except control.PauseUnavailable as exc:
-        db.rollback()
-        raise HTTPException(503, str(exc)) from exc
+        unstored = str(exc)
+    except SQLAlchemyError as exc:
+        unstored = f"the database is busy or unavailable ({type(exc).__name__}); the change may not be stored: check the state and retry"
+    if merges or unstored:
+        db.rollback()                                    # a pause is committed by now; hold no connection while waiting for the ledger
+    if merges:
+        try:                                             # when this returns, no merge call is under way and none can follow
+            merge_authority.withdraw_unused()
+        except merge_authority.Unavailable as exc:
+            raise HTTPException(503, f"{unstored or 'Agents are paused'}, but a merge call may still be under way ({exc}). Do not resume: "
+                                     "on the host run `sudo companyctl stage-c stop`, or stop company-stage-c-merge") from exc
+    if unstored:
+        raise HTTPException(503, unstored + (". Every unused merge authorization is withdrawn" if merges else ""))
+    return out
 
 
 # --------------------------------------------------------------------------- incidents

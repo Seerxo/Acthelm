@@ -32,7 +32,9 @@ public source → CI runner → artifact → release gateway → production host
 |---|---|---|
 | A change merges without passing tests | Required checks `python-tests`, `frontend-tests` and `trufflehog` on the exact head commit, enforced by branch protection on `main`; `scripts/merge-pr` refuses pending, failed or other-commit evidence | Tested: `tests/test_ci_status_gate.py`, `tests/test_merge_pr.py`. Branch protection is a repository setting, not tested here |
 | An agent merges its own work | The coding agent's account is read-only on the repository and publishes only to a fork | Verified at runtime by the Stage C preflight (`app/stage_c_preflight.py`, `app/stage_c_credential_boundary.py`) |
+| A compromised worker forges, replays or un-revokes a founder merge grant with the shared database credential | Grants are signed by the API, and issue, withdrawal and use are recorded in a host directory only the API and the merge host mount (`app/merge_authority.py`) | Tested: `tests/test_c6_merge_authority.py`, `tests/test_merge_ledger_ownership.py`, `tests/test_stage_c_merge_isolation.py`. The worker can still forge the review evidence it records; the merge host relies on its own two reviews of the head, kept in that directory |
 | An unexpected push to `main` | `app/main_guard.py` detects commits that did not come through a recorded merge | Detection only; prevention depends on branch protection |
+| `main` moves after the reviews, so that a merge would bring something the reviewers did not see | The merge host calls only when main's tip is the reviewed base and an active strict required-checks rule makes GitHub refuse a branch that is behind (`read_base`) | Tested: `tests/test_c6_merge_authority.py`. The rule itself is GitHub's; the merge host also requires GitHub's answer that the App may not bypass it |
 
 ## 3. Merge → production (release gateway)
 

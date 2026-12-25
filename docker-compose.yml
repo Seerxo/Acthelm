@@ -64,6 +64,10 @@ services:
       CF_ACCESS_DESK_AUD: ${CF_ACCESS_DESK_AUD:-}
       CF_ACCESS_DESK_EMAILS: ${CF_ACCESS_DESK_EMAILS:-}
       CF_ACCESS_DESK_HOST: ${CF_ACCESS_DESK_HOST:-}
+      # Signs the founder's Stage C merge grants. API and company-stage-c-merge only, NEVER the worker: they share the
+      # database credential, so the signature is what makes a grant the founder's. Empty = no merge grant is issued.
+      STAGE_C_MERGE_GRANT_KEY: ${STAGE_C_MERGE_GRANT_KEY:-}
+      STAGE_C_MERGE_AUTHORITY_DIR: /run/stage-c-merge-authority
       # Founder switch, turned ON by the founder 2026-10-06: goal planning tasks
       # (GOAL_NO_WORK/GOAL_BEHIND) are opted in to the unattended worker; proposals land as
       # BACKLOG. Set false in the host .env to pause it. app/business_reconciler.py.
@@ -98,6 +102,16 @@ services:
       - ${BACKUP_LOCAL_DIR:-/opt/company-os/backups}:/backups
       # The company's real permanent facts stay on the host; the image only carries the public template.
       - /opt/company-os/facts:/run/company-facts:ro
+      # Which merge grants were issued, withdrawn or used (app/merge_authority.py): API and merge host only, NEVER the
+      # worker. A host directory root:10004 0750 with the merge host's own host/ inside: it only reads the API's. One fixed path
+      # for both services; do not replace the directory while the merge host runs (runbook, step 6).
+      # create_host_path false: no container of this service can be created while either directory is missing. The deploy's first
+      # one is `alembic heads`, before any migration or container switch (scripts/deploy-company-os.sh), so a release onto a host
+      # that was not prepared (runbook, step 3) stops there with the previous release running.
+      - &merge-ledger
+        {type: bind, source: /var/lib/acthelm-merge-authority, target: /run/stage-c-merge-authority, bind: {create_host_path: false}}
+      - &merge-ledger-host
+        {type: bind, source: /var/lib/acthelm-merge-authority/host, target: /run/stage-c-merge-authority/host, bind: {create_host_path: false}}
     networks:
       - default
       # Joined so youtube-auto can POST to http://company-api:8000/webhooks/youtube-auto
@@ -168,7 +182,7 @@ services:
 
   # C6 merge host (app/stage_c_merge_host.py): the only process given the GitHub App key. Profile-gated: a normal
   # `up` never starts it; it merges nothing unless ENABLE_STAGE_C_MERGE_EXECUTOR=true and the App is configured, and
-  # then only a head the verified founder granted, which nothing can do yet (docs/runbooks/stage-c-merge-app.md).
+  # then only a head the verified founder granted (docs/runbooks/stage-c-merge-app.md).
   company-stage-c-merge:
     image: ${COMPANY_OS_IMAGE_WORKER:?bound image ID required}
     container_name: company-stage-c-merge
@@ -187,7 +201,7 @@ services:
       STAGE_C_MERGE_APP_ID: ${STAGE_C_MERGE_APP_ID:-}
       STAGE_C_MERGE_APP_INSTALLATION_ID: ${STAGE_C_MERGE_APP_INSTALLATION_ID:-}
       STAGE_C_MERGE_APP_KEY_FILE: /run/secrets/stage-c-merge-app.pem
-      # Verifies the founder's merge grants, which another process signs with it. Empty = every grant is refused.
+      # Verifies the founder's merge grants, which the API signs with it. Empty = every grant is refused.
       STAGE_C_MERGE_GRANT_KEY: ${STAGE_C_MERGE_GRANT_KEY:-}
       STAGE_C_MERGE_AUTHORITY_DIR: /run/stage-c-merge-authority
       # The release this process runs: a merge authorization signed under another release is refused.
@@ -200,10 +214,10 @@ services:
       # A host file root:<STAGE_C_MERGE_APP_KEY_GID> 0440 outside /srv/company-coder (one owned by uid 10001 is
       # refused), read-only, in this service only. Unset: /dev/null, which read_key refuses.
       - ${STAGE_C_MERGE_APP_KEY_HOST:-/dev/null}:/run/secrets/stage-c-merge-app.pem:ro
-      # The merge authority ledger (app/merge_authority.py), which holds the host's reviews and what each merge grant was used for: NEVER for
-      # the worker. A host directory root:10004 0750 with the merge host's own host/ inside, the only part it can write.
-      - {type: bind, source: /var/lib/acthelm-merge-authority, target: /run/stage-c-merge-authority, bind: {create_host_path: false}}
-      - {type: bind, source: /var/lib/acthelm-merge-authority/host, target: /run/stage-c-merge-authority/host, bind: {create_host_path: false}}
+      # The merge authority ledger, as in company-api. The merge host can write only its own host/ part; do not replace the
+      # directory while it runs (runbook, step 6).
+      - *merge-ledger
+      - *merge-ledger-host
     # The key is read through a DEDICATED host group, never the worker uid's own group.
     group_add:
       - "${STAGE_C_MERGE_APP_KEY_GID:-10003}"

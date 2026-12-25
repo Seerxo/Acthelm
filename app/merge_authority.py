@@ -1,8 +1,8 @@
 """The merge authority ledger: which founder merge grants were issued, withdrawn or used, kept where the worker cannot write.
 
 Every service shares one database credential, so a database row can be edited or erased by a compromised worker. This is a
-directory (STAGE_C_MERGE_AUTHORITY_DIR) for the API and the merge host only. The merge host has it (docker-compose.yml), the API
-does not yet. These files are empty, are created once and are not changed or removed by this code; that one exists is the statement:
+host directory (STAGE_C_MERGE_AUTHORITY_DIR) mounted into the API and the merge host only (docker-compose.yml).
+These files are empty, are created once and are not changed or removed by this code; that one exists is the statement:
   <task>.<grant signature>.issued   the API issued this grant
   <task>.<grant signature>.void     withdrawn (API), or refused after the spend without a call (merge host)
   <task>.<grant signature>.spent    the merge host used the grant up; written before the database says so
@@ -44,6 +44,7 @@ A caller that stops after 2 without a call records "void"."""
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import secrets
@@ -259,6 +260,13 @@ def _no_constant(name: str):
     raise ValueError(f"{name} is not JSON")
 
 
+def _finite(text: str) -> float:
+    """1e999 is JSON, but Python reads it as Infinity, which JSON cannot carry back."""
+    if not math.isfinite(value := float(text)):
+        raise ValueError("a number is too large")
+    return value
+
+
 def _write(name: str, body: dict, *, replace: bool) -> None:
     """Complete and durable when this returns, or not there at all. replace=False: an existing file stays as it is."""
     data = json.dumps(body, sort_keys=True).encode()
@@ -297,17 +305,17 @@ def _read(name: str) -> dict | None:
             if not stat.S_ISREG(os.fstat(record).st_mode):
                 raise Unavailable("the record is not a regular file")
             with os.fdopen(record, "rb", closefd=False) as handle:
-                body = json.loads(handle.read(_limit(name) + 1), parse_constant=_no_constant)       # no NaN, no Infinity
+                body = json.loads(handle.read(_limit(name) + 1), parse_constant=_no_constant, parse_float=_finite)
         finally:
             os.close(record)
     except FileNotFoundError:
         return None
     except (OSError, ValueError, RecursionError) as exc:
-        raise Unavailable(f"the record cannot be read ({type(exc).__name__})") from None
+        raise Unavailable(f"the record {name} cannot be read ({type(exc).__name__})") from None
     finally:
         os.close(fd)
     if not isinstance(body, dict):
-        raise Unavailable("the record is malformed")
+        raise Unavailable(f"the record {name} is malformed")
     return body
 
 

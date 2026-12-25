@@ -128,9 +128,28 @@ def test_the_same_change_stays_refused_under_any_head_pr_and_task(task, monkeypa
     for same in (first, first.replace("1a2b..3c4d", "5e6f..7a8b").replace("@@ -1 +1 @@", "@@ -5 +5 @@")):
         out, asked, denied = _elsewhere(task, None, same)
         assert asked == 0 and denied == "merge_review_missing" and ("may be" if lost else "same change was rejected under TASK-0070, PR #7") in out["codex"]
+    # Under another task, PR and commit: the refusal is shown with its task, or the founder sees a refusal without its reason.
+    stranger = SimpleNamespace(**{**vars(task), "key": "TASK-0071"})
+    (why,) = main_watch.merge_view(stranger, 8, "b" * 40)["rejected_elsewhere"]
+    assert (why["task"], why["head"], why["same_change"], why["verdict"]) == ("TASK-0070", HEAD, True, None if lost else "REJECT")
     assert _elsewhere(task, None, OTHER, head="d" * 40)[1:] == (2, None)   # a changed diff is reviewed, and can be merged
     shown = main_watch.merge_view(task, 8, "b" * 40)["rejected_elsewhere"]  # this task's, although the PR is another one
     assert [(r["task"], r["provider"], r["verdict"], r["pr"]) for r in shown] == [("TASK-0070", "codex", None if lost else "REJECT", 7)]
+    amended = SimpleNamespace(**{**vars(task), "key": "TASK-0071"})            # its other commit has another change: listed, and said to be one
+    merge_authority.write_review("TASK-0071", "e" * 40, "claude", {"pr": 8, "head": "e" * 40, "verdict": "REJECT", "diff": "0" * 64})
+    assert [r["same_change"] for r in main_watch.merge_view(amended, 8, "b" * 40)["rejected_elsewhere"] if r["head"] == "e" * 40] == [False]
+
+
+def test_a_lost_answer_about_this_head_under_another_task_is_listed(task, monkeypatch):
+    from app import main_watch, stage_c_runner
+
+    def gone(packet):
+        raise stage_c_runner.AnswerLost("codex: gone")
+    _obtain(task, _says("APPROVE"), gone)
+    _restart(monkeypatch)
+    other = SimpleNamespace(**{**vars(task), "key": "TASK-0071"})
+    assert [(r["task"], r["verdict"], r["same_change"]) for r in main_watch.merge_view(other, 9, HEAD)["rejected_elsewhere"]] == [("TASK-0070", None, True)]
+    assert main_watch.merge_view(task, 7, HEAD)["rejected_elsewhere"] == []                       # its own is in the reviews
 
 
 @pytest.mark.parametrize("lost", [False, True], ids=["rejected", "lost"])

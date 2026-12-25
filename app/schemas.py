@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -320,3 +321,31 @@ class StageCStanding(BaseModel):
 
 class StageCRevoke(BaseModel):
     reason: str = Field(default="revoked", max_length=300)
+
+
+class MainAcknowledge(BaseModel):
+    commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+    found: int = Field(ge=0, lt=10**16)             # when the warning was found: it names one finding, not every later one
+
+
+class MainBaseline(BaseModel):
+    """main's last checked commit, and the head the founder accepts in place of a history that leads back to it; `found`: when that
+    rewrite was reported."""
+    checked: str = Field(pattern=r"^[0-9a-f]{40}$")
+    head: str = Field(pattern=r"^[0-9a-f]{40}$")
+    found: int = Field(ge=0, lt=10**16)             # when the warning was found: it names one finding, not every later one
+
+
+class MainCallOutcome(BaseModel):
+    """A merge call and the outcome of it the founder has seen (app/main_watch.py)."""
+    pr: int = Field(ge=1, le=999_999_999)
+    head: str = Field(pattern=r"^[0-9a-f]{40}$")
+    outcome: Literal["closed", "other_base", "late"]
+    found: int = Field(ge=0, lt=10**16)
+
+
+class MergeRequest(BaseModel):
+    """The founder's merge authority for exactly one head: the head, and the same head typed again (merge-pr's prompt)."""
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    typed_head: str = Field(pattern=r"^[0-9a-f]{40}$")
+    minutes: int = Field(default=15, ge=1, le=30)

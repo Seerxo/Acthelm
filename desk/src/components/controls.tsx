@@ -80,7 +80,7 @@ export function ApprovalDecision({ a, compact }: { a: Approval; compact?: boolea
 /** `iconOnPhone` keeps the header on one row on a phone; the accessible name stays. */
 export function AgentsSwitch({ className, iconOnPhone }: { className?: string; iconOnPhone?: boolean }) {
   const d = useData()
-  const { act } = useDesk()
+  const { act, switchProblem } = useDesk()
   const paused = d.control.agents_paused
   const [busy, setBusy] = useState(false)
   const flip = async () => {
@@ -89,15 +89,17 @@ export function AgentsSwitch({ className, iconOnPhone }: { className?: string; i
     setBusy(false)
   }
   const label = paused ? "Resume agents" : "Pause agents"
-  return (
+  return <>
     <Confirm key={String(paused)} title={`${paused ? "Resume" : "Pause"} autonomous agents?`} action={paused ? "Resume agents" : "Pause agents"} destructive={!paused}
-      description={<p>{paused ? "Agents may pick up READY work again. Resuming needs your verified founder sign-in." : "Autonomous execution stops; queued work waits."} Production services keep running either way.</p>}
+      description={<><p>{paused ? "Agents may pick up READY work again. Resuming needs your verified founder sign-in." : "Autonomous execution stops; queued work waits. Every unused merge authorization is withdrawn."} Production services keep running either way.</p>
+        {paused && switchProblem && <p className="text-warning">{switchProblem.why}</p>}</>}
       onConfirm={() => void flip()}>
       <Button variant={paused ? "default" : "outline"} disabled={busy} aria-label={iconOnPhone ? label : undefined}
         className={cn("h-10", !paused && "text-destructive hover:text-destructive", iconOnPhone && "max-sm:w-10 max-sm:px-0", className)}>
         {busy ? <Loader2 className="animate-spin" /> : paused ? <Play /> : <Pause />}<span className={cn(iconOnPhone && "max-sm:sr-only")}>{label}</span></Button>
     </Confirm>
-  )
+    {switchProblem && <p role="alert" className="order-last max-w-prose basis-full text-[13px] text-destructive [overflow-wrap:anywhere]">{switchProblem.why}</p>}
+  </>
 }
 
 /** Retry one unconfirmed alert delivery (POST /notifications/{id}/retry, verified founder only). The backend stopped
@@ -261,6 +263,6 @@ export function MarkReady({ taskKey, status, codeWrite, note }: { taskKey: strin
       onConfirm={() => { setBusy(true); setRefused(null); void act(`/tasks/${encodeURIComponent(taskKey)}/status`, { status: "READY", actor: "founder", reason: "Marked READY from Founder Desk" }, `${taskKey} is READY`, setRefused).finally(() => setBusy(false)) }}>
       <Button size="sm" className="h-9" disabled={busy}>{busy ? <Loader2 className="animate-spin" /> : <Play />}Mark READY</Button>
     </Confirm>
-    {refused && <p role="alert" className="order-last basis-full text-[13px] text-destructive [overflow-wrap:anywhere]">Not marked READY: {refused}</p>}
+    {refused && <p role="alert" className="order-last basis-full text-[13px] text-destructive [overflow-wrap:anywhere]">READY not confirmed: {refused}</p>}
   </>
 }

@@ -3,7 +3,7 @@
 // (pure reads, no model calls), paused while the tab is hidden. Server errors keep the last real values marked STALE; lost connectivity or auth clears them.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { toast } from "sonner"
-import { api, ApiError, refusal, type DeskState } from "@/lib/api"
+import { api, ApiError, isStop, outcomeUnknown, refusal, type DeskState } from "@/lib/api"
 import { BURST_MS, coalesce, due } from "@/lib/refresh"
 import { describe, FRESH_MS, prune, statusChanges, type Change, type Changes } from "@/lib/changes"
 import { humanize } from "@/lib/format"
@@ -42,6 +42,9 @@ interface Ctx {
   open: (d: Detail) => void
   /** POST and refresh; the success toast may use the response body. Errors surface as a toast and return false. */
   act: (path: string, body: unknown, done: string | ((result: unknown) => string), refused?: (why: string) => void) => Promise<boolean>
+  /** Why the last pause or resume was refused or not completed; null after one that was. It outlives a change of page. Each
+   *  failure is a new object: that pause may have withdrawn what was authorized before it. */
+  switchProblem: { why: string } | null
   /** POST /desk/command: on 201 the command is accepted and a task recorded, nothing more. */
   command: (body: CommandBody, refused?: (why: string) => void) => Promise<SentCommand | null>
   sent: SentCommand[]
@@ -126,6 +129,7 @@ export function DeskProvider({ children }: { children: ReactNode }) {
     applyDialog(d => dialogAfterError(e, d))   // a real sign-out also drops the dialog's copy of the draft
   }, [clearLiveData, applyDialog])
 
+  const [switchProblem, setSwitchProblem] = useState<{ why: string } | null>(null)
   const lastRead = useRef(0)
   const fastUntil = useRef(0)
   const read = useCallback(async () => {
@@ -216,6 +220,7 @@ export function DeskProvider({ children }: { children: ReactNode }) {
     if (!navigator.onLine) { toast.error("Reconnect before making changes."); return false }
     try {
       const result = await api<unknown>(path, body)
+      if (path === "/control/agents") setSwitchProblem(null)
       toast.success(typeof done === "function" ? done(result) : done)
       kick()
       return true
@@ -223,9 +228,11 @@ export function DeskProvider({ children }: { children: ReactNode }) {
       // A refused action (403) may be a missing permission, not a lost session: re-read once. If the session is gone
       // that read fails too and the Desk stays cleared; a live stream would otherwise never bring the data back.
       if (sessionLost(e)) { endSession(e); void reload() }
+      const why = refusal(e, isStop(path, body))
+      if (path === "/control/agents") setSwitchProblem({ why })
       // Shown where it was asked, for as long as it matters; a lost session closes that place, so then as a toast.
-      if (refused && !sessionLost(e)) refused(refusal(e))
-      else toast.error((e as Error).message)
+      if (refused && !sessionLost(e)) refused(why)
+      else toast.error(outcomeUnknown(e) ? why : (e as Error).message)
       return false
     }
   }, [kick, reload, endSession])
@@ -248,13 +255,13 @@ export function DeskProvider({ children }: { children: ReactNode }) {
       // that read fails too and the Desk stays cleared; a live stream would otherwise never bring the data back.
       if (sessionLost(e)) { endSession(e); void reload() }
       if (refused && !sessionLost(e)) refused(refusal(e))
-      else toast.error(`Command not accepted: ${(e as Error).message}`)
+      else toast.error(outcomeUnknown(e) ? `Command: ${refusal(e)}` : `Command not accepted: ${(e as Error).message}`)
       return null
     }
   }, [kick, reload, endSession])
 
-  const value = useMemo(() => ({ data, link, lastOk, loading, error, online, reload, route, go, detail, open, act, command, sent, composing, compose, seed, sending, startSend, settleSend }),
-    [data, link, lastOk, loading, error, online, reload, route, go, detail, act, command, sent, composing, compose, seed, sending, startSend, settleSend])
+  const value = useMemo(() => ({ data, link, lastOk, loading, error, online, reload, route, go, detail, open, act, switchProblem, command, sent, composing, compose, seed, sending, startSend, settleSend }),
+    [data, link, lastOk, loading, error, online, reload, route, go, detail, act, switchProblem, command, sent, composing, compose, seed, sending, startSend, settleSend])
   const draftValue = useMemo(() => ({ draft, setDraft, focusDraft, takeFocus, focusTick }), [draft, focusDraft, takeFocus, focusTick])
   return (
     <DeskContext.Provider value={value}>

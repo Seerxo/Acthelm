@@ -3,8 +3,8 @@
 app/main_guard.py runs in the worker, on its own schedule, and alerts by Telegram on every merge the founder did not make
 himself; its checkpoint is in the shared database. Here the same check runs a second time, in the merge host (run). Its
 checkpoint, its findings and the outcome of every merge call are kept in the merge authority ledger, which the worker cannot
-write. attention() and merge_view() read them for the founder (nothing shows them yet), with the GitHub tokens that may still be valid and the rows the
-merge host could not handle.
+write. merge_view() reads them for the founder (GET /tasks/{key}/merge). attention() names what needs the founder, with the GitHub
+tokens that may still be valid and the rows the merge host could not handle; the Desk does not show that yet.
 
 The merge App's login is accepted only for a PR and head the ledger holds a call record for. The merge history is GitHub's
 answer for each of those calls; the database's own merge rows are never evidence here."""
@@ -263,8 +263,8 @@ def plain(value, depth: int = 6):
 
 def merge_view(task, number: int | None, head: str | None) -> dict:
     """What the founder sees beside the merge button, from the ledger: the host's reviews of this head, the text they
-    judged, the rejections and lost answers recorded elsewhere (this head under other tasks, and other heads of this task or this
-    PR; verdict None: the answer was lost), and GitHub's answer for the merge calls of this PR. Raises merge_authority.Unavailable, or for a record of another
+    judged, the rejections and lost answers recorded elsewhere (this head under other tasks, this change at any head,
+    and other heads of this task or this PR; verdict None: the answer was lost), and GitHub's answer for the merge calls of this PR. Raises merge_authority.Unavailable, or for a record of another
     shape what reading it raises."""
     reviews = []
     tried = ((merge_authority.read_try(task.key, head) or {}) if head else {}).get("out") or {}
@@ -274,8 +274,10 @@ def merge_view(task, number: int | None, head: str | None) -> dict:
                                                  if r else {"verdict": None, "why": tried[provider] if isinstance(tried.get(provider), str) else None})})
     merges = (merge_authority.read_state() or {}).get("merges") or {}
     found = [(t, p, head, r) for t, p, r in (merge_review.rejections(head) if head else ()) if t != task.key]
-    other = [{"task": t, "provider": p, "head": sha, **{k: r.get(k) for k in ("verdict", "findings", "at", "pr")}}
-             for t, p, sha, r in found + merge_review.refused_elsewhere(task.key, number, head)]
+    change = merge_review.known_change(task.key, head) if head else None
+    other = [{"task": t, "provider": p, "head": sha, **{k: r.get(k) for k in ("verdict", "findings", "at", "pr")},
+              "same_change": True if sha == head else r["diff"] == change if change and r.get("diff") else None}
+             for t, p, sha, r in found + merge_review.refused_elsewhere(task.key, number, head, change)]
     return plain({"pr": number, "head": head, "reviews": reviews, "rejected_elsewhere": other,
             "denial": merge_review.denial(task, number, head) if head else None,
             "calls": [{"head": sha, **(merges.get(f"{n}.{sha}") or {"state": "NOT_READ_YET"})}

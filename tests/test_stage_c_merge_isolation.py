@@ -42,6 +42,33 @@ def test_no_other_service_gets_key():
         assert (name == "company-stage-c-merge") == bool(has), (name, has)
 
 
+def test_grant_key_only_api_and_merge_host():
+    """The worker (and every other service) must not hold the key that makes a merge grant the founder's."""
+    holders = {n for n, svc in COMPOSE["services"].items() if "STAGE_C_MERGE_GRANT_KEY" in repr(svc)}
+    assert holders == {"company-api", "company-stage-c-merge"} and "GRANT_KEY" not in DOCKERFILE
+    assert holders == {n for n, svc in COMPOSE["services"].items() if "merge-authority" in repr(svc)}   # nor its ledger
+    assert {COMPOSE["services"][n]["environment"]["STAGE_C_MERGE_AUTHORITY_DIR"] for n in holders} == {"/run/stage-c-merge-authority"}
+    # One ledger, from no setting: an API with another one, or none, could not withdraw what an old merge host still accepts.
+    mounts = {n: [v for v in _mounts(COMPOSE["services"][n]) if "merge-authority" in v] for n in holders}
+    path, target = "/var/lib/acthelm-merge-authority", "/run/stage-c-merge-authority"
+    assert all(v == [f"{path}:{target}", f"{path}/host:{target}/host"] for v in mounts.values()) and len(mounts) == 2
+    # No container of the service can be created without the directories; the short form would create them, with a wrong owner.
+    assert all(v["bind"] == {"create_host_path": False} for n in holders for v in COMPOSE["services"][n]["volumes"]
+               if "merge-authority" in repr(v))
+    api = COMPOSE["services"]["company-api"]      # root with default capabilities: it owns the root:10004 0750 ledger
+    assert not any(api.get(k) for k in ("user", "cap_drop", "read_only")) and not re.search(r"(?m)^USER ", _stage("api"))
+    assert all(not s.get("env_file") for s in COMPOSE["services"].values())             # nothing gets the whole .env
+
+
+def test_the_api_runs_as_one_process():
+    """A revocation or a pause refuses the authorization requests that wait in the same process only (stage_c_merge_grant._REVOKED)."""
+    command = re.findall(r"(?m)^CMD (.*)$", _stage("api"))
+    assert command == ['["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]']      # no --workers
+    api = COMPOSE["services"]["company-api"]
+    assert not {"command", "entrypoint", "deploy", "scale"} & set(api) and "ENTRYPOINT" not in _stage("api")
+    assert "WEB_CONCURRENCY" not in DOCKERFILE + repr(api)                                            # uvicorn reads it as --workers
+
+
 def test_key_never_in_image_or_jobs():
     assert not re.search(r"(?i)\.pem|stage-c-merge-app|APP_KEY", DOCKERFILE)
     jobs = "/srv/company-coder/jobs"
@@ -67,6 +94,15 @@ def test_coder_own_container_job_copy(tmp_path, L):
     assert not any("docker.sock" in a or "secrets" in a or "pem" in a.lower() for a in argv)
     env = [a for a in argv if a.startswith("--env=")]
     assert all(not re.search(r"(?i)merge|app_key|private", a) for a in env)
+
+
+def test_an_unprepared_host_stops_the_deploy_before_anything_is_switched():
+    """The first container of the new release has company-api's mounts: without the ledger directories it cannot be created."""
+    driver = (ROOT / "scripts/deploy-company-os.sh").read_text()
+    probe = driver.index("HEADS=$(run_compose run --rm --no-deps company-api alembic heads")
+    stops = driver.index('abort_before_migration "could not read Alembic heads"', probe)
+    assert probe < stops < driver.index("alembic upgrade head;", probe) < driver.index("up_services bound", probe)
+    assert "run_compose up" not in driver[driver.index("phase BUILT"):probe]
 
 
 def test_no_service_mounts_docker_socket():

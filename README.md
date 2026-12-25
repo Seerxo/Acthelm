@@ -115,7 +115,8 @@ flowchart LR
 | Founder Desk | `desk/` (React + Vite), built into `app/static/` | The web UI |
 | Agents | `agents/` | Agent identities, permissions, cost and release policy |
 
-The `release` and `stage-c` Compose profiles are not started by a plain `docker compose up`.
+The `release`, `stage-c` and `stage-c-merge` Compose profiles are not started by a plain `docker compose up`,
+which needs the merge ledger's directories to exist ([runbook](docs/runbooks/stage-c-merge-app.md), step 3).
 
 Design documents: [docs/AUTONOMOUS_AGENT_ARCHITECTURE.md](docs/AUTONOMOUS_AGENT_ARCHITECTURE.md),
 [docs/AGENT_EXECUTION.md](docs/AGENT_EXECUTION.md), [docs/CODER_RUNTIME.md](docs/CODER_RUNTIME.md),
@@ -277,7 +278,11 @@ export ENVIRONMENT=development
 alembic upgrade head
 python -m scripts.seed --fresh-install
 
-# 4. Run the API
+# 4. A merge ledger: /health answers 503 without one, also when nothing is ever merged
+mkdir -p .merge-ledger/host && chmod 700 .merge-ledger .merge-ledger/host
+export STAGE_C_MERGE_AUTHORITY_DIR="$PWD/.merge-ledger"
+
+# 5. Run the API
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -305,7 +310,8 @@ service names, environment variables and signed release identities keep their cu
 ## Configuration
 
 All configuration comes from environment variables; `app/config.py` reads them and never from a file
-committed to Git. [`.env.example`](.env.example) lists every variable with a harmless placeholder.
+committed to Git. [`.env.example`](.env.example) lists the variables with a harmless placeholder; those of the optional
+merge host are in [its runbook](docs/runbooks/stage-c-merge-app.md).
 Copy it to `.env` (which is ignored by Git), fill in your own values and keep the file private
 (`chmod 600 .env`). Empty notification or storage credentials disable that integration; events are
 still recorded.

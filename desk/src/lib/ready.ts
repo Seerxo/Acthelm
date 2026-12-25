@@ -10,6 +10,12 @@ const FROM = ["BACKLOG", "IDEA", "BLOCKED", "FAILED", "WAITING_EXTERNAL"]
 export const stoppedWithPr = (t: Pick<TaskDetail, "status"> & { context?: unknown }): boolean =>
   t.status === "BLOCKED" && ["PR_OPEN", "CI", "READY_TO_MERGE"].includes(improvementStage(t.context) ?? "")
 
+/** A stopped code task whose change is merged: the API never makes it READY again. "ci": CI then failed on main (the error
+ *  stage_c_verify.step writes), and the same request may be made again; "other": it was stopped by hand. */
+export const stoppedMerged = (t: Pick<TaskDetail, "status"> & { context?: unknown; error?: string | null }): "ci" | "other" | null =>
+  t.status !== "BLOCKED" || !["MERGED", "VERIFYING"].includes(improvementStage(t.context) ?? "") ? null
+    : t.error?.startsWith("main CI failed on merge commit") ? "ci" : "other"
+
 export const improvementStage = (context: unknown): string | null => {
   const stage = (context as { improvement?: { stage?: unknown } } | null | undefined)?.improvement?.stage
   return typeof stage === "string" ? stage : null
@@ -25,7 +31,7 @@ export const reviewLost = (t: Pick<TaskDetail, "status"> & { error?: string | nu
   t.status === "BLOCKED" && !!t.error?.startsWith("REVIEW_ANSWER_LOST:")
 
 export function canOfferReady(t: Pick<TaskDetail, "status" | "runs"> & { context?: unknown; error?: string | null }): boolean {
-  return FROM.includes(t.status) && !stoppedWithPr(t) && prEnded(t) === null && !t.runs.some(r => r.status === "STARTED")
+  return FROM.includes(t.status) && !stoppedWithPr(t) && stoppedMerged(t) === null && prEnded(t) === null && !t.runs.some(r => r.status === "STARTED")
 }
 
 /** What READY will not change, said before the founder confirms: the worker skips a task whose attempts are used up

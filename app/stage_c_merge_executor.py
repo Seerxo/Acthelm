@@ -1,6 +1,6 @@
 """C6: the Stage C merge executor. It merges a READY_TO_MERGE Stage C PR ONLY under the founder's merge authorization for that
 exact head (app/stage_c_merge_grant.py), through the existing merge gate, and records the result the same way scripts/merge-pr does.
-No API route gives such an authorization yet, so nothing can be merged.
+The API gives such an authorization (POST /tasks/{key}/merge); the Desk has no page for it yet.
 
 Authority (any miss refuses; nothing here widens the founder's merge default):
   0. the merge host's own review of that head, kept in the merge authority ledger (merge_review);
@@ -58,7 +58,8 @@ MAIN_MOVED = "main moved past the commit this change was reviewed against: close
 
 # Why a live-looking authorization is not used, for the founder: our own text, never the row's.
 _ALTERED = "the merge authority ledger says otherwise than the database: the database record may have been altered"
-_WITHDRAWN = "this authorization was withdrawn, or the database record was altered. Authorize the merge again"
+_WITHDRAWN = ("this authorization was withdrawn: after it was given, agents were paused or the API started again (as in every release), "
+              "or the database record was altered. Authorize the merge again")
 _USED = ("the merge authority ledger says this authorization was used: the merge host stopped while using it, or the database "
          "record was altered. Unless a merge call is on record, authorize the merge again")
 UNTRUSTED = {SIGNATURE_INVALID: "this authorization's signature does not verify: it was not written by the API, or the API "

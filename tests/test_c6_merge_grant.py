@@ -566,3 +566,30 @@ def test_revoking_goes_on_when_the_task_is_malformed(ready):
     task.context = ["x"]
     db.commit()
     assert grants.revoke_grant(db, "TASK-0070", actor=FID) is True and grants._grant_row(db, "TASK-0070").value["revoked_at"]
+
+
+def test_a_grant_recorded_while_a_revocation_waits_for_the_lock_is_withdrawn(ready, monkeypatch):
+    """The withdrawal before the lock cannot see it; the one under the lock does."""
+    import contextlib
+    db, task = ready
+    monkeypatch.setattr(grants, "_revoke_row", lambda *a, **k: False)
+    real, late = merge_authority.lock, "b" * 64
+
+    @contextlib.contextmanager
+    def after_another():
+        with real():
+            merge_authority.record_issued(task.key, late)
+            yield
+    monkeypatch.setattr(merge_authority, "lock", after_another)
+    assert grants.revoke_grant(db, task.key, actor=FID) is True
+    assert (late, "void") in merge_authority.records(task.key)
+
+
+def test_a_grant_for_more_than_30_minutes_does_not_count(ready, monkeypatch):
+    """Whatever issued it: the merge host judges the limit itself."""
+    db, task = ready
+    with monkeypatch.context() as m:
+        m.setattr(grants, "GRANT_MAX_TTL", timedelta(hours=2))
+        _grant(db, task, ttl=timedelta(minutes=31))
+        assert grants.grant_denial(db, task, SHA) is None                             # nothing else is wrong with it
+    assert grants.grant_denial(db, task, SHA) == grants.INVALID

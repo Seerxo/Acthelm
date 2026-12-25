@@ -413,6 +413,24 @@ def test_a_database_error_never_ends_a_loop(ledger, monkeypatch):
     assert len(passes) == 6 and "merge host: read-only token may be unrevoked" in _titles()
 
 
+def test_the_merge_hosts_main_loop_runs_the_executors_tick(monkeypatch):
+    import contextlib
+
+    from app import stage_c_merge_host as host
+    ticks = []
+
+    def sleep(seconds):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(host, "SessionLocal", lambda: contextlib.nullcontext("session"))
+    monkeypatch.setattr(host.stage_c_merge_executor, "tick", lambda db: ticks.append(db) or [])
+    monkeypatch.setattr(host.time, "sleep", sleep)
+    monkeypatch.setattr(host.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: None))
+    monkeypatch.setattr(host, "bound_lock_waits", lambda engine: None)
+    with pytest.raises(KeyboardInterrupt):
+        host.main()
+    assert ticks == ["session"]
+
+
 def test_reviews_stopped(ledger):
     from datetime import timedelta
     main_watch.run(GitHub([sha(1)], {}), BOT, NOW)

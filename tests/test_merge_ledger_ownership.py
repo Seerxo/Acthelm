@@ -1,5 +1,6 @@
 """The kernel separates the API (root) from the merge host (uid 10004) in the merge authority ledger, with both real users."""
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -17,6 +18,15 @@ def one_user(tmp_path, monkeypatch):
     (tmp_path / "host").mkdir()
     monkeypatch.setenv(ledger.DIR_ENV, str(tmp_path))
     return tmp_path
+
+
+def test_the_directories_are_provisioned_as_tested_here():
+    runbook = (ROOT / "docs/runbooks/stage-c-merge-app.md").read_text()
+    assert "`sudo install -d -o root -g 10004 -m 0750 /var/lib/acthelm-merge-authority`" in runbook
+    assert "`sudo install -d -o 10004 -g 10004 -m 0700 /var/lib/acthelm-merge-authority/host`" in runbook
+    assert f'user: "{HOST}:{HOST}"' in (ROOT / "docker-compose.yml").read_text()
+    step = (ROOT / ".github/workflows/python-tests.yml").read_text().split("Real merge ledger, API as root", 1)[1]
+    assert re.search(r'SEERXO_REAL_LEDGER=1 .*tests/test_merge_ledger_ownership\.py', step)
 
 
 def test_the_apis_records_count_only_in_the_apis_directory(one_user):

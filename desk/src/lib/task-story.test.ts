@@ -58,7 +58,10 @@ test("a code task says what it really waits for", () => {
   assert.match(at("BLOCKED", "CI").next, /Close its pull request/)
   assert.match(at("BLOCKED", "IMPLEMENTING").next, /re-queued/)
   for (const stage of ["CI", "IMPLEMENTING"]) assert.match(at("BLOCKED", stage, { error: "PR closed without merge; the founder decides" }).next, /is closed.*new task/)
-  assert.match(at("BLOCKED", "CI", { error: "Merge not recorded: x" }).next, /Review that merge/)
+  assert.match(at("BLOCKED", "CI", { error: "Merge not recorded: x" }).next, /Review that merge.*made again as a new task/)
+  assert.match(at("BLOCKED", "MERGED", { error: "main CI failed on merge commit 1234567: a regression on main" }).next, /CI then failed on main.*made again as a new task/)
+  for (const stage of ["MERGED", "VERIFYING"])                                       // stopped by hand: no claim about CI or a new request
+    assert.match(at("BLOCKED", stage, { error: "stopped by the operator" }).next, /^Its change is merged\. This task runs no more code; repair or revert/)
   assert.match(at("BLOCKED", "INDEPENDENT_REVIEW", { error: "REVIEW_ANSWER_LOST: x" }).next, /may have rejected.*Mark READY/)
   const run = { id: 1, status: "FAILED", error: "tests failed" } as unknown as TaskDetail["runs"][number]
   assert.match(at("READY", "IMPLEMENTING", { runs: [run] }).next, /tests failed.*new Stage C authorization/)

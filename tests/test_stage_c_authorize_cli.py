@@ -63,7 +63,8 @@ def host(tmp_path):
         db.commit()
     env = os.environ | {"PATH": f"{bin_dir}:{os.environ['PATH']}", "DATABASE_URL": url, "PYTHONPATH": str(ROOT),
                         "FAKE_DOCKER_LOG": str(tmp_path / "docker.log"), "FAKE_PYTHON": sys.executable,
-                        "FAKE_WORKER_SHA": SHA}
+                        "FAKE_WORKER_SHA": SHA, "STAGE_C_MERGE_AUTHORITY_DIR": str(tmp_path / "authority")}
+    (tmp_path / "authority" / "host").mkdir(parents=True, mode=0o700)
 
     def run(*args, **override):
         return subprocess.run(["bash", str(COMPANYCTL), "stage-c", *args], text=True, capture_output=True,
@@ -157,7 +158,8 @@ def test_stop_pauses_agents_and_withdraws_both_authorizations_in_one_command(hos
         control.issue_standing(db, ["tests/test_metrics.py"], SHA, founder=FOUNDER, days=1, max_per_day=1)
     res = host("stop")
     assert res.returncode == 0, res.stderr
-    assert json.loads(res.stdout) == {"paused": True, "pilot_revoked": True, "standing_revoked": True}
+    assert json.loads(res.stdout) == {"paused": True, "pilot_revoked": True, "standing_revoked": True,
+                                      "merge_grants_withdrawn": 0}
     with Session(host.engine) as db:
         assert control.agents_paused(db)
         assert db.get(models.ControlState, control.STANDING_AUTHORIZATION) is None
@@ -166,6 +168,18 @@ def test_stop_pauses_agents_and_withdraws_both_authorizations_in_one_command(hos
             ["agents.pause", "stage-c.standing.revoke"]))}
     assert actors == {"operator:host-root"}
     assert host("stop").returncode == 0            # idempotent: nothing left to withdraw is not an error
+
+
+def test_the_stop_command_pauses_a_running_release_without_merge_authorizations(host, tmp_path):
+    """Between the installation of the new sources and the switch of the containers, the new command runs in the old API."""
+    old = tmp_path / "old-python"
+    old.write_text(f"#!/bin/sh\nexec {sys.executable} -c \"import sys; sys.modules['app.merge_authority'] = None; "
+                   "sys.argv = ['-c']; exec(sys.stdin.read())\" <<END\n$2\nEND\n")
+    old.chmod(0o755)
+    res = host("stop", FAKE_PYTHON=str(old))
+    assert res.returncode == 3 and '"paused": true' in res.stdout and "no merge authorizations" in res.stdout, res.stderr
+    with Session(host.engine) as db:
+        assert control.agents_paused(db)
 
 
 def test_stop_revokes_even_when_the_pause_fence_is_unavailable(host, tmp_path):

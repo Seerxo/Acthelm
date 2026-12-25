@@ -1,12 +1,12 @@
 """The founder's merge authorization for one exact head (a merge grant): issue it, withdraw it, and say why one does not count.
 
-The merge executor uses it (app/stage_c_merge_executor.py). Nothing gives one yet: no API route issues or withdraws one, and the
-API does not have the signing key.
+The founder gives and withdraws it through the API (POST /tasks/{key}/merge and /merge/revoke); the merge executor uses it
+(app/stage_c_merge_executor.py).
 
 A grant names one task, PR and head; it is short-lived (at most 30 minutes), audited, and spent once. It is its own
 control_state row (KEY_PREFIX), never the coding or publication grant, so it can never start a coder. Every service shares the
 database credential, so the row and its audit row prove nothing alone. Three things do:
-  - a signature over every field the founder authorized (SIGNED), with a key only the issuer and the merge host are to hold;
+  - a signature over every field the founder authorized (SIGNED), with a key only the API and the merge host hold;
   - the merge authority ledger, which says whether it was issued, withdrawn or used (merge_authority.denial);
   - the merge host's own review of that head by both reviewers (merge_review.denial).
 issue_grant and revoke_grant follow the caller contract of app/merge_authority.py: the ledger's lock, then the row locks, and
@@ -105,12 +105,18 @@ def attempt_of(db: Session, task_key: str) -> dict | None:
 
 
 _REVOKED: dict[str, float] = {}      # task key -> time.monotonic() of its last revocation. One process issues and revokes
-_MEANWHILE = ("the merge authorization of this task was revoked while this request waited; nothing was authorized. Authorize it "
-              "again if you still want the merge")
+_ALL = "*"
+_MEANWHILE = ("the merge authorization of this task was revoked, or agents were paused or resumed, while this request waited; "
+              "nothing was authorized. Authorize it again if you still want the merge")
 
 
 def _revoked_since(task_key: str, received: float) -> bool:
-    return _REVOKED.get(task_key, received - 1) >= received
+    return any(_REVOKED.get(k, received - 1) >= received for k in (task_key, _ALL))
+
+
+def agents_switched() -> None:
+    """Agents are being paused or resumed: an authorization that arrived before this is refused, also after a later resume."""
+    _REVOKED[_ALL] = time.monotonic()
 
 
 def issue_grant(db: Session, task: models.Task, head: str, typed: str, *, founder: str, ttl: timedelta = timedelta(minutes=15),

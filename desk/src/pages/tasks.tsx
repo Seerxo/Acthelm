@@ -147,7 +147,7 @@ export function CreateTask({ open, onOpenChange }: { open: boolean; onOpenChange
             </CollapsibleContent>
           </Collapsible>}
           </fieldset>
-          {refused && <p role="alert" className="text-[13px] text-destructive [overflow-wrap:anywhere]">Not created: {refused}</p>}
+          {refused && <p role="alert" className="text-[13px] text-destructive [overflow-wrap:anywhere]">Not confirmed: {refused}</p>}
           <DialogFooter>
             <Button type="submit" disabled={busy || f.text.trim().length < 3 || (picked !== null && code === null)} className="h-10 px-4">
               {busy ? "Recording…" : picked !== null ? "Create code task" : f.agent === "ceo" ? "Send to the CEO" : "Create READY task"}

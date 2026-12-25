@@ -115,11 +115,27 @@ def test_a_record_too_large_to_read_back_is_not_written(home):
         ledger.write_state({"x": "x" * ledger.MAX_STATE})
 
 
-@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e999", "-1e999"])
 def test_a_number_that_is_no_json_makes_the_record_unreadable(home, number):
     (home / "host/main.state").write_text('{"found": %s}' % number)
-    with pytest.raises(ledger.Unavailable, match="cannot be read"):
+    with pytest.raises(ledger.Unavailable, match="main.state cannot be read"):       # says which one
         ledger.read_state()
+
+
+def test_a_record_is_on_the_disk_with_its_name_before_the_write_returns(home, monkeypatch):
+    import stat
+    real, synced = os.fsync, []
+
+    def fsync(fd):
+        synced.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+        real(fd)
+    monkeypatch.setattr(os, "fsync", fsync)
+    ledger.write_state({"x": 1})
+    ledger.write_review(TASK, HEAD, "codex", {"x": 1})
+    assert synced == ["file", "directory"] * 2
+    synced.clear()
+    ledger.record_call(7, HEAD)                                       # an empty file: its name is all it says
+    assert synced == ["directory"]
 
 
 @pytest.mark.parametrize("name", [

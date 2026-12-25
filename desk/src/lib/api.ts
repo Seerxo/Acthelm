@@ -183,8 +183,28 @@ export class ApiError extends Error {
   }
 }
 
-/** Why an action was refused, to show beside the control that asked for it. */
-export const refusal = (e: unknown): string => e instanceof ApiError ? e.detail : "Could not reach the API"
+const UNKNOWN = "It is not known whether this was done: try again."
+
+/** An error whose body is not the API's (a proxy's page, a plain-text 500): there is no reason to show, and HTTP/2 has no status text. */
+export class NoAnswer extends ApiError {
+  constructor(status: number, action: boolean) {
+    super(status, `The API gave no readable answer (HTTP ${status}). ${action ? UNKNOWN : "Try again."}`)
+    this.message = this.detail
+  }
+}
+
+/** The request may have been carried out although no answer of the API says so. */
+export const outcomeUnknown = (e: unknown): boolean => !(e instanceof ApiError) || e instanceof NoAnswer || (e.status === 0 && !e.signIn)
+
+/** The actions that withdraw authority or stop agents: when their outcome is unknown, the host can still do it. */
+export const isStop = (path: string, body: unknown): boolean =>
+  path.endsWith("/revoke") || (path === "/control/agents" && (body as { paused?: unknown } | null)?.paused === true)
+
+/** Why an action was refused, or that its outcome is not known, to show beside the control that asked for it. Never empty. */
+export const refusal = (e: unknown, stop = false): string => {
+  const why = e instanceof NoAnswer ? e.detail : e instanceof ApiError ? (outcomeUnknown(e) ? `${e.detail}. ${UNKNOWN}` : e.detail) : `Could not reach the API. ${UNKNOWN}`
+  return stop && outcomeUnknown(e) ? `${why} If that fails too, run \`sudo companyctl stage-c stop\` on the host.` : why
+}
 
 /** Positive evidence that a fetch ended on Cloudflare Access's login page: it was redirected to
  *  /cdn-cgi/access/login on the Access team domain (*.cloudflareaccess.com) or on this origin. Probed 2026-10-22: an
@@ -207,8 +227,9 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   })
   if (!response.ok) {
-    let detail: unknown = response.statusText
-    try { detail = (await response.json()).detail || detail } catch { /* not JSON */ }
+    let detail: unknown = null
+    try { detail = (await response.json()).detail } catch { /* not JSON */ }
+    if (!detail) throw new NoAnswer(response.status, body !== undefined)
     throw new ApiError(response.status, typeof detail === "string" ? detail : JSON.stringify(detail))
   }
   if (!response.headers.get("content-type")?.includes("application/json"))
@@ -219,6 +240,6 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
 
 export async function apiText(path: string): Promise<string> {
   const response = await fetch(path)
-  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`)
+  if (!response.ok) throw new NoAnswer(response.status, false)
   return response.text()
 }

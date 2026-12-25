@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app import approval_identity, audit, models
@@ -19,6 +19,7 @@ _PAUSE_KEY = "agents_paused"
 CODER_PAUSE_FENCE = "/run/company-coder-pause.lock"
 _FENCE_UID = 0
 _FENCE_TIMEOUT = 10
+_LOCK_WAIT = "5s"
 
 
 class PauseUnavailable(RuntimeError):
@@ -59,6 +60,13 @@ def coder_pause_fence():
         raise PauseUnavailable("coder pause fence is unavailable; pause was not applied") from exc
 
 
+def _bounded(db: Session) -> None:
+    """A lock another session holds is waited for a bounded time in this transaction, then OperationalError: a compromised worker
+    that holds one cannot keep the emergency stop or a withdrawal waiting for ever."""
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(select(func.set_config("lock_timeout", _LOCK_WAIT, True)))
+
+
 def agents_paused(db: Session) -> bool:
     row = db.get(models.ControlState, _PAUSE_KEY, populate_existing=True)
     return bool((row.value or {}).get("paused")) if row else False
@@ -89,8 +97,9 @@ def set_agents_paused(db: Session, paused: bool, *, actor: str, reason: str) -> 
 
 
 def _set_agents_paused(db: Session, paused: bool, *, actor: str, reason: str) -> dict:
+    _bounded(db)
     row = db.get(models.ControlState, _PAUSE_KEY)
-    before = dict(row.value) if row else {"paused": False}
+    before = {"paused": False} if row is None else dict(row.value) if isinstance(row.value, dict) else None    # malformed: replaced
     if row is None:
         row = models.ControlState(key=_PAUSE_KEY, value={}, updated_by=actor)
         db.add(row)
@@ -101,10 +110,12 @@ def _set_agents_paused(db: Session, paused: bool, *, actor: str, reason: str) ->
         entity_type="control_state", entity_key=_PAUSE_KEY, reason=reason,
         before=before, after=row.value,
     )
-    db.commit()
+    db.flush()
     db.refresh(row)
-    return {"paused": paused, "updated_by": row.updated_by,
-            "updated_at": row.updated_at.isoformat(), "reason": reason}
+    out = {"paused": paused, "updated_by": row.updated_by,
+           "updated_at": row.updated_at.isoformat(), "reason": reason}
+    db.commit()                                          # last: nothing after it can report a stored change as failed
+    return out
 
 
 # --------------------------------------------------------------------------- Stage C attended pilot authorization
@@ -219,6 +230,7 @@ def revoke_pilot_authorization(db: Session, *, actor: str, reason: str = "revoke
     `actor` is a Principal.id (never a body string) and is what the audit row records."""
     if not isinstance(actor, str) or not (approval_identity.is_founder_id(actor) or actor.startswith("operator:")):
         raise PermissionError("revocation needs a verified founder or operator identity")
+    _bounded(db)
     row = db.get(models.ControlState, PILOT_AUTHORIZATION)
     if row is None:
         return False
@@ -359,6 +371,7 @@ def revoke_standing(db: Session, *, actor: str, reason: str = "revoked") -> bool
     """Withdrawing authority is the safe direction: a verified founder or the host operator may do it."""
     if not isinstance(actor, str) or not (approval_identity.is_founder_id(actor) or actor.startswith("operator:")):
         raise PermissionError("revocation needs a verified founder or operator identity")
+    _bounded(db)
     row = db.get(models.ControlState, STANDING_AUTHORIZATION)
     if row is None:
         return False

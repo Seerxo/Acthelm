@@ -50,7 +50,8 @@ def fingerprint(number: int, base: str, head: str, asked: dict, diff: str) -> st
 
 
 def digest(diff: str) -> str:
-    """The change itself: the diff without what another commit, base, PR or task alters in it (blob ids and line numbers)."""
+    """The change itself: the diff without its blob ids and line numbers. Its context lines stay: where the lines beside it differ,
+    the same edit is another change, and is reviewed anew."""
     same = re.sub(r"(?m)^index [0-9a-f]+\.\.[0-9a-f]+", "index", diff)
     return hashlib.sha256(re.sub(r"(?m)^@@ -[0-9,]+ \+[0-9,]+ @@", "@@", same).encode()).hexdigest()
 
@@ -102,15 +103,25 @@ def _lost(task: str, provider: str) -> str:
             "under any commit, PR or task. A changed one is)")
 
 
-def refused_elsewhere(task_key: str, number: int | None, head: str | None) -> list[tuple[str, str, str, dict]]:
-    """(task, provider, head, record) of the verdicts on other heads that are not approvals, of this task under any PR and of this
-    PR under any task; for a lost answer the record is {"verdict": None, "pr", "at"}. For display only: rejections() and
-    interrupted() decide."""
+def known_change(task_key: str, head: str) -> str | None:
+    """The digest of this head's change, as the merge host noted it; None before it read the diff."""
+    tried = merge_authority.read_try(task_key, head) or {}
+    asked = [merge_authority.read_review(task_key, head, p) for p in PROVIDERS] + list((tried.get("asks") or {}).values())
+    return next((r["diff"] for r in [*asked, tried] if r and isinstance(r.get("diff"), str)), None)
+
+
+def refused_elsewhere(task_key: str, number: int | None, head: str | None, change: str | None = None) -> list[tuple[str, str, str, dict]]:
+    """(task, provider, head, record) of the verdicts on other heads that are not approvals: of this change, of this task under any
+    PR, and of this PR under any task. And of the asks of those, and of this head under other tasks, whose answer may be lost: the
+    record is then {"verdict": None, "pr", "at", "diff"}. For display only: rejections() and interrupted() decide."""
     def ours(task, body):
-        return task == task_key or number is not None and body.get("pr") == number
+        return task == task_key or number is not None and body.get("pr") == number or change is not None and body.get("diff") == change
+    tries = [t for t in merge_authority.other_tries(None) if isinstance(t[2].get("asks"), dict)      # denial() reports a malformed one
+             and all(isinstance(ask, dict) for ask in t[2]["asks"].values())]
     return ([r for r in merge_authority.other_reviews(head) if ours(r[0], r[3]) and r[3].get("verdict") != "APPROVE"]
-            + [(task, provider, sha, {"verdict": None, "pr": ask.get("pr"), "at": ask.get("last")})
-               for task, provider, sha, ask in _open_asks(merge_authority.other_tries(head)) if ours(task, ask)])
+            + [(task, provider, sha, {"verdict": None, "pr": ask.get("pr"), "at": ask.get("last"), "diff": ask.get("diff")})
+               for task, provider, sha, ask in _open_asks(tries)
+               if (task, sha) != (task_key, head) and (sha == head or ours(task, ask))])
 
 
 def denial(task, number: int | None, head: str) -> str | None:
@@ -196,9 +207,12 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
         return {**out, **{p: f"UNREVIEWABLE ({exc})" for p in todo}}
     fp = fingerprint(number, base, head, asked, diff)
     change = digest(diff)
-    if rejected := rejections(head, change):
+    rejected, lost = rejections(head, change), interrupted(head, change)
+    if rejected or lost:                                         # for main_watch.merge_view, which lists what refuses this change (known_change)
+        merge_authority.write_try(task.key, head, {**(merge_authority.read_try(task.key, head) or {}), "diff": change})
+    if rejected:
         return {**out, **{p: f"NOT_ASKED (the same change was rejected under {rejected[0][0]}, PR #{rejected[0][2].get('pr')})" for p in todo}}
-    if lost := interrupted(head, change):
+    if lost:
         return {**out, **{p: _lost(*lost[0]) for p in todo}}
     packet = {**asked, "fingerprint": fp, "base": base, "head": head, "checks": checks, "diff": diff}
     if (why := _unseen(diff, packet)) is not None:

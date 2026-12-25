@@ -2,7 +2,7 @@
 // status, owner, timestamps, error, supervisor verdict and dependencies; nothing is invented and nothing is promoted
 // (REVIEW is never "done", queued is never "running", a missing reason says it is missing).
 import type { TaskDetail, TaskRow, Tone } from "./api"
-import { isCodeWrite, prEnded, reviewLost, stoppedWithPr } from "./ready.ts"
+import { isCodeWrite, prEnded, reviewLost, stoppedMerged, stoppedWithPr } from "./ready.ts"
 
 /** Founder-facing groups, in the order the Work page shows them. */
 export type Group = "attention" | "running" | "review" | "next" | "waiting" | "backlog" | "closed"
@@ -80,7 +80,9 @@ export function story(t: TaskDetail, opts: { paused?: boolean } = {}): Story {
     : t.status === "FAILED" ? "Failed. It will not retry on its own"
     : nextLine({ status: t.status, agent: t.assigned_agent }, { paused: opts.paused })
   const next = prEnded(t) === "closed" ? "Its pull request is closed, so this task is over. The same request can be made again as a new task."
-    : prEnded(t) === "merged" ? "Review that merge on GitHub and revert it there if it is unwanted. This task runs no more code."
+    : prEnded(t) === "merged" ? "Review that merge on GitHub and revert it there if it is unwanted. This task runs no more code; the same request can be made again as a new task."
+    : stoppedMerged(t) === "ci" ? "Its change is merged, and CI then failed on main: repair or revert it on GitHub. This task runs no more code; the same request can be made again as a new task."
+    : stoppedMerged(t) === "other" ? "Its change is merged. This task runs no more code; repair or revert the change on GitHub if it is needed."
     : stoppedWithPr(t) ? "It cannot continue. Close its pull request on GitHub; a few minutes later, while agents are running, the same request can be made again as a new task."
     : reviewLost(t) ? "The reviewer may have rejected this change. Press Mark READY to have the same change reviewed again (it needs a valid Stage C authorization). Otherwise leave it: nothing more happens to it."
     : again && !opts.paused ? `The last attempt ended${lastRun.error?.trim() ? `: ${lastRun.error.trim()}` : ""}. The next one needs a new Stage C authorization, unless a standing one covers it.`
