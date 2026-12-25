@@ -1,4 +1,4 @@
-"""The review a merge relies on, for a separate merge host to obtain itself. Nothing calls this module yet.
+"""The review a merge relies on, obtained by the merge host itself (app/stage_c_merge_host.py).
 
 The worker records its own review in the database, and a compromised worker can write any row there. So before a merge
 is authorized or made, the merge host has the PR's diff for the exact head read from GitHub (read_diff), asks the reviewers it is

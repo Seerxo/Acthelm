@@ -1,8 +1,8 @@
 """The merge authority ledger: which founder merge grants were issued, withdrawn or used, kept where the worker cannot write.
 
 Every service shares one database credential, so a database row can be edited or erased by a compromised worker. This is a
-directory (STAGE_C_MERGE_AUTHORITY_DIR) for the API and a separate merge host only. No service has it yet, and nothing calls
-this module. These files are empty, are created once and are not changed or removed by this code; that one exists is the statement:
+directory (STAGE_C_MERGE_AUTHORITY_DIR) for the API and the merge host only. The merge host has it (docker-compose.yml), the API
+does not yet. These files are empty, are created once and are not changed or removed by this code; that one exists is the statement:
   <task>.<grant signature>.issued   the API issued this grant
   <task>.<grant signature>.void     withdrawn (API), or refused after the spend without a call (merge host)
   <task>.<grant signature>.spent    the merge host used the grant up; written before the database says so

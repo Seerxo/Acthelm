@@ -1,10 +1,11 @@
 """Blockers B, C, D: main and the merge history as the merge host records them, out of the worker's reach."""
 import json
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
-from app import main_guard, main_watch, merge_authority
+from app import main_guard, main_watch, merge_authority, stage_c_merge_reader as reader
 
 BOT, NOW = "acthelm-stagec-merge[bot]", datetime(2026, 12, 22, tzinfo=timezone.utc)
 sha = lambda n: f"{n:040x}"                                                                  # noqa: E731
@@ -162,6 +163,20 @@ def test_a_malformed_record_is_a_warning_and_hides_no_other(ledger, body):
 def test_the_worker_guard_still_accepts_only_the_founder():
     gh = GitHub([sha(2), sha(1)], {7: {"merge": sha(2), "by": BOT, "head": sha(70)}})
     assert "not the founder" in main_guard.check(gh, sha(1))[1][0]
+
+
+def test_watch_pass_reads_with_a_revoked_read_token(ledger):
+    revoked, gh = [], GitHub([sha(1)], {})
+
+    def run(cmd, **kw):
+        return SimpleNamespace(returncode=0, stdout=json.dumps(gh("/" + cmd[-1])))
+    out = reader.watch_pass(now=NOW, mint_fn=lambda: ("ghs_read", NOW, BOT), revoke_fn=lambda t: revoked.append(t), run=run)
+    assert out == {"head": sha(1), "problems": 0} and revoked == ["ghs_read"]
+    no_token = reader.stage_c_merge_app.AppAuthError("not configured")
+
+    def refuse():
+        raise no_token
+    assert reader.watch_pass(now=NOW, mint_fn=refuse)["error"] == "RuntimeError" and merge_authority.read_state()["error"]
 
 
 def test_the_founder_acknowledges_one_commit(ledger):
@@ -369,6 +384,33 @@ def test_thousands_of_merges_fit_the_state():
     entry = {"state": "MERGED", "commit": sha(2), "by": BOT, "at": "2026-12-22T00:00:00Z", "found": AT}
     size = len(json.dumps({f"{n}.{sha(n)}": entry for n in range(10_000)}))
     assert size < merge_authority.MAX_STATE and merge_authority.MAX_STATE > merge_authority.MAX_REVIEW
+
+
+def test_a_database_error_never_ends_a_loop(ledger, monkeypatch):
+    """Nor does it lose an unrevoked token: that is in the ledger, not the database."""
+    from app import stage_c_merge_host as host
+    passes = []
+
+    def watch(on_unrevoked):
+        on_unrevoked("2126-12-22T00:00:00+00:00", "HTTP 500", True)
+        return {}
+
+    def down():
+        raise RuntimeError("database down")
+
+    def sleep(seconds):
+        passes.append(1)
+        if len(passes) % 2 == 0:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(reader, "watch_pass", watch)
+    monkeypatch.setattr(host, "SessionLocal", down)
+    monkeypatch.setattr(host.time, "sleep", sleep)
+    monkeypatch.setattr(host.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: None))
+    monkeypatch.setattr(host, "bound_lock_waits", lambda engine: None)
+    for loop in (host._watch, host._reviews, host.main):
+        with pytest.raises(KeyboardInterrupt):
+            loop()
+    assert len(passes) == 6 and "merge host: read-only token may be unrevoked" in _titles()
 
 
 def test_reviews_stopped(ledger):
