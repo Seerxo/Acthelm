@@ -13,7 +13,8 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from pathlib import Path
 
-from app import business_reconciler, enums, goals, metrics_store, models, reconciler_heartbeat, watchdog, worker
+from app import (business_reconciler, enums, goals, main_guard, metrics_store, models, reconciler_heartbeat, watchdog,
+                 worker)
 from app.notify import NotificationService
 from app.redact import MAX_SCAN_CHARS, redact
 
@@ -52,6 +53,25 @@ def _clean(text, limit: int | None = None) -> str | None:
     """Stored provider/model text, redacted again on the way out: rows written before write-time redaction are not.
     Redacted first, then bounded."""
     return None if text is None else redact(str(text))[:limit]
+
+
+def _encodable(value):
+    """The same value, with a text UTF-8 cannot carry (a lone surrogate, which JSON in the database can hold)
+    written as its escape. One such text would otherwise fail the whole answer. NaN and Infinity need nothing: they are sent as null."""
+    if isinstance(value, dict):
+        return {_encodable(k): _encodable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encodable(v) for v in value]
+    if isinstance(value, str):
+        try:
+            value.encode()
+        except UnicodeEncodeError:
+            return value.encode(errors="backslashreplace").decode()
+    return value
+
+
+def _payload(event: models.Event) -> dict:
+    return event.payload if isinstance(event.payload, dict) else {}
 
 
 def _run(row: models.AgentRun, task_key: str | None = None) -> dict:
@@ -351,7 +371,7 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
     if paused:
         add("OTHER", "info", "Agents are paused", "Autonomous execution is stopped by founder control.",
             "all agents", None, "control: agents_paused", "Resume when ready", "overview")
-    return sorted(items, key=lambda x: (x["rank"], x["since"] or ""))
+    return sorted(items, key=lambda x: (x["rank"], str(x["since"] or "")))
 
 
 def _aware(value: datetime) -> datetime:
@@ -391,14 +411,18 @@ def improvements(tasks: list) -> list[dict]:
     """Stage C work in flight (stage_c lifecycle on task.context). Later evidence wins."""
     out = []
     for t in tasks:
-        imp = (t.context or {}).get("improvement") or {}
-        if not imp.get("stage") or imp["stage"] in IMPROVEMENT_DONE:
+        try:
+            imp = (t.context or {}).get("improvement") or {}
+            if not imp.get("stage") or imp["stage"] in IMPROVEMENT_DONE:
+                continue
+            ev = {}
+            for step in imp.get("history", []):
+                ev.update(step.get("evidence") or {})
+            at = imp["history"][-1]["at"] if imp.get("history") else None
+        except (TypeError, ValueError, AttributeError, KeyError, IndexError):   # malformed: it hides neither the others nor a warning
             continue
-        ev = {}
-        for step in imp.get("history", []):
-            ev.update(step.get("evidence") or {})
         out.append({"task": t.key, "title": _clean(t.title), "stage": _scalar(imp["stage"]),
-                    "updated_at": imp["history"][-1]["at"] if imp.get("history") else None,
+                    "updated_at": at if isinstance(at, str) else None,
                     **{k: _scalar(ev.get(k))
                        for k in ("repository", "branch", "pr_number", "pr_state",
                                  "ci_state", "failed_check", "repairs",
@@ -497,9 +521,9 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
         models.Event.occurred_at.desc(), models.Event.id.desc()
     ).limit(40)).scalars())
     condition_scopes = {
-        (event.payload or {}).get("condition_scope")
+        _payload(event).get("condition_scope")
         for event in events
-        if event.source == "watchdog" and isinstance((event.payload or {}).get("condition_scope"), str)
+        if event.source == "watchdog" and isinstance(_payload(event).get("condition_scope"), str)
     }
     observation_keys = [watchdog._condition_checkpoint_key(scope) for scope in condition_scopes]
     condition_observations = {
@@ -534,7 +558,7 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
         source_event = db.get(models.Event, condition_state.event_id) if condition_state.event_id else None
         if source_event is None:
             continue
-        source_payload = source_event.payload or {}
+        source_payload = _payload(source_event)
         checkpoint = db.get(models.ControlState,
                             watchdog._condition_checkpoint_key(condition_state.scope_key))
         latest = (checkpoint.value or {}).get("latest_observation") if checkpoint else None
@@ -602,7 +626,7 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
     worker_view["last_success_at"] = _iso(max(useful)) if useful else None
     revenue = metrics_store.revenue(db)
     reconciler_execution = reconciler_heartbeat.view(db)
-    return {
+    return _encodable({
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "control": {"agents_paused": paused},
         "worker": worker_view,
@@ -707,19 +731,20 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
             {"id": e.id, "type": e.event_type, "source": e.source,
              "severity": e.severity.value, "at": _iso(e.occurred_at),
              "notified": e.notified, "notify_reason": e.notify_reason,
-             "title": _clean((e.payload or {}).get("title")) or e.event_type,
-             "detail": _clean((e.payload or {}).get("detail") or (e.payload or {}).get("message"), 300),
+             "title": _clean(_payload(e).get("title")) or e.event_type,
+             "detail": _clean(_payload(e).get("detail") or _payload(e).get("message"),
+                              main_guard.MAX_DETAIL if e.event_type == "MAIN_UNEXPECTED_CHANGE" else 300),    # it names each commit
              "latest_observation": _latest_watchdog_observation(e, condition_observations),
              "task": task_by_id[e.task_id].key if e.task_id in task_by_id else None,
              "business_unit": unit_of(unit_id=e.business_unit_id, service_id=e.service_id,
                                       task=task_by_id.get(e.task_id))}
             for e in events
         ],
-    }
+    })
 
 
 def _latest_watchdog_observation(event: models.Event, checkpoints: dict) -> dict | None:
-    payload = event.payload or {}
+    payload = _payload(event)
     scope = payload.get("condition_scope")
     if event.source != "watchdog" or not isinstance(scope, str):
         return None

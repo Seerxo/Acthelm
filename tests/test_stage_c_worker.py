@@ -2062,7 +2062,7 @@ def test_b5_worker_publishes_to_the_configured_fork_and_opens_the_pr_from_it(mon
     from app import repo_guardian_github
     remote = pipeline(monkeypatch, tmp_path)
     monkeypatch.setattr(repo_guardian_github, "publish_repository",
-                        lambda policy, repository: "seerxo-agent/seerxo-os" if repository == "seerxo/acthelm" else repository)
+                        lambda policy, repository: "seerxo-agent/acthelm" if repository == "seerxo/acthelm" else repository)
     seen, fixture_publish = [], stage_c_runner.publish
 
     def publish(db, task, job, diff, worktree, destination, open_pr, *args, **kwargs):
@@ -2075,8 +2075,8 @@ def test_b5_worker_publishes_to_the_configured_fork_and_opens_the_pr_from_it(mon
     db = _db()
     task = write_task(db)
     out = worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)
-    assert seen == [("https://github.com/seerxo-agent/seerxo-os.git", "seerxo/acthelm")], out   # lease stays on upstream
-    assert openers == [("seerxo/acthelm", "main", "seerxo-agent/seerxo-os")] * 2
+    assert seen == [("https://github.com/seerxo-agent/acthelm.git", "seerxo/acthelm")], out   # lease stays on upstream
+    assert openers == [("seerxo/acthelm", "main", "seerxo-agent/acthelm")] * 2
     assert task.context["improvement"]["stage"] == "PR_OPEN"
 
 

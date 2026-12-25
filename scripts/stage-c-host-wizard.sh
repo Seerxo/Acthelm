@@ -321,16 +321,24 @@ pause
 
 stage "Scoped GitHub token for the worker (never shown, never in prompts)"
 open_url "https://github.com/settings/personal-access-tokens/new"
-step "Resource owner: you. Repository access: ONLY 'sez-company'. Expiry: 30 days."
+step "Sign in to GitHub as the AGENT account (seerxo-agent), never the founder: the token must be read-only upstream."
+step "Resource owner: seerxo-agent. Repository access: ONLY its fork seerxo-agent/acthelm (the push target). Expiry: 30 days."
 step "Repository permissions: Contents RW, Pull requests RW, Commit statuses READ, Actions READ, Metadata READ."
-step "NO Workflows, NO Administration, nothing else. Generate and copy the token."
+step "Upstream Seerxo/Acthelm is public: the token reads it without being granted it. NO Workflows, NO Administration."
+step "Generate and copy the token."
+step "This token pushes to the fork. Opening the pull request in Seerxo/Acthelm needs a second one: COMPANY_STAGE_C_PR_TOKEN in $ENV_FILE, with Pull requests write on Seerxo/Acthelm and never Contents. This wizard does not set it."
 ask_secret COMPANY_STAGE_C_GITHUB_TOKEN "Paste the token (hidden):"
 if [[ -n "$COMPANY_STAGE_C_GITHUB_TOKEN" ]]; then
-  code=$(printf 'header = "Authorization: Bearer %s"\n' "$COMPANY_STAGE_C_GITHUB_TOKEN" \
-         | curl -sS -K - -o /tmp/.repo.json -w '%{http_code}' https://api.github.com/repos/seerxo/acthelm || true)
-  say "GitHub answered $code for the repository; permissions: $(python3 -c 'import json;print(json.load(open("/tmp/.repo.json")).get("permissions"))' 2>/dev/null || echo unknown)"
-  rm -f /tmp/.repo.json
-  if [[ "$code" == 200 ]] && confirm "Write COMPANY_STAGE_C_GITHUB_TOKEN to $ENV_FILE? (picked up when the worker is next recreated, i.e. by the #127 deploy)"; then
+  codes=""
+  for repo in seerxo/acthelm seerxo-agent/acthelm; do
+    code=$(printf 'header = "Authorization: Bearer %s"\n' "$COMPANY_STAGE_C_GITHUB_TOKEN" \
+           | curl -sS -K - -o /tmp/.repo.json -w '%{http_code}' "https://api.github.com/repos/$repo" || true)
+    say "GitHub answered $code for $repo; permissions: $(python3 -c 'import json;print(json.load(open("/tmp/.repo.json")).get("permissions"))' 2>/dev/null || echo unknown)"
+    rm -f /tmp/.repo.json
+    codes="$codes $code"
+  done
+  say "Both repositories are public: these answers prove that the token is valid, not that it can push to the fork."
+  if [[ "$codes" == " 200 200" ]] && confirm "Write COMPANY_STAGE_C_GITHUB_TOKEN to $ENV_FILE? (picked up when the worker is next recreated, i.e. by the #127 deploy)"; then
     write_env COMPANY_STAGE_C_GITHUB_TOKEN "$COMPANY_STAGE_C_GITHUB_TOKEN"
     ev "github token written to .env (value not logged)"
   fi
@@ -554,7 +562,7 @@ with SessionLocal() as db:
     control.record_acceptance_candidate(db, v["source_sha"], v["checks"], evidence="stage-c-host-wizard accept log")
 print("candidate recorded")'
   ev "candidate recorded"
-  (( ALL )) && say "Founder: open the Access-protected API and POST /stage-c/acceptance within 2 hours." \
+  (( ALL )) && say "Founder: open the Desk, Stage C page, and press Accept host within 2 hours." \
     || warn "not all checks passed: the founder cannot accept this candidate; fix the ✗ items and re-run 'accept'"
 fi
 say ""

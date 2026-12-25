@@ -40,6 +40,7 @@ export function EventList({ events, grouped, onTask }: { events: Event[]; groupe
               <div className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{e.source}{e.task && <> · {onTask
                 ? <button type="button" onClick={() => onTask(e.task!)} className="rounded-sm font-mono underline-offset-2 hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none">{e.task}</button>
                 : <span className="font-mono">{e.task}</span>}</>}</div>
+              {e.type === "MAIN_UNEXPECTED_CHANGE" && e.detail && <div className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">{e.detail}</div>}
               {e.latest_observation && <div className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                 Latest observation · {e.latest_observation.title}: {e.latest_observation.detail}
               </div>}

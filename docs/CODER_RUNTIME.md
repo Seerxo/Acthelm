@@ -237,9 +237,11 @@ the existing `jobs/<TASK>/workspace` or `checks` directories. Prepare a worker-o
 mirror at `/srv/company-coder/jobs/.control/sez-company.git` (uid/gid 10001); the worker
 fetches `main` from the fixed GitHub URL and pins each task's original base across repairs.
 `git` and `gh` are included in the worker image. A founder-provisioned fine-grained token,
-restricted to this repository (contents/PR write, Actions read; no workflow/admin permission),
-comes from host `COMPANY_STAGE_C_GITHUB_TOKEN`, mapped to worker `GH_TOKEN`. It never
-reaches the provider subprocess environment or either launcher profile. Do not display it.
+restricted to the publish fork `seerxo-agent/acthelm` (contents/PR write, Actions read; no workflow/admin permission),
+comes from host `COMPANY_STAGE_C_GITHUB_TOKEN`, mapped to worker `GH_TOKEN`. That token cannot open a pull request in
+`Seerxo/Acthelm`: a second one, host `COMPANY_STAGE_C_PR_TOKEN` (worker `GH_PR_TOKEN`; Pull requests write on
+`Seerxo/Acthelm`, never Contents), is used for that one call. Neither
+reaches the provider subprocess environment or either launcher profile. Do not display them.
 Unfinished requests, changed published branches or ambiguous push/PR failures block for
 the founder instead of being destroyed or blindly retried.
 
