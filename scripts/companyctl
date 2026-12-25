@@ -25,8 +25,7 @@ pretty() { python3 -m json.tool 2>/dev/null || cat; }
 
 require_up() {
   if ! docker exec "$API_CONTAINER" curl -sf "$BASE/health" >/dev/null 2>&1; then
-    echo "companyctl: company-api is not answering /health, or not healthy:" >&2
-    docker exec "$API_CONTAINER" curl -s --max-time 5 "$BASE/health" >&2 && echo >&2
+    echo "companyctl: company-api is not answering /health." >&2
     echo "  docker ps --filter name=company-api" >&2
     # The API cannot report that the API is down, so fall back to the host notifier.
     command -v company-notify >/dev/null 2>&1 && \
@@ -372,42 +371,17 @@ import json
 from app import control
 from app.db import SessionLocal
 
-try:                           # not in a release before the merge authorizations, but this command must pause that one too
-    from app import merge_authority
-except ImportError:
-    merge_authority = None
-
 with SessionLocal() as db:
-    actor, reason, out, early = "operator:host-root", "companyctl stage-c stop", {"paused": False}, 0
-    if merge_authority is not None:
-        try:                   # before the database, which a compromised worker can keep locked
-            early = merge_authority.void_unused()
-        except merge_authority.Unavailable:
-            pass               # said below
-    # Revoke first: database only, never blocked by a coder start that holds the pause fence. Each step on its own: one that
-    # fails (a row a compromised worker keeps locked) keeps neither the pause nor the withdrawal below from being tried.
-    failed = False
-    for name, step in (("pilot", lambda: out.update(pilot_revoked=control.revoke_pilot_authorization(db, actor=actor, reason=reason))),
-                       ("standing", lambda: out.update(standing_revoked=control.revoke_standing(db, actor=actor, reason=reason))),
-                       ("pause", lambda: out.update(paused=control.set_agents_paused(db, True, actor=actor, reason=reason)["paused"]))):
-        try:
-            step()
-        except Exception as error:
-            failed = True
-            out[name + "_error"] = str(error) if isinstance(error, control.PauseUnavailable) else type(error).__name__
-            try:
-                db.rollback()
-            except Exception:
-                pass
-    if merge_authority is None:
-        out["merge_grants_withdrawn"], out["merge_error"] = None, "the running release has no merge authorizations"
-    else:
-        try:                   # when this returns, no merge call is under way and no unused merge authorization is left
-            out["merge_grants_withdrawn"] = early + merge_authority.withdraw_unused()
-        except merge_authority.Unavailable as error:
-            out["merge_grants_withdrawn"], out["merge_error"] = None, str(error)
+    actor, reason = "operator:host-root", "companyctl stage-c stop"
+    # Revoke first: database only, never blocked by a coder start that holds the pause fence.
+    out = {"pilot_revoked": control.revoke_pilot_authorization(db, actor=actor, reason=reason),
+           "standing_revoked": control.revoke_standing(db, actor=actor, reason=reason)}
+    try:
+        out["paused"] = control.set_agents_paused(db, True, actor=actor, reason=reason)["paused"]
+    except control.PauseUnavailable as error:
+        out["paused"], out["pause_error"] = False, str(error)
     print(json.dumps(out))
-    raise SystemExit(0 if not failed and out["paused"] and out["merge_grants_withdrawn"] is not None else 3)
+    raise SystemExit(0 if out["paused"] else 3)
 ' ;;
       *) echo "companyctl stage-c: preflight [--json] | status | merge-authorize PR SHA | merge-complete PR SHA ID | authorize | revoke | stop" >&2; exit 2 ;;
     esac

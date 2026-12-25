@@ -674,54 +674,6 @@ def test_an_account_that_answered_or_failed_on_the_work_is_never_reasked(first):
     assert [t for t, _ in calls] == ["a"]
 
 
-REJECTED = {"type": "result", "is_error": True, "result": "usage limit reached", "structured_output": {"verdict": "REJECT"}}
-
-
-@pytest.mark.parametrize("code,out,lost", [
-    (None, json.dumps(REJECTED), True), (1, json.dumps(REJECTED), True), (0, json.dumps(REJECTED)[:-1], True),
-    (1, json.dumps({**REJECTED, "structured_output": None, "result": json.dumps({"verdict": "REJECT", "findings": ["no rate limit"]})}), True),
-    (0, json.dumps({"result": 'So: {"verdict": "REJECT"}'}), True),
-    (None, "", False), (1, json.dumps({**REJECTED, "structured_output": None}), False),
-    (1, json.dumps({"is_error": True, "result": 'API Error: 429 {"type": "error", "error": {"type": "rate_limit_error"}}'}), False)])
-def test_claude_says_when_it_had_an_answer_that_it_does_not_return(code, out, lost):
-    """Then the second account is not asked either: its approval would replace what may have been a rejection."""
-    calls = []
-    p = providers.ClaudeCodeProvider(environ={"PATH": "/bin", "CLAUDE_CODE_OAUTH_TOKEN": "a", "CLAUDE_CODE_OAUTH_TOKEN_2": "b"},
-                                     runner=_per_token_runner({"a": (code, out), "b": (1, "")}, calls))
-    p.health_check = lambda: (Health.AVAILABLE, None)
-    r = p.run("hi", {"required": ["verdict", "findings"]}, cwd="/tmp", timeout_s=5, max_turns=1)
-    assert r.output is None and r.answer_lost is lost
-    assert not lost or [t for t, _ in calls] == ["a"]
-
-
-@pytest.mark.parametrize("said", ['API Error: 401 {"type":"error","error":{"message":"OAuth token has expired"}}',
-                                  'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"rate limit"}}'])
-def test_an_api_error_in_json_still_hands_a_worker_task_to_the_second_account(said):
-    """The worker's own schema requires "error" and "status", which an API error names too."""
-    schema, calls = worker.RESULT_SCHEMA, []
-    assert {"error", "status"} <= set(schema["required"])
-    p = providers.ClaudeCodeProvider(environ={"PATH": "/bin", "CLAUDE_CODE_OAUTH_TOKEN": "a", "CLAUDE_CODE_OAUTH_TOKEN_2": "b"},
-                                     runner=_per_token_runner({"a": (1, json.dumps({"is_error": True, "result": said})),
-                                                               "b": (0, json.dumps({"structured_output": {"ok": 1}}))}, calls))
-    p.health_check = lambda: (Health.AVAILABLE, None)
-    r = p.run("hi", schema, cwd="/tmp", timeout_s=5, max_turns=1)
-    assert r.ok and [t for t, _ in calls] == ["a", "b"]
-
-
-def test_both_claude_accounts_share_one_time_limit(monkeypatch):
-    clock, limits = [0.0], []
-    monkeypatch.setattr(providers.time, "monotonic", lambda: clock[0])
-
-    def run(argv, cwd, timeout, env, stdin=None):
-        limits.append(timeout)
-        clock[0] += 200
-        return 1, json.dumps({"type": "result", "is_error": True, "result": DISABLED}), ""
-    p = providers.ClaudeCodeProvider(environ={"PATH": "/bin", "CLAUDE_CODE_OAUTH_TOKEN": "a", "CLAUDE_CODE_OAUTH_TOKEN_2": "b"}, runner=run)
-    p.health_check = lambda: (Health.AVAILABLE, None)
-    p.run("hi", {}, cwd="/tmp", timeout_s=300, max_turns=1)
-    assert limits == [300, 100]
-
-
 def test_a_release_sized_prompt_reaches_claude_on_stdin_not_argv():
     """Production 2026-10-23: a 132 KB release review packet as one argv string raised E2BIG ("Argument list too
     long"), so every large release failed review. The prompt must travel on stdin; argv stays small."""

@@ -53,9 +53,6 @@ ACCEPTANCE_CHECKS = {"image_build", "egress", "launcher", "permissions", "direct
 RUNTIME_READINESS_KEY = "stage-c-runtime-readiness"
 RUNTIME_READINESS_MAX_AGE = timedelta(minutes=15)
 PUBLICATION_PROBES = 3
-# How long one Stage C attempt can take: the coder, the checks and the reviews at their ceilings with every wait between them
-# (tests/test_coder_launch.py adds them up). Its lease lasts this long, and a run older than this was lost (worker.recover_stale).
-RUN_WINDOW = timedelta(minutes=75)
 PUBLICATION_COOLDOWN = timedelta(minutes=5)
 
 
@@ -270,8 +267,8 @@ def execute(db, task, spec, usable):
                 "run_id": None, "model_calls": 0, "blocked": "job_unfinished"}
     db.add(run)  # under the task row lock taken by owns_claim, committed with the authorization below
     db.flush()
-    # The files the grant is checked against, captured under the same lock: the attempt codes only these, and if
-    # the task names other files at the pre-publish check below, that check stops it (WAITING_BEFORE_PUBLISH).
+    # The files the grant is checked against, captured under the same lock: the attempt codes only these, and a later
+    # edit to the task makes the pre-publish check below stop it (WAITING_BEFORE_PUBLISH).
     granted_paths = tuple(task.context["stage_c"]["paths"])     # immutable: nothing downstream can change it
     denial = control.consume_write_authorization(db, task, os.environ.get("COMPANY_OS_GIT_SHA", ""), run.id)
     if denial:  # lost the authorization between selection and claim: undo the claim, spend nothing
@@ -360,7 +357,7 @@ def execute(db, task, spec, usable):
                     sleep=wait, before_enqueue=before_coder_enqueue, after_start=after_coder_start)
                 out = stage_c_runner.run(db, task, job, coder_call,
                                         stage_c_runner.launcher_checks("sez-company", sleep=wait), jobs_root(),
-                                        ttl=RUN_WINDOW, before_write=before_task_write)
+                                        ttl=timedelta(hours=1), before_write=before_task_write)
                 if out["outcome"] == "OWNER_CHANGED":
                     raise PublishedPRRefused(out["detail"])
             if (out["outcome"] == "READY_FOR_REVIEW" and reviewer is None
@@ -388,10 +385,9 @@ def execute(db, task, spec, usable):
                     db.expire_all()
                     reason, _ = worker._admission_gate(db, task, {spec.key: spec},
                                                 allowed_statuses=(enums.TaskStatus.IN_PROGRESS,))
-                    # The files the grant verified under the claim lock (granted_paths): if the task
-                    # names other files now, whoever changed them, publication stops: here, and again in before_publish
-                    # under the task row lock that is held through the push, so an edit cannot land in between. An edit
-                    # that was reverted before the check is the granted scope again.
+                    # The files the grant verified under the claim lock (granted_paths): any edit to the task's
+                    # files since, by any session, stops publication: here, and again in before_publish under the
+                    # task row lock that is held through the push, so an edit cannot land in between.
                     def scope_moved():
                         return (tuple(control._task_paths(task) or ()) != granted_paths      # None if malformed
                                 or tuple(job.paths) != granted_paths
@@ -632,12 +628,6 @@ MAX_CODER_CAPACITY_FAILURES = 3            # consecutive coder capacity failures
 LAUNCHER_COOLDOWN_KEY = "stage_c_launcher"  # worker cooldown entry that pauses Stage C admission only
 
 
-def _merge_attempt_open(db, task_key: str) -> bool:
-    from app import stage_c_merge_executor          # imported here: the executor imports this module's neighbours
-    a = stage_c_merge_executor.attempt_of(db, task_key)
-    return a is not None and a.get("state") in stage_c_merge_executor.ATTEMPT_OPEN
-
-
 def task_context_files(task) -> list[str]:
     """Read-only files a task names for its coder (`stage_c.context`): the code it tests or calls. Never write scope:
     run() refuses any change to them. Malformed input is not guessed at: the attempt stops (RUNTIME_ERROR)."""
@@ -662,16 +652,6 @@ def blocked_repair(db, task) -> bool:
     return (task.status == enums.TaskStatus.BLOCKED and stage in REPAIR_STAGES and published_pr(task) is not None
             and not error.startswith((stage_c_ci.MERGE_NOT_RECORDED, PR_CLOSED))
             and (error != "PR_FAILED" or _publication_run(db, task) is None))
-
-
-def blocked_published(db, task) -> bool:
-    """A BLOCKED task with a published PR that nothing else tracks: CI or its approval never came, the head moved. Only the
-    end of that PR is read (published_guard): it ends the task, so the founder can make the same request again."""
-    imp = (task.context if isinstance(task.context, dict) else {}).get("improvement")
-    return (task.status == enums.TaskStatus.BLOCKED and isinstance(imp, dict)
-            and imp.get("stage") in ("PR_OPEN", "CI", "READY_TO_MERGE") and published_pr(task) is not None
-            and not (task.error or "").startswith((stage_c_ci.MERGE_NOT_RECORDED, PR_CLOSED)) and task.error != "PR_FAILED"
-            and not _merge_attempt_open(db, task.key))
 
 
 class ScopeMoved(Exception):
@@ -746,13 +726,6 @@ def published_guard(db, task, expected=None) -> str | None:
     if locked is None or after != before:
         db.commit()  # release the lock; the row is not ours to change any more
         return "task_changed"
-    if facts.get("merged") and blocked_published(db, locked):
-        # Merged on GitHub while the task was stopped: never recorded as its merge, and not read again.
-        stage_c_ci._block(db, locked, stage_c_ci.MERGE_NOT_RECORDED + "merged while the task was stopped",
-                          {"pr_number": number, "reason": "merged", "merge_commit": facts.get("merge_commit")})
-        stage_c.release_request(locked)
-        db.commit()
-        return "merged:MERGE_UNVERIFIED"
     if facts.get("merged") and blocked_repair(db, locked):
         # ingest() skips BLOCKED tasks; an interrupted repair's merge is judged by the same rule as a READY
         # repair's: merged before CI passed, so it is recorded as a block, never as a verified merge.
@@ -769,10 +742,9 @@ def published_guard(db, task, expected=None) -> str | None:
         db.commit()
         return f"merged:{outcome['outcome']}"
     if facts.get("state") == "closed":
-        if locked.status != enums.TaskStatus.BLOCKED or blocked_repair(db, locked) or blocked_published(db, locked):
+        if locked.status != enums.TaskStatus.BLOCKED or blocked_repair(db, locked):
             stage_c_ci._block(db, locked, f"{PR_CLOSED}; the founder decides",
                               {"pr_number": number, "reason": "closed"})
-        stage_c.release_request(locked)
         db.commit()
         return "pr_closed"
     db.commit()
@@ -921,8 +893,7 @@ def reconcile(db):
     # push failure) keeps its PR tracked the same way until its merge or close is recorded.
     for task in db.scalars(select(models.Task).where(
             models.Task.status.in_((enums.TaskStatus.READY, enums.TaskStatus.BLOCKED)))).all():
-        if ((task.status == enums.TaskStatus.READY and published_pr(task) is not None) or blocked_repair(db, task)
-                or blocked_published(db, task)):
+        if (task.status == enums.TaskStatus.READY and published_pr(task) is not None) or blocked_repair(db, task):
             outcomes.append({"task": task.key, "guard": published_guard(db, task)})
     for task_id in ids:
         task = db.scalar(select(models.Task).where(models.Task.id == task_id,
@@ -955,12 +926,6 @@ def reconcile(db):
                     and published_pr(task) is not None and published_pr_number(task) is None):
                 outcomes.append({"task": task.key, "outcome": "WAITING",
                                  "reason": "published_pr_identity_mismatch"})
-                db.commit()
-                continue
-            if stage == "READY_TO_MERGE" and _merge_attempt_open(db, task.key):
-                # The merge executor started a merge of this PR (a durable attempt): it alone reconciles and records the
-                # outcome against the spent grant, so the worker never judges that merge with the founder-only rule.
-                outcomes.append({"task": task.key, "outcome": "WAITING", "reason": "merge_attempt_open"})
                 db.commit()
                 continue
             if stage in ("PR_OPEN", "CI", "READY_TO_MERGE"):

@@ -61,8 +61,8 @@ Acthelm was previously named Seerxo OS. The repository is `Seerxo/Acthelm` (rena
 - **Isolated code changes ("Stage C").** A coding agent edits a scoped set of files inside an isolated
   container, the project's checks run offline, a *different* provider reviews the exact diff, and the
   change is published as a pull request from a fork. Stage C can run unattended under a bounded
-  standing authorization, but it never deploys, and it never merges on its own: a separate merge host, off by default,
-  can merge exactly the head the founder authorized in the Desk. See [Stage C](#stage-c-from-task-to-pull-request).
+  standing authorization, but it never merges or deploys: preparing a pull request grants no
+  permission to merge or deploy it. See [Stage C](#stage-c-from-task-to-pull-request).
 - **A signed release gateway.** Production only applies a release manifest that a host-side verifier
   checks against a signed policy and a release ledger. Release authority is separate from merge
   authority; who signs a release, and under what conditions, is defined by the signed policy described
@@ -97,8 +97,6 @@ flowchart LR
     cegress --> providers
     launcher --> checks["Checks container<br/>no network"]
     worker -- "fork push, PR" --> github["GitHub<br/>fork PR, exact-head CI"]
-    mergehost["company-stage-c-merge<br/>off by default"] -- "merge-review-net, internal" --> reasoner
-    mergehost -- "founder-authorized merge" --> github
     signer["company-review-signer<br/>release profile"] -- "review-net, internal" --> reasoner
     gateway["Host release gateway<br/>and verifier"] -- "Unix socket" --> signer
 ```
@@ -113,13 +111,11 @@ flowchart LR
 | Providers | `app/providers.py` | One class per provider; no metered API fallback |
 | Reconciler | `app/business_reconciler.py`, `app/goals.py`, `app/goal_evidence.py` | Turns measured goal gaps into deduplicated tasks |
 | Stage C | `app/stage_c.py`, `app/stage_c_worker.py`, `app/stage_c_runner.py`, `app/stage_c_ci.py` and the other `stage_c` modules | Isolated coding, offline checks, independent review, fork PR, CI observation |
-| Merge host | `app/stage_c_merge_host.py`, `app/stage_c_merge_executor.py`, `app/merge_authority.py` | Off by default: merges the exact head the founder authorized in the Desk, as a GitHub App |
 | Release gateway | `app/release_gateway.py`, `app/release_gateway_service.py`, `app/release_host.py`, `app/review_signer.py` | Signed, host-verified releases |
 | Founder Desk | `desk/` (React + Vite), built into `app/static/` | The web UI |
 | Agents | `agents/` | Agent identities, permissions, cost and release policy |
 
-The `release`, `stage-c` and `stage-c-merge` Compose profiles are not started by a plain `docker compose up`,
-which needs the merge ledger's directories to exist ([runbook](docs/runbooks/stage-c-merge-app.md), step 3).
+The `release` and `stage-c` Compose profiles are not started by a plain `docker compose up`.
 
 Design documents: [docs/AUTONOMOUS_AGENT_ARCHITECTURE.md](docs/AUTONOMOUS_AGENT_ARCHITECTURE.md),
 [docs/AGENT_EXECUTION.md](docs/AGENT_EXECUTION.md), [docs/CODER_RUNTIME.md](docs/CODER_RUNTIME.md),
@@ -168,9 +164,8 @@ of privacy: homoglyphs, encodings, inserted junk words, rewording, translation a
 both thresholds can pass. It does not detect unrelated private facts absent from the indexed task
 fields, or remove content already published. Credential detection is pattern-based too.
 
-**Not enabled.** That result does not imply automatic merge or deployment. Stage C never
-deploys, and merges only a head the founder authorized in the Desk, through a merge host that is off by default.
-Automatic merge is not enabled. Production release is decided separately by the signed gateway
+**Not enabled.** That result does not imply automatic merge or deployment. Stage C never merges or
+deploys. Automatic merge is not enabled. Production release is decided separately by the signed gateway
 policy, which can release low-risk (currently documentation-only) changes after a merge without a human
 step; all other releases need the founder's signature.
 
@@ -282,11 +277,7 @@ export ENVIRONMENT=development
 alembic upgrade head
 python -m scripts.seed --fresh-install
 
-# 4. A merge ledger: /health answers 503 without one, also when nothing is ever merged
-mkdir -p .merge-ledger/host && chmod 700 .merge-ledger .merge-ledger/host
-export STAGE_C_MERGE_AUTHORITY_DIR="$PWD/.merge-ledger"
-
-# 5. Run the API
+# 4. Run the API
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -314,8 +305,7 @@ service names, environment variables and signed release identities keep their cu
 ## Configuration
 
 All configuration comes from environment variables; `app/config.py` reads them and never from a file
-committed to Git. [`.env.example`](.env.example) lists the variables with a harmless placeholder; those of the optional
-merge host are in [its runbook](docs/runbooks/stage-c-merge-app.md).
+committed to Git. [`.env.example`](.env.example) lists every variable with a harmless placeholder.
 Copy it to `.env` (which is ignored by Git), fill in your own values and keep the file private
 (`chmod 600 .env`). Empty notification or storage credentials disable that integration; events are
 still recorded.
@@ -472,8 +462,7 @@ Please do not open a public issue. Use GitHub's private vulnerability reporting 
   [PR #72](https://github.com/Seerxo/Acthelm/pull/72)),
   but only on a short allowlist of low-risk files; those three changes were test additions. Coding is
   Claude-only, so the independent reviewer is Codex.
-- **Stage C does not merge on its own, or deploy.** Every merge is a founder decision, made on GitHub or, with the optional
-  merge host, for one exact head in the Desk ([runbook](docs/runbooks/stage-c-merge-app.md)); release authority is
+- **Stage C does not merge or deploy.** Merging remains a founder decision; release authority is
   separate (see [docs/security/RELEASE_GATEWAY.md](docs/security/RELEASE_GATEWAY.md)).
 - **Single-host design.** The reference deployment is one host; there is no horizontal scaling.
 - **Opinionated providers.** The reference providers drive command-line tools tied to subscription

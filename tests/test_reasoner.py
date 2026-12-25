@@ -3,7 +3,6 @@ import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-import pytest
 import yaml
 
 from app import providers, reasoner
@@ -52,25 +51,6 @@ def test_a_remote_run_returns_the_same_result_the_local_cli_would():
         srv.shutdown()
 
 
-@pytest.mark.parametrize("fail", [
-    UnicodeDecodeError("utf-8", b"x", 0, 1, "cut off"),                                      # raised by the runner, after the CLI ran
-    (0, '{"usage": 5, "structured_output": {"verdict": "REJECT"}}', "")])                    # raised by parsing the answer
-def test_a_claude_run_that_raises_after_an_answer_counts_as_a_lost_answer(fail):
-    """What the merge host asks: the review is then never asked again (merge_review.obtain)."""
-    def runner(*a):
-        if isinstance(fail, Exception):
-            raise fail
-        return fail
-    claude = providers.ClaudeCodeProvider(environ={"CLAUDE_CODE_OAUTH_TOKEN": "a"}, runner=runner)
-    claude.health_check = lambda: (Health.AVAILABLE, None)
-    srv, url = _serve({"claude": claude})
-    try:
-        res = RemoteProvider("claude", url, environ={})._run("p", {"required": ["verdict"]}, cwd="/", timeout_s=5, max_turns=1)
-    finally:
-        srv.shutdown()
-    assert res.output is None and res.answer_lost is True
-
-
 def test_an_unreachable_reasoner_is_capacity_not_a_task_failure():
     remote = RemoteProvider("claude", "http://127.0.0.1:9", environ={})
     assert remote.health_check()[0] == Health.BROKEN
@@ -105,7 +85,7 @@ def test_compose_keeps_control_plane_secrets_and_logins_apart():
     # Break caught: a model CLI shares a container or network with the database and tokens.
     assert set(rsn["environment"]).isdisjoint(
         {"DATABASE_URL", "GH_TOKEN", "TELEGRAM_BOT_TOKEN", "POSTGRES_PASSWORD"})
-    assert rsn["networks"] == ["reasoner-net", "review-net", "merge-review-net"] and "ports" not in rsn
+    assert rsn["networks"] == ["reasoner-net", "review-net"] and "ports" not in rsn
     assert not any("docker.sock" in v for v in rsn.get("volumes", []))
     assert {"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_2"}.isdisjoint(worker["environment"])
     assert not any(".codex" in v or ".claude" in v for v in worker.get("volumes", []))

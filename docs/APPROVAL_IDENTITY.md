@@ -57,14 +57,7 @@ The Access founder can reach the two routes through `api_auth.FOUNDER_SCOPE`; th
 | `POST /phases/{n}` -> COMPLETE | Founder-only | `require_founder` |
 | `POST /approvals/{key}` granting HIGH/CRITICAL | Founder-only | verified founder; operators may reject, and decide LOW/MEDIUM as themselves |
 | `POST /learnings/{id}/approve` | Founder-only, enforce-always | `require_founder`; locks the row; audit actor = `Principal.id` |
-| `POST /stage-c/authorization` | Founder-only, enforce-always | `require_founder`; SHA is the deployed SHA (API and worker must agree) and must equal `expected_sha`, the task's files `expected_paths`; task, repository, action, TTL <= 60 min bound and audited |
-| `POST /stage-c/acceptance` | Founder-only, enforce-always | `require_founder`; accepts the host's fresh all-PASS candidate for the deployed SHA, which must equal `expected_sha` |
-| `POST /desk/command` with `code_paths` | Founder-only | `require_founder` in the route; without `code_paths` the caller rules of the route are unchanged. The task waits in BACKLOG |
-| `POST /tasks/{key}/status` -> READY | Founder, host operator or the admin credential | a code task also needs a Stage C authorization that covers it (one-task or standing); re-coding a published PR is the founder's |
-| `GET /tasks/{key}/merge` | Founder-only | `require_founder`; the merge host's reviews and GitHub's answers, from the merge authority ledger |
-| `POST /tasks/{key}/merge` | Founder-only, enforce-always | `require_founder`; one signed grant for the exact head typed again, at most 30 minutes, audited |
-| `POST /tasks/{key}/merge/revoke` | Founder or host operator, enforce-always | withdrawing authority is the safe direction; giving up on a closed attempt is the founder's |
-| `POST /main-watch/acknowledge`, `POST /main-watch/baseline`, `POST /main-watch/call` | Founder-only, enforce-always | `require_founder`; kept in the ledger, which decides, and audited (a crash between the two loses the audit row) |
+| `POST /stage-c/authorization` | Founder-only, enforce-always | `require_founder`; SHA is the deployed SHA (API and worker must agree); task, repository, action, TTL <= 60 min bound and audited |
 | `POST /control/agents` resume | Founder-only | `require_founder`; pausing (emergency stop) stays open to every authorized caller and records the real principal |
 | `POST /stage-c/authorization/revoke` | Founder or host operator, enforce-always | withdrawing authority is the safe direction; audit names who |
 | `POST /experiments...` founder steps (approve, accept, reject) | Founder-only, enforce-always | route layer is Agent 3's; contract below |
@@ -87,8 +80,7 @@ from the Founder Desk (`POST /learnings/{id}/approve`).
 
 ## Stage C pilot authorization
 
-- Issue: the Desk's "Authorize Stage C" on the task (`POST /stage-c/authorization {task_key, minutes, expected_sha, expected_paths}`,
-  the commit and files the founder was shown; refused if either changed), founder only. Stored value binds `task_key`, `repository`,
+- Issue: `POST /stage-c/authorization {task_key, minutes}`, founder only. Stored value binds `task_key`, `repository`,
   `source_sha` (server-derived), `action = stage_c.code_write`, `issued_at`, `expires_at` (<= 60 min), `issued_by =
   founder:access:<email>`; `updated_by` must equal it. The endpoint-written `stage-c.authorization.issue` audit row (same
   actor and fields) must exist, so a forged row without the audit trail is invalid.
@@ -101,7 +93,7 @@ from the Founder Desk (`POST /learnings/{id}/approve`).
 - `companyctl stage-c authorize` now refuses (root on the host is not the verified founder) and prints the API to use.
   `companyctl stage-c revoke` still works for root and is recorded as `operator:host-root`.
 - `stage-c-host-acceptance`: the host wizard (root) records only an operator candidate; the verified founder turns a
-  fresh all-PASS candidate for the deployed SHA into the acceptance in the Desk (Stage C page, Accept host: `POST /stage-c/acceptance {expected_sha}`), audited.
+  fresh all-PASS candidate for the deployed SHA into the acceptance with `POST /stage-c/acceptance`, audited.
   `control.acceptance_valid` (read by `stage_c_worker.ready()` and the preflight) refuses any row without that.
 
 ## Contract: Agent 4 (Stage C cleanup)

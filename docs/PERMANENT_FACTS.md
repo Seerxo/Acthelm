@@ -11,8 +11,7 @@ production claims here.
 
 - **Fact:** `Seerxo/Acthelm` is the only active repository for development and CI (renamed from
   `Seerxo/seerxo-os`; same repository). Code identities name `seerxo/acthelm`. Stage C publishes from the fork
-  `seerxo-agent/acthelm` (GitHub fork of `Seerxo/Acthelm`). `seerxo-agent/seerxo-os` left the fork network and can
-  no longer open PRs upstream; it has no Stage C role. `Seerxo/os` is archived and
+  `seerxo-agent/seerxo-os`, which is a separate repository and keeps its name. `Seerxo/os` is archived and
   read-only; it has no release, migration or CI role.
 - **Production identity:** the signed production release identity is moved to `seerxo/acthelm` only by a
   founder-signed policy and a founder-signed ledger rebase; a code change never moves it. Until that migration is
@@ -38,9 +37,6 @@ production claims here.
   and fails on any byte difference (`frontend.yml`; a copy is in `tests/fixtures/ci_snapshot/`). Its
   `desk-build` meta tag is a 12-hex sha256 of `desk/src` and `desk/index.html`, so every source change also
   changes that tag. (`desk/vite.config.ts`.)
-- **Between releases:** a change of `desk/src` and its rebuilt page can go out in separate releases, because a review packet is
-  bounded. `frontend-tests` is then red until the page is committed; the check is never relaxed for it. The production image is not
-  affected (the `Dockerfile` builds its own page). The merge host requires that check, so no merge from the Desk is possible meanwhile.
 
 ## FACT-04 · Host names and host-installed controls
 

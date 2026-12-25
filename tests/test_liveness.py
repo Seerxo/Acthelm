@@ -83,9 +83,8 @@ def test_the_worker_exits_when_a_tick_hangs(monkeypatch):
 
 
 def test_the_hang_limit_outlasts_the_longest_legitimate_tick():
-    from app import stage_c_worker
-    # A Stage C attempt may hold one tick for up to RUN_WINDOW (worker.recover_stale run_cutoff).
-    assert worker.HANG_EXIT_S > stage_c_worker.RUN_WINDOW.total_seconds() and worker.HANG_EXIT_S > worker.STALE_AFTER.total_seconds()
+    # A Stage C attempt may hold one tick for up to an hour (worker.recover_stale run_cutoff).
+    assert worker.HANG_EXIT_S > 3600 and worker.HANG_EXIT_S > worker.STALE_AFTER.total_seconds()
 
 
 def test_the_reasoner_answers_its_liveness_probe_without_touching_a_provider():

@@ -26,6 +26,6 @@ required_statuses: []
 # B5: Stage C pushes task branches to this fork and opens PRs from it, so the agent account needs only Read on
 # the repository. PR heads from any other repository are refused by Stage C, the merge gate and merge-pr.
 # Absent: task branches are pushed to the repository itself (agent needs Write). Enabled by a founder-merged
-# change to this file once the fork existed and the agent token could push to it (B5 option A, 2026-10-20). Renamed: `seerxo-agent/seerxo-os` left the fork network and cannot open PRs.
+# change to this file once the fork existed and the agent token could push to it (B5 option A, 2026-10-20).
 publish_forks:
-  seerxo/acthelm: seerxo-agent/acthelm
+  seerxo/acthelm: seerxo-agent/seerxo-os

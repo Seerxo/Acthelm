@@ -70,7 +70,6 @@ class ProviderResult:
     list_cost_usd: float | None = None
     duration_s: float = 0.0
     exit_code: int | None = None
-    answer_lost: bool = False         # the model gave an answer, or may have, that is not in `output`
 
     @property
     def ok(self) -> bool:
@@ -206,12 +205,6 @@ class Provider:
         raise NotImplementedError
 
 
-def _answered(out: str | None, schema: dict) -> bool:
-    """Whether the raw output of a review holds a verdict, whole or cut off: "verdict" as a JSON key, at any depth of escaping.
-    False for every run that is not asked for a verdict."""
-    return "verdict" in (schema.get("required") or ()) and re.search(r'"verdict\\*"\s*:', out or "") is not None
-
-
 class ClaudeCodeProvider(Provider):
     """`claude -p` with structured output. No tools: the first slice only reasons over
     the context it is given, so there is nothing to grant (Stage A/B rollout)."""
@@ -234,27 +227,18 @@ class ClaudeCodeProvider(Provider):
         (CLAUDE_CODE_OAUTH_TOKEN_2, founder decision 2026-10-23: two Claude accounts) is tried only when the first
         produced no answer because of login, quota or rate limit; an account that answered is never re-asked."""
         tokens = [self.environ[v] for v in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_2") if self.environ.get(v)]
-        res, until = None, time.monotonic() + timeout_s        # both accounts together: a remote caller waits only a minute longer
+        res = None
         for token in tokens or [None]:
             env = {k: v for k, v in self.environ.items() if k != "CLAUDE_CODE_OAUTH_TOKEN_2"}
             if token:
                 env["CLAUDE_CODE_OAUTH_TOKEN"] = token
-            res = self._run_once(prompt, schema, cwd=cwd, timeout_s=max(1, round(until - time.monotonic())), max_turns=max_turns,
-                                 environ=env)
-            if res.output is not None or res.answer_lost or res.health not in (Health.AUTH_REQUIRED, Health.QUOTA_EXHAUSTED,
+            res = self._run_once(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns, environ=env)
+            if res.output is not None or res.health not in (Health.AUTH_REQUIRED, Health.QUOTA_EXHAUSTED,
                                                             Health.RATE_LIMITED):
                 return res
         return res
 
     def _run_once(self, prompt, schema, *, cwd, timeout_s, max_turns, environ):
-        # An exception in _ask is not caught here or in run(): the reasoner then sends no answer, and RemoteProvider counts
-        # that as a lost one (tests/test_reasoner.py).
-        said: list[str] = []
-        res = self._ask(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns, environ=environ, said=said)
-        res.answer_lost = res.output is None and any(_answered(out, schema) for out in said)
-        return res
-
-    def _ask(self, prompt, schema, *, cwd, timeout_s, max_turns, environ, said):
         # The prompt goes on stdin: one argv string is capped at 128 KiB on Linux, and a release review packet
         # is larger ("Argument list too long", gateway REVIEW_UNKNOWN on 7a8a82b, 2026-10-23).
         argv = [self.binary, "-p", "--output-format", "json",
@@ -264,7 +248,6 @@ class ClaudeCodeProvider(Provider):
         if self.model:
             argv += ["--model", self.model]
         code, out, err = self.runner(argv, cwd, timeout_s, child_env(environ), prompt)
-        said.append(out)
         if code is None:
             return ProviderResult(self.name, Health.AVAILABLE, error=f"timeout after {timeout_s}s")
         try:
@@ -565,15 +548,6 @@ class CodexProvider(Provider):
         return windows or None
 
     def _run(self, prompt, schema, *, cwd, timeout_s, max_turns):
-        said: list[bool] = []
-        try:
-            res = self._guarded(prompt, schema, cwd=cwd, timeout_s=timeout_s, said=said)
-        except Exception:  # noqa: BLE001 — as in run(), but whether there was an answer is kept
-            res = ProviderResult(self.name, Health.BROKEN, error=CODEX_UNGUARDED)
-        res.answer_lost = res.output is None and any(said)       # whatever withheld it: the leak check, the cleanup, the exit code
-        return res
-
-    def _guarded(self, prompt, schema, *, cwd, timeout_s, said):
         # max_turns: `codex exec` (0.166.0) has no turn-limit flag or config key; one exec is one user turn and the
         # runner's timeout_s kill is the bound. With NO_TOOLS there are no tool round-trips to bound.
         # Snapshot auth.json before the run (a token rotated mid-run is still caught) and after it, also when the
@@ -630,9 +604,7 @@ class CodexProvider(Provider):
             env = child_env(self.environ) | {"CODEX_HOME": str(home), "HOME": str(run_dir), "TMPDIR": str(tmp)}
             try:
                 ran = self.runner(argv, cwd, timeout_s, env, prompt)
-                said.append(_answered(ran[1], schema))
-            except Exception as exc:  # noqa: BLE001 — its text may be run output; only the fixed refusal leaves
-                said.append(not isinstance(exc, OSError))        # OSError: it did not start
+            except Exception:  # noqa: BLE001 — its text may be run output; only the fixed refusal leaves
                 ran = None
             if not swap_off():   # rechecked before every later read of a login
                 raise _Swappable
@@ -655,16 +627,15 @@ class CodexProvider(Provider):
             code, out, err = ran
             if _holds_slice(_leak_forms(out or "", err or ""), before | after):
                 return ProviderResult(self.name, Health.AVAILABLE, error=CODEX_LEAK)
-            return self._result(code, out or "", err or "", timeout_s, schema)
+            return self._result(code, out or "", err or "", timeout_s)
         except Exception:  # noqa: BLE001 — malformed output: refused without echoing it
             return ProviderResult(self.name, Health.BROKEN, error=CODEX_UNGUARDED)
 
-    def _result(self, code, out, err, timeout_s, schema) -> ProviderResult:
+    def _result(self, code, out, err, timeout_s) -> ProviderResult:
         """Only after the leak check: events and the final message (the last agent_message) to a ProviderResult."""
         if code is None:
             return ProviderResult(self.name, Health.AVAILABLE, error=f"timeout after {timeout_s}s")
-        res, final, refused = ProviderResult(self.name, Health.AVAILABLE, exit_code=code, model=self.model), None, False
-        verdicts = set()
+        res, final = ProviderResult(self.name, Health.AVAILABLE, exit_code=code, model=self.model), None
         for line in out.splitlines():
             try:
                 ev = json.loads(line)
@@ -675,30 +646,18 @@ class CodexProvider(Provider):
             item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
             if ev.get("type") == "item.completed" and item.get("type") == "agent_message":
                 final = item.get("text")
-                if _answered(str(final), schema):
-                    verdicts.add(final)
             if ev.get("type") in ("error", "turn.failed"):
-                said = str(ev.get("message") or (ev.get("error") or {}).get("message"))         # bounded below
-                # Only codex's own reconnect notice, one that names no quota or login problem, can be recovered from.
-                refusal = ev["type"] == "turn.failed" or not _RECONNECT.match(said) or classify(said) != Health.BROKEN
-                if refusal or not refused:                       # a notice after a refusal does not replace it
-                    res.error = said
-                refused = refused or refusal
+                res.error = str(ev.get("message") or (ev.get("error") or {}).get("message"))   # bounded below
             if ev.get("type") == "turn.completed":
                 usage = ev.get("usage") or {}
                 res.input_tokens = usage.get("input_tokens")
                 res.output_tokens = usage.get("output_tokens")
-                if not refused:
-                    res.error = None                             # it reconnected and finished the turn
         if res.error or code != 0:
             raw, tail = (res.error, False) if res.error else (err.strip() or f"exit {code}", True)
             bounded = raw[-MAX_ERROR_CHARS:] if tail else raw[:MAX_ERROR_CHARS]
             health = classify(bounded)   # classified on the raw text, stored redacted
             res.error = quota_message(raw) if health == Health.QUOTA_EXHAUSTED else provider_error(raw, tail=tail)
             res.health = Health.AVAILABLE if health == Health.BROKEN else health
-            return res
-        if verdicts - {final}:                                   # e.g. one before a reconnect: what came after does not replace it
-            res.error = "codex gave a verdict that is not its final message"
             return res
         try:
             output = json.loads(final) if isinstance(final, str) else None
@@ -709,9 +668,6 @@ class CodexProvider(Provider):
         else:
             res.error = "codex returned no parseable final message"
         return res
-
-
-_RECONNECT = re.compile(r"Reconnecting\.\.\. [0-9]{1,3}/[0-9]{1,3}(?![0-9])")
 
 
 class RemoteProvider(Provider):
@@ -756,13 +712,7 @@ class RemoteProvider(Provider):
             known = {f.name for f in fields(ProviderResult)}   # a newer reasoner may add provenance fields
             return ProviderResult(**{k: v for k, v in data.items() if k in known} | {"health": Health(data["health"])})
         except Exception as e:  # noqa: BLE001
-            import httpx
-            # Never sent, or refused by the reasoner before a run (its only error statuses): no model answered. After anything
-            # else it may have had an answer.
-            unasked = (isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol))
-                       or isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (400, 404, 413))
-            return ProviderResult(self.name, Health.BROKEN, error=provider_error(f"reasoner: {type(e).__name__}: {e}"),
-                                  answer_lost=not unasked)
+            return ProviderResult(self.name, Health.BROKEN, error=provider_error(f"reasoner: {type(e).__name__}: {e}"))
 
 
 def default_providers(environ: dict | None = None) -> dict[str, Provider]:

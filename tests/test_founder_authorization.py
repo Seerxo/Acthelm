@@ -635,7 +635,7 @@ def test_postgres_claim_grant_and_task_edit_never_deadlock(monkeypatch):
                 with Session(engine) as s:
                     gate.wait()
                     t = s.scalar(select(models.Task).where(models.Task.key == "TASK-0045").with_for_update())
-                    t.context = {"stage_c": {"paths": list(PATHS)}, "round": round_}       # same scope, a real row write
+                    t.context = {"stage_c": {"paths": list(PATHS)}}       # same scope, a real row write
                     s.commit()
 
             def run(fn):

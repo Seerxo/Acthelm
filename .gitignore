@@ -24,7 +24,6 @@ id_ecdsa*
 *.sqlite3
 *.db
 backups/
-.merge-ledger/
 
 # Python
 __pycache__/

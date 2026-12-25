@@ -64,10 +64,6 @@ services:
       CF_ACCESS_DESK_AUD: ${CF_ACCESS_DESK_AUD:-}
       CF_ACCESS_DESK_EMAILS: ${CF_ACCESS_DESK_EMAILS:-}
       CF_ACCESS_DESK_HOST: ${CF_ACCESS_DESK_HOST:-}
-      # Signs the founder's Stage C merge grants. API and company-stage-c-merge only, NEVER the worker: they share the
-      # database credential, so the signature is what makes a grant the founder's. Empty = no merge grant is issued.
-      STAGE_C_MERGE_GRANT_KEY: ${STAGE_C_MERGE_GRANT_KEY:-}
-      STAGE_C_MERGE_AUTHORITY_DIR: /run/stage-c-merge-authority
       # Founder switch, turned ON by the founder 2026-10-06: goal planning tasks
       # (GOAL_NO_WORK/GOAL_BEHIND) are opted in to the unattended worker; proposals land as
       # BACKLOG. Set false in the host .env to pause it. app/business_reconciler.py.
@@ -102,16 +98,6 @@ services:
       - ${BACKUP_LOCAL_DIR:-/opt/company-os/backups}:/backups
       # The company's real permanent facts stay on the host; the image only carries the public template.
       - /opt/company-os/facts:/run/company-facts:ro
-      # Which merge grants were issued, withdrawn or used (app/merge_authority.py): API and merge host only, NEVER the
-      # worker. A host directory root:10004 0750 with the merge host's own host/ inside: it only reads the API's. One fixed path
-      # for both services; do not replace the directory while the merge host runs (runbook, step 6).
-      # create_host_path false: no container of this service can be created while either directory is missing. The deploy's first
-      # one is `alembic heads`, before any migration or container switch (scripts/deploy-company-os.sh), so a release onto a host
-      # that was not prepared (runbook, step 3) stops there with the previous release running.
-      - &merge-ledger
-        {type: bind, source: /var/lib/acthelm-merge-authority, target: /run/stage-c-merge-authority, bind: {create_host_path: false}}
-      - &merge-ledger-host
-        {type: bind, source: /var/lib/acthelm-merge-authority/host, target: /run/stage-c-merge-authority/host, bind: {create_host_path: false}}
     networks:
       - default
       # Joined so youtube-auto can POST to http://company-api:8000/webhooks/youtube-auto
@@ -180,62 +166,10 @@ services:
     networks: [default, reasoner-net]
     logging: *logging
 
-  # C6 merge host (app/stage_c_merge_host.py): the only process given the GitHub App key. Profile-gated: a normal
-  # `up` never starts it; it merges nothing unless ENABLE_STAGE_C_MERGE_EXECUTOR=true and the App is configured, and
-  # then only a head the verified founder granted (docs/runbooks/stage-c-merge-app.md).
-  company-stage-c-merge:
-    image: ${COMPANY_OS_IMAGE_WORKER:?bound image ID required}
-    container_name: company-stage-c-merge
-    profiles: ["stage-c-merge"]
-    # Its own uid, not the worker's/coder's 10001: no process of another service shares its uid, so no other service can
-    # read the short-lived merge token in the gh call's environment or this process's memory.
-    user: "10004:10004"
-    restart: unless-stopped
-    command: ["python", "-m", "app.stage_c_merge_host"]
-    depends_on:
-      company-postgres:
-        condition: service_healthy
-    environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-company}:${POSTGRES_PASSWORD}@company-postgres:5432/${POSTGRES_DB:-company}
-      ENABLE_STAGE_C_MERGE_EXECUTOR: ${ENABLE_STAGE_C_MERGE_EXECUTOR:-false}
-      STAGE_C_MERGE_APP_ID: ${STAGE_C_MERGE_APP_ID:-}
-      STAGE_C_MERGE_APP_INSTALLATION_ID: ${STAGE_C_MERGE_APP_INSTALLATION_ID:-}
-      STAGE_C_MERGE_APP_KEY_FILE: /run/secrets/stage-c-merge-app.pem
-      # Verifies the founder's merge grants (the API signs them). Empty = every grant is refused.
-      STAGE_C_MERGE_GRANT_KEY: ${STAGE_C_MERGE_GRANT_KEY:-}
-      STAGE_C_MERGE_AUTHORITY_DIR: /run/stage-c-merge-authority
-      # The release this process runs: a merge authorization signed by an API of another release is refused.
-      COMPANY_OS_GIT_SHA: ${COMPANY_OS_GIT_SHA:-}
-      # The host's own review of each head (app/merge_review.py), over merge-review-net: the worker is not on it.
-      REASONER_URL: http://company-reasoner:8100
-      HOME: /tmp
-      TZ: UTC
-    volumes:
-      # A host file root:<STAGE_C_MERGE_APP_KEY_GID> 0440 outside /srv/company-coder (one owned by uid 10001 is
-      # refused), read-only, in this service only. Unset: /dev/null, which read_key refuses.
-      - ${STAGE_C_MERGE_APP_KEY_HOST:-/dev/null}:/run/secrets/stage-c-merge-app.pem:ro
-      # Which merge grants were issued, withdrawn or used (app/merge_authority.py): API and merge host only, NEVER the
-      # worker. A host directory root:10004 0750 with the merge host's own host/ inside: it only reads the API's. One fixed path
-      # for both services; do not replace the directory while the merge host runs (runbook, step 6).
-      - *merge-ledger
-      - *merge-ledger-host
-    # The key is read through a DEDICATED host group, never the worker uid's own group.
-    group_add:
-      - "${STAGE_C_MERGE_APP_KEY_GID:-10003}"
-    read_only: true
-    tmpfs:
-      - /tmp:size=64m,mode=1777
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    pids_limit: 64
-    mem_limit: 256m
-    networks: [default, merge-review-net]
-    logging: *logging
-
   # Stage B model runtime (app/reasoner.py). The provider CLIs and their logins live here,
   # away from the worker's DATABASE_URL, Telegram and GitHub tokens: not on the database
-  # network, no control-plane secret, no Docker socket, no published port. Its callers are
-  # the worker (reasoner-net), the review signer (review-net) and the merge host (merge-review-net). Own minimal image (Dockerfile `reasoner`), worker hardening.
+  # network, no control-plane secret, no Docker socket, no published port. The worker is
+  # its only caller (reasoner-net). Own minimal image (Dockerfile `reasoner`), worker hardening.
   company-reasoner:
     build:
       context: .
@@ -275,7 +209,7 @@ services:
     # No swap (memory.swap.max = 0): the Codex reviewer's run files sit on the /tmp tmpfs, whose pages would
     # otherwise swap to the host's unencrypted swap file (app/providers.swap_off refuses a run without this).
     memswap_limit: 2g
-    networks: [reasoner-net, review-net, merge-review-net]
+    networks: [reasoner-net, review-net]
     logging: *logging
 
   # Release review signer (docs/security/RELEASE_GATEWAY.md, F1). The only holder of the reviewer key: no model CLI,
@@ -411,8 +345,4 @@ networks:
   # company-review-signer <-> company-reasoner only. No route out, no worker.
   review-net:
     name: company-review-net
-    internal: true
-  # company-stage-c-merge <-> company-reasoner only (the merge host's own reviews). No route out, no worker.
-  merge-review-net:
-    name: company-merge-review-net
     internal: true

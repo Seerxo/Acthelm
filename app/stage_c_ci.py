@@ -198,9 +198,7 @@ def _merge_problems(stage: str, facts: dict, base: dict, founder_login: str | No
                     tracked_branch: str | None) -> list[str]:
     login = facts.get("merged_by")
     problems = []
-    if stage == "ABANDONED":
-        problems.append("merged after the task was abandoned")
-    elif stage != "READY_TO_MERGE":
+    if stage != "READY_TO_MERGE":
         problems.append(f"merged at {stage}, before CI passed")
     if not founder_login or login != founder_login:
         problems.append(f"merged by {login or 'unknown'}, not the founder's login")
@@ -215,12 +213,9 @@ def _merge_problems(stage: str, facts: dict, base: dict, founder_login: str | No
     return problems
 
 
-MERGE_PATHS = ("founder_github", "stage_c_merge_app")
-
-
 def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base: dict,
                   founder_login: str | None, tracked_branch: str | None,
-                  recovered_block=None, merge_path: str = "founder_github") -> dict:
+                  recovered_block=None) -> dict:
     login = facts.get("merged_by")
     problems = _merge_problems(stage, facts, base, founder_login, tracked_branch)
     if problems:
@@ -243,11 +238,9 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
         and (event.after or {}).get("head_sha") == facts.get("head_sha")
         and (event.after or {}).get("fingerprint") == approval.get("fingerprint")
         and (event.after or {}).get("review_audit_id") == approval.get("audit_id"))), None)
-    # founder_github: GitHub proves the founder merged this PR, but a prior receipt cannot prove whether the merge came
-    # from scripts/merge-pr or the founder's GitHub UI. stage_c_merge_app: the merge App, on a spent founder grant.
-    if merge_path not in MERGE_PATHS:
-        raise ValueError("unknown merge path")
-    # The authority is the founder either way (stage_c.advance accepts only that); the path and merged_by say who acted.
+    # GitHub proves the founder merged this PR, but a prior receipt cannot prove
+    # whether the merge came from this script or the founder's GitHub UI.
+    merge_path = "founder_github"
     stage_c.advance(db, task, "MERGED",
                     f"founder (github:{login}, via {merge_path})",
                     {**base, "merged_by": login, "merge_commit": facts["merge_commit"],
@@ -273,7 +266,7 @@ def _record_merge(db: Session, task: models.Task, stage: str, facts: dict, base:
 def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_REPAIRS, *,
            repository: str | None = None, tracked_branch: str | None = None,
            founder_login: str | None = None, required_statuses: tuple[str, ...],
-           head_repository: str | None = None, merge_path: str = "founder_github") -> dict:
+           head_repository: str | None = None) -> dict:
     """One deterministic step from CI facts. Caller commits. Returns {"outcome", ...}.
     `head_repository`: the one repository the PR head may come from (default: `repository`)."""
     stage = ((task.context or {}).get("improvement") or {}).get("stage")
@@ -290,11 +283,6 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
                                    or published.get("pr") != f"https://github.com/{repository}/pull/{number}"):
         return {"outcome": "WAITING", "reason": "pr_identity_mismatch"}
     if facts.get("state") == "closed" and not facts.get("merged") and (not commit or facts.get("head_sha") != commit):
-        if commit and facts.get("head_sha"):      # moved, then closed: it ends here, even if that PR is reopened, so the
-            stage_c.release_request(task)         # founder may make the same request again
-            if task.status == enums.TaskStatus.REVIEW:
-                _block(db, task, f"PR #{number} was closed at another commit than the published one; make the request again",
-                       {**base, "closed_head": facts["head_sha"]})
         return {"outcome": "WAITING", "reason": "closed_pr_head_mismatch"}
 
     if task.status == enums.TaskStatus.BLOCKED and not recovering:
@@ -371,7 +359,7 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
                                       "merge_commit": facts.get("merge_commit"), "pr_number": number})
                 return {"outcome": "MERGE_UNVERIFIED", "problems": decision.reasons}
         return _record_merge(db, task, stage, facts, base, founder_login, tracked_branch,
-                             recovered_block=recovery_block if recovering else None, merge_path=merge_path)
+                             recovered_block=recovery_block if recovering else None)
     if stage not in ("PR_OPEN", "CI", "READY_TO_MERGE"):
         return {"outcome": "SKIPPED", "reason": f"stage {stage}"}
     if task.status == enums.TaskStatus.BLOCKED:

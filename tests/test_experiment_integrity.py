@@ -299,7 +299,7 @@ def test_a_baseline_row_from_another_series_is_never_evidence():
     ("founder:access:" + "a" * 90 + "@example.com", False),
     ("operator:local", False), ("operator:host", False), ("service:admin", False), ("anonymous", False),
     ("Founder", False), ("ceo", False), ("", False), (None, False), (7, False)])
-def test_founder_identity_exact(actor, ok):
+def test_founder_identity_is_exactly_the_verified_principal_id(actor, ok):
     assert ex.is_founder(actor) is ok
 
 

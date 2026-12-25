@@ -121,7 +121,7 @@ def test_the_contract_has_exactly_these_keys(env, monkeypatch):
         task(s, history=hist, approval=approval)
     out = get(env)
     assert set(out) == {"version", "generated_at", "state", "blockers", "next_action", "last_ready_pr", "runtime",
-                        "merge_host", "authorizations", "tasks", "metrics"}
+                        "authorizations", "tasks", "metrics"}
     assert out["version"] == 1
     assert set(out["runtime"]) == {"api_sha", "worker_sha", "sha_agree", "worker_heartbeat", "write_enabled",
                                    "worker_ready", "agents_paused", "acceptance", "preflight", "reasoner_sha",
@@ -564,7 +564,7 @@ def test_no_free_text_secret_or_email_reaches_the_response(env, monkeypatch):
     assert None in keys and "TASK-0101" in keys
     t = next(t for t in out["tasks"] if t["key"] == "TASK-0101")
     assert t["failure_category"] == "OTHER" and t["last_outcome"] == "OTHER"
-    from app import stage_c, stage_c_merge_executor, stage_c_state
+    from app import stage_c, stage_c_state
     codes = (set(stage_c.STAGES) | set(stage_c_state.STATES) | stage_c_state.WORKER_STATUSES
              | stage_c_state.OUTCOMES | set(stage_c_state.CI_STATES.values())
              | {action for _, action in stage_c_state.NEXT_ACTIONS} | {status.value for status in enums.TaskStatus}
@@ -572,8 +572,7 @@ def test_no_free_text_secret_or_email_reaches_the_response(env, monkeypatch):
              | {"PASS", "FAIL", "RECORDED", "STALE", "PASSED", "FAILED", "UNVERIFIED", "APPROVED", "REJECTED",
                 "CONSUMED", "DAILY_LIMIT", "INVALID", "SHA_MISMATCH", "REVOKED", "founder", "operator", "unknown",
                 "REVIEW", "sha_mismatch", "worker_not_healthy", "task_needs_founder", "standing_invalid",
-                "OTHER", "excludes_subscription_cost", "check_worker"}
-             | set(stage_c_merge_executor.HOST_STATES) | {"ok", "failed"})
+                "OTHER", "excludes_subscription_cost", "check_worker"})
 
     def allowed_strings(value):
         if isinstance(value, dict):
