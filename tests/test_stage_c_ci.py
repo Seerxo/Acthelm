@@ -131,11 +131,16 @@ def test_facts_for_another_repository_change_nothing():
 
 def test_closed_pr_with_another_head_does_not_abandon():
     db, task = _task()
+    task.status, task.dedupe_key = enums.TaskStatus.REVIEW, "desk:" + "a" * 32
     before = deepcopy(task.context)
     out = _ingest(db, task, {**facts(OK), "state": "closed", "merged": False, "head_sha": "b" * 40},
                   repository=REPOSITORY)
     assert out == {"outcome": "WAITING", "reason": "closed_pr_head_mismatch"}
-    assert task.context == before
+    assert task.context == before and task.dedupe_key is None       # the request can be made again
+    assert task.status == enums.TaskStatus.BLOCKED                  # and this task cannot go on beside the new one:
+    for again in ({"state": "open", "merged": False}, {"state": "closed", "merged": False}):       # reopened as published
+        assert _ingest(db, task, {**facts(OK), **again}, repository=REPOSITORY)["outcome"] == "SKIPPED"
+    assert task.status == enums.TaskStatus.BLOCKED and task.context == before
 
 
 def test_green_ci_without_repository_and_target_identity_fails_closed():
@@ -295,11 +300,11 @@ def test_founder_merge_is_not_recorded_if_review_eligibility_was_tampered_after_
     db, task = _ready()
     improvement = deepcopy(task.context["improvement"])
     improvement["approval"]["review_stage_at"] = "old-review"
-    task.context = {**task.context, "improvement": improvement}
+    task.context, task.dedupe_key = {**task.context, "improvement": improvement}, "desk:" + "a" * 32
 
     out = _ingest(db, task, merged(), founder_login=FOUNDER)
 
-    assert out["outcome"] == "MERGE_UNVERIFIED"
+    assert out["outcome"] == "MERGE_UNVERIFIED" and task.dedupe_key is None      # over: the request can be made again
     assert task.status == enums.TaskStatus.BLOCKED and stage(task) == "READY_TO_MERGE"
     assert task.error.startswith(stage_c_ci.MERGE_NOT_RECORDED)
     event = db.scalar(select(models.AuditLog).where(models.AuditLog.action == "improvement.blocked"))
@@ -326,9 +331,10 @@ def test_a_merge_that_is_not_provably_the_founders_is_never_recorded(name, kw, f
 
 def test_a_merge_before_ci_passed_is_not_recorded():
     db, t = _task()
+    t.dedupe_key = "desk:" + "a" * 32
     out = _ingest(db, t, merged(), founder_login=FOUNDER, tracked_branch="main")
     assert out["outcome"] == "MERGE_UNVERIFIED" and "before CI passed" in out["problems"][0]
-    assert stage(t) == "PR_OPEN"
+    assert stage(t) == "PR_OPEN" and t.dedupe_key is None            # over: the request can be made again
 
 
 def test_ci_completed_before_the_founders_merge_is_recognized_when_observed_late():
@@ -519,8 +525,16 @@ def test_plain_automation_cannot_claim_the_founders_merge():
 
 def test_closed_pr_is_abandoned():
     db, t = _task()
-    assert _ingest(db, t, facts(state="closed"))["outcome"] == "ABANDONED"
+    t.dedupe_key = "desk:" + "a" * 32
+    assert _ingest(db, t, facts(state="closed"))["outcome"] == "ABANDONED" and t.dedupe_key is None
     assert _ingest(db, t, facts(OK))["outcome"] == "SKIPPED"
+
+
+def test_only_a_desk_request_is_released_for_repetition():
+    for key, after in (("desk:" + "a" * 32, None), ("repo-guardian:x", "repo-guardian:x"), (None, None)):
+        task = models.Task(key="TASK-1", dedupe_key=key)
+        stage_c.release_request(task)
+        assert task.dedupe_key == after
 
 
 def _status(context, state, id=1, creator=PUBLISHER):
@@ -974,3 +988,11 @@ def test_ready_rechecks_full_review_binding_while_ci_reruns(changed):
     out = _ingest(db, task, facts(PENDING, complete=False))
     assert out["outcome"] == "BLOCKED" and task.status == enums.TaskStatus.BLOCKED
     assert out["reasons"]
+
+
+def test_a_stop_while_the_pull_request_is_open_keeps_the_request():
+    """Another equal task could publish a second pull request beside it."""
+    db, task = _task()
+    task.dedupe_key = "desk:" + "a" * 32
+    stage_c_ci._block(db, task, "CI failed after 2 repair attempt(s): python", {})
+    assert task.status == enums.TaskStatus.BLOCKED and task.dedupe_key

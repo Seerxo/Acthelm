@@ -2,6 +2,7 @@
 // status, owner, timestamps, error, supervisor verdict and dependencies; nothing is invented and nothing is promoted
 // (REVIEW is never "done", queued is never "running", a missing reason says it is missing).
 import type { TaskDetail, TaskRow, Tone } from "./api"
+import { isCodeWrite, prEnded, reviewLost, stoppedWithPr } from "./ready.ts"
 
 /** Founder-facing groups, in the order the Work page shows them. */
 export type Group = "attention" | "running" | "review" | "next" | "waiting" | "backlog" | "closed"
@@ -74,10 +75,16 @@ export function story(t: TaskDetail, opts: { paused?: boolean } = {}): Story {
     : null
   const tone: Tone = stopped ? "danger" : ["WAITING_APPROVAL", "WAITING_EXTERNAL", "REVIEW"].includes(t.status) ? "warning"
     : t.status === "IN_PROGRESS" ? "info" : "neutral"
+  const again = isCodeWrite(t) && t.status === "READY" && lastRun !== undefined
   const now = t.status === "BLOCKED" ? "Stopped. It will not continue on its own"
     : t.status === "FAILED" ? "Failed. It will not retry on its own"
     : nextLine({ status: t.status, agent: t.assigned_agent }, { paused: opts.paused })
-  const next = ({
+  const next = prEnded(t) === "closed" ? "Its pull request is closed, so this task is over. The same request can be made again as a new task."
+    : prEnded(t) === "merged" ? "Review that merge on GitHub and revert it there if it is unwanted. This task runs no more code."
+    : stoppedWithPr(t) ? "It cannot continue. Close its pull request on GitHub; a few minutes later, while agents are running, the same request can be made again as a new task."
+    : reviewLost(t) ? "The reviewer may have rejected this change. Press Mark READY to have the same change reviewed again (it needs a valid Stage C authorization). Otherwise leave it: nothing more happens to it."
+    : again && !opts.paused ? `The last attempt ended${lastRun.error?.trim() ? `: ${lastRun.error.trim()}` : ""}. The next one needs a new Stage C authorization, unless a standing one covers it.`
+    : ({
     WAITING_APPROVAL: "It continues after the approval is granted in Approvals.",
     BLOCKED: "It stays blocked until the cause is fixed, then it can be re-queued.",
     FAILED: "It will not retry on its own. Reassign it or create a follow-up task.",

@@ -141,11 +141,14 @@ def test_reconcile_recovers_its_merge_block_from_complete_github_proof(monkeypat
     monkeypatch.setattr(stage_c_worker.repo_guardian_github, "load_policy", lambda _: policy)
     monkeypatch.setattr(stage_c_worker.repo_guardian_github, "merge_statuses",
                         lambda _: ({"login": "circleci-app[bot]", "id": 127350680}, REQUIRED_CONTEXTS))
+    task.dedupe_key = "desk:" + "a" * 32
     initial = stage_c_ci.ingest(db, task, _merged_pr_facts(task), repository=stage_c_worker.REPOSITORY,
                                 tracked_branch="main", founder_login="semihbugrasezer",
                                 required_statuses=REQUIRED_CONTEXTS)
     db.commit()
     assert initial["outcome"] == "MERGE_UNVERIFIED" and task.status == enums.TaskStatus.BLOCKED
+    again = _task(db, key="TASK-0124", dedupe_key="desk:" + "a" * 32)      # the founder made the same request again
+    assert again.status == enums.TaskStatus.READY
 
     reads = []
     monkeypatch.setattr(stage_c_ci, "gh_facts",
@@ -158,6 +161,8 @@ def test_reconcile_recovers_its_merge_block_from_complete_github_proof(monkeypat
     assert task.context["improvement"]["stage"] == "MERGED"
     assert db.query(models.AuditLog).filter_by(
         task_id=task.id, action="improvement.merge_block_recovered").count() == 1
+    db.refresh(again)
+    assert again.status == enums.TaskStatus.READY and again.dedupe_key and task.dedupe_key is None
     assert db.query(models.AgentRun).filter_by(task_id=task.id).count() == 0
 
 
@@ -1116,10 +1121,13 @@ def test_reconcile_keeps_tracking_the_pr_of_an_interrupted_repair(monkeypatch):
         reads.append(a)
         return {"state": "closed", "merged": False}
     monkeypatch.setattr(stage_c_ci, "gh_facts", closed)
+    task.dedupe_key = "desk:" + "a" * 32
+    db.commit()
     stage_c_worker.reconcile(db)
     db.refresh(task)
     assert len(reads) == 1 and reads[0][1] == 7                           # this PR, looked up by number
     assert task.status == enums.TaskStatus.BLOCKED and "closed" in (task.error or "").lower()
+    assert task.dedupe_key is None                          # the founder may make the same request again
 
 
 def test_an_interrupted_repair_records_a_merge_outside_the_gate_and_stops_polling(monkeypatch):
@@ -1898,7 +1906,7 @@ def test_any_blocked_repair_of_a_published_pr_keeps_its_pr_tracked(monkeypatch, 
     db = _db()
     task, _ = interrupted_repair(db, "IMPLEMENTING")
     worker.recover_stale(db)
-    task.error = error
+    task.error, task.dedupe_key = error, "desk:" + "a" * 32
     db.commit()
     reads = []
 
@@ -1910,6 +1918,7 @@ def test_any_blocked_repair_of_a_published_pr_keeps_its_pr_tracked(monkeypatch, 
     stage_c_worker.reconcile(db)
     db.refresh(task)
     assert reads == [1] and task.error.startswith(stage_c_ci.MERGE_NOT_RECORDED)   # recorded once, then quiet
+    assert task.dedupe_key is None
 
 
 def test_a_pr_failed_repair_has_one_owner_publication_recovery(monkeypatch):
@@ -2141,6 +2150,48 @@ def test_shared_pr_number_parser_rejects_oversized_numbers():
     assert stage_c_ci.pr_number("https://github.com/seerxo/acthelm/pull/81") == 81
 
 
+@pytest.mark.parametrize("error, read", [("CI ended without a result: workflow approval required", True), ("PR head moved", True),
+                                         (stage_c_ci.MERGE_NOT_RECORDED + "x", False), (stage_c_worker.PR_CLOSED + "; the founder decides", False)])
+def test_closing_the_pr_of_a_stopped_task_ends_it(monkeypatch, error, read):
+    """BLOCKED after publication: only the close of its PR is read. Then the same request can be made again."""
+    db, reads = _db(), []
+    task = _published_task_for_merge_reconciliation(db)
+    task.status, task.error, task.dedupe_key = enums.TaskStatus.BLOCKED, error, "desk:" + "a" * 32
+    db.commit()
+    state = {"state": "open", "merged": False, "head_sha": "d" * 40}
+    monkeypatch.setattr(stage_c_ci, "gh_facts", lambda *a, **k: reads.append(1) or dict(state))
+    stage_c_worker.reconcile(db)
+    db.refresh(task)
+    assert bool(reads) is read and task.error == error and task.dedupe_key and task.status == enums.TaskStatus.BLOCKED
+    state["state"] = "closed"
+    stage_c_worker.reconcile(db)
+    stage_c_worker.reconcile(db)                                          # not read again once it is recorded
+    db.refresh(task)
+    assert task.status == enums.TaskStatus.BLOCKED and len(reads) == (2 if read else 0)
+    assert (task.dedupe_key is None) is read and task.error.startswith(stage_c_worker.PR_CLOSED if read else error)
+
+
+@pytest.mark.parametrize("stage", ["PR_OPEN", "READY_TO_MERGE"])
+def test_a_stopped_task_merged_on_github_is_shown_and_not_read_again(monkeypatch, stage):
+    from app import stage_c
+    db, reads = _db(), []
+    task = _published_task_for_merge_reconciliation(db)
+    if stage == "READY_TO_MERGE":
+        stage_c.advance(db, task, "CI", "stage-c-ci", {})
+        stage_c.advance(db, task, "READY_TO_MERGE", "stage-c-ci", {"commit": "a" * 40})
+    task.status, task.error, task.dedupe_key = enums.TaskStatus.BLOCKED, "PR head moved", "desk:" + "a" * 32
+    db.commit()
+    monkeypatch.setattr(stage_c_ci, "gh_facts", lambda *a, **k: reads.append(1) or {
+        "state": "closed", "merged": True, "merged_by": "semihbugrasezer", "merge_commit": "c" * 40, "head_sha": "a" * 40, "base_ref": "main"})
+    stage_c_worker.reconcile(db)
+    db.refresh(task)
+    assert task.status == enums.TaskStatus.BLOCKED and task.error.startswith(stage_c_ci.MERGE_NOT_RECORDED)
+    assert task.context["improvement"]["stage"] == stage and task.dedupe_key is None and len(reads) == 1
+    stage_c_worker.reconcile(db)
+    db.refresh(task)
+    assert len(reads) == 1 and task.context["improvement"]["stage"] == stage and task.status == enums.TaskStatus.BLOCKED
+
+
 def test_malformed_history_does_not_abort_reconcile(monkeypatch):
     db = _db()
     task = _published_task_for_merge_reconciliation(db)
@@ -2365,8 +2416,8 @@ def test_a_malformed_scope_during_review_waits_and_never_raises(monkeypatch, tmp
         with _Session(db.get_bind()) as other:
             t = other.get(models.Task, task.id)
             ctx = {k: v for k, v in t.context.items() if k != "stage_c"}
-            t.context = ctx if scope is None else {**ctx, "stage_c": {**t.context["stage_c"], **scope}
-                                                    if scope else {}}
+            rest = {k: v for k, v in t.context["stage_c"].items() if k != "paths"}      # {}: only the paths key is gone
+            t.context = ctx if scope is None else {**ctx, "stage_c": {**rest, **scope}}
             other.commit()
         return out
     monkeypatch.setattr(stage_c_runner, "review", break_scope)

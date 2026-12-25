@@ -294,8 +294,8 @@ def execute(db, task, spec, usable):
                 "run_id": None, "model_calls": 0, "blocked": "job_unfinished"}
     db.add(run)  # under the task row lock taken by owns_claim, committed with the authorization below
     db.flush()
-    # The files the grant is checked against, captured under the same lock: the attempt codes only these, and a later
-    # edit to the task makes the pre-publish check below stop it (WAITING_BEFORE_PUBLISH).
+    # The files the grant is checked against, captured under the same lock: the attempt codes only these, and if
+    # the task names other files at the pre-publish check below, that check stops it (WAITING_BEFORE_PUBLISH).
     granted_paths = tuple(task.context["stage_c"]["paths"])     # immutable: nothing downstream can change it
     denial = control.consume_write_authorization(db, task, os.environ.get("COMPANY_OS_GIT_SHA", ""), run.id)
     if denial:  # lost the authorization between selection and claim: undo the claim, spend nothing
@@ -416,9 +416,10 @@ def execute(db, task, spec, usable):
                     db.expire_all()
                     reason, _ = worker._admission_gate(db, task, {spec.key: spec},
                                                 allowed_statuses=(enums.TaskStatus.IN_PROGRESS,))
-                    # The files the grant verified under the claim lock (granted_paths): any edit to the task's
-                    # files since, by any session, stops publication: here, and again in before_publish under the
-                    # task row lock that is held through the push, so an edit cannot land in between.
+                    # The files the grant verified under the claim lock (granted_paths): if the task
+                    # names other files now, whoever changed them, publication stops: here, and again in before_publish
+                    # under the task row lock that is held through the push, so an edit cannot land in between. An edit
+                    # that was reverted before the check is the granted scope again.
                     def scope_moved():
                         return (tuple(control._task_paths(task) or ()) != granted_paths      # None if malformed
                                 or tuple(job.paths) != granted_paths
@@ -690,6 +691,15 @@ def blocked_repair(db, task) -> bool:
             and (error != "PR_FAILED" or _publication_run(db, task) is None))
 
 
+def blocked_published(db, task) -> bool:
+    """A BLOCKED task with a published PR that nothing else tracks: CI or its approval never came, the head moved. Only the
+    end of that PR is read (published_guard): it ends the task, so the founder can make the same request again."""
+    imp = (task.context if isinstance(task.context, dict) else {}).get("improvement")
+    return (task.status == enums.TaskStatus.BLOCKED and isinstance(imp, dict)
+            and imp.get("stage") in ("PR_OPEN", "CI", "READY_TO_MERGE") and published_pr(task) is not None
+            and not (task.error or "").startswith((stage_c_ci.MERGE_NOT_RECORDED, PR_CLOSED)))
+
+
 class ScopeMoved(Exception):
     """The task's files, context or objective changed after the pre-publish check: nothing is pushed."""
 
@@ -762,6 +772,12 @@ def published_guard(db, task, expected=None) -> str | None:
     if locked is None or after != before:
         db.commit()  # release the lock; the row is not ours to change any more
         return "task_changed"
+    if facts.get("merged") and blocked_published(db, locked):
+        # Merged on GitHub while the task was stopped: never recorded as its merge, and not read again.
+        stage_c_ci._block(db, locked, stage_c_ci.MERGE_NOT_RECORDED + "merged while the task was stopped",
+                          {"pr_number": number, "reason": "merged", "merge_commit": facts.get("merge_commit")})
+        db.commit()
+        return "merged:MERGE_UNVERIFIED"
     if facts.get("merged") and blocked_repair(db, locked):
         # ingest() skips BLOCKED tasks; an interrupted repair's merge is judged by the same rule as a READY
         # repair's: merged before CI passed, so it is recorded as a block, never as a verified merge.
@@ -778,9 +794,10 @@ def published_guard(db, task, expected=None) -> str | None:
         db.commit()
         return f"merged:{outcome['outcome']}"
     if facts.get("state") == "closed":
-        if locked.status != enums.TaskStatus.BLOCKED or blocked_repair(db, locked):
+        if locked.status != enums.TaskStatus.BLOCKED or blocked_repair(db, locked) or blocked_published(db, locked):
             stage_c_ci._block(db, locked, f"{PR_CLOSED}; the founder decides",
                               {"pr_number": number, "reason": "closed"})
+        stage_c.release_request(locked)
         db.commit()
         return "pr_closed"
     db.commit()
@@ -929,7 +946,8 @@ def reconcile(db):
     # push failure) keeps its PR tracked the same way until its merge or close is recorded.
     for task in db.scalars(select(models.Task).where(
             models.Task.status.in_((enums.TaskStatus.READY, enums.TaskStatus.BLOCKED)))).all():
-        if (task.status == enums.TaskStatus.READY and published_pr(task) is not None) or blocked_repair(db, task):
+        if ((task.status == enums.TaskStatus.READY and published_pr(task) is not None) or blocked_repair(db, task)
+                or blocked_published(db, task)):
             outcomes.append({"task": task.key, "guard": published_guard(db, task)})
     for task_id in ids:
         task = db.scalar(select(models.Task).where(models.Task.id == task_id,

@@ -173,6 +173,8 @@ def pr_number(url_or_number) -> int | None:
 def _block(db: Session, task: models.Task, why: str, after: dict) -> None:
     task.status = enums.TaskStatus.BLOCKED
     task.error = why[:500]
+    if why.startswith(MERGE_NOT_RECORDED):        # its PR is over. If merge_recovery_block still proves that merge later, the
+        stage_c.release_request(task)             # task only goes on to MERGED: nothing is coded or published beside a new one
     audit.record(db, actor=ACTOR, action="improvement.blocked", entity_type="task",
                  entity_key=task.key, after=after, task_id=task.id)
 
@@ -283,6 +285,11 @@ def ingest(db: Session, task: models.Task, facts: dict, max_repairs: int = MAX_R
                                    or published.get("pr") != f"https://github.com/{repository}/pull/{number}"):
         return {"outcome": "WAITING", "reason": "pr_identity_mismatch"}
     if facts.get("state") == "closed" and not facts.get("merged") and (not commit or facts.get("head_sha") != commit):
+        if commit and facts.get("head_sha"):      # moved, then closed: it ends here, even if that PR is reopened, so the
+            stage_c.release_request(task)         # founder may make the same request again
+            if task.status == enums.TaskStatus.REVIEW:
+                _block(db, task, f"PR #{number} was closed at another commit than the published one; make the request again",
+                       {**base, "closed_head": facts["head_sha"]})
         return {"outcome": "WAITING", "reason": "closed_pr_head_mismatch"}
 
     if task.status == enums.TaskStatus.BLOCKED and not recovering:

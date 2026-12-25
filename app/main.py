@@ -20,10 +20,11 @@ from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from starlette._utils import get_route_path
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
-                 event_router, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, registry,
+                 event_router, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, project_profiles, registry,
                  runreport, schemas, stage_c_ci, stage_c_worker, worker)
 from app.config import settings
 from app.db import get_db
@@ -356,37 +357,61 @@ def founder_desk_memory(db: Session = Depends(get_db)) -> dict:
 DESK_UNATTENDED_AGENTS = ("research", "ceo")
 
 
+def _code_context(db: Session, body: schemas.DeskCommand, project) -> dict:
+    """The context of a code task, or 422: exactly what Stage C admission accepts, checked before anything is stored.
+    It grants nothing: the task waits in BACKLOG until the founder, a host operator or the admin credential makes it READY, which
+    needs a Stage C authorization. (The worker promotes one itself only with `release_on_dependencies`, which is not set here.)
+    The profile's other files are added as read-only context."""
+    if body.agent != "developer" or len((body.success_criteria or "").strip()) < 10:
+        raise HTTPException(422, "a code task needs the developer agent and success criteria of at least 10 characters")
+    files = (project_profiles.code_files(project.key) if project else None) or []
+    context = {"source": "founder-desk-command", "scope": "company-os", "autonomous": True, "write": True,
+               "stage_c": {"paths": list(body.code_paths), "context": [f for f in files if f not in body.code_paths]}}
+    refused = stage_c_worker.admission(db, models.Task(
+        project_id=project.id if project else None, context=context, risk_level=body.risk_level, approval_required=False))
+    if refused:
+        raise HTTPException(422, f"Stage C does not accept this code task: {refused}")
+    return context
+
+
 @app.post("/desk/command", status_code=201)
 def founder_desk_command(body: schemas.DeskCommand, db: Session = Depends(get_db), request: Request = None) -> dict:
-    """Founder command -> READY task for an agent (CEO by default).
+    """Founder command -> READY task for an agent (CEO by default); with code_paths, a code task that waits in BACKLOG.
 
     Deterministic on purpose: no model reads the text here. A LOW-risk task for research or
     the CEO is opted in to the unattended worker (next tick); other agents' tasks wait for
     the attended dispatcher (herdr) or Stage C.
     """
+    code = body.code_paths is not None
+    if code:
+        approval_identity.require_founder(request)
     text = " ".join(body.text.split())
     project = _by_key(db, models.Project, body.project)
     unit = _by_key(db, models.BusinessUnit, body.business_unit)
     if project and unit and project.business_unit_id != unit.id:
         raise HTTPException(422, f"project '{project.key}' is not in business unit '{unit.key}'")
+    context = {"source": "founder-desk-command", "scope": body.business_unit or "company-os",
+               # The founder's own request to a Stage B agent runs unattended: research and CEO runs
+               # are tool-less in company-reasoner, so they can only produce text that lands in
+               # REVIEW. Other developer work stays on the attended path (herdr).
+               "autonomous": body.agent in DESK_UNATTENDED_AGENTS
+               and body.risk_level == enums.RiskLevel.LOW,
+               # An answer with no deliverable item is not an answer (2026-10-10, TASK-0048 promised a ranking
+               # "below" and returned none; it was approved). The supervisor now needs at least one item.
+               "verify": {"min_actions": 1}}
+    if code:
+        context = _code_context(db, body, project)
     task = create_task(schemas.TaskCreate(
         title=" ".join((body.title or text[:200]).split()), description=text,
-        status=enums.TaskStatus.READY, priority=body.priority, assigned_agent=body.agent,
+        status=enums.TaskStatus.BACKLOG if code else enums.TaskStatus.READY, priority=body.priority,
+        assigned_agent=body.agent,
         # The request text is the objective unless one was given: an empty objective would
         # hold the task at the worker's quality gate (underspecified).
         created_by="founder", objective=body.objective or text, risk_level=body.risk_level,
         business_unit=body.business_unit, project=body.project, goal=body.goal,
         success_criteria=body.success_criteria or "Request answered, routed to an owning agent "
                          "task, or declined with a recorded reason",
-        # The founder's own request to a Stage B agent runs unattended: research and CEO runs
-        # are tool-less in company-reasoner, so they can only produce text that lands in
-        # REVIEW. Developer work stays on the attended path (herdr) or Stage C.
-        context={"source": "founder-desk-command", "scope": body.business_unit or "company-os",
-                 "autonomous": body.agent in DESK_UNATTENDED_AGENTS
-                 and body.risk_level == enums.RiskLevel.LOW,
-                 # An answer with no deliverable item is not an answer (2026-10-10, TASK-0048 promised a ranking
-                 # "below" and returned none; it was approved). The supervisor now needs at least one item.
-                 "verify": {"min_actions": 1}},
+        context=context,
         dedupe_key="desk:" + hashlib.sha256(text.lower().encode()).hexdigest()[:32],
         reason="founder desk command",
     ), db, request)
@@ -667,18 +692,21 @@ def list_tasks(status: enums.TaskStatus | None = None, db: Session = Depends(get
     return db.execute(stmt.order_by(models.Task.priority, models.Task.created_at)).scalars().all()
 
 
+def _active_twin(db: Session, dedupe_key: str | None, besides: str | None = None) -> str | None:
+    """The key of the open task with this dedupe key, other than `besides`."""
+    return db.scalar(select(models.Task.key).where(
+        models.Task.dedupe_key == dedupe_key, models.Task.status.in_(enums.OPEN_TASK_STATES),
+        models.Task.key != (besides or ""))) if dedupe_key else None
+
+
+STILL_ACTIVE = "which is still active; wait until it ends, or close its pull request and try again in a few minutes (agents must be running)"
+
+
 @app.post("/tasks", response_model=schemas.TaskOut, status_code=201)
 def create_task(body: schemas.TaskCreate, db: Session = Depends(get_db), request: Request = None):
     # §150 duplicate protection — an equivalent OPEN task blocks a new one.
-    if body.dedupe_key:
-        dup = db.execute(
-            select(models.Task).where(
-                models.Task.dedupe_key == body.dedupe_key,
-                models.Task.status.in_(enums.OPEN_TASK_STATES),
-            )
-        ).scalar_one_or_none()
-        if dup:
-            raise HTTPException(409, f"equivalent open task exists: {dup.key}")
+    if dup := _active_twin(db, body.dedupe_key):
+        raise HTTPException(409, f"equivalent open task exists: {dup}, {STILL_ACTIVE}")
 
     task = models.Task(
         title=body.title, description=body.description, objective=body.objective,
@@ -708,7 +736,7 @@ def create_task(body: schemas.TaskCreate, db: Session = Depends(get_db), request
     except keys.DuplicateOpenWork:
         # A concurrent writer committed the same open work after the check above.
         db.rollback()
-        raise HTTPException(409, "equivalent open task exists")
+        raise HTTPException(409, f"equivalent open task exists: {_active_twin(db, body.dedupe_key) or 'another one'}, {STILL_ACTIVE}")
     # The audit actor is the verified principal; `created_by` is the task's label, kept as the client's claim.
     who = approval_identity.principal_of(request)
     after = audit.snapshot(task)
@@ -776,6 +804,12 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     # re-coded until the founder decides"): a host operator may re-queue other work, not this.
     if body.status == enums.TaskStatus.READY and stage_c_worker.blocked_repair(db, task):
         who = approval_identity.require_founder(request)
+    # A task waiting outside the open states (BACKLOG) may have an equal one that is active by now.
+    twin = f"{task.key} has the same request as {{}}, {STILL_ACTIVE}"
+    dedupe_key = task.dedupe_key if body.status in enums.OPEN_TASK_STATES else None
+    if dup := _active_twin(db, dedupe_key, key):
+        db.rollback()
+        raise HTTPException(409, twin.format(dup))
     if body.status == enums.TaskStatus.READY and (refusal := worker.ready_refusal(db, task)):
         db.rollback()
         raise HTTPException(409, f"{task.key} cannot be made READY: {refusal}")
@@ -800,10 +834,16 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     after = redact_data(audit.snapshot(task))
     if body.actor != who.id:
         after["client_claimed_actor"] = body.actor
-    audit.record(db, actor=who.id, action="task.status", entity_type="task",
-                 entity_key=task.key, reason=body.reason or body.evidence,
-                 before=before, after=after, task_id=task.id)
-    db.commit()
+    try:
+        audit.record(db, actor=who.id, action="task.status", entity_type="task",
+                     entity_key=task.key, reason=body.reason or body.evidence,
+                     before=before, after=after, task_id=task.id)
+        db.commit()
+    except IntegrityError as e:              # an equal task became active after the check above: the index decides
+        db.rollback()
+        if not keys.is_duplicate(e):
+            raise
+        raise HTTPException(409, twin.format(_active_twin(db, dedupe_key, key) or "another task"))
     db.refresh(task)
 
     if body.status == enums.TaskStatus.FAILED and task.retry_count >= task.max_attempts:
@@ -964,7 +1004,15 @@ def report_run(key: str, body: schemas.RunReport, db: Session = Depends(get_db),
 
     before = redact_data(audit.snapshot(task))
     if not requeue_refusal:
+        dedupe_key = task.dedupe_key
         task.status = outcome.task_status
+        try:
+            db.flush()
+        except IntegrityError as e:          # it waited outside the open states and an equal task is active: the index decides
+            db.rollback()
+            if not keys.is_duplicate(e):
+                raise
+            raise HTTPException(409, f"{key} has the same request as {_active_twin(db, dedupe_key, key) or 'another task'}, {STILL_ACTIVE}")
     task.result = outcome.summary
     if outcome.run_status == enums.AgentRunStatus.FAILED:
         task.retry_count += 1
@@ -1131,7 +1179,7 @@ def stage_c_acceptance(request: Request, raw: dict | None = Body(default=None), 
     """The verified founder accepts the Stage C host for the deployed SHA, from the fresh all-PASS candidate the host
     wizard recorded. The body only carries the commit the founder was shown (a precondition, never the binding); the
     API and the worker must agree on the SHA and it must be that commit."""
-    who = approval_identity.require_founder(request)        # who first: a non-founder never learns what a body needs
+    who = approval_identity.require_founder(request)        # who first: a JSON object's fields are judged for the founder only
     try:
         body = schemas.StageCAccept.model_validate(raw or {})
     except ValidationError:

@@ -1,0 +1,130 @@
+{
+ "sent": {
+  "create": {
+   "text": "Cover a goal without a target",
+   "priority": "P2",
+   "success_criteria": "a new test covers it and passes",
+   "agent": "developer",
+   "project": "company-os",
+   "risk_level": "LOW",
+   "code_paths": [
+    "tests/test_goals.py"
+   ]
+  },
+  "accept": {
+   "expected_sha": "cccccccccccccccccccccccccccccccccccccccc"
+  },
+  "authorize": {
+   "task_key": "TASK-0002",
+   "minutes": 30,
+   "expected_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "expected_paths": [
+    "tests/test_goals.py"
+   ]
+  }
+ },
+ "answers": {
+  "state": {
+   "runtime": {
+    "api": {
+     "git_sha": "cccccccccccccccccccccccccccccccccccccccc"
+    },
+    "worker": {
+     "git_sha": "cccccccccccccccccccccccccccccccccccccccc"
+    }
+   },
+   "catalog": {
+    "code_files": {
+     "company-os": [
+      "app/goals.py",
+      "app/metrics_store.py",
+      "app/packaging.py",
+      "tests/test_goals.py",
+      "tests/test_metrics.py",
+      "tests/test_packaging.py"
+     ]
+    }
+   }
+  },
+  "created": {
+   "key": "TASK-0002",
+   "status": "BACKLOG",
+   "agent": "developer"
+  },
+  "code_task": {
+   "key": "TASK-0002",
+   "title": "Cover a goal without a target",
+   "description": "Cover a goal without a target",
+   "objective": "Cover a goal without a target",
+   "status": "BACKLOG",
+   "priority": "P2",
+   "risk": "LOW",
+   "assigned_agent": "developer",
+   "project": "company-os",
+   "business_unit": null,
+   "success_criteria": "a new test covers it and passes",
+   "context": {
+    "write": true,
+    "autonomous": true,
+    "source": "founder-desk-command",
+    "stage_c": {
+     "paths": [
+      "tests/test_goals.py"
+     ]
+    }
+   },
+   "origin": {
+    "by": "founder",
+    "automatic": false,
+    "trigger": "Founder Desk request",
+    "reason": "founder desk command"
+   },
+   "goal": null,
+   "approval_required": false,
+   "retry_count": 0,
+   "max_attempts": 3,
+   "dependencies": [],
+   "runs": [],
+   "artifacts": null,
+   "result": null,
+   "error": null,
+   "supervisor": null,
+   "created_at": "2026-12-22T22:07:42+00:00",
+   "started_at": null,
+   "completed_at": null
+  },
+  "stage_c": {
+   "runtime": {
+    "api_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "worker_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "acceptance": {
+     "source_sha": null,
+     "accepted_at": null,
+     "valid": null
+    }
+   }
+  },
+  "accepted": {
+   "source_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "candidate_at": "2026-12-22T22:07:42+00:00",
+   "issued_at": "2026-12-22T22:07:42+00:00",
+   "issued_by": "founder:access:founder@example.invalid"
+  },
+  "authorized": {
+   "task_key": "TASK-0002",
+   "source_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "paths": [
+    "tests/test_goals.py"
+   ],
+   "expires_at": "2026-12-22T22:07:42+00:00",
+   "issued_by": "founder:access:founder@example.invalid",
+   "action": "stage_c.code_write"
+  },
+  "not_ready": {
+   "detail": "TASK-0002 has the same request as TASK-0003, which is still active; wait until it ends, or close its pull request and try again in a few minutes (agents must be running)"
+  },
+  "not_created": {
+   "detail": "equivalent open task exists: TASK-0003, which is still active; wait until it ends, or close its pull request and try again in a few minutes (agents must be running)"
+  }
+ }
+}

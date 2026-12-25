@@ -95,6 +95,24 @@ def test_reported_reasons(monkeypatch, tmp_path):
         assert reason(db, task, pilot, standing, now) == want, (pilot, standing)
 
 
+def test_a_spent_or_expired_grant_says_so_after_its_files_changed(monkeypatch, tmp_path):
+    """Its files no longer matter: it never reports invalid, which would mask the standing reason."""
+    db, task, _ = armed(monkeypatch, tmp_path)
+    now, context = datetime.now(timezone.utc), task.context
+    for pilot in ("consumed", "expired", "valid"):
+        for standing, want in (("limit", "stage_c_standing_daily_limit"), ("none", f"stage_c_authorization_{pilot}")):
+            task.context = context
+            db.commit()
+            reason(db, task, pilot, standing, now)
+            task.context = {**context, "stage_c": {**context["stage_c"], "paths": [PATH, "app/goals.py"]}}
+            db.commit()
+            if pilot == "valid":                                  # a live grant for other files stays invalid
+                want = "stage_c_authorization_invalid"
+            elif standing == "limit":                             # the standing grant judges the task's files itself
+                want = "stage_c_standing_scope"
+            assert control.write_authorization_denial(db, task, SHA_A, now) == want, (pilot, standing)
+
+
 def test_allow_and_deny_are_unchanged_from_the_old_function(monkeypatch, tmp_path):
     db, task, _ = armed(monkeypatch, tmp_path)
     now = datetime.now(timezone.utc)

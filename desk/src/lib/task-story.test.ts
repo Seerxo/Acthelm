@@ -52,3 +52,15 @@ test("the attention breakdown and the oldest untouched review come from statuses
   assert.equal(oldestUpdate([t("REVIEW", "2026-10-10T00:00:00Z"), t("REVIEW", "2026-10-01T00:00:00Z"), t("DONE", "2026-09-01T00:00:00Z")], "REVIEW"), "2026-10-01T00:00:00Z")
   assert.equal(oldestUpdate([t("DONE")], "REVIEW"), null)
 })
+
+test("a code task says what it really waits for", () => {
+  const at = (status: string, stage: string, over: Partial<TaskDetail> = {}) => story(detail({ status, context: { write: true, improvement: { stage } }, ...over }))
+  assert.match(at("BLOCKED", "CI").next, /Close its pull request/)
+  assert.match(at("BLOCKED", "IMPLEMENTING").next, /re-queued/)
+  for (const stage of ["CI", "IMPLEMENTING"]) assert.match(at("BLOCKED", stage, { error: "PR closed without merge; the founder decides" }).next, /is closed.*new task/)
+  assert.match(at("BLOCKED", "CI", { error: "Merge not recorded: x" }).next, /Review that merge/)
+  assert.match(at("BLOCKED", "INDEPENDENT_REVIEW", { error: "REVIEW_ANSWER_LOST: x" }).next, /may have rejected.*Mark READY/)
+  const run = { id: 1, status: "FAILED", error: "tests failed" } as unknown as TaskDetail["runs"][number]
+  assert.match(at("READY", "IMPLEMENTING", { runs: [run] }).next, /tests failed.*new Stage C authorization/)
+  assert.match(at("READY", "DETECTED").next, /coming tick/)
+})

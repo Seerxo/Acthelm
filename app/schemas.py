@@ -163,8 +163,7 @@ class DeskCommand(BaseModel):
     text: str = Field(min_length=3, max_length=2000)
     agent: str = "ceo"
     priority: enums.Priority = enums.Priority.P2
-    # Optional work contract (§35). Autonomy and repository writes are not offered here:
-    # Stage C admission decides those from its own policy, never from a Desk form.
+    # Optional work contract (§35).
     title: str | None = Field(default=None, min_length=3, max_length=200)
     objective: str | None = Field(default=None, max_length=2000)
     success_criteria: str | None = Field(default=None, min_length=3, max_length=2000)
@@ -172,6 +171,10 @@ class DeskCommand(BaseModel):
     project: str | None = Field(default=None, max_length=64)
     goal: int | None = None
     risk_level: enums.RiskLevel = enums.RiskLevel.LOW
+    # The files a code task may change. Only the verified founder may send them, Stage C admission must accept them, and
+    # creating it runs nothing: it waits in BACKLOG until the founder, a host operator or the admin credential makes it READY, which needs a
+    # Stage C authorization that covers it (for this task, or a standing one).
+    code_paths: list[str] | None = Field(default=None, min_length=1, max_length=20)
 
 
 class RunReport(BaseModel):
