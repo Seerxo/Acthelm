@@ -28,6 +28,8 @@ class Loses(Reviewer):
         self.first = first
 
     def _run(self, prompt, schema, **kw):
+        if schema == providers.PROBE_SCHEMA:
+            return super()._run(prompt, schema, **kw)
         approved = super()._run(prompt, schema, **kw)
         return self.first(self.packets[-1]) if len(self.packets) == 1 else approved
 
@@ -95,6 +97,47 @@ def test_a_lost_review_answer_stops_the_task_until_the_founder_continues(monkeyp
     assert len(ps["codex"].packets) == 2 and ps["codex"].packets[0] == ps["codex"].packets[1]
 
 
+@pytest.mark.parametrize("ran, second", [("You've hit your usage limit. Try again later.", True), ("Rate limit reached; add a payment method", False)])
+def test_a_refused_short_question_is_no_lost_answer(monkeypatch, tmp_path, ran, second):
+    """The CLI's own refusal, through the real provider: the change was shown to nobody, so the second run may review it, and a refusal
+    that does not name the usage limit only waits."""
+    pipeline(monkeypatch, tmp_path)
+    db = _db()
+    task = write_task(db)
+    codex = _codex(tmp_path, lambda *a: _codex_error(ran))[0]
+    monkeypatch.setattr(codex, "health_check", lambda: (providers.Health.AVAILABLE, None))
+    asked = codex._run(providers.PROBE, providers.PROBE_SCHEMA, cwd="/", timeout_s=5, max_turns=1)
+    assert asked.output is None and not asked.answer_lost
+    ps = {"claude": Reviewer("claude"), "codex": codex}
+    worker.run_once(db, ps, SPECS)
+    db.refresh(task)
+    assert not stage_c_worker.review_answer_lost(db, task) and not stage_c_worker.shown_to_codex(db, task)
+    assert len(ps["claude"].packets) == int(second) and ("approval" in task.context["improvement"]) is second
+
+
+def test_a_lost_answer_of_the_second_run_stops_the_task_too(monkeypatch, tmp_path):
+    remote = pipeline(monkeypatch, tmp_path)
+    db = _db()
+    task = write_task(db)
+
+    class Second(Reviewer):
+        def _run(self, prompt, schema, **kw):
+            out = super()._run(prompt, schema, **kw)
+            return out if schema != stage_c_runner.REVIEW_SCHEMA else providers.ProviderResult(
+                "claude", providers.Health.AVAILABLE, error="timeout after 300s", answer_lost=True)
+
+    class UsedUp(Reviewer):
+        def _run(self, prompt, schema, **kw):
+            return providers.ProviderResult("codex", providers.Health.QUOTA_EXHAUSTED, error="usage limit reached")
+    ps = {"claude": Second("claude"), "codex": UsedUp("codex")}
+    assert worker.run_once(db, ps, SPECS)["verdict"] == "REVIEW_ANSWER_LOST"
+    _clear_cooldowns(db)
+    assert worker.run_once(db, ps, SPECS)["model_calls"] == 0
+    db.refresh(task)
+    assert task.status == T.BLOCKED and stage_c_worker.review_answer_lost(db, task)
+    assert len(ps["claude"].packets) == 1 and _branches(remote) == ""
+
+
 def test_a_worker_that_dies_while_the_reviewer_answers_does_not_ask_again(monkeypatch, tmp_path):
     remote = pipeline(monkeypatch, tmp_path)
     db = _db()
@@ -121,6 +164,8 @@ class Cli(Reviewer):
         self.first, self.tmp_path = first, tmp_path
 
     def _run(self, prompt, schema, **kw):
+        if schema == providers.PROBE_SCHEMA:
+            return super()._run(prompt, schema, **kw)
         approved = super()._run(prompt, schema, **kw).output
         ran = self.first if len(self.packets) == 1 else (0, _said(self.name, approved), "")
         if self.name == "codex":
@@ -423,11 +468,11 @@ def test_the_lease_of_an_attempt_lasts_as_long_as_the_attempt_can(monkeypatch, t
         left.append(worker.datetime.fromisoformat(value["expires_at"]) - worker._now())
     hooks["after_coder_start"] = held
     assert worker.run_once(db, {n: Reviewer(n) for n in ("claude", "codex")}, SPECS)["verdict"] == "PR_OPEN"
-    assert timedelta(minutes=73) < left[0] <= timedelta(minutes=75)
+    assert timedelta(minutes=76) < left[0] <= timedelta(minutes=78)
 
 
-@pytest.mark.parametrize("minutes,lost", [(70, False), (76, True)])
-def test_a_stage_c_run_counts_as_lost_after_75_minutes(minutes, lost):
+@pytest.mark.parametrize("minutes,lost", [(73, False), (79, True)])
+def test_a_stage_c_run_counts_as_lost_after_78_minutes(minutes, lost):
     db = _db()
     task = write_task(db)
     assert worker.claim(db, task)

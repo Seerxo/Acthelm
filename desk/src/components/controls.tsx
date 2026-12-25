@@ -6,7 +6,7 @@ import { AlertTriangle, Check, Loader2, Pause, Play, RotateCw, ShieldCheck, Shie
 import type { Approval } from "@/lib/api"
 import { CALL_SEEN, type MainCall } from "@/lib/merge"
 import { standingRevokeMessage } from "@/lib/stage-c"
-import { acceptancePreview, confirmedGrantRequest, grantPreview, scopeChanged, type GrantPreview } from "@/lib/stage-c-grant"
+import { acceptancePreview, codexNote, confirmedGrantRequest, grantPreview, scopeChanged, type GrantPreview } from "@/lib/stage-c-grant"
 import { cn } from "@/lib/utils"
 import { useData, useDesk } from "@/state"
 import { Facts, Status } from "@/components/desk"
@@ -188,21 +188,23 @@ export function AuthorizeStageC({ task }: { task: { key: string; context: unknow
  *  (expected_sha); the server accepts the fresh all-PASS host candidate for the commit API and worker both run, and
  *  refuses if it is not the one shown. Offered only when that commit is known, agreed and not yet accepted. */
 export function AcceptHost({ rt, onDone }: {
-  rt: { api_sha: string | null; worker_sha: string | null; acceptance: { valid: boolean | null; source_sha: string | null } }
+  rt: { api_sha: string | null; worker_sha: string | null; acceptance: { valid: boolean | null; source_sha: string | null; without_codex: boolean | null } }
   onDone: () => void
 }) {
   const { act } = useDesk()
   const [busy, setBusy] = useState(false)
   const [shown, setShown] = useState<string | null>(null)     // the commit shown when the dialog opened
-  const p = acceptancePreview(rt)
+  const [noted, setNoted] = useState<string | null>(null)     // and what it said about Codex
+  const p = acceptancePreview(rt), note = codexNote(rt)
   if (p.problem && shown === null) return null
-  const moved = shown !== null && (p.problem !== null || p.sha !== shown)
+  const moved = shown !== null && (p.problem !== null || p.sha !== shown || note !== noted)
   return (
     <Confirm title="Accept the Stage C host for this commit?" action="Accept host" disabled={moved || shown === null}
-      onOpenChange={open => setShown(open ? p.sha : null)}
+      onOpenChange={open => { setShown(open ? p.sha : null); setNoted(note) }}
       description={<><p>Records your acceptance of the host's latest all-PASS check for the deployed commit. The server refuses if
         that check is missing, stale or for another commit.</p><p className="break-all font-mono text-xs text-foreground">{shown ?? p.sha}</p>
-        {moved && <p className="text-destructive">{p.problem ? `Cannot accept: ${p.problem}.` : "The deployed commit changed since this dialog opened. Close it and open it again."}</p>}</>}
+        {(shown === null ? note : noted) && <p className="text-foreground">{shown === null ? note : noted}</p>}
+        {moved && <p className="text-destructive">{p.problem ? `Cannot accept: ${p.problem}.` : "The deployed commit or its host check changed since this dialog opened. Close it and open it again."}</p>}</>}
       onConfirm={() => { if (moved || shown === null) return; setBusy(true); void act("/stage-c/acceptance", { expected_sha: shown }, "Stage C host accepted for the deployed commit")
         .then(ok => { if (ok) onDone() }).finally(() => setBusy(false)) }}>
       <Button size="sm" variant="outline" disabled={busy} className="h-9 w-fit">{busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}Accept host</Button>

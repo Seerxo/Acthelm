@@ -242,3 +242,12 @@ def test_b5_pr_from_exactly_the_configured_fork_is_eligible():
 def test_b5_with_a_fork_configured_any_other_head_is_refused(head_repo):
     d = _run(facts=_facts(head_repo=head_repo), head_repository=FORK)
     assert not d.eligible and any("head repository" in r for r in d.reasons)
+
+
+def test_the_second_claude_run_is_a_known_reviewer_and_never_a_coder():
+    ctx = _context()
+    ctx["improvement"]["approval"]["reviewer"] = "claude-reviewer"
+    assert _run(context=ctx).eligible
+    ctx["improvement"]["approval"]["coder"] = ctx["improvement"]["history"][0]["evidence"]["coder"] = "claude-reviewer"
+    ctx["improvement"]["approval"]["reviewer"] = "codex"
+    assert not _run(context=ctx).eligible

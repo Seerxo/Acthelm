@@ -63,7 +63,7 @@ export interface StageCState {
     api_sha: string | null; worker_sha: string | null; reasoner_sha: string | null; sha_agree: boolean | null
     worker_heartbeat: (typeof HEARTBEAT)[number] | U; write_enabled: boolean | null; worker_ready: boolean | null
     agents_paused: boolean | null
-    acceptance: { source_sha: string | null; accepted_at: string | null; valid: boolean | null }
+    acceptance: { source_sha: string | null; accepted_at: string | null; valid: boolean | null; without_codex: boolean | null }
     preflight: { status: (typeof PREFLIGHT)[number] | U; checked_at: string | null; source_sha: string | null }
     host_facts: "NOT_VERIFIED"
   }
@@ -146,7 +146,7 @@ export function parseStageC(raw: unknown): StageCState {
       api_sha: sha(rt.api_sha), worker_sha: sha(rt.worker_sha), reasoner_sha: sha(rt.reasoner_sha), sha_agree: bool(rt.sha_agree),
       worker_heartbeat: oneOf(rt.worker_heartbeat, HEARTBEAT), write_enabled: bool(rt.write_enabled),
       worker_ready: bool(rt.worker_ready), agents_paused: bool(rt.agents_paused),
-      acceptance: { source_sha: sha(acc.source_sha), accepted_at: ts(acc.accepted_at), valid: bool(acc.valid) },
+      acceptance: { source_sha: sha(acc.source_sha), accepted_at: ts(acc.accepted_at), valid: bool(acc.valid), without_codex: bool(acc.without_codex) },
       preflight: { status: oneOf(pre.status, PREFLIGHT), checked_at: ts(pre.checked_at), source_sha: sha(pre.source_sha) },
       host_facts: "NOT_VERIFIED",   // the API cannot see host facts; whatever it sends, the Desk does not claim them
     },

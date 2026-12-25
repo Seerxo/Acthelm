@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { acceptancePreview, confirmedGrantRequest, grantPreview, grantRequest, scopeChanged } from "./stage-c-grant.ts"
+import { acceptancePreview, codexNote, confirmedGrantRequest, grantPreview, grantRequest, scopeChanged } from "./stage-c-grant.ts"
 
 const S = "a".repeat(40), T = "b".repeat(40)
 const rt = (api: string | null, worker: string | null) => ({ api: { git_sha: api }, worker: { git_sha: worker } })
@@ -52,4 +52,11 @@ test("minutes corrected in the open dialog count, and another task never does", 
   assert.equal(confirmedGrantRequest(at(1.5), at(30), 30)?.minutes, 30)
   assert.equal(confirmedGrantRequest(at(30), at(1.5), 1.5), null)
   assert.equal(confirmedGrantRequest(at(30), at(30, "TASK-13"), 30), null)
+})
+
+test("an acceptance whose check did not prove Codex says so", () => {
+  const rt = (without_codex: boolean | null) => ({ api_sha: S, worker_sha: S, acceptance: { valid: false, source_sha: null, without_codex } })
+  assert.match(codexNote(rt(true)) ?? "", /Codex was not proven.*Claude probe stood in/)
+  assert.equal(codexNote(rt(false)), null)
+  assert.equal(codexNote(rt(null)), null)
 })

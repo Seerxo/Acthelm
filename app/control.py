@@ -452,7 +452,7 @@ def record_acceptance_candidate(db: Session, sha: str, checks: dict, *, actor: s
                                 evidence: str = "stage-c-host-wizard accept", now: datetime | None = None) -> dict:
     """What the host proved, for the founder to accept. Grants nothing by itself."""
     from app import stage_c_worker  # late: stage_c_worker imports this module
-    if not _SHA.match(sha or "") or not isinstance(checks, dict) or set(checks) != stage_c_worker.ACCEPTANCE_CHECKS \
+    if not _SHA.match(sha or "") or not isinstance(checks, dict) or set(checks) != stage_c_worker.acceptance_checks(checks) \
             or not all(type(v) is bool for v in checks.values()) or not actor.startswith("operator:"):
         raise ValueError("a candidate names the deployed SHA and exactly the twelve boolean checks, as the operator")
     now = now or datetime.now(timezone.utc)
@@ -480,7 +480,7 @@ def accept_host(db: Session, sha: str, *, founder: str, now: datetime | None = N
     checks = cand.get("checks") if isinstance(cand.get("checks"), dict) else {}
     if (not _SHA.match(sha or "") or cand.get("source_sha") != sha or recorded is None
             or not timedelta(minutes=-1) <= now - recorded <= ACCEPTANCE_CANDIDATE_MAX_AGE
-            or set(checks) != stage_c_worker.ACCEPTANCE_CHECKS or not all(v is True for v in checks.values())):
+            or set(checks) != stage_c_worker.acceptance_checks(checks) or not all(v is True for v in checks.values())):
         raise ValueError("no fresh, all-PASS host candidate for the deployed SHA: re-run the host wizard")
     value = {"source_sha": sha, "checks": dict(checks), "evidence": cand.get("evidence"),
              "candidate_at": recorded.isoformat(), "issued_at": now.isoformat(), "issued_by": founder}
@@ -505,7 +505,7 @@ def acceptance_valid(db: Session, sha: str) -> bool:
     checks = value.get("checks") if isinstance(value.get("checks"), dict) else {}
     return (row is not None and approval_identity.is_founder_id(row.updated_by)
             and value.get("issued_by") == row.updated_by and bool(_SHA.match(sha or ""))
-            and value.get("source_sha") == sha and set(checks) == stage_c_worker.ACCEPTANCE_CHECKS
+            and value.get("source_sha") == sha and set(checks) == stage_c_worker.acceptance_checks(checks)
             and all(v is True for v in checks.values())
             and _issue_audited(db, value, action="stage-c.acceptance.record", key=ACCEPTANCE,
                                fields=_ACCEPTANCE_FIELDS))

@@ -36,6 +36,7 @@ def _reviews() -> None:
     """The host's own reviews, beside the merge loop: a model call takes minutes and must not delay a merge or the heartbeat."""
     url = os.environ.get("REASONER_URL", "")
     reviewers = {p: stage_c_runner.provider_reviewer(providers.RemoteProvider(p, url)) for p in merge_review.PROVIDERS}
+    reviewers[merge_review.FALLBACK] = stage_c_runner.provider_reviewer(providers.RemoteProvider("claude", url))
     while True:
         try:
             with SessionLocal() as db:                    # closing it rolls back what a failed pass left

@@ -167,7 +167,8 @@
     "acceptance": {
      "source_sha": null,
      "accepted_at": null,
-     "valid": null
+     "valid": null,
+     "without_codex": false
     }
    }
   },

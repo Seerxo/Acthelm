@@ -30,7 +30,7 @@ const raw = (over: Record<string, unknown> = {}) => ({
   version: 1, generated_at: NOW, state: "READY", blockers: ["task_needs_founder"],
   next_action: "review_task", last_ready_pr: { task_key: "TASK-0101", number: 61, head_sha: HEAD, stage: "READY_TO_MERGE" },
   runtime: { api_sha: SHA, worker_sha: SHA, reasoner_sha: null, sha_agree: null, worker_heartbeat: "HEALTHY", write_enabled: true, worker_ready: true,
-    agents_paused: false, acceptance: { source_sha: SHA, accepted_at: NOW, valid: true },
+    agents_paused: false, acceptance: { source_sha: SHA, accepted_at: NOW, valid: true, without_codex: false },
     preflight: { status: "PASS", checked_at: NOW, source_sha: SHA },
     host_facts: { host_checks: "NOT_VERIFIED", reasoner_sha: "NOT_VERIFIED", api_sha: "RECORDED", worker_sha: "RECORDED" } },
   authorizations: { one_task: null, standing: { source_sha: SHA, paths: ["tests/test_metrics.py"], expires_at: NOW, max_per_day: 2,

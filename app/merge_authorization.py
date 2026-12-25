@@ -23,7 +23,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from app.providers import FALLBACK_REVIEWER
+
 KNOWN_PROVIDERS = frozenset({"claude", "codex"})  # the Stage B providers; see app/providers.py
+KNOWN_REVIEWERS = KNOWN_PROVIDERS | {FALLBACK_REVIEWER}   # never a coder
 
 
 @dataclass
@@ -66,7 +69,7 @@ def binding_reasons(*, context: dict, repository: str, task_key: str, target_bra
         if approval.get("review_stage_at") != review_stage.get("at") or not review_stage.get("at"):
             reasons.append("approval is not bound to the latest independent review attempt")
         reviewer, approved_coder = approval.get("reviewer"), approval.get("coder")
-        if reviewer not in KNOWN_PROVIDERS or approved_coder not in KNOWN_PROVIDERS:
+        if reviewer not in KNOWN_REVIEWERS or approved_coder not in KNOWN_PROVIDERS:
             reasons.append(f"reviewer {reviewer!r} or coder {approved_coder!r} is not a known provider")
         if reviewer == approved_coder:
             reasons.append("reviewer and coder are the same provider; review is not independent")

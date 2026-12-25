@@ -40,7 +40,11 @@ export function grantRequest(p: GrantPreview, minutes: number):
   return p.problem || !p.sha || !p.paths ? null : { task_key: p.taskKey, minutes, expected_sha: p.sha, expected_paths: p.paths }
 }
 
-type AcceptRuntime = { api_sha: string | null; worker_sha: string | null; acceptance: { valid: boolean | null; source_sha: string | null } }
+type AcceptRuntime = { api_sha: string | null; worker_sha: string | null; acceptance: { valid: boolean | null; source_sha: string | null; without_codex?: boolean | null } }
+
+/** Said before the founder accepts a host whose check did not prove Codex. */
+export const codexNote = (rt: AcceptRuntime): string | null => rt.acceptance.without_codex !== true ? null
+  : "Codex was not proven: its subscription limit was used up during the check, and a Claude probe stood in for it. While the limit is used up Claude reviews in its place. That is a weaker check: Claude also writes the code."
 
 export function acceptancePreview(rt: AcceptRuntime): { sha: string | null; problem: string | null } {
   const d = deployed(rt.api_sha, rt.worker_sha)

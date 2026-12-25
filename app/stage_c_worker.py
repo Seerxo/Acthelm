@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from app import (audit, control, coder_source, enums, models, project_profiles, providers, repo_guardian,
                  repo_guardian_github, stage_c, stage_c_ci, stage_c_credential_boundary, stage_c_runner,
@@ -35,6 +35,53 @@ def recorded_coder(imp):
                  if h["stage"] == "TESTING"), CAN_CODE[0])
 
 
+SHOWN = "improvement.review_asked"                 # audit: Codex is about to be shown this diff
+
+
+def shown_to_codex(db, task):
+    """Codex was shown a diff of this task (its PR), or this diff under any task. Whatever came back, nobody takes its place; nor
+    after another reviewer's rejection of this diff. The merge host judges the same from its own records (merge_review.asked_before)."""
+    history = (task.context or {}).get("improvement", {}).get("history") or []
+    fingerprint = stage_c_runner._last(history, "INDEPENDENT_REVIEW").get("evidence", {}).get("fingerprint")
+    for e in db.scalars(select(models.AuditLog).where(or_(models.AuditLog.action == SHOWN, models.AuditLog.actor.in_(
+            ("codex", providers.FALLBACK_REVIEWER))))):
+        after = e.after or {}
+        said = after.get("evidence") or after                    # a rejection is recorded as a step back, with its evidence
+        by_codex = e.action == SHOWN or e.actor == "codex"
+        if by_codex and e.task_id == task.id or said.get("fingerprint") == fingerprint and (by_codex or said.get("review") == "REJECTED"):
+            return True
+    if any(isinstance(c, dict) and c.get("reviewer_asked") is True and "reviewer" not in c for c in db.scalars(
+            select(models.AgentRun.tool_calls).where(models.AgentRun.task_id == task.id))):
+        return True                                              # asked by a release before this one: that was Codex
+    return any((h.get("evidence") or {}).get("review") == "REJECTED" and h["evidence"].get("fingerprint") == fingerprint for h in history)
+
+
+def unsettled_codex(db, task, usable, policy, available):
+    """[Codex] for a review while its cooldown is another agent's word that its quota is used up: the short question before the
+    review settles that. A cooldown this pipeline set says `probed`, true or false, and is waited out."""
+    from app import worker
+    known, codex = worker._cooldowns(db).get("codex") or {}, available.get("codex")
+    if (codex is None or "codex" not in policy or any(p.name == "codex" for p in usable) or "probed" in known
+            or known.get("health") != providers.Health.QUOTA_EXHAUSTED.value or (task.context or {}).get("write") is not True
+            or ((task.context or {}).get("improvement") or {}).get("stage") != "INDEPENDENT_REVIEW"):
+        return []
+    return [codex] if codex.health_check()[0] in providers.RUNNABLE_HEALTH else []
+
+
+def pick_reviewer(db, usable, coder, task):
+    """(provider, name it reviews under). Never the coder's own review; and while a probe found Codex's quota used up (kept with
+    its cooldown) and Codex never saw this diff, another Claude run as providers.FALLBACK_REVIEWER."""
+    from app import worker
+    if found := next((p for p in usable if p.name != coder and p.name in CAN_REVIEW), None):
+        return found, found.name
+    claude = next((p for p in usable if p.name == "claude"), None)
+    codex = worker._cooldowns(db).get("codex") or {} if db is not None else {}
+    if (coder == "claude" and claude and codex.get("probed") is True and codex.get("health") == providers.Health.QUOTA_EXHAUSTED.value
+            and datetime.fromisoformat(codex["until"]) > worker._now() and not shown_to_codex(db, task)):
+        return claude, providers.FALLBACK_REVIEWER
+    return None, None
+
+
 def provider_gate(task, usable, db=None):
     """Coding needs one usable coder; review needs a different usable reviewer. They are separate
     waits: a diff already written must not be re-coded just because the reviewer is out."""
@@ -44,18 +91,28 @@ def provider_gate(task, usable, db=None):
         if db is not None and stage_c_runner.approved_review(db, task):
             return None
         coder = recorded_coder(imp)
-        return None if any(n != coder and n in CAN_REVIEW for n in names) else "stage_c_reviewer_unavailable"
+        return None if pick_reviewer(db, usable, coder, task)[0] else "stage_c_reviewer_unavailable"
     return None if names & set(CAN_CODE) else "stage_c_coder_unavailable"
 SAFE_FILES = CODE_FILES | {"tests/test_goals.py", "tests/test_metrics.py", "tests/test_packaging.py"}
 ACCEPTANCE_CHECKS = {"image_build", "egress", "launcher", "permissions", "direct_egress_blocked",
                      "github_blocked", "random_hosts_blocked", "provider_hosts", "claude_edit",
                      "codex_review_probe", "offline_checks", "credential_isolation"}
+# The host was accepted while Codex's quota was used up: the probe of the reviewer that answers then stands in for Codex's,
+# under a name that says so.
+FALLBACK_ACCEPTANCE_CHECKS = ACCEPTANCE_CHECKS - {"codex_review_probe"} | {"claude_review_probe_codex_quota_used_up"}
+
+
+def acceptance_checks(checks):
+    """The set `checks` must be: the fallback's only when it names exactly that one."""
+    return FALLBACK_ACCEPTANCE_CHECKS if set(checks) == FALLBACK_ACCEPTANCE_CHECKS else ACCEPTANCE_CHECKS
+
+
 RUNTIME_READINESS_KEY = "stage-c-runtime-readiness"
 RUNTIME_READINESS_MAX_AGE = timedelta(minutes=15)
 PUBLICATION_PROBES = 3
 # How long one Stage C attempt can take: the coder, the checks and the reviews at their ceilings with every wait between them
 # (tests/test_coder_launch.py adds them up). Its lease lasts this long, and a run older than this was lost (worker.recover_stale).
-RUN_WINDOW = timedelta(minutes=75)
+RUN_WINDOW = timedelta(minutes=78)
 PUBLICATION_COOLDOWN = timedelta(minutes=5)
 
 
@@ -348,7 +405,7 @@ def execute(db, task, spec, usable):
             mirror, "rev-parse", "refs/heads/main")
         coder = recorded_coder(imp) if stage == "INDEPENDENT_REVIEW" else next(
             (n for n in CAN_CODE if any(p.name == n for p in usable)), None)
-        reviewer = next((p for p in usable if p.name != coder and p.name in CAN_REVIEW), None)
+        reviewer, reviewed_by = None, None                       # chosen once the diff is known
         if coder is None:
             out = {"outcome": "WAITING_FOR_INDEPENDENT_PROVIDER"}
         else:
@@ -387,6 +444,8 @@ def execute(db, task, spec, usable):
                                         ttl=RUN_WINDOW, before_write=before_task_write)
                 if out["outcome"] == "OWNER_CHANGED":
                     raise PublishedPRRefused(out["detail"])
+            if out["outcome"] == "READY_FOR_REVIEW":
+                reviewer, reviewed_by = pick_reviewer(db, usable, coder, task)
             if (out["outcome"] == "READY_FOR_REVIEW" and reviewer is None
                     and not stage_c_runner.approved_review(db, task, out["diff"])):
                 out = {"outcome": "WAITING_FOR_INDEPENDENT_PROVIDER"}  # diff kept; review resumes later
@@ -400,17 +459,33 @@ def execute(db, task, spec, usable):
                     if stage_c_runner.approved_review(db, task, diff):
                         out = {"outcome": "APPROVED"}
                     else:
-                        reviewer_call = stage_c_runner.provider_reviewer(reviewer)
-                        def review(packet):
-                            nonlocal calls, asked
-                            calls, asked = calls + 1, True
-                            # Committed before the question: a worker that dies from here on leaves a run that says an
-                            # answer may exist (recover_interrupted).
-                            run.tool_calls = {**run.tool_calls, "reviewer_asked": True}
-                            db.commit()
-                            return reviewer_call(packet)
-                        out = stage_c_runner.review(db, task, diff, review, reviewer.name,
-                                                    before_write=before_task_write)
+                        out = None
+                        if reviewer.name == "codex":
+                            state, error = providers.readiness(reviewer)      # not a review: not counted as a model call
+                            if state == providers.Health.QUOTA_EXHAUSTED.value:
+                                worker._cool(db, [{"provider": "codex", "health": state, "probed": True}])
+                                second, name = pick_reviewer(db, [p for p in usable if p.name != "codex"], coder, task)
+                                if second is not None and not control.agents_paused(db):
+                                    reviewer, reviewed_by = second, name
+                            if state != "AVAILABLE" and reviewer.name == "codex":
+                                out = {"outcome": "REVIEW_FAILED", "detail": f"codex: {state}: {error}", "question": state}
+                            before_task_write()                  # the probe took a while: still this run's task
+                            db.commit()                          # no row lock during the model call
+                        if out is None:
+                            reviewer_call = stage_c_runner.provider_reviewer(reviewer)
+                            def review(packet):
+                                nonlocal calls, asked
+                                calls, asked = calls + 1, True
+                                # Committed before the question: a worker that dies from here on leaves a run that says an
+                                # answer may exist (recover_interrupted), and that Codex was shown this diff (shown_to_codex).
+                                run.tool_calls = {**run.tool_calls, "reviewer_asked": True, "reviewer": reviewed_by}
+                                if reviewed_by == "codex":
+                                    audit.record(db, actor="company-worker", action=SHOWN, entity_type="task", entity_key=task.key,
+                                                 task_id=task.id, after={"fingerprint": stage_c.diff_fingerprint(diff), "reviewer": "codex"})
+                                db.commit()
+                                return reviewer_call(packet)
+                            out = stage_c_runner.review(db, task, diff, review, reviewed_by,
+                                                        before_write=before_task_write)
                 if out["outcome"] == "APPROVED":
                     # Approval never survives revocation of admission or the kill switch.
                     db.expire_all()
@@ -469,7 +544,7 @@ def execute(db, task, spec, usable):
     run.tool_calls = {"stage_c": True, "model_calls": calls, "outcome": outcome,
                       "company_os_git_sha": os.environ.get("COMPANY_OS_GIT_SHA")}
     if asked:                # kept: the task may have been changed meanwhile, and then does not say it (review_answer_lost)
-        run.tool_calls["reviewer_asked"] = True
+        run.tool_calls |= {"reviewer_asked": True, "reviewer": reviewed_by}
     if out.get("privacy"):   # categories, paths and line numbers only; never the matched text
         run.tool_calls["privacy"] = out["privacy"]
     if outcome == "CODER_FAILED":
@@ -483,9 +558,14 @@ def execute(db, task, spec, usable):
     # REVIEW_ANSWER_LOST is never a capacity failure, whatever its text says: that would make the task READY again.
     capacity_failure = outcome in ("CODER_FAILED", "REVIEW_FAILED") and capacity in {
         providers.Health.AUTH_REQUIRED.value, providers.Health.QUOTA_EXHAUSTED.value, providers.Health.RATE_LIMITED.value}
+    if (state := out.get("question")) is not None and state != providers.Health.METERED_BLOCKED.value:
+        # Codex did not answer the short question: nobody was shown the diff, so no attempt is spent. It is asked again after the
+        # cooldown. A metered login is not waited out: it must reach the zero-cost guard.
+        capacity_failure = True
+        capacity = state if state in (h.value for h in providers.Health) and state != "AVAILABLE" else providers.Health.BROKEN.value
     if capacity_failure:
         name = reviewer.name if outcome == "REVIEW_FAILED" else run.provider
-        attempts = [{"provider": name, "health": capacity}]
+        attempts = [{"provider": name, "health": capacity, "probed": state == providers.Health.QUOTA_EXHAUSTED.value}]
         run.tool_calls = {**run.tool_calls, "attempts": attempts, "capacity_failure": True}
         worker._cool(db, attempts)  # commits (heartbeat): before the ownership check, never between it and the writes
     # A launcher refusal is free only if no model ran: a refused checks step after a coder run is a spent attempt.
@@ -721,7 +801,8 @@ class PublishedPRRefused(Exception):
 
 # Actors that write Stage C's own audit rows. Any other actor (a founder, desk, operator) that writes
 # an audit row for a task is an owner-relevant change.
-WORKER_ACTORS = ("company-worker", "stage-c-runner", "stage-c-ci", "stage-c-verify", "claude", "codex")
+WORKER_ACTORS = ("company-worker", "stage-c-runner", "stage-c-ci", "stage-c-verify", "claude", "codex",
+                 providers.FALLBACK_REVIEWER)
 # Automation that annotates a task without owning it: repo-guardian refreshes CI evidence on an open finding.
 # Its rows are never an owner change or a founder intervention, so they neither refuse nor supersede an attempt.
 NON_OWNER_ACTORS = ("repo-guardian",)

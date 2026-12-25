@@ -5,7 +5,12 @@ is authorized or made, the merge host has the PR's diff for the exact head read 
 given, and keeps each verdict in the merge authority ledger, which the worker cannot write.
 
 Both providers must approve. Which provider wrote the code is a database claim too; two approvals mean one of them is
-independent of the coder whoever that was. The objective and criteria also come from the database: the record keeps the
+independent of the coder whoever that was. One exception (founder decision 2026-12-25): when Codex tells this host that its
+subscription quota is used up, another Claude run is asked in its place and recorded as FALLBACK, a name only this host writes.
+Both approvals can then be Claude's, and Claude may have written the code: weaker, and the Desk says so. The quota is settled by a
+short question without the change (providers.readiness); when that fails for another reason, nobody is asked. Once this host asked Codex
+about a change, nobody takes its place for that change or that PR, whatever came back (asked_before). An edited change in a new PR
+is not recognised. The objective and criteria also come from the database: the record keeps the
 text that was reviewed, and while the task's text differs the record does not count.
 A recorded verdict is not asked for again. A rejection counts for its head and for its change (digest) under every task, PR and
 head: an amended commit with the same change stays rejected, one that changes the diff is reviewed anew. A run with
@@ -22,9 +27,11 @@ import json
 import re
 from datetime import datetime, timedelta
 
-from app import merge_authority, stage_c_runner
+from app import merge_authority, providers, stage_c_runner
 
 PROVIDERS = ("claude", "codex")
+REPLACED, FALLBACK = "codex", providers.FALLBACK_REVIEWER
+REPLACED_WHY = "SKIPPED (its subscription quota was used up)"
 MAX_DIFF = 400_000                                # characters; a larger change is not reviewable here, so not mergeable
 FIRST_WAIT, LONGEST_WAIT = timedelta(minutes=5), timedelta(hours=4)     # between two asks of one provider for one head
 MAX_CONTRACT = 20_000                             # encoded bytes; with it and at most 20 redacted findings a verdict fits merge_authority.MAX_REVIEW
@@ -98,6 +105,28 @@ def interrupted(head: str, change: str | None = None) -> list[tuple[str, str]]:
             if sha == head or change is not None and ask.get("diff") == change]
 
 
+def asked_before(number: int, change: str) -> bool:
+    """Codex was asked about this change (digest) or this PR, whatever the task, head and answer: nobody takes its place. A record
+    that does not say which change or PR, or cannot be read, counts."""
+    try:
+        asked = [r for _, provider, _, r in merge_authority.all_reviews() if provider == REPLACED]
+        asked += [asks[REPLACED] for _, _, body in merge_authority.all_tries() if REPLACED in (asks := body.get("asks") or {})]
+        return any(r.get("pr") in (None, number) or r.get("diff") in (None, change) for r in asked)
+    except (merge_authority.Unavailable, TypeError, ValueError, AttributeError, KeyError, RecursionError):
+        return True
+
+
+def _review(task_key: str, head: str, provider: str) -> dict | None:
+    """The verdict in a provider's place: its own, or for Codex the one obtained while its quota was used up. A rejection of
+    either counts anyway (rejections)."""
+    r = merge_authority.read_review(task_key, head, provider)
+    if r is None and provider == REPLACED:
+        r = merge_authority.read_review(task_key, head, FALLBACK)
+        if r is not None and r.get("instead_of") != REPLACED:
+            raise merge_authority.Unavailable("the record does not say whose place it takes")
+    return r
+
+
 def _lost(task: str, provider: str) -> str:
     return (f"NOT_ASKED (the answer of {provider} under {task} was lost, so a rejection may be: this change is not reviewed again, "
             "under any commit, PR or task. A changed one is)")
@@ -125,14 +154,14 @@ def refused_elsewhere(task_key: str, number: int | None, head: str | None, chang
 
 
 def denial(task, number: int | None, head: str) -> str | None:
-    """None only when every provider approved exactly this PR, head, objective and criteria, and no provider rejected this
+    """None only when every provider (or FALLBACK in Codex's place) approved exactly this PR, head, objective and criteria, and no provider rejected this
     head or this change, or may have (interrupted), under any task, PR or head."""
     bases: dict = {}
     try:
         if rejections(head):
             return "merge_review_rejected"
         for provider in PROVIDERS:
-            r = merge_authority.read_review(task.key, head, provider)
+            r = _review(task.key, head, provider)
             if r is None:
                 return "merge_review_missing"
             if r.get("verdict") != "APPROVE":                # written since rejections() was read
@@ -180,8 +209,10 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
     write_kept()                                      # first: until the ledger takes a rejection, nothing is asked
     out, todo = {}, []
     for provider in PROVIDERS:
-        r = merge_authority.read_review(task.key, head, provider)
+        r = _review(task.key, head, provider)
         out[provider] = r.get("verdict") if r else None
+        if r and r.get("instead_of"):
+            out[FALLBACK], out[provider] = out[provider], REPLACED_WHY
         if r is None:
             todo.append(provider)
     if not todo:
@@ -191,10 +222,11 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
     if lost := interrupted(head):
         return {**out, **{p: _lost(*lost[0]) for p in todo}}
     asks = dict((merge_authority.read_try(task.key, head) or {}).get("asks") or {})
-    for provider in [p for p in todo if p in asks]:
-        due = datetime.fromisoformat(asks[provider]["last"]) + _wait(asks[provider]["n"])
-        if now < due:
-            out[provider] = f"NO_VERDICT (asked {asks[provider]['n']} times without a usable verdict; asked again after {due:%Y-%m-%d %H:%M} UTC)"
+    probed = (merge_authority.read_try(task.key, head) or {}).get("probe")
+    for provider in list(todo):
+        tries = [t for t in ([asks.get(provider)] + ([asks.get(FALLBACK), probed] if provider == REPLACED else [])) if t]
+        if tries and now < (due := max(datetime.fromisoformat(t["last"]) + _wait(t["n"]) for t in tries)):
+            out[provider] = f"NO_VERDICT (asked {max(t['n'] for t in tries)} times without a usable verdict; asked again after {due:%Y-%m-%d %H:%M} UTC)"
             todo.remove(provider)
     if not todo:
         return out
@@ -217,11 +249,38 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
     packet = {**asked, "fingerprint": fp, "base": base, "head": head, "checks": checks, "diff": diff}
     if (why := _unseen(diff, packet)) is not None:
         return {**out, **{p: f"UNREVIEWABLE ({why})" for p in todo}}
-    for provider in todo:
+
+    def in_place() -> tuple[str | None, str | None]:
+        """(who is asked in Codex's place in the review: Codex or FALLBACK, or None and why nobody is)."""
+        ready = getattr(reviewers.get(REPLACED), "ready", None)
+        if ready is None:                                        # nothing says its quota is used up
+            return REPLACED, None
+        if paused():
+            return None, "NOT_ASKED (agents are paused)"
+        try:
+            state = str(ready())
+        except Exception as exc:  # noqa: BLE001 - nobody is shown the change
+            state = type(exc).__name__
+        used_up = state == "QUOTA_EXHAUSTED"
+        seen = used_up and asked_before(number, change)
+        whom = REPLACED if state == "AVAILABLE" else None
+        # Claude, asked just before, may have rejected the change or its answer may be lost.
+        if used_up and FALLBACK in reviewers and not (seen or rejections(head, change) or interrupted(head, change)):
+            whom = FALLBACK
+        tried = merge_authority.read_try(task.key, head) or {}
+        if whom is None:
+            merge_authority.write_try(task.key, head, {**tried, "probe": {"n": (probed or {}).get("n", 0) + 1, "last": now.isoformat()}})
+            return None, (f"NO_VERDICT (it cannot answer now: {state}"
+                          + ("; it was asked about this change or PR before, so nobody takes its place)" if seen else ")"))
+        if "probe" in tried:
+            merge_authority.write_try(task.key, head, {k: v for k, v in tried.items() if k != "probe"})
+        return whom, None
+
+    def ask(provider: str) -> str:
+        """What came of showing it the change, recorded."""
         this = (task.key, head, provider)
         if paused():
-            out[provider] = "NOT_ASKED (agents are paused)"
-            continue
+            return "NOT_ASKED (agents are paused)"
 
         def note(is_open: bool) -> None:
             asks[provider] = {**asks[provider], "open": is_open}
@@ -237,36 +296,42 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
         try:
             answer = reviewers[provider](packet)
         except stage_c_runner.AnswerLost:                        # the ask stays open
-            out[provider] = _lost(task.key, provider)
-            continue
+            return _lost(task.key, provider)
         except Exception as exc:  # noqa: BLE001 - no verdict; asked again on a later pass
-            out[provider] = f"NO_VERDICT ({type(exc).__name__})"
             ended()
-            continue
+            return f"NO_VERDICT ({type(exc).__name__})"
         # Any other answer may have been a rejection: it counts as a lost one, and the ask stays open.
         if not isinstance(answer, dict) or answer.get("verdict") not in ("APPROVE", "REJECT"):
-            out[provider] = _lost(task.key, provider)
-            continue
+            return _lost(task.key, provider)
         # An approval must name the change it was asked about. A rejection counts whatever fingerprint it repeats: asking
         # again would let a later approval replace it.
         if answer["verdict"] == "APPROVE" and answer.get("fingerprint") != fp:
-            out[provider] = "NO_VERDICT (it approved another change)"
             ended()
-            continue
+            return "NO_VERDICT (it approved another change)"
         said = answer.get("findings") or []
         findings = [str(f)[:2000] for f in (said if isinstance(said, list) else [said])[:20]]
         body = {
             "pr": number, "base": base, "head": head, "contract": asked, "fingerprint": fp, "verdict": answer["verdict"],
-            "findings": stage_c_runner._redact_items(findings), "provider": provider, "at": now.isoformat(), "diff": change}
+            "findings": stage_c_runner._redact_items(findings), "provider": provider, "at": now.isoformat(), "diff": change,
+            **({"instead_of": REPLACED} if provider == FALLBACK else {})}
         if answer["verdict"] == "REJECT":
             _UNWRITTEN[task.key, head, provider] = body
         else:
             _ENDED.add(this)
         merge_authority.write_review(task.key, head, provider, body)
         _UNWRITTEN.pop((task.key, head, provider), None)
-        out[provider] = answer["verdict"]
         try:
             note(False)                                          # only so that no closed ask reads as open: interrupted() reads the verdict
         except merge_authority.Unavailable:
             pass
+        return answer["verdict"]
+
+    for provider in todo:
+        whom, why = in_place() if provider == REPLACED else (provider, None)
+        said = why or ask(whom)
+        if whom == FALLBACK and said in ("APPROVE", "REJECT"):
+            out[FALLBACK], said = said, REPLACED_WHY
+        elif whom == FALLBACK and said.startswith("NO_VERDICT"):
+            said = f"NO_VERDICT (its subscription quota is used up; asked in its place, {FALLBACK}: {said})"
+        out[provider] = said
     return out

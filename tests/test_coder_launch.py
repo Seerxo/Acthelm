@@ -658,7 +658,7 @@ def test_the_host_wizard_writes_a_config_the_launcher_accepts(L, tmp_path, monke
 def test_checks_budget_fits_the_full_suite_and_the_stage_c_stale_window():
     # TASK-0070 (L2 pilot, 2026-10-19): the complete offline suite timed out at 600 s. Measured on the host with the
     # exact checks profile and --init: 493 s at --cpus=1. By 2026-12-23 the suite had grown: 727 to 1102 s there, so
-    # 1200 s could stop a correct change. The ceiling keeps 1.5x the slowest run, the worker asks for exactly that ceiling, and code + checks + review stays inside the window (75 min) after which recover_stale treats a Stage C
+    # 1200 s could stop a correct change. The ceiling keeps 1.5x the slowest run, the worker asks for exactly that ceiling, and code + checks + review stays inside the window (78 min) after which recover_stale treats a Stage C
     # run as lost.
     import inspect
     mod = _load()
@@ -669,7 +669,8 @@ def test_checks_budget_fits_the_full_suite_and_the_stage_c_stale_window():
     assert coder <= mod.LIMITS["code"]
     # Each launcher call waits up to 120 s more than its limit (start, pause authority, polling); two reviews of 300 s, 60 s more each (RemoteProvider).
     longest = (coder + 120) + (default + 120) + 2 * (inspect.signature(stage_c_runner.provider_reviewer).parameters["timeout_s"].default + 60)
-    from app import stage_c_worker, worker
+    from app import providers, stage_c_worker, worker
+    longest += providers.PROBE_S + 60                      # the short question before a review by Codex
     assert longest + 600 < stage_c_worker.RUN_WINDOW.total_seconds() < worker.HANG_EXIT_S
 
 

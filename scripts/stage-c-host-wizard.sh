@@ -475,9 +475,22 @@ if not isinstance(health,str) or health not in {"AVAILABLE", "CREDENTIALS_CONFIG
     health="UNKNOWN"
 verdict="PASS" if ok else "FAIL"
 print("Codex reviewer live model access: "+verdict+" (health="+health+")")
-sys.exit(0 if ok else 1)' ; then
+sys.exit(0 if ok else 3 if health=="QUOTA_EXHAUSTED" else 1)' ; then
     OK[codex_review_probe]=true
     ev "codex_review_probe=true (one actual Codex call; no response logged)"
+  elif [[ $? == 3 ]]; then
+    # Founder decision 2026-12-25: while Codex's quota is used up another Claude run reviews. Prove that path instead.
+    say "Codex's subscription quota is used up. Until it is back, a separate Claude run reviews in its place (the weaker check)."
+    ev "codex_review_probe=false (Codex quota used up; one actual Codex call)"
+    if confirm "Prove that reviewer instead with one Claude call, and record that Codex was not proven?"; then
+      if docker exec company-worker python -m app.worker --probe-provider claude >/dev/null 2>&1; then
+        OK[claude_review_probe_codex_quota_used_up]=true; FALLBACK_REVIEWER=1
+        say "Claude reviewer live model access: PASS"
+      else
+        say "Claude reviewer live model access: FAIL"
+      fi
+      ev "claude_review_probe_codex_quota_used_up=${OK[claude_review_probe_codex_quota_used_up]:-false} (one actual Claude call)"
+    fi
   else
     say "Codex reviewer live model access: FAIL; raw provider output was suppressed."
     ev "codex_review_probe=false (one actual Codex call failed; no response logged)"
@@ -546,6 +559,8 @@ pause
 stage "Host candidate, then the founder's acceptance"
 say "Results (true only if proven in this run):"
 NEED=(image_build egress launcher permissions direct_egress_blocked github_blocked random_hosts_blocked provider_hosts claude_edit codex_review_probe offline_checks credential_isolation)
+# Recorded under its own name (app/stage_c_worker.FALLBACK_ACCEPTANCE_CHECKS): Codex itself was not proven.
+[[ "${FALLBACK_REVIEWER:-}" == 1 ]] && NEED=("${NEED[@]/#codex_review_probe/claude_review_probe_codex_quota_used_up}")
 JSON="{"; ALL=1
 for k in "${NEED[@]}"; do v=${OK[$k]:-false}; [[ "$v" == true ]] || ALL=0; JSON+="\"$k\": $v,"; say "$([[ $v == true ]] && echo '✓' || echo '✗') $k"; done
 JSON="${JSON%,}}"

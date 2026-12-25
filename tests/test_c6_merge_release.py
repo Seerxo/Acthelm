@@ -166,3 +166,38 @@ def test_a_grant_issued_while_the_start_waits_is_withdrawn_too(ready, tmp_path):
         (tmp_path / "authority" / f"{late}.issued").touch()
     t.join(10)
     assert (tmp_path / "authority" / f"{late}.void").exists()
+
+
+@pytest.mark.parametrize("second, denial", [("APPROVE", None), ("REJECT", "merge_review_rejected")])
+def test_the_hosts_own_reviewers_settle_codexs_quota_before_the_change_is_shown(ready, tmp_path, monkeypatch, second, denial):
+    """The wiring of the merge host itself, up to what a merge is judged by."""
+    import re
+    from app import providers, stage_c_merge_host as host
+    db, task, _ = ready
+    _drop_reviews(tmp_path)
+    monkeypatch.setattr(stage_c_merge_app, "configured", lambda: True)
+    monkeypatch.setenv(reader.FLAG, "true")
+    asked = []
+
+    class Remote:
+        def __init__(self, name, url):
+            self.name = name
+
+        def run(self, prompt, schema, **kw):
+            probe = prompt == providers.PROBE
+            asked.append((self.name, probe))
+            if self.name == "codex":
+                return providers.ProviderResult("codex", providers.Health.QUOTA_EXHAUSTED, error="subscription usage limit reached")
+            shown = sum(1 for a in asked if a == ("claude", False))
+            return providers.ProviderResult("claude", providers.Health.AVAILABLE, output={
+                "verdict": second if shown == 2 else "APPROVE", "fingerprint": re.search(r'"fingerprint": "([0-9a-f]{64})"', prompt).group(1), "findings": []})
+    held = {}
+    with monkeypatch.context() as m:
+        m.setattr(host.providers, "RemoteProvider", Remote)
+        m.setattr(reader, "review_pass", lambda db, reviewers: held.update(reviewers))
+        m.setattr(host.time, "sleep", lambda s: (_ for _ in ()).throw(KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            host._reviews()
+    out = reader.review_pass(db, held, diff_fn=lambda n, h: ("e" * 40, "diff"))
+    assert asked == [("claude", False), ("codex", True), ("claude", False)] and out["claude-reviewer"] == second
+    assert merge_review.denial(task, reader._number(task), out["head"]) == denial

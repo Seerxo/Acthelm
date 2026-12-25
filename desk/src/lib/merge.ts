@@ -31,7 +31,7 @@ export const mergeNeedsYou = (needs: unknown, taskKey: string): boolean => Array
 /** Authorize is offered only when the typed text is exactly the head shown. */
 export const canAuthorize = (head: string | null, typed: string): boolean => head !== null && typed.trim() === head
 
-export interface MergeReview { provider: string; verdict: "APPROVE" | "REJECT" | null; findings?: string[] | null; why?: string | null; base?: string; at?: string
+export interface MergeReview { provider: string; instead_of?: string; verdict: "APPROVE" | "REJECT" | null; findings?: string[] | null; why?: string | null; base?: string; at?: string
   contract?: { objective: string | null; success_criteria: string | null } }
 export interface MergeEvidence { host: MergeHostState; pr: number | null; head: string | null; reviews: MergeReview[]; denial: string | null
   /** Verdicts that are not approvals, recorded elsewhere: against this head under other tasks (they count here too), of

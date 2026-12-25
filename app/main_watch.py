@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from app import main_guard, merge_authority, merge_review
 
 STALE = timedelta(minutes=45)
-REVIEWS_STALE = timedelta(minutes=30)             # for one head: two reviewers of up to 6 minutes, 5 after the last pass
+REVIEWS_STALE = timedelta(minutes=30)             # for one head: two reviewers of up to 6 minutes and a short question, 5 after the last pass
 JUDGED = 1000                                   # commits already found on main; a check follows fewer than this
 AHEAD = timedelta(minutes=5)                     # how far another clock may be ahead; a later time is not fresh
 KEEP = 500                                      # unacknowledged changes; more stop the check instead of dropping one
@@ -270,7 +270,9 @@ def merge_view(task, number: int | None, head: str | None) -> dict:
     tried = ((merge_authority.read_try(task.key, head) or {}) if head else {}).get("out") or {}
     for provider in merge_review.PROVIDERS if head else ():
         r = merge_authority.read_review(task.key, head, provider)
-        reviews.append({"provider": provider, **({k: r.get(k) for k in ("verdict", "findings", "base", "at", "contract")}
+        if r is None and provider == merge_review.REPLACED and (r := merge_authority.read_review(task.key, head, merge_review.FALLBACK)):
+            provider = merge_review.FALLBACK                     # who reviewed, and in whose place
+        reviews.append({"provider": provider, **({"instead_of": merge_review.REPLACED} if provider == merge_review.FALLBACK else {}), **({k: r.get(k) for k in ("verdict", "findings", "base", "at", "contract")}
                                                  if r else {"verdict": None, "why": tried[provider] if isinstance(tried.get(provider), str) else None})})
     merges = (merge_authority.read_state() or {}).get("merges") or {}
     found = [(t, p, head, r) for t, p, r in (merge_review.rejections(head) if head else ()) if t != task.key]

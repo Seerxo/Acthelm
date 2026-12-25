@@ -77,6 +77,12 @@ class ProviderResult:
         return self.health == Health.AVAILABLE and self.output is not None
 
 
+# Founder decision 2026-12-25: a used-up Codex quota does not stop a review. Another Claude run then reviews under this name,
+# so that every record says who did. Claude writes the code too: it is the weaker check, and never a second opinion: the quota is
+# settled by readiness(), before Codex is shown a change, and once it was shown one, nobody takes its place for that change.
+FALLBACK_REVIEWER = "claude-reviewer"
+
+
 RUNNABLE_HEALTH = {Health.AVAILABLE, Health.CREDENTIALS_CONFIGURED}
 
 
@@ -122,6 +128,28 @@ def classify(message: str) -> Health:
         if re.search(pattern, m):
             return Health(code)
     return Health.BROKEN
+
+
+# The answer to a short question that shows no work (PROBE; the release signer and the worker's --probe send the same schema).
+PROBE_SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}
+_LIMIT_REACHED = re.compile(r"\b(?:you.ve|you have) (?:hit|reached|exceeded) your usage limit\b|\busage[ _]limit[ _](?:has been )?(?:reached|exceeded)\b", re.I)
+# Beside the limit message, one of these says that something else may be wrong. A 5xx counts unless it is part of another number or
+# counts something (a duration, an amount).
+_OTHER_CAUSE = re.compile(
+    r"\bexpired\b|\bunavailable\b|\b(?:could not|couldn.t|cannot|can.t|unable to|failed to) verify\b|\bhttp[_ /-]?5\d\d\b|\b5xx\b"
+    r"|(?<![\w$])(?<!\d[.,:])5\d\d(?!\w|[.,:]\d|%|\s*(?:ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|days?|credits?|messages?|requests?|tokens?)\b)", re.I)
+UNPROVEN_LIMIT = "refused, and its message does not plainly say that its subscription limit is used up"
+
+
+def probe_health(raw: str) -> Health:
+    """What a refusal of PROBE_SCHEMA's question proves, where classify() says QUOTA_EXHAUSTED. A used-up quota lets another reviewer
+    take Codex's place, so only the plain limit message is one: "billing" or "credits" beside a rate limit or a login problem is not,
+    nor is the limit message beside another cause (_OTHER_CAUSE).
+    Every other text still names a capacity problem, so that a caller waits as before."""
+    named = {code for code, pattern in CAPACITY_PATTERNS[1:] if re.search(pattern, raw.lower())}
+    if _LIMIT_REACHED.search(raw) and not named and not _OTHER_CAUSE.search(raw):
+        return Health.QUOTA_EXHAUSTED
+    return Health.AUTH_REQUIRED if "AUTH_REQUIRED" in named else Health.RATE_LIMITED
 
 
 _RESET = re.compile(r"try again (?:at|in) ([^.)]+)", re.I)
@@ -724,7 +752,7 @@ class CodexProvider(Provider):
         if code is None:
             return ProviderResult(self.name, Health.AVAILABLE, error=f"timeout after {timeout_s}s")
         res, final, refused = ProviderResult(self.name, Health.AVAILABLE, exit_code=code, model=self.model), None, False
-        verdicts = set()
+        verdicts, every = set(), []
         for line in out.splitlines():
             try:
                 ev = json.loads(line)
@@ -739,6 +767,7 @@ class CodexProvider(Provider):
                     verdicts.add(final)
             if ev.get("type") in ("error", "turn.failed"):
                 said = str(ev.get("message") or (ev.get("error") or {}).get("message"))         # bounded below
+                every.append(said)
                 # Only codex's own reconnect notice, one that names no quota or login problem, can be recovered from.
                 refusal = ev["type"] == "turn.failed" or not _RECONNECT.match(said) or classify(said) != Health.BROKEN
                 if refusal or not refused:                       # a notice after a refusal does not replace it
@@ -755,6 +784,9 @@ class CodexProvider(Provider):
             bounded = raw[-MAX_ERROR_CHARS:] if tail else raw[:MAX_ERROR_CHARS]
             health = classify(bounded)   # classified on the raw text, stored redacted
             res.error = quota_message(raw) if health == Health.QUOTA_EXHAUSTED else provider_error(raw, tail=tail)
+            if health == Health.QUOTA_EXHAUSTED and schema == PROBE_SCHEMA:
+                if (health := probe_health("\n".join(every) or raw)) != Health.QUOTA_EXHAUSTED:
+                    res.error = UNPROVEN_LIMIT
             res.health = Health.AVAILABLE if health == Health.BROKEN else health
             return res
         if verdicts - {final}:                                   # e.g. one before a reconnect: what came after does not replace it
@@ -823,6 +855,23 @@ class RemoteProvider(Provider):
                        or isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (400, 404, 413))
             return ProviderResult(self.name, Health.BROKEN, error=provider_error(f"reasoner: {type(e).__name__}: {e}"),
                                   answer_lost=not unasked)
+
+
+PROBE = "Reply with ok = true. This only checks that you can answer."
+PROBE_S = 45
+
+
+def readiness(provider: Provider) -> tuple[str, str]:
+    """(state, error) of a short question without any change in it, so that no verdict can be lost in the answer. AVAILABLE only
+    after a real answer; QUOTA_EXHAUSTED only when the provider says so and answered nothing."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="provider-probe-") as scratch:
+            r = provider.run(PROBE, PROBE_SCHEMA, cwd=scratch, timeout_s=PROBE_S, max_turns=1)
+    except Exception as exc:  # noqa: BLE001 - no answer, for a reason that is not a used-up quota
+        return type(exc).__name__, ""
+    if r.health == Health.AVAILABLE:
+        return ("AVAILABLE" if r.output == {"ok": True} else "NO_ANSWER"), r.error or ""
+    return (r.health.value if r.output is None else "INVALID"), r.error or ""
 
 
 def default_providers(environ: dict | None = None) -> dict[str, Provider]:

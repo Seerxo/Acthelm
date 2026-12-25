@@ -107,7 +107,7 @@ def evaluate(db, *, host: dict | None, health: dict | None, jobs: Path, flag: bo
     add("acceptance_source_sha", "PASS" if SHA.fullmatch(sha) and value.get("source_sha") == sha else "FAIL",
         "acceptance must name the deployed source SHA")
     attested = value.get("checks") if isinstance(value.get("checks"), dict) else {}
-    for name in sorted(ACCEPTANCE_CHECKS):
+    for name in sorted(stage_c_worker.acceptance_checks(attested)):
         # Present but not literally true (false, "true", null) fails, as in stage_c_worker.ready.
         add(f"acceptance:{name}", ("PASS" if attested[name] is True else "FAIL") if name in attested else "UNKNOWN")
 
@@ -143,7 +143,7 @@ def evaluate(db, *, host: dict | None, health: dict | None, jobs: Path, flag: bo
         configured = sorted(n for n, h in health.items()
                             if h in {state.value for state in providers.RUNNABLE_HEALTH})
         add("independent_providers", "PASS" if len(configured) >= 2 else "FAIL",
-            f"credentials configured: {', '.join(configured) or 'none'}; live access requires exact-SHA acceptance:claude_edit and acceptance:codex_review_probe")
+            f"credentials configured: {', '.join(configured) or 'none'}; live access requires exact-SHA acceptance:claude_edit and the reviewer probe")
 
     status_contexts = None
     try:

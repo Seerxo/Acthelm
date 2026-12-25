@@ -111,7 +111,9 @@ sees only `/srv/company-coder/jobs` (bind mount); the launcher reads only that.
   host file (`/etc/company-coder/claude.env`, 0600) and passed to Claude runs only. A normal
   interactive Claude login stores CLI credentials in the CLI profile instead; the wizard
   uses the setup-token path for the isolated coder.
-- Codex is the independent reviewer in `company-reasoner`, not a Stage C coder. Its ChatGPT
+- Codex is the independent reviewer in `company-reasoner`, not a Stage C coder. While its subscription quota is used up (found
+  by a short question without the diff), a separate Claude run reviews as `claude-reviewer`, unless Codex was already shown
+  that diff or an earlier one of the same task. That is weaker: Claude wrote the code, so your own look at the change counts for more. Its ChatGPT
   subscription OAuth lives in the writable persistent volume `company-worker-codex`, mounted
   only at `/home/worker/.codex` in `company-reasoner`. The reviewer refreshes this `auth.json`
   in place. It is not copied to `company-coder-codex` or mounted into the coding sandbox.
@@ -199,6 +201,7 @@ Production keeps priority.
    - from inside `coder-net`, a denied host and a direct connection both fail;
    - Claude completes one fixed no-op edit through the coder launcher;
    - after a separate confirmation, Codex answers one bounded reviewer probe through the reasoner;
+     if its subscription quota is used up, a Claude probe is recorded instead, as `claude_review_probe_codex_quota_used_up`;
    - the proxy log lists every host contacted;
    - whether Codex's Landlock sandbox starts under `no-new-privileges` (D4 open point).
 5. Worker IPC (PR): `company-worker` gets the bind mount `/srv/company-coder/jobs`, owned by
