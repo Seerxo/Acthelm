@@ -26,12 +26,26 @@ MAX_DETAIL = 1500                               # characters of a message; a lon
 MAX_WALK, MAX_PAGES = 50, 10                    # commits per page, pages: branch commits of a merge count too
 
 
+AGAIN = "on main again after it was taken off main"
+
+
 class Degraded(Exception):
     pass
 
 
-def check(fetch, last_head: str | None) -> tuple[str, list[str]]:
-    """(current head, problems). fetch(path) -> parsed JSON, raising on any HTTP or network error."""
+class Unlinked(Degraded):
+    """main's history does not lead back to the last checked head. `head` is main now."""
+
+    def __init__(self, head: str, message: str):
+        super().__init__(message)
+        self.head = head
+
+
+def check(fetch, last_head: str | None, app_merge=None, judged: list | None = None) -> tuple[str, list[str]]:
+    """(current head, problems: each starts with the full commit). fetch(path) -> parsed JSON, raising on any HTTP or network error.
+    app_merge(login, number, head): whether a merge by that login is a recorded one (app/main_watch.py); without it, founder only.
+    judged: the commits earlier checks found on main; the new ones are added. One of them found again was taken off main and
+    put back, which no merge excuses a second time."""
     commits = fetch(f"/repos/{REPOSITORY}/commits?sha={BRANCH}&per_page={MAX_WALK}")
     if not isinstance(commits, list) or not commits:
         raise Degraded("no commits returned for main")
@@ -49,7 +63,7 @@ def check(fetch, last_head: str | None) -> tuple[str, list[str]]:
             by_sha.update({c["sha"]: c for c in more})
         commit = by_sha.get(sha)
         if commit is None:
-            raise Degraded(f"previous head {last_head} not within the last {len(by_sha)} commits "
+            raise Unlinked(head, f"previous head {last_head} not within the last {len(by_sha)} commits "
                            "(history rewritten or too many commits): main must be checked by hand")
         chain.append(sha)
         sha = (commit.get("parents") or [{}])[0].get("sha")
@@ -58,6 +72,9 @@ def check(fetch, last_head: str | None) -> tuple[str, list[str]]:
                 and (p.get("base") or {}).get("ref") == BRANCH]      # merged into another branch, then pushed here: a push
     problems, waited = [], False
     for sha in reversed(chain):
+        if sha in (judged or ()):
+            problems.append(f"{sha}: {AGAIN}")
+            continue
         merged = merged_prs(sha)
         if not merged and not waited:                                # once per check
             time.sleep(PR_SHOWN_AFTER)
@@ -67,8 +84,10 @@ def check(fetch, last_head: str | None) -> tuple[str, list[str]]:
             continue
         pr = fetch(f"/repos/{REPOSITORY}/pulls/{merged[0]['number']}")
         who = ((pr.get("merged_by") or {}).get("login")) or "unknown"
-        if who not in FOUNDERS:
+        if who not in FOUNDERS and not (app_merge and app_merge(who, pr.get("number"), (pr.get("head") or {}).get("sha"))):
             problems.append(f"{sha}: PR #{pr.get('number')} merged by {who}, not the founder")
+    if judged is not None:
+        judged += [sha for sha in reversed(chain) if sha not in judged]
     return head, problems
 
 
@@ -92,9 +111,10 @@ def run(db, fetch) -> dict:
     try:
         head, problems = check(fetch, last)
     except Exception as error:            # any failure is reported, never a silent pass
+        name = "Degraded" if isinstance(error, Degraded) else type(error).__name__      # one name: the alert is known by its text
         _record(db, "MAIN_GUARD_DEGRADED", enums.Severity.MEDIUM, "main guard could not check Seerxo/Acthelm main",
-                f"{type(error).__name__}: {error}")
-        return {"status": "DEGRADED", "error": type(error).__name__}
+                f"{name}: {error}")
+        return {"status": "DEGRADED", "error": name}
     if problems:
         _record(db, "MAIN_UNEXPECTED_CHANGE", enums.Severity.HIGH,
                 f"Seerxo/Acthelm main changed outside a founder-merged PR ({len(problems)})",

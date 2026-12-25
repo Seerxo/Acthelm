@@ -161,6 +161,7 @@ def test_a_previous_head_beyond_the_last_page_is_degraded_and_names_the_reason(d
     out = main_guard.run(db, GitHub([sha(n) for n in range(main_guard.MAX_WALK * main_guard.MAX_PAGES + 2, 0, -1)], {}))
     assert out["status"] == "DEGRADED" and "too many commits" in events(db)[0][1]
     assert sha(1) in events(db)[0][1]                                # the full id
+    assert events(db)[0][1].startswith("Degraded: ")                 # the alert's name since before Unlinked existed
     assert db.get(models.ControlState, main_guard.CHECKPOINT).value == {"head": sha(1)}
 
 
