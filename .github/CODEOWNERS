@@ -17,6 +17,7 @@
 /app/main_watch.py @semihbugrasezer
 /app/stage_c_merge_app.py @semihbugrasezer
 /app/stage_c_merge_gate.py @semihbugrasezer
+/app/stage_c_merge_grant.py @semihbugrasezer
 /app/stage_c_merge_host.py @semihbugrasezer
 /app/stage_c_merge_reader.py @semihbugrasezer
 /scripts/deploy-company-os.sh @semihbugrasezer
