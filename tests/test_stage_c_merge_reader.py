@@ -1,4 +1,4 @@
-"""The merge host only reads: its GitHub reads, its reviews, its heartbeat, and the tokens it may leave behind."""
+"""The merge host's reading half: its GitHub reads, its reviews, its heartbeat, and the tokens it may leave behind."""
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from app import enums, main_watch, merge_authority, merge_review, models, stage_c_merge_app, stage_c_merge_reader as reader
+from app import enums, main_watch, merge_authority, merge_review, models, stage_c_merge_app, stage_c_merge_executor as executor, stage_c_merge_reader as reader
 from tests.test_c6_app import Fake, NOW, key_file  # noqa: F401 (fixture)
 from tests.test_stage_c_merge_gate import SHA, _ready, _same_repository_publishing  # noqa: F401 (autouse)
 
@@ -153,16 +153,16 @@ def test_the_heartbeat_says_what_the_host_can_do(host, monkeypatch):
         asked.append(kw["permissions"])
         return "ghs_read_only", FUTURE, BOT
     monkeypatch.setattr(stage_c_merge_app, "installation_token", token)
-    reader.tick(db, now=now)
+    executor.tick(db, now=now)
     assert state()["github_read"] == "ok" and state()["enabled"] is True and state()["paused"] is False
-    reader.tick(db, now=now + reader.READ_CHECK)
+    executor.tick(db, now=now + reader.READ_CHECK)
     assert asked == [stage_c_merge_app.READ_PERMISSIONS]                  # not again so soon
     later = now + reader.READ_CHECK + timedelta(seconds=1)
     monkeypatch.setattr(reader, "read_token_check", lambda: (_ for _ in ()).throw(RuntimeError("401")))
-    reader.tick(db, now=later)
+    executor.tick(db, now=later)
     assert state()["github_read"] == "failed" and state()["at"] == later.isoformat()
     monkeypatch.setattr(control, "agents_paused", lambda db: True)
-    reader.tick(db, now=later + 2 * reader.READ_CHECK)
+    executor.tick(db, now=later + 2 * reader.READ_CHECK)
     assert state()["paused"] is True and state()["github_read_at"] == later.isoformat()    # paused: nothing is read
 
 
@@ -172,7 +172,7 @@ def test_a_ledger_that_cannot_be_written_ends_no_pass(host, monkeypatch):
     def full(*a, **k):
         raise merge_authority.Unavailable("disk full")
     monkeypatch.setattr(merge_authority, "write_state", full)
-    reader.tick(db)
+    executor.tick(db)
     assert reader.review_pass(db, {}, diff_fn=lambda n, h: ("e" * 40, "diff"))["task"] == "TASK-0070"
 
 
@@ -433,7 +433,7 @@ def test_broader_read_token_not_called_read_only(host, monkeypatch):
         reader.read_diff(7, SHA, mint_fn=refused, on_unrevoked=lambda *a: seen.append(a))
     assert seen == [(late.isoformat(), "HTTP_500", False)]
     monkeypatch.setattr(stage_c_merge_app, "installation_token", refused)
-    reader.tick(db)                                                                        # the idle check's path
+    executor.tick(db)                                                                        # the idle check's path
     reader._read_token_left((late + timedelta(minutes=5)).isoformat(), "Timeout", True)     # read-only, and later
     reader._read_token_left((late - timedelta(minutes=20)).isoformat(), "Timeout", False)
     for now in (None, late - timedelta(minutes=1)):
@@ -449,7 +449,7 @@ def test_idle_check_unrevoked_read_token_shown(host, monkeypatch):
     db, _ = host
     monkeypatch.setattr(reader, "read_token_check", lambda: ("ghs_read_only", FUTURE))
     monkeypatch.setattr(stage_c_merge_app, "revoke_installation_token", lambda t: "HTTP_500")
-    reader.tick(db)
+    executor.tick(db)
     assert [i["kind"] for i in _shown()] == ["merge_token"]
 
 
@@ -463,11 +463,11 @@ def test_an_unanswered_token_request_is_shown_and_a_refused_one_is_not(host, mon
             raise err
         return mint
     monkeypatch.setattr(stage_c_merge_app, "installation_token", failing(False))
-    reader.tick(db)
+    executor.tick(db)
     assert _shown() == []                                                # a definite refusal: nothing exists
     monkeypatch.setattr(stage_c_merge_app, "installation_token", failing(True))
     reader._heartbeat(None, github_read_at=None)
-    reader.tick(db)
+    executor.tick(db)
     (item,) = _shown()
     assert "unverified" in item["title"] and "not answered" in item["why"] and "may be able to write" in item["why"]
     seen = []

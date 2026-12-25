@@ -32,11 +32,13 @@ write it; host/ is not checked, because nothing in it can issue a grant, undo a 
 No directory, or any error: no grant is issued and no merge call is made.
 
 What a caller must do. To issue a grant (API): hold lock(), record_issued(), commit the database half, release. To withdraw one
-(API): withdraw() without the lock, then again under it. To merge (merge host), all under one lock():
+(API): withdraw() without the lock, then again under it. To merge (merge host):
   1. denial(task, signature, number, head) is None
-  2. record(task, signature, "spent"), and only then the spend in the database
-  3. denial(..., spent=True) is None, asked after the last other read: a withdrawal since then stops it here
-  4. record(task, signature, "called") and record_call(number, head)
+  2. record(task, signature, "spent"), and only then commit the spend in the database
+then, from here on under one lock():
+  3. denial(..., spent=True) is None, asked after the last other read: a withdrawal, or a merge call of another pass, since 1
+     stops it here. So 1 and 2 need no lock: at most one pass gets past 3, whatever happened between.
+  4. record_call(number, head) and record(task, signature, "called")
   5. the merge call. Once 4 began, a merge may have been requested: that task, and that PR and head, are never called again.
 A caller that stops after 2 without a call records "void"."""
 import contextlib

@@ -1,11 +1,11 @@
 """What the merge host reads and records with READ-ONLY GitHub App tokens (app/stage_c_merge_host.py runs it): its own review
 of each READY_TO_MERGE head (merge_review), its check of main (main_watch) and its heartbeat, all kept in the merge authority
-ledger. Nothing here can merge: there is no merge call and no merge authorization, and no token that can write is requested.
+ledger. Nothing here can merge, and no token that can write is requested: app/stage_c_merge_executor.py does that.
 
 Each token is minted for one use, limited to Seerxo/Acthelm, and revoked after it (app/stage_c_merge_app.py). One that could not
 be revoked is recorded in the ledger until it expires, and in the audit log; one that the host held when it was killed is not.
 No App configuration, or any App-auth error, means no read: never a fallback to another token. ENABLE_STAGE_C_MERGE_EXECUTOR
-defaults off; it enables the reviews.
+defaults off; it enables the reviews and the merges.
 """
 import contextlib
 import json
@@ -35,7 +35,7 @@ _SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
 def enabled() -> bool:
-    """Whether this host reviews ready heads. Its check of main runs without it."""
+    """Whether this host reviews ready heads and may merge. Its check of main runs without it."""
     return os.environ.get(FLAG, "false").lower() == "true" and stage_c_merge_app.configured()
 
 
@@ -51,9 +51,15 @@ def _heartbeat(now: datetime | None, **extra) -> dict:
         return {}
 
 
+class NotAGrant(ValueError):
+    """The row names no task, or is not what the API wrote when it issued the grant."""
+
+
 def _problem(row: str, exc: Exception) -> dict:
     """One row a loop could not handle, for the ledger: its key and the error's type, no content of the row."""
-    return {"row": re.sub(r"[^\w:-]", "?", str(row))[:80], "why": f"{type(exc).__name__} while handling it; the other rows are handled"}
+    why = ("not an authorization the API issued, or it was altered. Authorize the merge again on the task" if isinstance(exc, NotAGrant)
+           else f"{type(exc).__name__} while handling it")
+    return {"row": re.sub(r"[^\w:-]", "?", str(row))[:80], "why": f"{why}; the other rows are handled"}
 
 
 def _named(problems: list[dict]) -> list[dict]:
@@ -188,21 +194,6 @@ def read_token_check() -> tuple[str, datetime]:
     """Mint a read-only token (the read path's credential); the caller revokes it."""
     token, expires, _ = stage_c_merge_app.installation_token(permissions=stage_c_merge_app.READ_PERMISSIONS)
     return token, expires
-
-
-def tick(db: Session, *, now: datetime | None = None) -> None:
-    """One pass of the main loop. The heartbeat says whether reviews are enabled, agents are paused, and GitHub can be read:
-    at most every READ_CHECK a read-only token is minted, and revoked."""
-    from app import control
-    on = enabled()
-    paused = on and control.agents_paused(db)
-    hb = _heartbeat(now, enabled=on, paused=paused)
-    if paused:
-        return
-    reads: dict = {"ok": 0, "failed": 0}
-    unrevoked: list = []
-    _prove_reads(hb, on, reads, unrevoked, now)
-    _reads_done(db, on, reads, unrevoked, now)
 
 
 def _prove_reads(hb: dict, on: bool, reads: dict, unrevoked: list, now: datetime | None) -> None:

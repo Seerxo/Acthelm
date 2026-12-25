@@ -166,14 +166,15 @@ services:
     networks: [default, reasoner-net]
     logging: *logging
 
-  # C6 merge host (app/stage_c_merge_host.py): the only process given the GitHub App key. It only reads, and
-  # cannot merge. Profile-gated: a normal `up` never starts it (docs/runbooks/stage-c-merge-app.md).
+  # C6 merge host (app/stage_c_merge_host.py): the only process given the GitHub App key. Profile-gated: a normal
+  # `up` never starts it; it merges nothing unless ENABLE_STAGE_C_MERGE_EXECUTOR=true and the App is configured, and
+  # then only a head the verified founder granted, which nothing can do yet (docs/runbooks/stage-c-merge-app.md).
   company-stage-c-merge:
     image: ${COMPANY_OS_IMAGE_WORKER:?bound image ID required}
     container_name: company-stage-c-merge
     profiles: ["stage-c-merge"]
     # Its own uid, not the worker's/coder's 10001: no process of another service shares its uid, so no other service can
-    # read the short-lived App token in the gh call's environment or this process's memory.
+    # read the short-lived merge token in the gh call's environment or this process's memory.
     user: "10004:10004"
     restart: unless-stopped
     command: ["python", "-m", "app.stage_c_merge_host"]
@@ -186,7 +187,11 @@ services:
       STAGE_C_MERGE_APP_ID: ${STAGE_C_MERGE_APP_ID:-}
       STAGE_C_MERGE_APP_INSTALLATION_ID: ${STAGE_C_MERGE_APP_INSTALLATION_ID:-}
       STAGE_C_MERGE_APP_KEY_FILE: /run/secrets/stage-c-merge-app.pem
+      # Verifies the founder's merge grants, which another process signs with it. Empty = every grant is refused.
+      STAGE_C_MERGE_GRANT_KEY: ${STAGE_C_MERGE_GRANT_KEY:-}
       STAGE_C_MERGE_AUTHORITY_DIR: /run/stage-c-merge-authority
+      # The release this process runs: a merge authorization signed under another release is refused.
+      COMPANY_OS_GIT_SHA: ${COMPANY_OS_GIT_SHA:-}
       # The host's own review of each head (app/merge_review.py), over merge-review-net: the worker is not on it.
       REASONER_URL: http://company-reasoner:8100
       HOME: /tmp
@@ -195,8 +200,8 @@ services:
       # A host file root:<STAGE_C_MERGE_APP_KEY_GID> 0440 outside /srv/company-coder (one owned by uid 10001 is
       # refused), read-only, in this service only. Unset: /dev/null, which read_key refuses.
       - ${STAGE_C_MERGE_APP_KEY_HOST:-/dev/null}:/run/secrets/stage-c-merge-app.pem:ro
-      # The merge authority ledger (app/merge_authority.py), here the host's reviews and its check of main: NEVER for the
-      # worker. A host directory root:10004 0750 with the merge host's own host/ inside, the only part it can write.
+      # The merge authority ledger (app/merge_authority.py), which holds the host's reviews and what each merge grant was used for: NEVER for
+      # the worker. A host directory root:10004 0750 with the merge host's own host/ inside, the only part it can write.
       - {type: bind, source: /var/lib/acthelm-merge-authority, target: /run/stage-c-merge-authority, bind: {create_host_path: false}}
       - {type: bind, source: /var/lib/acthelm-merge-authority/host, target: /run/stage-c-merge-authority/host, bind: {create_host_path: false}}
     # The key is read through a DEDICATED host group, never the worker uid's own group.

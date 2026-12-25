@@ -665,6 +665,12 @@ MAX_CODER_CAPACITY_FAILURES = 3            # consecutive coder capacity failures
 LAUNCHER_COOLDOWN_KEY = "stage_c_launcher"  # worker cooldown entry that pauses Stage C admission only
 
 
+def _merge_attempt_open(db, task_key: str) -> bool:
+    from app import stage_c_merge_grant             # imported here: it imports this module's neighbours
+    a = stage_c_merge_grant.attempt_of(db, task_key)
+    return a is not None and a.get("state") in stage_c_merge_grant.ATTEMPT_OPEN
+
+
 def task_context_files(task) -> list[str]:
     """Read-only files a task names for its coder (`stage_c.context`): the code it tests or calls. Never write scope:
     run() refuses any change to them. Malformed input is not guessed at: the attempt stops (RUNTIME_ERROR)."""
@@ -697,7 +703,8 @@ def blocked_published(db, task) -> bool:
     imp = (task.context if isinstance(task.context, dict) else {}).get("improvement")
     return (task.status == enums.TaskStatus.BLOCKED and isinstance(imp, dict)
             and imp.get("stage") in ("PR_OPEN", "CI", "READY_TO_MERGE") and published_pr(task) is not None
-            and not (task.error or "").startswith((stage_c_ci.MERGE_NOT_RECORDED, PR_CLOSED)))
+            and not (task.error or "").startswith((stage_c_ci.MERGE_NOT_RECORDED, PR_CLOSED))
+            and not _merge_attempt_open(db, task.key))
 
 
 class ScopeMoved(Exception):
@@ -980,6 +987,12 @@ def reconcile(db):
                     and published_pr(task) is not None and published_pr_number(task) is None):
                 outcomes.append({"task": task.key, "outcome": "WAITING",
                                  "reason": "published_pr_identity_mismatch"})
+                db.commit()
+                continue
+            if stage == "READY_TO_MERGE" and _merge_attempt_open(db, task.key):
+                # The merge executor started a merge of this PR (a durable attempt): it alone reconciles and records the
+                # outcome against the spent grant, so the worker never judges that merge with the founder-only rule.
+                outcomes.append({"task": task.key, "outcome": "WAITING", "reason": "merge_attempt_open"})
                 db.commit()
                 continue
             if stage in ("PR_OPEN", "CI", "READY_TO_MERGE"):

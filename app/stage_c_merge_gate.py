@@ -66,7 +66,11 @@ def task_for_pr(db, number: int, facts: dict) -> models.Task:
     return task
 
 
-def authorize(db, task: models.Task, number: int, head: str, facts: dict) -> dict:
+def authorize(db, task: models.Task, number: int, head: str, facts: dict, via: str = ACTOR, *, commit: bool = True) -> dict:
+    """`via`: which component asked (scripts/merge-pr, or the C6 executor); it is written to the audit reason only, so
+    the authorization record and its matching rules stay one. commit=False (the C6 executor's final re-check) flushes
+    instead, so the caller's row locks, taken before this check, stay held through its merge call."""
+    end = db.commit if commit else db.flush
     if facts.get("head_sha") != head:
         raise ValueError("PR head changed before authorization")
     approval = ((task.context or {}).get("improvement") or {}).get("approval") or {}
@@ -82,7 +86,7 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict) -> dic
     if facts.get("merged"):
         if prior is None:
             raise ValueError("merged PR has no prior Stage C merge authorization")
-        db.commit()
+        end()
         return {"authorization_id": prior.id, **after}
 
     if task.status != enums.TaskStatus.REVIEW:
@@ -95,20 +99,23 @@ def authorize(db, task: models.Task, number: int, head: str, facts: dict) -> dic
     if not decision.eligible:
         raise ValueError("merge refused: " + "; ".join(decision.reasons or ["task is not merge eligible"]))
     if prior is not None:
-        db.commit()
+        end()
         return {"authorization_id": prior.id, **after}
 
     event = audit.record(db, actor=ACTOR, action="improvement.merge_authorized", entity_type="task",
-                         entity_key=task.key, reason="exact-head CI and independent review verified",
+                         entity_key=task.key, reason=f"exact-head CI and independent review verified (via {via})",
                          after=after, task_id=task.id)
     db.flush()
     receipt = {"authorization_id": event.id, **after}
-    db.commit()
+    end()
     return receipt
 
 
 def complete(db, task: models.Task, number: int, head: str, authorization_id: int,
-             facts: dict) -> dict:
+             facts: dict, merged_by_ok: tuple = (FOUNDER,), via: str = ACTOR) -> dict:
+    """`merged_by_ok`: who may have merged. The founder by default (scripts/merge-pr and every other path); only the
+    C6 executor (stage_c_merge_executor) adds its own App login, and only after it spent a live founder merge grant
+    for this exact head."""
     authorization = db.scalar(select(models.AuditLog).where(
         models.AuditLog.id == authorization_id).with_for_update())
     if (not authorization or authorization.action != "improvement.merge_authorized"
@@ -123,7 +130,7 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
             or evidence.get("review_audit_id") != approval.get("audit_id")
             or evidence.get("head_sha") != head or facts.get("head_sha") != head
             or facts.get("head_repo") != head_repository() or facts.get("base_ref") != "main"
-            or not facts.get("merged") or facts.get("merged_by") != FOUNDER
+            or not facts.get("merged") or facts.get("merged_by") not in merged_by_ok
             or facts.get("draft") or not SHA.fullmatch(facts.get("merge_commit") or "")):
         raise ValueError("GitHub does not prove the authorized founder merge")
 
@@ -154,7 +161,7 @@ def complete(db, task: models.Task, number: int, head: str, authorization_id: in
             return {"completed": True, "audit_id": event.id, **after}
 
     event = audit.record(db, actor=ACTOR, action="improvement.merge_completed", entity_type="task",
-                         entity_key=task.key, reason="GitHub merge commit and actor verified",
+                         entity_key=task.key, reason=f"GitHub merge commit and actor verified (via {via})",
                          before={"authorization_id": authorization_id}, after=after, task_id=task.id)
     db.flush()
     receipt = {"completed": True, "audit_id": event.id, **after}

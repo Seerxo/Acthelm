@@ -1,6 +1,7 @@
 """The founder's merge authorization for one exact head (a merge grant): issue it, withdraw it, and say why one does not count.
 
-Nothing uses it yet: no API route issues or withdraws one, no service has the signing key, and nothing makes a merge call.
+The merge executor uses it (app/stage_c_merge_executor.py). Nothing gives one yet: no API route issues or withdraws one, and the
+API does not have the signing key.
 
 A grant names one task, PR and head; it is short-lived (at most 30 minutes), audited, and spent once. It is its own
 control_state row (KEY_PREFIX), never the coding or publication grant, so it can never start a coder. Every service shares the
@@ -11,8 +12,8 @@ database credential, so the row and its audit row prove nothing alone. Three thi
 issue_grant and revoke_grant follow the caller contract of app/merge_authority.py: the ledger's lock, then the row locks, and
 every withdrawal in the ledger before it waits for a lock.
 
-A spent grant (consumed_at) carries its merge attempt: {"state", "head", "no_call", "pr_state", "merged_on_github", ...}. Nothing
-writes one yet. The rules here already refuse a new grant beside any attempt that does not prove that no merge call was made,
+A spent grant (consumed_at) carries its merge attempt: {"state", "head", "no_call", "pr_state", "merged_on_github", ...}, which
+the merge executor writes. The rules here refuse a new grant beside any attempt that does not prove that no merge call was made,
 and let the founder give up on one whose PR is closed (_retire).
 """
 import hashlib

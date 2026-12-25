@@ -1,9 +1,10 @@
 """The merge host (compose service `company-stage-c-merge`, profile `stage-c-merge`, off by default).
 
-It is the only process that receives the GitHub App key (/run/secrets/stage-c-merge-app.pem, group-read only), and it only
-reads: it cannot merge. Three loops (stage_c_merge_reader): the heartbeat with a proof that GitHub can be read, the check of main
-(main_watch, also while reviews are disabled) and the merge host's own reviews (merge_review: the diff goes to the reviewers
-through company-reasoner; no repository code runs here).
+It is the only process that receives the GitHub App key (/run/secrets/stage-c-merge-app.pem, group-read only), and it starts no
+coder. Three loops: the executor's tick (merges, only under a live founder merge grant and through the existing merge gate), the
+check of main (main_watch, also while the executor is disabled) and the merge host's own reviews (merge_review: the diff goes to
+the reviewers through company-reasoner; no repository code runs here). The Stage C worker does not call the executor, so the key
+is not mounted into the worker or any container that can run a coder.
 """
 import logging
 import os
@@ -13,7 +14,7 @@ import time
 from sqlalchemy import event
 
 from app.db import SessionLocal, engine
-from app import merge_review, providers, stage_c_merge_reader, stage_c_runner
+from app import merge_review, providers, stage_c_merge_executor, stage_c_merge_reader, stage_c_runner
 
 log = logging.getLogger("company.merge_host")
 INTERVAL_S = 30
@@ -32,7 +33,7 @@ def bound_lock_waits(engine) -> None:
 
 
 def _reviews() -> None:
-    """The host's own reviews, beside the main loop: a model call takes minutes and must not delay the heartbeat."""
+    """The host's own reviews, beside the merge loop: a model call takes minutes and must not delay a merge or the heartbeat."""
     url = os.environ.get("REASONER_URL", "")
     reviewers = {p: stage_c_runner.provider_reviewer(providers.RemoteProvider(p, url)) for p in merge_review.PROVIDERS}
     while True:
@@ -69,7 +70,8 @@ def main() -> int:
     while True:
         try:
             with SessionLocal() as db:
-                stage_c_merge_reader.tick(db)
+                if merged := stage_c_merge_executor.tick(db):
+                    log.info("merge executor: %s", merged)
         except Exception:  # noqa: BLE001 - retried next pass; a failed pass does not end the process
             log.exception("merge host tick failed")
         time.sleep(INTERVAL_S)

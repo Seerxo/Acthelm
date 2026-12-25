@@ -1,4 +1,4 @@
-"""The merge App's installation token: one repository, one read permission set, short-lived, never logged; every failure closed."""
+"""The merge App's installation token: one repository, one of three permission sets, short-lived, never logged; every failure closed."""
 import json
 import logging
 import os
@@ -276,10 +276,20 @@ def test_unrevoked_expiry_conservative(key_file):
     assert app.refused_expiry(None, NOW) == latest
 
 
-@pytest.mark.parametrize("other", [{}, {"contents": "write", "pull_requests": "read"}, {"contents": "read"},
+@pytest.mark.parametrize("other", [{}, {"contents": "write"}, {"contents": "write", "pull_requests": "write"},
                                    {**app.READ_PERMISSIONS, "contents": "read"}])
 def test_no_other_permission_set_is_requested(key_file, other):
     fake = Fake(permissions=other)
-    with pytest.raises(app.AppAuthError, match="only a read permission set"):
+    with pytest.raises(app.AppAuthError, match="only the merge or a read permission set"):
         mint(fake, permissions=other)
     assert fake.requests == []                                          # GitHub is not asked at all
+
+
+def test_the_merge_token_is_exactly_the_merge_set(key_file):
+    fake = Fake(permissions={**app.MERGE_PERMISSIONS, "metadata": "read"})
+    assert mint(fake, permissions=app.MERGE_PERMISSIONS)[0] == SECRET
+    post = next(r for r in fake.requests if r.method == "POST")
+    assert json.loads(post.content)["permissions"] == {"contents": "write", "pull_requests": "read"}
+    for asked in (app.READ_PERMISSIONS, app.DIFF_PERMISSIONS):                        # a write answer to a read request
+        with pytest.raises(app.AppAuthError, match="other permissions"):
+            mint(Fake(permissions=app.MERGE_PERMISSIONS), permissions=asked)

@@ -1,9 +1,12 @@
-"""GitHub App authentication for the merge host: short-lived, READ-ONLY installation access tokens.
+"""GitHub App authentication for the merge host: short-lived installation access tokens.
 
 The App (`acthelm-stagec-merge`, owner Seerxo, installed on Seerxo/Acthelm only, webhook off) is the merge host's only GitHub
-credential; this module never falls back to another one (every failure is AppAuthError).
+credential; this module never falls back to another one (every failure is AppAuthError, and the
+executor then refuses before spending the founder's grant).
 
-  Tokens have one of two shapes, each revoked after its use, and no other may be requested:
+  Tokens have one of three shapes, each revoked after its use, and no other may be requested:
+  MERGE_PERMISSIONS (Contents: write, Pull requests: read) for one merge, which merges a commit into main; no token can change
+  a pull request;
   READ_PERMISSIONS (Pull requests, Actions, Commit statuses: read) for a PR, its exact-head workflow runs and its commit
   statuses; DIFF_PERMISSIONS (Contents, Pull requests: read) for an exact commit's diff and for main's history and its PRs.
 
@@ -24,6 +27,7 @@ APP_ID_ENV, INSTALLATION_ENV, KEY_FILE_ENV = ("STAGE_C_MERGE_APP_ID", "STAGE_C_M
                                               "STAGE_C_MERGE_APP_KEY_FILE")
 API = "https://api.github.com"
 REPOSITORIES = ["Acthelm"]
+MERGE_PERMISSIONS = {"contents": "write", "pull_requests": "read"}
 READ_PERMISSIONS = {"pull_requests": "read", "actions": "read", "statuses": "read"}
 DIFF_PERMISSIONS = {"contents": "read", "pull_requests": "read"}   # an exact commit's diff; main's history and its PRs
 IMPLICIT = {"metadata": "read"}
@@ -108,9 +112,10 @@ def app_jwt(app_id: str, pem: str, now: datetime) -> str:
 def installation_token(client: httpx.Client | None = None, now: datetime | None = None, *,
                        permissions: dict) -> tuple[str, datetime, str]:
     """(token, expires_at, the App's login). One token request limited to the repository and permissions above, and one /app
-    read for the App's bot login. The caller uses the token for one diff or one check, then revokes it. It is not stored here."""
-    if permissions not in (READ_PERMISSIONS, DIFF_PERMISSIONS):
-        raise AppAuthError("only a read permission set may be requested")
+    read for the App's bot login (the identity GitHub records as the merger). The caller uses the token for one merge (read_base's
+    reads, twice, and the call), one diff or one check, then revokes it. It is not stored here."""
+    if permissions not in (MERGE_PERMISSIONS, READ_PERMISSIONS, DIFF_PERMISSIONS):
+        raise AppAuthError("only the merge or a read permission set may be requested")
     if not configured():
         raise AppAuthError("the merge App is not configured")
     app_id, installation = os.environ[APP_ID_ENV], os.environ[INSTALLATION_ENV]

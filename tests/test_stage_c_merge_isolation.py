@@ -114,3 +114,25 @@ def test_the_merge_host_service_is_confined():
         ("/var/lib/acthelm-merge-authority/host", "/run/stage-c-merge-authority/host")]
     assert all(v["type"] == "bind" and v["bind"] == {"create_host_path": False} for v in ledger)   # a missing one stops the start
     assert len(host["volumes"]) == 3                                                         # these and the key
+
+
+def test_merge_call_gets_only_minimal_env(monkeypatch):
+    from app import stage_c_merge_executor as ex
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    for k, v in {"DATABASE_URL": "postgres://secret", "STAGE_C_MERGE_APP_KEY_FILE": KEY_TARGET, "GH_TOKEN": "worker-token",
+                 "GH_PR_TOKEN": "pr-token", "STAGE_C_HANDOFF_RELEASE_KEY": "k"}.items():
+        monkeypatch.setenv(k, v)
+    seen = {}
+
+    class Done:
+        returncode = 0
+    ex.gh_merge(1, "a" * 40, "installation-token", run=lambda argv, **kw: (seen.update(kw["env"]), Done())[1])
+    assert seen["GH_TOKEN"] == "installation-token"
+    assert set(seen) <= {"PATH", "HOME", "LANG", "GH_TOKEN", "GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "NO_COLOR"}
+    assert "worker-token" not in repr(seen) and "postgres" not in repr(seen) and KEY_TARGET not in repr(seen)
+
+
+def test_merge_host_and_api_know_their_release():
+    """The host refuses an authorization signed under another release (stage_c_merge_grant.OTHER_RELEASE)."""
+    for name in ("company-api", "company-stage-c-merge"):
+        assert COMPOSE["services"][name]["environment"]["COMPANY_OS_GIT_SHA"] == "${COMPANY_OS_GIT_SHA:-}", name
