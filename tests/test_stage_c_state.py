@@ -130,7 +130,7 @@ def test_the_contract_has_exactly_these_keys(env, monkeypatch):
     assert out["runtime"]["host_facts"] == {"host_checks": "NOT_VERIFIED", "reasoner_sha": "NOT_VERIFIED",
                                               "api_sha": "RECORDED", "worker_sha": "RECORDED"}
     assert set(out["last_ready_pr"]) == {"task_key", "number", "head_sha", "stage"}
-    assert set(out["runtime"]["acceptance"]) == {"source_sha", "accepted_at", "valid", "without_codex"}
+    assert set(out["runtime"]["acceptance"]) == {"source_sha", "accepted_at", "valid"}
     assert set(out["runtime"]["preflight"]) == {"status", "checked_at", "source_sha"}
     assert set(out["authorizations"]) == {"one_task", "standing"}
     assert set(out["authorizations"]["one_task"]) == {"task_key", "source_sha", "expires_at", "revoked", "issuer", "status"}
@@ -395,7 +395,7 @@ def test_no_watchdog_preflight_is_not_verified_and_no_acceptance_is_null_not_fal
     heartbeat(monkeypatch)
     out = get(env)
     assert out["runtime"]["preflight"] == {"status": "NOT_VERIFIED", "checked_at": None, "source_sha": None}
-    assert out["runtime"]["acceptance"] == {"source_sha": None, "accepted_at": None, "valid": None, "without_codex": None}
+    assert out["runtime"]["acceptance"] == {"source_sha": None, "accepted_at": None, "valid": None}
     assert out["state"] == "BLOCKED" and "host_not_accepted" in out["blockers"]
 
 
@@ -873,7 +873,6 @@ def test_an_attempt_already_running_is_not_stopped_by_a_revoke_current_behaviour
         published.append(t.key)
         return {"outcome": "PR_OPEN", "pr": "https://github.com/seerxo/acthelm/pull/1", "commit": SHA_A}
 
-    monkeypatch.setattr(stage_c_worker.providers, "readiness", lambda p: ("AVAILABLE", ""))
     monkeypatch.setattr(stage_c_runner, "review", review)
     monkeypatch.setattr(stage_c_runner, "publish", publish)
     out = worker.run_once(s, ps, SPECS)

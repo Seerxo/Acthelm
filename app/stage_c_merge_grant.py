@@ -307,6 +307,13 @@ def _revoke_row(db: Session, task_key: str, *, actor: str, reason: str) -> bool:
     return True
 
 
+def authorized_until(db: Session, task: models.Task, head: str | None) -> str | None:
+    """When the live grant for this head ends; None without one that a merge could use now. For display: the merge host asks again."""
+    if head is None or grant_denial(db, task, head) is not None:
+        return None
+    return _value(_grant_row(db, task.key)).get("expires_at")
+
+
 def grant_denial(db: Session, task: models.Task, head: str, now: datetime | None = None, *, lock: bool = False) -> str | None:
     """None when a live founder merge grant names this task and exactly this head."""
     key = KEY_PREFIX + task.key

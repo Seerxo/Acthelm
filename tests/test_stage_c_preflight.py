@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from app import control, models, stage_c_preflight as pf
+from app import models, stage_c_preflight as pf
 from tests.test_worker import _db
 
 SHA = "a" * 40
@@ -638,21 +638,3 @@ def test_preflight_missing_project_stays_blocked_without_db_mutation(tmp_path):
     assert status_check(report, "db_project_repository") == "FAIL"
     assert report["ready"] is False
     assert args["db"].query(models.Project).filter_by(key="company-os").count() == 0
-
-
-def test_an_acceptance_without_codex_is_reported_under_the_name_of_what_was_proven(tmp_path):
-    args = world(tmp_path)
-    row = args["db"].get(models.ControlState, "stage-c-host-acceptance")
-    second = "claude_review_probe_codex_quota_used_up"
-    rest = {k: True for k in CHECKS if k != "codex_review_probe"}
-    codex = "codex_review_probe"
-    for checks, name, said in ((rest, codex, "UNKNOWN"), ({**rest, second: False}, second, "FAIL"), ({**rest, second: True, codex: False}, codex, "FAIL"),
-                               ({**rest, second: True, "other": True}, codex, "UNKNOWN")):
-        row.value = {"source_sha": SHA, "checks": checks}
-        args["db"].commit()
-        report = pf.evaluate(**args)
-        assert status(report, f"acceptance:{name}") == said and report["ready"] is False
-    control.record_acceptance_candidate(args["db"], SHA, {**rest, second: True})
-    control.accept_host(args["db"], SHA, founder="founder:access:founder@example.invalid")
-    report = pf.evaluate(**args)
-    assert report["ready"] is True and status(report, f"acceptance:{second}") == "PASS" and f"acceptance:{codex}" not in str(report)

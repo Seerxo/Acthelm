@@ -30,7 +30,7 @@ from sqlalchemy.orm import Session
 from app import (audit, context_builder, control, dispatch, enums, keys, liveness, models, notebook, registry, stage_c,
                  stage_c_ci, stage_c_runner, stage_c_worker, task_materializer)
 from app.notify import fingerprint, notifier
-from app.providers import (FALLBACK_HEALTH, PROBE_SCHEMA, RUNNABLE_HEALTH, Health, Provider,
+from app.providers import (FALLBACK_HEALTH, RUNNABLE_HEALTH, Health, Provider,
                           ProviderResult, default_providers)
 from app.redact import PLACEHOLDERS, redact, redact_data
 
@@ -899,8 +899,8 @@ def _cool(db: Session, attempts: list[dict]) -> None:
     cool = _cooldowns(db)
     for a in attempts:
         if a["health"] in (Health.QUOTA_EXHAUSTED.value, Health.RATE_LIMITED.value,
-                           Health.AUTH_REQUIRED.value) or "probed" in a:
-            cool[a["provider"]] = {"until": until, "health": a["health"], **({"probed": a["probed"]} if "probed" in a else {})}
+                           Health.AUTH_REQUIRED.value):
+            cool[a["provider"]] = {"until": until, "health": a["health"]}
     _heartbeat(db, cooldown=cool)
 
 
@@ -1224,6 +1224,8 @@ def worker_state(db: Session) -> dict:
     }
 
 
+PROBE_SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}},
+                "required": ["ok"], "additionalProperties": False}
 
 
 def probe(providers: dict[str, Provider]) -> dict:
@@ -1277,7 +1279,6 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
             if policy not in checked:
                 checked[policy] = pick_provider(spec, providers, db)
             usable, checks = checked[policy]
-            usable = usable + stage_c_worker.unsettled_codex(db, task, usable, policy, providers)
         except RuntimeError:
             _heartbeat(db, last="zero_cost_guard")
             return {"paused": False, "model_calls": 0, "blocked": "zero_cost_guard"}

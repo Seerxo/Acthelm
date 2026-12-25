@@ -111,16 +111,3 @@ def test_the_route_is_enforce_always_and_founder_scoped():
     from app import api_auth
     assert api_auth._match(api_auth.ENFORCE_ALWAYS, "POST", "/stage-c/acceptance")
     assert api_auth._match(api_auth.FOUNDER_SCOPE, "POST", "/stage-c/acceptance")
-
-
-def test_the_desk_is_told_when_the_host_check_did_not_prove_codex(monkeypatch):
-    from app import stage_c_state
-    db, sha = _db(), "a" * 40
-    monkeypatch.setenv("COMPANY_OS_GIT_SHA", sha)
-    said = lambda: stage_c_state.build(db)["runtime"]["acceptance"]["without_codex"]      # noqa: E731
-    assert said() is None
-    for checks, wanted in ((stage_c_worker.FALLBACK_ACCEPTANCE_CHECKS, True), (stage_c_worker.ACCEPTANCE_CHECKS, False)):
-        control.record_acceptance_candidate(db, sha, dict.fromkeys(checks, True))
-        assert said() is wanted
-    control.record_acceptance_candidate(db, "b" * 40, dict.fromkeys(stage_c_worker.FALLBACK_ACCEPTANCE_CHECKS, True))
-    assert said() is None                                        # of another commit

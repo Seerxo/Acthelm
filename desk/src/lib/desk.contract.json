@@ -167,8 +167,7 @@
     "acceptance": {
      "source_sha": null,
      "accepted_at": null,
-     "valid": null,
-     "without_codex": false
+     "valid": null
     }
    }
   },
@@ -308,6 +307,7 @@
    "rejected_elsewhere": [],
    "denial": null,
    "calls": [],
+   "authorized_until": null,
    "host": "disabled"
   },
   "granted": {

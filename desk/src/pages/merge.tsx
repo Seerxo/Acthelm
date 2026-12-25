@@ -6,7 +6,7 @@ import { useEffect, useState } from "react"
 import { ExternalLink, GitMerge, Loader2, ShieldOff } from "lucide-react"
 import { toast } from "sonner"
 import { api, outcomeUnknown, refusal } from "@/lib/api"
-import { afterFailure, afterPause, canAuthorize, elsewhere, liveNote, mergeBody, mergeIntro, mergeNeedsYou, nextStep, readyHead, reviewProblem, revokeOutcome, revokeTitle,
+import { afterFailure, afterPause, canAuthorize, elsewhere, liveNote, mergeBody, mergeIntro, mergeNeedsYou, nextStep, readyHead, reported, reviewProblem, revokeOutcome, revokeTitle,
   verdictTone, type MergeEvidence, type MergeGrant, type MergeNote } from "@/lib/merge"
 import { ago, humanize, when } from "@/lib/format"
 import { Facts, Muted, Panel, Status } from "@/components/desk"
@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { useDesk } from "@/state"
 
-const NAME: Record<string, string> = { claude: "Claude", codex: "Codex", "claude-reviewer": "Claude, in place of Codex" }
+const NAME: Record<string, string> = { claude: "Claude", codex: "Codex" }
 const VERDICT: Record<string, string> = { APPROVE: "Approved", REJECT: "Rejected", LOST: "Answer lost" }
 
 /** One reviewer: the verdict, then what it said. */
@@ -52,7 +52,7 @@ export function MergePanel({ taskKey, status, context }: { taskKey: string; stat
   }, [taskKey, head, shown, data])
   const kept = afterPause(note, data?.control.agents_paused === true, switchProblem)
   if (kept !== note) setNote(kept)
-  const said = liveNote(kept, head, Date.now())
+  const said = liveNote(kept, head, Date.now()) ?? reported(evidence, head, data?.control.agents_paused === true, error !== null, Date.now())
   if (!shown && said === null) return null
   const problem = reviewProblem(evidence, head)
   const judged = evidence?.reviews.find(r => r.contract)?.contract
@@ -86,8 +86,7 @@ export function MergePanel({ taskKey, status, context }: { taskKey: string; stat
           href={`https://github.com/Seerxo/Acthelm/pull/${pr}`} target="_blank" rel="noreferrer">PR #{pr}<ExternalLink className="size-3" aria-hidden /><span className="sr-only">(opens GitHub)</span></a>] as [string, React.ReactNode]] : []),
         ...(judged ? [["Reviewed against", `${judged.objective} · ${judged.success_criteria}`] as [string, React.ReactNode]] : []),
       ]} /></div>}
-      {head !== null && evidence?.reviews.map(r => <Verdict key={r.provider} {...r}
-        where={r.instead_of && "Codex's subscription limit was reached, so a separate Claude run reviewed instead. This is a weaker check: Claude also writes the code. If Codex rejected an earlier version under another PR and the change was edited since, that is not noticed here."} />)}
+      {head !== null && evidence?.reviews.map(r => <Verdict key={r.provider} {...r} />)}
       {evidence?.rejected_elsewhere.map(r => <Verdict key={`${r.task}-${r.head}-${r.provider}`} provider={r.provider} verdict={r.verdict ?? "LOST"}
         where={elsewhere(r, head)} findings={r.findings} />)}
       {evidence?.calls.map(c => <div key={c.head} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-4 py-3 text-[13px]">

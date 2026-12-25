@@ -31,44 +31,6 @@ def test_every_acceptance_check_has_a_setter_and_is_required_by_the_attestation(
         assert re.search(rf"OK\[{key}\]=", ACCEPT), f"nothing in the wizard can prove {key}"
 
 
-def test_a_used_up_codex_quota_is_recorded_under_the_name_of_the_reviewer_that_was_proven():
-    import subprocess
-    from app.stage_c_worker import FALLBACK_ACCEPTANCE_CHECKS
-    lines = re.search(r"^NEED=\(.*?^\[\[ .*?$", ACCEPT, re.M | re.S).group(0)
-    for flag, wanted in (("", "codex_review_probe"), ("1", "claude_review_probe_codex_quota_used_up")):
-        out = subprocess.run(["bash", "-euo", "pipefail", "-c", f"FALLBACK_REVIEWER={flag}\n{lines} || true\nprintf '%s\\n' \"${{NEED[@]}}\""],
-                             capture_output=True, text=True, check=True).stdout.split()
-        assert wanted in out and len(out) == 12 and (not flag or set(out) == FALLBACK_ACCEPTANCE_CHECKS)
-    stage = ACCEPT.split('stage "Real Claude edit', 1)[1].split("\nstage ", 1)[0]
-    second = stage.split("elif [[ $? == 3 ]]", 1)[1].split("\n  else\n", 1)[0]
-    assert 'sys.exit(0 if ok else 3 if health=="QUOTA_EXHAUSTED" else 1)' in stage
-    assert "OK[codex_review_probe]" not in second and "confirm" in second and "--probe-provider claude" in second
-
-
-def test_the_reviewer_probe_records_only_what_answered(tmp_path):
-    """The stage itself, under the wizard's shell options, with a scripted docker."""
-    import json
-    import subprocess
-    stage = ACCEPT.split('say "Codex reviewer probe:', 1)[1].split("\npause", 1)[0].split("\n", 1)[1]
-    stage = re.sub(r"OK\[(\w+)\]", r"OK_\1", stage)            # the bash of macOS has no associative arrays
-    quota, ok, bad = ({"health": h, "ok": o} for h, o in (("QUOTA_EXHAUSTED", False), ("AVAILABLE", True), ("BROKEN", False)))
-    for codex, claude, keys in ((ok, bad, "codex_review_probe"), (quota, ok, "claude_review_probe_codex_quota_used_up"), (quota, bad, ""),
-                                (quota, quota, ""), (bad, ok, "")):
-        (tmp_path / "docker").write_text(f"""#!/bin/bash
-case "$*" in
-  *inspect*) echo company-worker-codex ;;
-  *"--probe-provider codex") echo '{json.dumps({"codex": codex})}'; exit {0 if codex["ok"] else 1} ;;
-  *"--probe-provider claude") echo '{json.dumps({"claude": claude})}'; exit {0 if claude["ok"] else 1} ;;
-esac
-""")
-        (tmp_path / "docker").chmod(0o755)
-        out = subprocess.run(["bash", "-c", f"""set -euo pipefail; export PATH={tmp_path}:$PATH
-say() {{ :; }}; ev() {{ :; }}; warn() {{ :; }}; confirm() {{ return 0; }}
-{stage}
-for k in codex_review_probe claude_review_probe_codex_quota_used_up; do v="OK_$k"; [[ "${{!v:-}}" == true ]] && echo "$k"; done; echo "end ${{FALLBACK_REVIEWER:-}}" """], capture_output=True, text=True)
-        assert out.returncode == 0 and out.stdout.split(")\n", 1)[1].split() == [*keys.split(), "end", *(["1"] if keys.startswith("claude") else [])], (codex, claude, out)
-
-
 def test_the_offline_checks_stage_runs_without_a_prompt():
     stage = ACCEPT.split('stage "Offline checks job"', 1)[1].split("\nstage ", 1)[0]
     assert "confirm" not in stage and '"kind":"checks"' in stage and "OK[offline_checks]=true" in stage

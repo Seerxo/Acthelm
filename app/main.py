@@ -938,11 +938,13 @@ def _may_requeue(who) -> bool:
 
 @app.get("/tasks/{key}/merge")
 def merge_evidence(key: str, request: Request, db: Session = Depends(get_db)) -> dict:
-    """The merge host's own reviews of this task's head and the outcome of its merge calls, from the authority ledger."""
+    """The merge host's own reviews of this task's head, the outcome of its merge calls, and until when a merge of it is authorized."""
     approval_identity.require_founder(request)
     task = _by_key(db, models.Task, key)
     try:
-        return {**main_watch.merge_view(task, stage_c_merge_reader._number(task), stage_c_merge_reader.ready_head(task)),
+        head = stage_c_merge_reader.ready_head(task)
+        return {**main_watch.merge_view(task, stage_c_merge_reader._number(task), head),
+                "authorized_until": stage_c_merge_grant.authorized_until(db, task, head),
                 "host": stage_c_merge_view.host_state()}
     except merge_authority.Unavailable as e:
         raise HTTPException(503, str(e))

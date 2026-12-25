@@ -344,7 +344,7 @@ def _review_waiting(db: Session, reviewers: dict, diff_fn, now, problems: list) 
             _rollback(db)
             had = set()
             try:
-                had = {p for p in (*merge_review.PROVIDERS, merge_review.FALLBACK) if merge_authority.read_review(key, head, p)}
+                had = {p for p in merge_review.PROVIDERS if merge_authority.read_review(key, head, p)}
                 out = merge_review.obtain(asked, number, head, checks, diff_fn, reviewers, _now(now), paused)
             except Exception as exc:  # noqa: BLE001 - this head has no review yet; the next one is still tried
                 log.warning("no review for %s (%s)", key, type(exc).__name__)

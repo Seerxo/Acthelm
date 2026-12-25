@@ -7,10 +7,7 @@ minutes, audited, spent once). The merge host (`company-stage-c-merge`, `app/sta
 
 0. beforehand, the merge host's OWN review (`app/merge_review.py`): it reads the complete change from GitHub by base and
    head commit, asks Claude and Codex over a network the worker is not on, and records each verdict in the ledger. Both
-   must approve. Before Codex is shown a change it answers a short question without it. When it then reports that its subscription
-   quota is used up, and this merge host never asked it about this change or this PR, a separate Claude run is asked in its place and recorded as
-   `claude-reviewer`; the Merge panel says so. That is the weaker check: Claude also writes the code, so both approvals can come from
-   the model that wrote it, and your own look at the change counts for more. A rejection counts for that head and for the same change (the diff) under every task, PR and commit: close the PR;
+   must approve. A rejection counts for that head and for the same change (the diff) under every task, PR and commit: close the PR;
    only a changed diff is reviewed anew. The panel lists each such refusal with its task, PR and commit. Without both approvals no grant is issued and no merge is made. A change
    the reviewers cannot see completely is never reviewed: a merge commit in the branch, a binary or non-UTF-8 file, a bare
    carriage return, or one that is too large. The Merge panel says why a head has no verdict yet;
@@ -250,15 +247,9 @@ a restart keeps the old environment). Withdrawing one grant: Desk or
    `/health` answers 503, the `companyctl` commands that need the API (`brief`, `approve` and others) stop too, but not
    `companyctl stage-c stop`. Never delete, replace or restore the directory
    while the merge host runs: it would keep the old one, where a new API can withdraw nothing. Stop `company-stage-c-merge` also
-   before a release that returns to code without this ledger, or without `claude-reviewer` (next paragraph), and while the API is down for longer: until an API starts, an
+   before a release that returns to code without this ledger, and while the API is down for longer: until an API starts, an
    authorization stays usable to its expiry (at most 30 minutes). Stop it with `sudo docker stop company-stage-c-merge`: this
    works also while a release is pending, when `compose-bound.sh` refuses every command.
-   Going back to a release without `claude-reviewer`: a revert keeps that name in `merge_authority._REVIEW` and goes on counting its
-   rejections. Older code does not see them, so a change it rejected could be approved and merged, and an ask of it that is still open
-   stops every review. If older images are restored, also by a release that rolled back, stop the merge host and keep it stopped while this lists anything:
-   `sudo grep -rl '"claude-reviewer"' /var/lib/acthelm-merge-authority/host --include='*.review' --include='*.review-try'`
-   Resume agents only when `company-reasoner` runs the same release as the worker and the merge host: an older one also calls other
-   refusals, such as a billing problem, a used-up quota, and Claude would then review in Codex's place.
    Also after a change of the database password (scripts/rotate-postgres-password.sh recreates only the API and the worker),
    run the command of step 5 again.
 
@@ -273,7 +264,7 @@ GitHub. The ledger directory and `STAGE_C_MERGE_GRANT_KEY` stay: `company-api` n
 - An administrator can change or disable the ruleset, or add a bypass actor. The merge host refuses when the
   rule is missing or not strict or the App itself may bypass it; it does not see that somebody else may.
 - While GitHub shows a merge that cannot be recorded, each pass may write the same audit rows again.
-- A reviewer that gave no verdict for a head (no quota, for Codex only when the run in its place gave none either, no login, an outage or a timeout without an answer, an approval of
+- A reviewer that gave no verdict for a head (no quota, no login, an outage or a timeout without an answer, an approval of
   another change) is asked again after 5, 10,
   20, 40, 80 and 160 minutes, then every 4 hours. So after a long outage a review can take up to 4 hours to come.
 - Do not start a release while a merge is under way: the new API is healthy only after it ended, and the release rolls back if

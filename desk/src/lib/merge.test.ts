@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { test } from "node:test"
-import { afterFailure, afterPause, liveNote, canAuthorize, mainBaseline, mainCall, mainChange, hostLabel, reviewProblem, mergeBody, mergeNeedsYou, nextStep, readyHead, revokeOutcome, type MergeEvidence } from "./merge.ts"
+import { afterFailure, afterPause, liveNote, canAuthorize, mainBaseline, mainCall, mainChange, hostLabel, reviewProblem, mergeBody, mergeNeedsYou, nextStep, readyHead, reported, revokeOutcome, type MergeEvidence } from "./merge.ts"
 
 const H = "a".repeat(40)
 const ctx = (stage: string, commit: unknown = H) => ({ improvement: { stage, history: [
@@ -63,7 +63,7 @@ test("a revocation reports what happened to a merge already started, never assum
 })
 
 test("a merge is offered only with the merge host's reviews of this very head", () => {
-  const e: MergeEvidence = { host: "enabled", pr: 7, head: H, reviews: [], denial: null, calls: [], rejected_elsewhere: [] }
+  const e: MergeEvidence = { host: "enabled", pr: 7, head: H, reviews: [], denial: null, authorized_until: null, calls: [], rejected_elsewhere: [] }
   assert.equal(reviewProblem(e, H), null)
   assert.match(reviewProblem(null, H) ?? "", /could not be read/)
   assert.match(reviewProblem({ ...e, head: "b".repeat(40) }, H) ?? "", /could not be read/)
@@ -77,7 +77,7 @@ test("a merge is offered only with the merge host's reviews of this very head", 
 })
 
 test("a missing review says what to do when none will come", () => {
-  const e: MergeEvidence = { host: "enabled", pr: 7, head: H, reviews: [], denial: "merge_review_missing", calls: [], rejected_elsewhere: [] }
+  const e: MergeEvidence = { host: "enabled", pr: 7, head: H, reviews: [], denial: "merge_review_missing", authorized_until: null, calls: [], rejected_elsewhere: [] }
   assert.match(reviewProblem(e, H) ?? "", /^Waiting/)
   assert.match(reviewProblem({ ...e, host: "disabled" }, H) ?? "", /enable it, or merge the PR yourself/)
   assert.match(reviewProblem({ ...e, host: "paused" }, H) ?? "", /resumed/)
@@ -109,6 +109,19 @@ test("the merge host line never calls a stopped or unproven host ready", () => {
   assert.match(hostLabel({ ...h, github_read: "failed" }), /cannot read GitHub/)
   assert.match(hostLabel({ ...h, state: "enabled", github_read: null }), /not read yet/)
   assert.equal(hostLabel({ state: "UNKNOWN", running: null, github_read: null }), "Not reported")
+})
+
+test("an authorization this page did not give is shown while it is live", () => {
+  const e: MergeEvidence = { host: "enabled", pr: 7, head: H, reviews: [], denial: null, authorized_until: "2030-01-01T00:00:00Z", calls: [], rejected_elsewhere: [] }
+  assert.match(reported(e, H, false, false, 0) ?? "", /^A merge of this head is authorized until .+ withdraws it\.$/)
+  assert.equal(reported(e, H, true, false, 0), null)                                         // a pause withdraws it
+  assert.equal(reported(e, H, false, true, 0), null)                                         // beside a failed action nothing is claimed
+  assert.equal(reported(e, H, false, false, Date.parse("2030-01-01T00:00:00Z")), null)      // over
+  assert.equal(reported(e, "b".repeat(40), false, false, 0), null)
+  assert.equal(reported(e, null, false, false, 0), null)
+  for (const none of [undefined, null, { ...e, authorized_until: null }]) assert.equal(reported(none, H, false, false, 0), null)
+  const panel = readFileSync(new URL("../pages/merge.tsx", import.meta.url), "utf8")
+  assert.match(panel, /\?\? reported\(evidence, head, data\?\.control\.agents_paused === true, error !== null, Date\.now\(\)\)/)
 })
 
 test("a note of an authorization ends with a pause, a failed revocation or an unknown outcome", () => {

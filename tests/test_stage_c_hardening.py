@@ -140,7 +140,6 @@ def test_recovery_opens_the_missing_pr_with_the_same_public_text(monkeypatch, tm
     ("TASK-0100; rm", {"fingerprint": "f" * 64, "reviewer": "codex"}),
     ("TASK-0100", {"fingerprint": "f" * 64, "reviewer": "gemini"}),
     ("TASK-0100", {"fingerprint": "f" * 64, "reviewer": ["codex"]}),
-    ("TASK-0100", {"fingerprint": "f" * 64, "reviewer": "Claude-Reviewer"}),
     ("TASK-0100", {"fingerprint": "F" * 64, "reviewer": "codex"}),
     ("TASK-0100", {"fingerprint": None, "reviewer": "codex"}),
 ])
@@ -1261,7 +1260,3 @@ def test_swap_turning_on_mid_run_refuses_after_cleanup_without_reading_the_login
     assert not seen["run_dir"].exists()                                         # cleanup still done
     assert not [n for n, safe in reads if n == "auth.json" and not safe]        # no login read after the flip
     assert (home / "auth.json").read_bytes() == login                           # nor a write-back
-
-
-def test_public_text_names_the_second_claude_run_as_itself():
-    assert "claude-reviewer" in "".join(map(str, stage_c_runner._public_text("TASK-0100", {"fingerprint": "f" * 64, "reviewer": "claude-reviewer"})))

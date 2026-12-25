@@ -122,8 +122,6 @@ def _runtime(db, api_sha, now):
     worker_ready = (autonomy.get("stage") == "C") if flag is True and autonomy.get("stage") in ("B", "C") else None
 
     acc = db.get(models.ControlState, control.ACCEPTANCE)
-    cand = db.get(models.ControlState, control.ACCEPTANCE_CANDIDATE)
-    cand_value = cand.value if cand is not None and isinstance(cand.value, dict) else {}
     acc_value = acc.value if acc is not None and isinstance(acc.value, dict) else {}
     readiness = db.get(models.ControlState, stage_c_worker.RUNTIME_READINESS_KEY)
     r_value = readiness.value if readiness is not None and isinstance(readiness.value, dict) else {}
@@ -146,10 +144,7 @@ def _runtime(db, api_sha, now):
         "worker_heartbeat": status, "write_enabled": flag, "worker_ready": worker_ready,
         "agents_paused": control.agents_paused(db),
         "acceptance": {"source_sha": _sha(acc_value.get("source_sha")), "accepted_at": _ts(acc_value.get("issued_at")),
-                       "valid": control.acceptance_valid(db, api_sha or "") if acc is not None else None,
-                       # What an acceptance now would record: a Claude probe in Codex's place, for the deployed commit.
-                       "without_codex": (set(cand_value["checks"]) == stage_c_worker.FALLBACK_ACCEPTANCE_CHECKS
-                                         if api_sha and cand_value.get("source_sha") == api_sha and isinstance(cand_value.get("checks"), dict) else None)},
+                       "valid": control.acceptance_valid(db, api_sha or "") if acc is not None else None},
         "preflight": {"status": preflight, "checked_at": _ts(r_value.get("checked_at")),
                       "source_sha": _sha(r_value.get("source_sha"))},
         # No process records the reasoner's deployed source in the database: never guessed.

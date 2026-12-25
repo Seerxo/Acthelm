@@ -233,6 +233,24 @@ def test_a_malformed_review_record_is_a_refusal_and_no_crash(ready, monkeypatch)
     assert refused.value.status_code == 503
 
 
+def test_the_merge_view_names_a_live_authorization_and_no_other(ready, monkeypatch):   # noqa: F811
+    """A page that did not issue it (a reload, a lost answer) shows it, so that the founder can withdraw it."""
+    from app import main
+    db, task, _ = ready
+    monkeypatch.setattr(main.approval_identity, "require_founder", lambda r: SimpleNamespace(id=FID))
+    until = lambda: main.merge_evidence("TASK-0070", None, db)["authorized_until"]
+    assert until() is None
+    _grant(db, task)
+    live = _row(db).value["expires_at"]
+    assert until() == live
+    with monkeypatch.context() as m:                              # expired
+        m.setattr(grants, "_now", lambda now: datetime.now(timezone.utc) + timedelta(hours=1))
+        assert until() is None
+    assert grants.authorized_until(db, task, "b" * 40) is None and grants.authorized_until(db, task, None) is None
+    merge_authority.withdraw_unused()                             # what a pause and an API start do; the row still looks live
+    assert not _row(db).value.get("revoked_at") and until() is None
+
+
 def test_the_merge_routes_are_enforce_always():
     for path in ("/tasks/TASK-0070/merge", "/tasks/TASK-0070/merge/revoke", "/main-watch/acknowledge", "/main-watch/baseline", "/main-watch/call"):
         assert api_auth._match(api_auth.ENFORCE_ALWAYS, "POST", path)

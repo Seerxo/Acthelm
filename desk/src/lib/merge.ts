@@ -31,9 +31,11 @@ export const mergeNeedsYou = (needs: unknown, taskKey: string): boolean => Array
 /** Authorize is offered only when the typed text is exactly the head shown. */
 export const canAuthorize = (head: string | null, typed: string): boolean => head !== null && typed.trim() === head
 
-export interface MergeReview { provider: string; instead_of?: string; verdict: "APPROVE" | "REJECT" | null; findings?: string[] | null; why?: string | null; base?: string; at?: string
+export interface MergeReview { provider: string; verdict: "APPROVE" | "REJECT" | null; findings?: string[] | null; why?: string | null; base?: string; at?: string
   contract?: { objective: string | null; success_criteria: string | null } }
 export interface MergeEvidence { host: MergeHostState; pr: number | null; head: string | null; reviews: MergeReview[]; denial: string | null
+  /** The end of the live authorization of this head; null without one. */
+  authorized_until: string | null
   /** Verdicts that are not approvals, recorded elsewhere: against this head under other tasks (they count here too), of
    *  the same change at any head (they count too), and against other heads of this task or PR. same_change: whether that change is the
    *  one of this head, null while that is not known. verdict null: the answer was lost. */
@@ -133,6 +135,12 @@ export const mergeIntro = (head: string | null, unsettled: boolean): string => u
 export interface MergeNote { text: string; head: string | null; until: string | null; stop?: unknown }      // stop: the Desk's switchProblem when it was said
 export const liveNote = (n: MergeNote | null, head: string | null, now: number): string | null =>
   n !== null && (n.until === null ? n.head === head || head === null : n.head === head && Date.parse(n.until) > now) ? n.text : null
+
+/** The live authorization the API reports, for a page that did not give it itself (a reload, another tab, a lost answer). Not while agents
+ *  are paused, and not beside a failed action: both can have withdrawn it after this answer was read. */
+export const reported = (e: MergeEvidence | null | undefined, head: string | null, paused: boolean, failed: boolean, now: number): string | null =>
+  e && head !== null && e.head === head && e.authorized_until && !paused && !failed && Date.parse(e.authorized_until) > now
+    ? `A merge of this head is authorized until ${when(e.authorized_until)}. Pausing agents, an API restart or Revoke withdraws it.` : null
 
 /** A pause withdraws every unused authorization, also one that then fails (`stop` is another by then), so the note about one is
  *  over for good, also after a resume. */

@@ -54,7 +54,7 @@ import time
 DIR_ENV = "STAGE_C_MERGE_AUTHORITY_DIR"
 LOCK_WAIT = 120                                   # longer than the bounded merge call the merge host holds the lock for
 _NAME = re.compile(r"^(TASK-[0-9]{1,6})\.([0-9a-f]{64})\.(issued|void|spent|called)$")
-_REVIEW = re.compile(r"^TASK-[0-9]{1,6}\.[0-9a-f]{40}\.(claude|codex|claude-reviewer)\.review$")
+_REVIEW = re.compile(r"^TASK-[0-9]{1,6}\.[0-9a-f]{40}\.(claude|codex)\.review$")
 _TRY = re.compile(r"^TASK-[0-9]{1,6}\.[0-9a-f]{40}\.review-try$")
 MAX_REVIEW, MAX_STATE = 256 * 1024, 4 * 1024 * 1024     # bytes; main.state keeps one entry of about 300 for each merge call
 _CALL = re.compile(r"^pr-([0-9]{1,9})\.([0-9a-f]{40})\.called$")
