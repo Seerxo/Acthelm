@@ -84,9 +84,7 @@ def submit(db: Session, job: str, title: str, thumb: str, history: list[dict]) -
                          f"Use '{APPROVE}' only when the package is distinct from the recent packages, likely "
                          "to earn a click and not misleading; the video may then be uploaded. "
                          f"Use '{REVISE}' in every other case; the video is held until the package is changed. "
-                         "Misleading means that the title and the thumbnail text contradict each other or claim something "
-                         "false on its face; the video itself is not shown and not judged. Without recent packages, the "
-                         "package counts as distinct. "
+                         "Without recent packages, the package counts as distinct. "
                          "On REVISE, evidence names each reason that applies (the recent pattern it repeats, "
                          "what is misleading, or why it is unlikely to earn a click) and gives three alternative "
                          "thumbnail texts (1-3 words) and one alternative title (max 72 chars).",

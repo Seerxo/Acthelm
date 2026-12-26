@@ -64,7 +64,7 @@ def test_the_review_task_has_a_verdict_for_every_package():
     approve, rest = text.split(f"Use '{packaging.APPROVE}' only when ")[1].split(f"Use '{packaging.REVISE}' ")
     assert all(p in approve for p in ("distinct from the recent packages", "likely to earn a click", "not misleading"))
     assert rest.startswith("in every other case") and "never write the other one" in text
-    assert "Misleading means" in rest and "Without recent packages, the package counts as distinct." in rest
+    assert "Without recent packages, the package counts as distinct." in rest
     assert all(p in rest for p in ("each reason that applies", "pattern it repeats", "what is misleading", "unlikely to earn a click"))
 
 
