@@ -41,6 +41,10 @@ class Unreviewable(Exception):
     """The change cannot be shown to a reviewer completely. The message is ours, for the founder."""
 
 
+class ChecksNotGreen(Exception):
+    """GitHub does not show every required check of this commit as passed: nobody is asked yet. The message is ours."""
+
+
 def contract(task) -> dict:
     return {"objective": task.objective or task.title, "success_criteria": task.success_criteria}
 
@@ -174,7 +178,7 @@ def _wait(asked: int) -> timedelta:
     return min(FIRST_WAIT * 2 ** min(asked - 1, 10), LONGEST_WAIT)
 
 
-def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict, now, paused=lambda: False) -> dict:
+def obtain(task, number: int, head: str, read_checks, read_diff, reviewers: dict, now, paused=lambda: False) -> dict:
     """Ask every provider that has no recorded verdict for this task and head, unless the head is already rejected.
     {provider: verdict, or why there is none}."""
     write_kept()                                      # first: until the ledger takes a rejection, nothing is asked
@@ -214,6 +218,10 @@ def obtain(task, number: int, head: str, checks: str, read_diff, reviewers: dict
         return {**out, **{p: f"NOT_ASKED (the same change was rejected under {rejected[0][0]}, PR #{rejected[0][2].get('pr')})" for p in todo}}
     if lost:
         return {**out, **{p: _lost(*lost[0]) for p in todo}}
+    try:
+        checks = read_checks()                                   # what GitHub shows for this commit now: evidence, not a promise
+    except ChecksNotGreen as exc:
+        return {**out, **{p: f"NOT_ASKED ({exc})" for p in todo}}
     packet = {**asked, "fingerprint": fp, "base": base, "head": head, "checks": checks, "diff": diff}
     if (why := _unseen(diff, packet)) is not None:
         return {**out, **{p: f"UNREVIEWABLE ({why})" for p in todo}}
