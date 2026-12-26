@@ -71,11 +71,16 @@ def submit(db: Session, job: str, title: str, thumb: str, history: list[dict]) -
     package = {"job": job, "title": title, "thumbnailText": thumb,
                "recent_packages": history[:PROMPT_HISTORY]}
     task = models.Task(
-        title=f"Packaging review: {title[:120]}",
-        objective="Decide whether this YouTube title and thumbnail text are distinct from the "
-                  "channel's recent packages and likely to earn a click without misleading.",
+        title=f"YouTube packaging review: {title[:120]}",
+        objective=f"Before upload, decide whether this YouTube title and thumbnail text ('{thumb}') "
+                  "are distinct from the channel's recent packages and likely to earn a click "
+                  "without misleading.",
         description="Package and recent history (internal data):\n" + json.dumps(package, ensure_ascii=False),
-        success_criteria=f"Evidence contains exactly one of '{APPROVE}' or '{REVISE}'. On REVISE, "
+        success_criteria=f"Evidence contains exactly one of '{APPROVE}' or '{REVISE}'. "
+                         f"Use '{APPROVE}' when the package is distinct from recent packages and "
+                         f"clickable without misleading; the video may then be uploaded. Use '{REVISE}' "
+                         "when it repeats a recent pattern or is misleading; the video is held until "
+                         "the package is changed. On REVISE, "
                          "evidence names the repeated pattern and gives three alternative "
                          "thumbnail texts (1-3 words) and one alternative title (max 72 chars).",
         status=enums.TaskStatus.READY, priority=enums.Priority.P2, risk_level=enums.RiskLevel.LOW,
