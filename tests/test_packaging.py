@@ -68,6 +68,19 @@ def test_a_cancelled_review_is_final_not_pending_forever():
     assert again["status"] == "FAILED" and again["reasons"] == ["review cancelled"] and _tasks(db) == 1
 
 
+def test_a_failed_review_reports_failed_with_the_stored_error_and_task_key():
+    db = _db()
+    a = packaging.submit(db, "2026-10-01-titanic", "Titanic's Last Night", "ICE AHEAD", HISTORY)
+    task = db.execute(select(models.Task)).scalar_one()
+    task.status = enums.TaskStatus.FAILED
+    task.error = "provider timed out"
+    db.commit()
+    st = packaging.status(db, a["job"], a["hash"])
+    assert st["status"] == "FAILED"
+    assert st["reasons"] == ["provider timed out"]
+    assert st["task"] == task.key == a["task"]
+
+
 def test_worker_review_reaches_the_publish_gate():
     db = _db()
     out = packaging.submit(db, "2026-10-01-titanic", "Titanic's Last Night", "ICE AHEAD", HISTORY)
