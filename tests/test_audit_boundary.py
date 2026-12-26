@@ -11,6 +11,10 @@ sys.path.insert(0, str(SCRIPTS))
 
 import audit_boundary as audit
 
+# The Stage C checks image (the worker's) has no OpenSSH: skipped there like the other signature tests. GitHub's CI and the
+# release gateway have it and run them.
+needs_ssh_keygen = pytest.mark.skipif(not Path("/usr/bin/ssh-keygen").exists(), reason="ssh-keygen not installed")
+
 
 @pytest.fixture
 def signed_boundary(tmp_path):
@@ -51,6 +55,7 @@ def signed_boundary(tmp_path):
     )
 
 
+@needs_ssh_keygen
 def test_real_founder_signature(signed_boundary):
     statement, signature, public, expected = signed_boundary
 
@@ -59,6 +64,7 @@ def test_real_founder_signature(signed_boundary):
     ) == expected
 
 
+@needs_ssh_keygen
 def test_modified_statement_refused(signed_boundary):
     statement, signature, public, boundary = signed_boundary
 
@@ -73,6 +79,7 @@ def test_modified_statement_refused(signed_boundary):
         )
 
 
+@needs_ssh_keygen
 def test_wrong_founder_key_refused(
     signed_boundary, tmp_path
 ):
@@ -99,6 +106,7 @@ def test_wrong_founder_key_refused(
         )
 
 
+@needs_ssh_keygen
 def test_noncanonical_statement_refused(signed_boundary):
     statement, signature, public, _ = signed_boundary
 
@@ -345,6 +353,7 @@ def test_wrong_transition_identity_refused(index):
         )
 
 
+@needs_ssh_keygen
 @pytest.mark.parametrize("fault", [
     None,
     "wrong_release",
