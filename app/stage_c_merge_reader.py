@@ -279,15 +279,24 @@ def read_diff(number: int, head: str, *, mint_fn=None, revoke_fn=None, run=subpr
     return _with_read_token(ask, stage_c_merge_app.DIFF_PERMISSIONS, mint_fn, revoke_fn, run, on_unrevoked)
 
 
-def green_checks(head: str, facts: dict) -> str:
-    """What the reviewers are told about CI: the results GitHub shows for exactly this commit. Raises ChecksNotGreen unless
-    every required one has passed. The merge gate reads them again before the merge."""
-    checks = facts.get("checks") or []
-    if (facts.get("head_sha") != head or facts.get("checks_complete") is not True or not checks or facts.get("status_problems")
-            or any(c.get("status") != "completed" or c.get("conclusion") != "success" for c in checks)):
+def green_checks(head: str, facts: dict, policy: dict | None = None) -> str:
+    """What the reviewers are told about CI, from the results GitHub shows for exactly this commit. Raises ChecksNotGreen
+    unless each workflow and commit status that the policy requires has passed on it. Decided here from GitHub's own fields
+    of each run (path, head_sha, event, status, conclusion), whatever the reader concluded; the reader must agree as well
+    (checks_complete, no status_problems)."""
+    policy = policy or stage_c_merge_gate._policy()
+    required, contexts = set(policy["workflows"]), list(policy["required_statuses"])
+    runs = {r["path"]: r for r in facts.get("runs") or []
+            if r["head_sha"] == head and r["event"] == "pull_request" and r["status"] == "completed" and r["conclusion"] == "success"}
+    if (not required or set(runs) != required or len(facts["runs"]) != len(required)       # one passed run of each, no other
+            or any((facts.get("statuses") or {}).get(c) != "success" for c in contexts)
+            or facts.get("head_sha") != head or facts.get("checks_complete") is not True or facts.get("status_problems")):
         raise merge_review.ChecksNotGreen("GitHub does not show every required check of this commit as passed yet")
-    return (f"GitHub reports every required check completed with success on exactly this head commit {head}: "
-            f"{', '.join(sorted(str(c['name']) for c in checks))}. Read by the merge host just before this review; read again before any merge.")
+    # Only the policy's own names and this SHA: a run's display name is written by the change under review.
+    lines = [f"- workflow {path}: run on head commit {head}, status completed, conclusion success" for path in sorted(runs)]
+    lines += [f"- commit status {c} on {head}: success" for c in sorted(contexts)]
+    return ("GitHub shows a passed result for this head commit for every CI check that the repository's policy requires, as read "
+            "by the merge host for this review:\n" + "\n".join(lines))
 
 
 def review_pass(db: Session, reviewers: dict, *, diff_fn=None, facts_fn=None, now: datetime | None = None) -> dict | None:

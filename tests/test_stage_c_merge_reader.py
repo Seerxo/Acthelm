@@ -242,9 +242,11 @@ def test_the_reviewers_get_the_results_of_the_checks_and_nobody_is_asked_without
 
     def shows(**changed):
         return reader.review_pass(db, reviewers, diff_fn=read, facts_fn=lambda number: {**facts, **changed})
-    good = facts["checks"][0]
-    for changed in ({"checks": [{**good, "status": "in_progress", "conclusion": None}]}, {"checks": [good, {**good, "conclusion": "failure"}]},
-                    {"checks": []}, {"checks_complete": False}, {"head_sha": "b" * 40}, {"status_problems": ["unknown publisher"]}):
+    first, *others = facts["runs"]
+    for changed in ({"runs": [{**first, "status": "in_progress", "conclusion": None}, *others]}, {"runs": [{**first, "conclusion": "failure"}, *others]},
+                    {"runs": [{**first, "head_sha": "b" * 40}, *others]}, {"runs": [{**first, "event": "push"}, *others]},
+                    {"runs": [{**first, "path": ".github/workflows/other.yml"}, *others]}, {"runs": others}, {"runs": [first, *facts["runs"]]},
+                    {"runs": []}, {"checks_complete": False}, {"head_sha": "b" * 40}, {"status_problems": ["unknown publisher"]}):
         assert set(v for k, v in shows(**changed).items() if k in merge_review.PROVIDERS) == {
             "NOT_ASKED (GitHub does not show every required check of this commit as passed yet)"}, changed
 
@@ -253,7 +255,50 @@ def test_the_reviewers_get_the_results_of_the_checks_and_nobody_is_asked_without
     assert reader.review_pass(db, reviewers, diff_fn=read, facts_fn=unreadable)["codex"].startswith("NO_VERDICT")
     assert asked == [] and merge_review.denial(task, 7, SHA) == "merge_review_missing"      # none of these spent an ask
     assert shows()["codex"] == "APPROVE" and len(asked) == 2 and merge_review.denial(task, 7, SHA) is None
-    assert all(f"completed with success on exactly this head commit {SHA}: {good['name']}." in text for text in asked)
+    assert all(f"- workflow {run['path']}: run on head commit {SHA}, status completed, conclusion success" in text.splitlines()
+               for text in asked for run in facts["runs"])
+
+
+@pytest.mark.parametrize("wrong", [None, {"head_sha": "b" * 40}, {"conclusion": "failure"}, {"status": "in_progress", "conclusion": None},
+                                   {"path": ".github/workflows/other.yml"}, {"event": "push"}, {"head_branch": "task/TASK-9999"}])
+def test_the_evidence_comes_from_githubs_answers_for_this_commit(wrong):
+    """From GitHub's raw answers, through the merge host's reader, to the text: one run that is not a passed run of a required
+    workflow for this commit is enough to ask nobody."""
+    policy, asked = executor.stage_c_merge_gate._policy(), []
+    repo = executor.stage_c_merge_gate.REPOSITORY
+    pr = {"state": "open", "merged": False, "draft": False, "head_sha": SHA, "head_ref": "task/TASK-0070", "head_repo": repo,
+          "base_ref": "main", "merged_by": None, "merged_at": None, "merge_commit": None}
+    runs = [{"path": path, "name": f"name {n}", "head_sha": SHA, "head_branch": "task/TASK-0070", "event": "pull_request", "status": "completed",
+             "conclusion": "success", "run_number": 1, "run_attempt": 1, "updated_at": "2026-12-26T10:00:00Z", "run_repo": repo, "head_repo": repo}
+            for n, path in enumerate(policy["workflows"])]
+    runs[0].update(wrong or {})
+
+    def github(cmd, **kw):
+        asked.append(cmd[4])
+        body = pr if "/pulls/" in cmd[4] else {"total_count": len(runs), "workflow_runs": runs} if "/actions/runs" in cmd[4] else []
+        return SimpleNamespace(returncode=0, stdout=json.dumps(body))
+    facts = executor.read_facts(7, mint_fn=lambda: ("ghs_read_only", FUTURE, BOT), revoke_fn=lambda token: None, run=github)
+    assert any(f"actions/runs?head_sha={SHA}&event=pull_request" in path for path in asked)
+    if wrong:
+        with pytest.raises(merge_review.ChecksNotGreen):
+            reader.green_checks(SHA, facts)
+    else:
+        text = reader.green_checks(SHA, facts)
+        assert all(f"- workflow {r['path']}: run on head commit {SHA}, status completed, conclusion success" in text for r in runs)
+        assert "name 0" not in text                                     # written by the change under review
+        with pytest.raises(merge_review.ChecksNotGreen):
+            reader.green_checks("b" * 40, facts)
+
+
+@pytest.mark.parametrize("state", ["success", "failure", "pending", None])
+def test_a_commit_status_the_policy_requires_must_have_passed(ready, state):
+    policy = {**executor.stage_c_merge_gate._policy(), "required_statuses": ["ci/other"]}
+    facts = {**executor.read_facts(7), "statuses": {"ci/other": state} if state else {}}
+    if state == "success":
+        assert f"- commit status ci/other on {SHA}: success" in reader.green_checks(SHA, facts, policy).splitlines()
+    else:
+        with pytest.raises(merge_review.ChecksNotGreen):
+            reader.green_checks(SHA, facts, policy)
 
 
 def test_an_old_verdict_does_not_end_the_review_pass(ready):

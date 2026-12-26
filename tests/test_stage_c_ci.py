@@ -593,6 +593,8 @@ def test_gh_facts_reads_only_the_configured_workflow_and_trusted_statuses_on_the
                    "checks": [{"name": "test", "status": "completed", "conclusion": "success"},  # latest attempt wins
                               {"name": REQUIRED[0], "status": "completed", "conclusion": "success"},  # latest status wins
                               {"name": REQUIRED[1], "status": "completed", "conclusion": "success"}],
+                   "runs": [{"path": ".github/workflows/ci.yml", "head_sha": SHA, "event": "pull_request",
+                             "status": "completed", "conclusion": "success"}],
                    "statuses": GREEN, "statuses_complete": True, "status_problems": []}
     with pytest.raises(RuntimeError) as e:
         stage_c_ci.gh_facts("o/r", 81, {".github/workflows/ci.yml"}, publisher=PUBLISHER,
