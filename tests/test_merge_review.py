@@ -29,7 +29,7 @@ def _says(verdict, seen=None):
 
 
 def _obtain(task, claude, codex, diff=DIFF):
-    return merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: ("c" * 40, diff), {"claude": claude, "codex": codex}, NOW)
+    return merge_review.obtain(task, 7, HEAD, lambda: "CI green", lambda n, h: ("c" * 40, diff), {"claude": claude, "codex": codex}, NOW)
 
 
 def test_both_providers_must_approve(task):
@@ -78,7 +78,7 @@ def test_no_verdict_records_nothing_and_is_asked_again(task):
     wrong = lambda packet: {"verdict": "APPROVE", "fingerprint": "0" * 64}      # noqa: E731
     assert _obtain(task, down, wrong) == {"claude": "NO_VERDICT (RuntimeError)", "codex": "NO_VERDICT (it approved another change)"}
     assert merge_review.denial(task, 7, HEAD) == "merge_review_missing"
-    merge_review.obtain(task, 7, HEAD, "", lambda n, h: ("c" * 40, DIFF), {p: _says("APPROVE") for p in merge_review.PROVIDERS},
+    merge_review.obtain(task, 7, HEAD, lambda: "", lambda n, h: ("c" * 40, DIFF), {p: _says("APPROVE") for p in merge_review.PROVIDERS},
                         NOW + merge_review.FIRST_WAIT)
     assert merge_review.denial(task, 7, HEAD) is None
 
@@ -108,7 +108,7 @@ MOVED = DIFF.replace("@@ -1 +1 @@", "@@ -9,2 +9,2 @@").replace("--- a/x.py", "in
 def _elsewhere(task, codex, diff, *, pr=8, head="b" * 40, key="TASK-0071"):
     other = SimpleNamespace(**{**vars(task), "key": key})
     asked = []
-    out = merge_review.obtain(other, pr, head, "CI green", lambda n, h: ("c" * 40, diff),
+    out = merge_review.obtain(other, pr, head, lambda: "CI green", lambda n, h: ("c" * 40, diff),
                               {"claude": _says("APPROVE", asked), "codex": codex or _says("APPROVE", asked)}, NOW + timedelta(days=9))
     return out, len(asked), merge_review.denial(other, pr, head)
 
@@ -262,7 +262,7 @@ def test_a_head_whose_review_the_host_did_not_survive_is_never_merged(task, monk
     later, asked = NOW + timedelta(days=30), []
     other = SimpleNamespace(**{**vars(task), "key": "TASK-0071"})
     for t in (task, other):
-        out = merge_review.obtain(t, 7, HEAD, "CI green", lambda n, h: ("c" * 40, DIFF),
+        out = merge_review.obtain(t, 7, HEAD, lambda: "CI green", lambda n, h: ("c" * 40, DIFF),
                                   {p: _says("APPROVE", asked) for p in merge_review.PROVIDERS}, later)
         assert all("a rejection may be" in out[p] for p in merge_review.PROVIDERS) and asked == []
         assert merge_review.denial(t, 7, HEAD) == "merge_review_missing"
@@ -371,7 +371,7 @@ def test_a_pause_between_the_two_reviewers_stops_the_second(task):
     def claude(packet):
         paused.append(1)
         return _says("APPROVE")(packet)
-    out = merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: ("c" * 40, DIFF), {"claude": claude, "codex": _says("APPROVE", asked)},
+    out = merge_review.obtain(task, 7, HEAD, lambda: "CI green", lambda n, h: ("c" * 40, DIFF), {"claude": claude, "codex": _says("APPROVE", asked)},
                               NOW, lambda: bool(paused))
     assert out == {"claude": "APPROVE", "codex": "NOT_ASKED (agents are paused)"} and asked == []
 
@@ -399,7 +399,7 @@ def test_an_ask_that_ended_without_a_verdict_is_asked_again(task, monkeypatch, r
     assert "OSError" in _obtain(task, down, lambda p: {"verdict": "APPROVE", "fingerprint": "0"})["claude"]
     if restart:
         _restart(monkeypatch)
-    out = merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: ("c" * 40, DIFF),
+    out = merge_review.obtain(task, 7, HEAD, lambda: "CI green", lambda n, h: ("c" * 40, DIFF),
                               {p: _says("APPROVE") for p in merge_review.PROVIDERS}, NOW + timedelta(hours=1))
     assert out == {"claude": "APPROVE", "codex": "APPROVE"} and merge_review.denial(task, 7, HEAD) is None
 
@@ -410,7 +410,7 @@ def test_an_answer_without_a_verdict_may_be_a_rejection(task, monkeypatch, answe
     assert "was lost" in _obtain(task, _says("APPROVE"), lambda p: answer)["codex"]
     assert merge_review.interrupted(HEAD) == [(task.key, "codex")]
     _restart(monkeypatch)
-    out = merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: ("c" * 40, DIFF),
+    out = merge_review.obtain(task, 7, HEAD, lambda: "CI green", lambda n, h: ("c" * 40, DIFF),
                               {p: _says("APPROVE") for p in merge_review.PROVIDERS}, NOW + timedelta(hours=1))
     assert "was lost" in out["codex"] and merge_review.denial(task, 7, HEAD)
 
@@ -457,7 +457,7 @@ def test_a_record_nested_too_deep_is_unreadable_not_a_crash(task, tmp_path):
 
 
 def _at(task, minutes, codex):
-    return merge_review.obtain(task, 7, HEAD, "CI green", lambda n, h: ("c" * 40, DIFF),
+    return merge_review.obtain(task, 7, HEAD, lambda: "CI green", lambda n, h: ("c" * 40, DIFF),
                                {"claude": _says("APPROVE"), "codex": codex}, NOW + timedelta(minutes=minutes))["codex"]
 
 
@@ -487,7 +487,7 @@ def test_nothing_is_read_while_nobody_is_due(task):
         raise RuntimeError("x")
     reads = []
     for _ in range(2):
-        merge_review.obtain(task, 7, HEAD, "", lambda n, h: reads.append(1) or ("c" * 40, DIFF), {"claude": down, "codex": down}, NOW)
+        merge_review.obtain(task, 7, HEAD, lambda: "", lambda n, h: reads.append(1) or ("c" * 40, DIFF), {"claude": down, "codex": down}, NOW)
     assert reads == [1]
 
 

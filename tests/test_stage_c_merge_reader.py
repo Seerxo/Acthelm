@@ -26,8 +26,9 @@ def ready(monkeypatch):
     """TASK-0070 waits for the host's review of its PR 7 at SHA; reviews are enabled."""
     monkeypatch.setattr(stage_c_merge_app, "configured", lambda: True)
     monkeypatch.setenv(reader.FLAG, "true")
-    db, task, _ = _ready()
+    db, task, facts = _ready()
     db.commit()
+    monkeypatch.setattr(executor, "read_facts", lambda number, **kw: facts)       # GitHub shows the head's checks green
     return db, task
 
 
@@ -227,6 +228,32 @@ def test_review_pass_reviews_a_ready_head_once(ready, monkeypatch):
     assert reader.review_pass(db, reviewers, diff_fn=read)["codex"] == "APPROVE" and asked == [f"diff of 7 at {SHA}"] * 2
     assert reader.review_pass(db, reviewers, diff_fn=read) is None and len(asked) == 2
     assert merge_review.denial(task, 7, SHA) is None
+
+
+def test_the_reviewers_get_the_results_of_the_checks_and_nobody_is_asked_without_them(ready, monkeypatch):
+    """A promise that CI will be checked is no evidence: the first real task was rejected over it, for good."""
+    db, task = ready
+    facts, asked = executor.read_facts(7), []
+
+    def approve(packet):
+        asked.append(packet["checks"])
+        return {"verdict": "APPROVE", "fingerprint": packet["fingerprint"]}
+    reviewers, read = {p: approve for p in merge_review.PROVIDERS}, lambda number, head: ("e" * 40, "diff")
+
+    def shows(**changed):
+        return reader.review_pass(db, reviewers, diff_fn=read, facts_fn=lambda number: {**facts, **changed})
+    good = facts["checks"][0]
+    for changed in ({"checks": [{**good, "status": "in_progress", "conclusion": None}]}, {"checks": [good, {**good, "conclusion": "failure"}]},
+                    {"checks": []}, {"checks_complete": False}, {"head_sha": "b" * 40}, {"status_problems": ["unknown publisher"]}):
+        assert set(v for k, v in shows(**changed).items() if k in merge_review.PROVIDERS) == {
+            "NOT_ASKED (GitHub does not show every required check of this commit as passed yet)"}, changed
+
+    def unreadable(number):
+        raise RuntimeError("GitHub read failed")
+    assert reader.review_pass(db, reviewers, diff_fn=read, facts_fn=unreadable)["codex"].startswith("NO_VERDICT")
+    assert asked == [] and merge_review.denial(task, 7, SHA) == "merge_review_missing"      # none of these spent an ask
+    assert shows()["codex"] == "APPROVE" and len(asked) == 2 and merge_review.denial(task, 7, SHA) is None
+    assert all(f"completed with success on exactly this head commit {SHA}: {good['name']}." in text for text in asked)
 
 
 def test_an_old_verdict_does_not_end_the_review_pass(ready):

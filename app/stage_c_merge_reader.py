@@ -279,7 +279,18 @@ def read_diff(number: int, head: str, *, mint_fn=None, revoke_fn=None, run=subpr
     return _with_read_token(ask, stage_c_merge_app.DIFF_PERMISSIONS, mint_fn, revoke_fn, run, on_unrevoked)
 
 
-def review_pass(db: Session, reviewers: dict, *, diff_fn=None, now: datetime | None = None) -> dict | None:
+def green_checks(head: str, facts: dict) -> str:
+    """What the reviewers are told about CI: the results GitHub shows for exactly this commit. Raises ChecksNotGreen unless
+    every required one has passed. The merge gate reads them again before the merge."""
+    checks = facts.get("checks") or []
+    if (facts.get("head_sha") != head or facts.get("checks_complete") is not True or not checks or facts.get("status_problems")
+            or any(c.get("status") != "completed" or c.get("conclusion") != "success" for c in checks)):
+        raise merge_review.ChecksNotGreen("GitHub does not show every required check of this commit as passed yet")
+    return (f"GitHub reports every required check completed with success on exactly this head commit {head}: "
+            f"{', '.join(sorted(str(c['name']) for c in checks))}. Read by the merge host just before this review; read again before any merge.")
+
+
+def review_pass(db: Session, reviewers: dict, *, diff_fn=None, facts_fn=None, now: datetime | None = None) -> dict | None:
     """The merge host's own review (merge_review) of ready heads that lack one, the longest untried first, until one got a
     verdict: a head that cannot be reviewed does not hold up the others. Why a head got none, and which rows could not be
     handled, is kept in the ledger. None when no head was tried; otherwise the last one."""
@@ -293,7 +304,10 @@ def review_pass(db: Session, reviewers: dict, *, diff_fn=None, now: datetime | N
         log.error("a rejection is not in the ledger yet (%s)", exc)
     if enabled() and not control.agents_paused(db):
         diff_fn = diff_fn or (lambda number, head: read_diff(number, head, on_unrevoked=_collect(unrevoked)))
-        last = _review_waiting(db, reviewers, diff_fn, now, problems)
+        if facts_fn is None:
+            from app.stage_c_merge_executor import read_facts                       # it imports this module
+            facts_fn = lambda number: read_facts(number, on_unrevoked=_collect(unrevoked))    # noqa: E731
+        last = _review_waiting(db, reviewers, diff_fn, facts_fn, now, problems)
     _reviewed(now, problems)
     _audit_read_tokens(db, unrevoked)
     return last
@@ -306,7 +320,7 @@ def _reviewed(now: datetime | None, problems: list) -> None:
         log.error("the review pass is not recorded (%s)", exc)
 
 
-def _review_waiting(db: Session, reviewers: dict, diff_fn, now, problems: list) -> dict | None:
+def _review_waiting(db: Session, reviewers: dict, diff_fn, facts_fn, now, problems: list) -> dict | None:
     from app import control
 
     def unusable(key: str, exc: Exception) -> None:
@@ -333,7 +347,6 @@ def _review_waiting(db: Session, reviewers: dict, diff_fn, now, problems: list) 
     for _, task_id, key, head, number in sorted(waiting, key=lambda w: w[:2]):
         if control.agents_paused(db):                            # an earlier review took minutes: a pause starts no other one
             break
-        checks = "CI success is verified on GitHub for this exact commit before any merge."
         try:
             task = db.get(models.Task, task_id, populate_existing=True)     # an earlier review took minutes: review what it says now
             if ready_head(task) != head or _number(task) != number:
@@ -345,7 +358,7 @@ def _review_waiting(db: Session, reviewers: dict, diff_fn, now, problems: list) 
             had = set()
             try:
                 had = {p for p in merge_review.PROVIDERS if merge_authority.read_review(key, head, p)}
-                out = merge_review.obtain(asked, number, head, checks, diff_fn, reviewers, _now(now), paused)
+                out = merge_review.obtain(asked, number, head, lambda: green_checks(head, facts_fn(number)), diff_fn, reviewers, _now(now), paused)
             except Exception as exc:  # noqa: BLE001 - this head has no review yet; the next one is still tried
                 log.warning("no review for %s (%s)", key, type(exc).__name__)
                 out = {p: f"NO_VERDICT (the change could not be read or recorded: {type(exc).__name__})" for p in merge_review.PROVIDERS}

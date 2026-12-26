@@ -416,7 +416,7 @@ def test_malformed_rows(host, monkeypatch, tmp_path):
     _drop_reviews(tmp_path)
     reviewers = {p: lambda packet: {"verdict": "APPROVE", "fingerprint": packet["fingerprint"]} for p in merge_review.PROVIDERS}
     read = lambda n, h: ("e" * 40, "diff")                                                                 # noqa: E731
-    assert reader.review_pass(db, reviewers, diff_fn=read)["task"] == "TASK-0070"
+    assert reader.review_pass(db, reviewers, diff_fn=read, facts_fn=gh.read)["task"] == "TASK-0070"
     shown = [i["title"].split(": the merge")[0] for i in _shown(db) if i["kind"] == "merge_host"]
     assert len(shown) == reader.MAX_PROBLEMS + 2 and f"{99 - reader.MAX_PROBLEMS} more" in shown and shown[-1] == "TASK-0001"
     db.query(models.ControlState).filter(models.ControlState.key.like("%:%:%")).delete()
