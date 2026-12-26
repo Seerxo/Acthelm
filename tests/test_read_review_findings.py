@@ -498,6 +498,7 @@ def test_audit_recovery_record(reader, tmp_path, capsys):
     assert "record 2: audit recovery does not bind" in capsys.readouterr().err
 
 
+@pytest.mark.skipif(not Path("/usr/bin/ssh-keygen").exists(), reason="ssh-keygen not installed")   # the Stage C checks image
 def test_audit_recovery_needs_the_founder_signature(tmp_path, capsys, monkeypatch):
     """A copied log is untrusted: a recovery that binds the preceding bytes still needs the founder's SSH signature
     (real ssh-keygen; only `openssl version` is stubbed)."""
