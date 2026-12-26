@@ -77,11 +77,11 @@ def submit(db: Session, job: str, title: str, thumb: str, history: list[dict]) -
                   "without misleading.",
         description="Package and recent history (internal data):\n" + json.dumps(package, ensure_ascii=False),
         success_criteria=f"Evidence contains exactly one of '{APPROVE}' or '{REVISE}'. "
-                         f"Use '{APPROVE}' when the package is distinct from recent packages and "
-                         f"clickable without misleading; the video may then be uploaded. Use '{REVISE}' "
-                         "when it repeats a recent pattern or is misleading; the video is held until "
-                         "the package is changed. On REVISE, "
-                         "evidence names the repeated pattern and gives three alternative "
+                         f"Use '{APPROVE}' only when the package is distinct from the recent packages, likely "
+                         "to earn a click and not misleading; the video may then be uploaded. "
+                         f"Use '{REVISE}' in every other case; the video is held until the package is changed. "
+                         "On REVISE, evidence names each reason that applies (the recent pattern it repeats, "
+                         "what is misleading, or why it is unlikely to earn a click) and gives three alternative "
                          "thumbnail texts (1-3 words) and one alternative title (max 72 chars).",
         status=enums.TaskStatus.READY, priority=enums.Priority.P2, risk_level=enums.RiskLevel.LOW,
         assigned_agent_id=research.id, business_unit_id=unit.id if unit else None,

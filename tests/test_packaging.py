@@ -55,6 +55,17 @@ def test_new_package_opens_one_autonomous_review_task_per_version():
     assert c["task"] != a["task"]  # a regenerated package gets its own review
 
 
+def test_the_review_task_has_a_verdict_for_every_package():
+    """APPROVE needs all three properties and REVISE covers every other case, with a reason that need not be a repetition."""
+    db = _db()
+    packaging.submit(db, "2026-10-01-titanic", "Titanic's Last Night", "ICE AHEAD", HISTORY)
+    text = db.execute(select(models.Task)).scalar_one().success_criteria
+    approve, rest = text.split(f"Use '{packaging.APPROVE}' only when ")[1].split(f"Use '{packaging.REVISE}' ")
+    assert all(p in approve for p in ("distinct from the recent packages", "likely to earn a click", "not misleading"))
+    assert rest.startswith("in every other case")
+    assert all(p in rest for p in ("each reason that applies", "pattern it repeats", "what is misleading", "unlikely to earn a click"))
+
+
 def test_a_cancelled_review_is_final_not_pending_forever():
     # PENDING makes youtube-auto's gate wait (exit 75) and poll again in 15 min without spending an attempt; a
     # cancelled review used to report PENDING on every gate poll, so the job never ended.
