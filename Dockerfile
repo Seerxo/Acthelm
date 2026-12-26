@@ -49,8 +49,10 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-pro
 # The unattended worker (app/worker.py): control plane only. Same code plus git and gh for
 # Stage C publishing. No model CLI: those run in company-reasoner (the `reasoner` stage), so
 # the container holding DATABASE_URL and the GitHub token cannot start a model at all.
+# openssh-client: this image also runs the Stage C checks (scripts/company-coder-launch), and the signature tests need the
+# real ssh-keygen.
 FROM api AS worker
-RUN apt-get update && apt-get install -y --no-install-recommends git gh \
+RUN apt-get update && apt-get install -y --no-install-recommends git gh openssh-client \
     && rm -rf /var/lib/apt/lists/*
 # Non-root: nothing in this container may touch the image or other containers.
 RUN useradd --create-home --uid 10001 worker
