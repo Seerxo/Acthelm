@@ -532,4 +532,6 @@ def gh_facts(repository: str, number: int, workflows: set[str], *, publisher: di
             "merged_at": pr.get("merged_at") if pr["merged"] else None,
             "ci_completed_at": max(completed).isoformat() if timed_green else None,
             "checks_complete": actions_complete and statuses_complete,
+            # GitHub's own fields of the latest run of each required workflow, for a caller that checks them itself.
+            "runs": [{k: r[k] for k in ("path", "head_sha", "event", "status", "conclusion")} for r in latest.values()],
             **{k: v for k, v in statuses.items() if k != "status_ids"}}

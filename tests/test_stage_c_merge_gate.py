@@ -56,6 +56,8 @@ def _ready(engine=None):
         "pr": f"https://github.com/{REPO}/pull/7"})
     facts = {"state": "open", "merged": False, "draft": False, "head_sha": SHA,
              "head_ref": "task/TASK-0070", "head_repo": REPO, "base_ref": "main",
+             "runs": [{"path": path, "head_sha": SHA, "event": "pull_request", "status": "completed",
+                       "conclusion": "success"} for path in stage_c_merge_gate._policy()["workflows"]],
              "checks_complete": True, "statuses": dict(GREEN_STATUSES), "statuses_complete": True, "status_problems": [], "checks": OK}
     assert ingest_ci(db, task, facts, repository=REPO,
                              tracked_branch="main")["outcome"] == "READY_TO_MERGE"
