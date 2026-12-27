@@ -153,12 +153,29 @@ No LLM decides whether time has passed or work exists.
 |---|---|---|
 | A | observe + report | done (watchdog, brief, Desk) |
 | **B** | **automatic low-risk tasks, no tools, empty scratch dir** | **this change** |
+| **B, web research** | **a research task with `context.web_search: true`: the provider's hosted search and nothing else (§7a)** | **founder decision 2026-12-27** |
 | C | reversible engineering in an isolated worktree, `workspace-write`, per-repo lock | next |
 | D | selected production workflows behind approval gates | later |
 
 Stage B gate, enforced in `_eligible`: `context.autonomous == true`, `risk_level = LOW`,
 `approval_required = false`, agent enabled, business unit active, dependencies done.
 Existing tasks are not opted in, so turning the worker on changes nothing about them.
+
+### 7a. Web research
+
+An agent without tools cannot check a current fact, so a task may set `context.web_search: true`. The worker accepts it
+only for an agent whose registry contract lists `web_search` (today: `research`), and never for a code task or one that
+carries external input; such a task is skipped as `web_search_not_allowed`.
+
+- **One tool.** Claude runs with `--tools WebSearch --allowed-tools WebSearch`: no page fetch, shell or file. Codex is not
+  used for these runs. The search runs at the provider, so the egress allowlist is unchanged.
+- **Less to leak.** A page can carry instructions and a query can carry data out. The run therefore gets only its own task
+  and agent, not decisions, notes, earlier runs or measurements. Whoever writes the task must keep private data out of it.
+- **No side effects.** Its learning candidates are not stored and its task proposals are not opened; they stay on the run.
+- **Evidence.** A result without at least one search counted by the CLI and one source URL is sent back.
+
+Remaining risks: a page can still mislead the text of the answer, a URL is not proof that the page says so, and the
+one-line result can appear, as data, in the context of later tasks in the same project. The founder reviews the result.
 
 ## 8. Memory lifecycle
 
