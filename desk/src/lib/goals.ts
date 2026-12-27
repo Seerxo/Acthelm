@@ -61,8 +61,13 @@ export function warnings(f: GoalForm): string[] {
   const from = readNumber(f.baseline), to = readNumber(f.target)
   const unread = (what: string, text: string) => `${what} ${text.trim() ? `“${text.trim()}” cannot be read as a number` : "is empty"}. Write it like 39.98 or 12,400.`
   return [...(from === null ? [unread("The start value", f.baseline)] : []), ...(to === null ? [unread("The target", f.target)] : []),
-    ...[f.baseline, f.target].filter(unclear).map(t => `“${t.trim()}” is read as ${readNumber(t)}. Write it like 39.98 or 12,400 if that is not meant.`),
     ...(from !== null && from === to ? ["The start value and the target are the same."] : [])]
+}
+
+/** The hint under a number: how the API reads it. Nothing for a newly typed unclear one, which the API refuses. */
+export function readAs(text: string, stored: string | null): string {
+  const n = readNumber(text)
+  return text.trim() === "" || n === null || (unclear(text) && text.trim() !== stored?.trim()) ? "" : `Read as ${n}`
 }
 
 /** What the API would refuse, in the founder's words; null = it can be sent. */

@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import type { Goal, Unit } from "./api.ts"
-import { blocked, effect, goalBody, goalForm, NO_SERIES, readNumber, seriesOptions, standing, unclear, warnings } from "./goals.ts"
+import { blocked, effect, goalBody, goalForm, NO_SERIES, readAs, readNumber, seriesOptions, standing, unclear, warnings } from "./goals.ts"
 
 const goal = (over: Partial<Goal> = {}): Goal => ({ id: 5, title: "Grow MRR", description: null, metric: "Polar MRR (USD)", baseline: "39.98", target: "200",
   deadline: "2026-12-31T23:59:59+00:00", priority: "P1", status: "ACTIVE", project: "seerxo-api", issues: [], open_tasks: 1,
@@ -59,7 +59,10 @@ test("a comma that groups no thousands is refused when it is entered; a stored o
   const old = goal({ target: "39,98" }), edited = { ...goalForm(old), title: "Another title" }
   assert.equal(blocked(edited, old), null)
   assert.deepEqual(goalBody(edited, old), { title: "Another title" })
-  assert.match(warnings(goalForm(old))[0], /“39,98” is read as 3998/)
+  assert.deepEqual(warnings(goalForm(old)), [])                         // it is evaluated: the form must not call it broken
+  assert.equal(readAs("39,98", old.target), "Read as 3998")
+  assert.equal(readAs("39,98", "200"), "")                              // the API refuses it, so it is read as nothing
+  assert.equal(readAs("12,400", null), "Read as 12400")
   assert.match(warnings({ ...goalForm(goal()), target: "39.98" })[0], /the same/)
   assert.deepEqual(warnings(goalForm(unmeasured)), [])                   // words are fine for a goal nothing measures
 })
