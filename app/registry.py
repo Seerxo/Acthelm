@@ -177,9 +177,6 @@ def validate(specs: dict[str, AgentSpec], known_business_units: set[str] | None 
             problems.append(f"{key}: no deterministic work_check")
         if any(t.get("type") == "schedule" for t in s.triggers) and not s.work_check:
             problems.append(f"{key}: scheduled without a deterministic work_check")
-        web_turns = s.budget.get("max_web_turns_per_run")
-        if web_turns is not None and not (type(web_turns) is int and 0 < web_turns <= 20 and "web_search" in s.allowed_tools):
-            problems.append(f"{key}: max_web_turns_per_run must be 1-20 and needs the web_search tool")
         if s.daily_budget > 0 or not s.budget.get("existing_access_only"):
             problems.append(
                 f"{key}: zero-cost mode requires daily_usd=0 and existing_access_only=true"

@@ -166,4 +166,4 @@ agents:
     herdr:
       workflow: research
     budget: {daily_usd: 0.00, existing_access_only: true, max_concurrent_tasks: 1,
-             max_runs_per_day: 10, max_web_turns_per_run: 20}   # a web run: every search is a turn
+             max_runs_per_day: 10}

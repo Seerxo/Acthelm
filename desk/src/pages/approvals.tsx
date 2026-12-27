@@ -16,7 +16,8 @@ import { Button } from "@/components/ui/button"
 
 const KIND: Record<string, string> = {
   SEV0: "SEV0 incident", SECURITY: "Security", SEV1: "SEV1 incident", STOPPED: "Stopped", APPROVAL: "Decision",
-  BLOCKED_P0: "Blocked P0 work", BLOCKED_P1: "Blocked P1 work", PROVIDER: "Agent provider", OTHER: "Note",
+  BLOCKED_P0: "Blocked P0 work", BLOCKED_P1: "Blocked P1 work", MERGE: "Merge",
+  PROVIDER: "Agent provider", OTHER: "Note",
 }
 const LEVEL: Record<string, Tone> = { critical: "danger", warning: "warning", info: "info" }
 

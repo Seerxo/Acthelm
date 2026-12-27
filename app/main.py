@@ -1470,9 +1470,13 @@ def resolve_incident(key: str, body: schemas.IncidentResolve,
     written into learning memory rather than dying inside the incident row.
     """
     inc = _by_key(db, models.Incident, key)
+    db.refresh(inc, with_for_update=True)        # two requests at once: the second sees the first one's answer
     if inc.status == enums.IncidentStatus.RESOLVED:
+        db.rollback()
         raise HTTPException(409, f"{key} is already resolved")
     who = approval_identity.principal_of(request)  # `body.resolved_by` is untrusted metadata
+    # Typed by a person: redacted before it reaches the incident, the learning, the audit row or the event.
+    body = body.model_copy(update={k: redact(v) for k in ("root_cause", "resolution", "learning") if (v := getattr(body, k))})
     before = audit.snapshot(inc)
     inc.root_cause = body.root_cause
     inc.resolution = body.resolution

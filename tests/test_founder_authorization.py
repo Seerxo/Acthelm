@@ -143,6 +143,41 @@ def test_incident_resolution_creates_a_candidate_and_records_the_real_caller(env
         assert a.actor == "operator:local" and a.after["client_claimed_resolved_by"] == "founder"
 
 
+def test_only_the_verified_founder_resolves_an_incident_on_the_desk_host(env, monkeypatch):
+    # Break caught: the Desk offered "Resolve incident" and its own host answered 403 to the founder.
+    engine, _ = env
+    body = {"root_cause": "disk was full of logs", "resolution": "rotated the logs"}
+    def status():
+        with Session(engine) as s:
+            return s.scalar(select(models.Incident.status).where(models.Incident.key == "INC-0001"))
+    for mode in ("log", "enforce"):
+        monkeypatch.setenv("API_AUTH_MODE", mode)
+        for headers in ({}, _bearer(DESK), {"Cf-Access-Jwt-Assertion": "garbage"}):
+            assert _founder().post("/incidents/INC-0001/resolve", json=body, headers=headers).status_code in (401, 403), (mode, headers)
+        monkeypatch.setenv("API_AUTH_MODE", mode)
+        assert _c().post("/incidents/INC-0001/resolve", json=body).status_code in (401, 403), mode     # another host: ENFORCE_ALWAYS
+    assert status() != enums.IncidentStatus.RESOLVED
+    assert _founder().post("/incidents/INC-0001/resolve", json=body, headers=ASSERT).status_code == 200
+    assert status() == enums.IncidentStatus.RESOLVED
+    assert _founder().post("/incidents/INC-0001/resolve", json=body, headers=ASSERT).status_code == 409      # recorded once
+    with Session(engine) as s:
+        assert s.scalar(select(models.AuditLog.actor).where(models.AuditLog.action == "incident.resolve")) == FID
+
+
+def test_an_incident_text_is_trimmed_bounded_and_stored_without_secrets(env):
+    engine, _ = env
+    secret = "ghp_" + "a1B2" * 9
+    url, good = "/incidents/INC-0001/resolve", {"root_cause": f"token {secret} leaked", "resolution": "rotated the token"}
+    for bad in ({"root_cause": " " * 12}, {"resolution": "  short   \n"}, {"resolution": "x" * 4001}, {"learning": "x" * 4001}):
+        assert _founder().post(url, json={**good, **bad}, headers=ASSERT).status_code == 422, bad
+    assert _founder().post(url, json={**good, "resolution": f" rotated {secret} ", "learning": f"  never log {secret} "}, headers=ASSERT).status_code == 200
+    with Session(engine) as s:
+        inc = s.scalar(select(models.Incident).where(models.Incident.key == "INC-0001"))
+        rows = [inc.root_cause, inc.resolution, inc.learning, *s.execute(select(models.Learning.lesson, models.Learning.evidence)).all(),
+                *s.execute(select(models.AuditLog.reason, models.AuditLog.after)).all(), *s.scalars(select(models.Event.payload)).all()]
+        assert inc.resolution.startswith("rotated") and inc.learning.startswith("never") and secret not in repr(rows)
+
+
 def test_no_code_path_writes_approved_learning_except_the_founder_route():
     """Static guard: a new Learning() must say its status, and APPROVED is assigned in exactly one place."""
     approved, unsafe = [], []

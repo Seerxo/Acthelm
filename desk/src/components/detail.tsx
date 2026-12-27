@@ -21,7 +21,7 @@ import {
 import { ErrorBoundary } from "@/components/error-boundary"
 import { MergePanel } from "@/pages/merge"
 import { checkAgentDetail, checkTaskDetail } from "@/lib/validate"
-import { canOfferReady, isCodeWrite, readyNote } from "@/lib/ready"
+import { canOfferReady, isCodeWrite, mayCodeAgain, readyNote } from "@/lib/ready"
 import { AuthorizeStageC, MarkReady } from "@/components/controls"
 import { taskPipeline, type StepState } from "@/lib/pipeline"
 import { deliverableItems } from "@/lib/deliverable"
@@ -160,7 +160,7 @@ function StandsNow({ t }: { t: TaskDetail }) {
             </>}
             {canOfferReady(t) && <MarkReady taskKey={t.key} status={t.status} codeWrite={isCodeWrite(t)} note={readyNote(t)} />}
             {s.founder.includes("follow-up") && <Button size="sm" variant="outline" className="h-9" onClick={() => { open(null); compose(true) }}>New follow-up task</Button>}
-            {(t.context as { write?: unknown } | null)?.write === true && !["DONE", "CANCELLED"].includes(t.status) && <AuthorizeStageC task={t} />}
+            {mayCodeAgain(t) && <AuthorizeStageC task={t} />}
           </div>
           <p className="text-[11px] text-muted-foreground">Closing or cancelling a task is not available in the Desk yet.</p>
         </div>
