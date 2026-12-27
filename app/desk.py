@@ -101,7 +101,7 @@ def _context_view(task: models.Task) -> dict | None:
     context = task.context
     if not isinstance(context, dict):
         return None
-    view = {k: _scalar(context[k]) for k in ("write", "autonomous", "source") if k in context}
+    view = {k: _scalar(context[k]) for k in ("write", "autonomous", "source", "web_question") if k in context}
     imp = context.get("improvement")
     if isinstance(imp, dict):
         history = imp.get("history") if isinstance(imp.get("history"), list) else []

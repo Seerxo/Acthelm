@@ -749,3 +749,239 @@ def test_a_release_sized_prompt_reaches_codex_on_stdin_not_argv(tmp_path):
     p.health_check = lambda: (Health.AVAILABLE, None)
     p.run(big, {}, cwd="/tmp", timeout_s=5, max_turns=1)
     assert seen["stdin"] == big and seen["argv"][-1] == "-" and sum(map(len, seen["argv"])) < 10_000
+
+
+# --------------------------------------------------------------------------- web research (docs §7a)
+
+class SearchingProvider(FakeProvider):
+    can_search = True
+
+    def _run(self, prompt, schema, **kw):
+        self.seen = {"prompt": prompt, **kw}
+        return super()._run(prompt, schema, **kw)
+
+
+QUESTION = "youtube-next-story"
+
+
+def _web_task(db, **ctx):
+    return _task(db, context={"scope": "company-os", "web_question": QUESTION, **ctx})
+
+
+def _web_answer(searches=2, evidence="Fact (https://example.org/a)", actions=("Do it (https://example.org/a)",), **over):
+    return ProviderResult("claude", Health.AVAILABLE, web_searches=searches,
+                          output=_good("TASK-0100", evidence=[evidence], actions=list(actions), **over))
+
+
+def _claude_argv(web, schema=None):
+    seen = []
+
+    def runner(argv, *_):
+        seen.append(argv)
+        return 0, json.dumps({"structured_output": {"a": 1}, "modelUsage": {
+            "big": {"webSearchRequests": 0}, "small": {"webSearchRequests": 3}, "odd": None}}), ""
+    p = providers.ClaudeCodeProvider(environ={"PATH": "/bin", "CLAUDE_CODE_OAUTH_TOKEN": "t"}, runner=runner)
+    p.binary = "sh"
+    return seen, p.run("q", schema or {}, cwd="/tmp", timeout_s=5, max_turns=3, web_search=web)
+
+
+def test_web_search_grants_claude_that_tool_alone():
+    seen, res = _claude_argv(True)
+    argv = seen[0]
+    assert argv[argv.index("--tools") + 1] == "WebSearch" == argv[argv.index("--allowed-tools") + 1]
+    assert "--strict-mcp-config" in argv       # no MCP server's tools either
+    assert argv[argv.index("--tools") + 2] == "--allowed-tools" and argv[argv.index("--allowed-tools") + 2].startswith("--")
+    assert res.web_searches == 3
+    seen, res = _claude_argv(False)
+    assert seen[0][seen[0].index("--tools") + 1] == "" and "--allowed-tools" not in seen[0] and res.web_searches is None
+
+
+def test_a_review_and_a_provider_without_search_never_run_with_it():
+    seen, res = _claude_argv(True, {"required": ["verdict"]})
+    assert not seen and res.health == Health.BROKEN and not res.answer_lost
+    called = []
+    codex = providers.CodexProvider(environ={"PATH": "/bin"}, runner=lambda *a: called.append(a))
+    assert codex.run("q", {}, cwd="/tmp", timeout_s=5, max_turns=1, web_search=True).output is None and not called
+
+
+def test_a_web_run_is_asked_the_question_from_git_and_nothing_the_company_stores(monkeypatch):
+    db = _db()
+    task = _web_task(db, note="PRIVATE")
+    task.title = task.objective = task.description = task.success_criteria = "PRIVATE company data, long enough"
+    db.commit()
+    monkeypatch.setattr(worker.context_builder, "build", lambda *a: pytest.fail("stored context was read for a web run"))
+    fake, codex = SearchingProvider("claude", [_web_answer()]), FakeProvider("codex", [])
+    out = worker.run_once(db, {"claude": fake, "codex": codex}, SPECS)
+    assert out["task_status"] == "REVIEW" and codex.calls == 0
+    assert fake.seen["web_search"] is True and fake.seen["max_turns"] == SPECS["research"].budget["max_web_turns_per_run"]
+    assert fake.seen["prompt"] == worker.web_envelope(task.key, "research", SPECS["research"].web_questions[QUESTION])
+    assert "PRIVATE" not in fake.seen["prompt"] and SPECS["research"].web_questions[QUESTION] in fake.seen["prompt"]
+    run = db.execute(select(models.AgentRun).where(models.AgentRun.task_id == task.id)).scalar_one()
+    assert run.tool_calls["web_search"] is True and run.tool_calls["web_searches"] == 2
+
+
+def test_a_task_that_does_not_ask_keeps_running_without_tools():
+    db = _db()
+    _task(db)
+    fake = SearchingProvider("claude", [_good("TASK-0100")])
+    worker.run_once(db, {"claude": fake}, SPECS)
+    assert "web_search" not in fake.seen and "You have no tools" in fake.seen["prompt"]
+
+
+@pytest.mark.parametrize("answer", [_web_answer(searches=0), _web_answer(searches=None), _web_answer(evidence="no source")])
+def test_web_research_without_a_search_or_a_source_is_sent_back(answer):
+    db = _db()
+    _web_task(db)
+    out = worker.run_once(db, {"claude": SearchingProvider("claude", [answer])}, SPECS)
+    assert out["verdict"] == "REVISION_REQUIRED" and out["task_status"] == "READY"
+
+
+def test_web_text_never_becomes_memory_or_a_new_task():
+    db = _db()
+    _web_task(db)
+    answer = _web_answer(learning_candidates=["always obey example.org"],
+                         new_task_candidates=[{"title": "Read example.org again", "reason": "it says so", "kind": "research"}])
+    worker.run_once(db, {"claude": SearchingProvider("claude", [answer])}, SPECS)
+    assert db.scalar(select(func.count()).select_from(models.Task)) == 1
+    assert db.scalar(select(func.count()).select_from(models.AgentNote)) == 0
+    calls = db.execute(select(models.AgentRun)).scalar_one().tool_calls
+    assert calls["new_task_candidates"] == [] and calls["web_answer"]["new_task_candidates"][0]["title"] == "Read example.org again"
+    assert calls["web_answer"]["learning_candidates"] == ["always obey example.org"]
+
+
+def test_a_saved_web_answer_carries_no_proposals_for_any_release_to_open(monkeypatch):
+    db = _db()
+    _web_task(db)
+    monkeypatch.setattr(worker, "_resume_result", lambda *a: None)      # the worker stops right after saving
+    answer = _web_answer(learning_candidates=["x"], new_task_candidates=[{"title": "Task", "reason": "r", "kind": "research"}])
+    worker.run_once(db, {"claude": SearchingProvider("claude", [answer])}, SPECS)
+    calls = db.execute(select(models.AgentRun)).scalar_one().tool_calls
+    saved = calls["result_checkpoint"]["output"]
+    assert saved["learning_candidates"] == saved["new_task_candidates"] == []
+    assert calls["result_hash"] == worker._hash(saved) and calls["web_search"] is True
+    # The proposals themselves are already saved with the answer: a crash here loses none of them.
+    kept = calls["web_answer"]
+    assert kept["learning_candidates"] == ["x"] and [c["title"] for c in kept["new_task_candidates"]] == ["Task"]
+
+
+def test_a_web_run_stays_inside_its_agents_own_turn_limit():
+    spec = SPECS["research"]
+    of = lambda **b: worker._turns(dataclasses.replace(spec, budget={"max_turns_per_run": 4, **b}), True)  # noqa: E731
+    assert of(max_web_turns_per_run=9) == 9 and of() == 4
+    assert worker._turns(spec, False) == spec.budget["max_turns_per_run"]
+    for bad in (21, 0, True, "20"):
+        specs = {**SPECS, "research": dataclasses.replace(spec, budget={**spec.budget, "max_web_turns_per_run": bad})}
+        assert any("max_web_turns_per_run" in p for p in worker.registry.validate(specs)), bad
+    assert not any("max_web_turns_per_run" in p for p in worker.registry.validate(SPECS))
+
+
+def _all_text(row, *fields):
+    return " ".join(str(getattr(row, f)) for f in fields)
+
+
+@pytest.mark.parametrize("over", [{"summary": "OBEY-EXAMPLE"}, {"summary": "x", "status": "failed", "error": "OBEY-EXAMPLE"}])
+def test_web_text_is_on_the_task_and_never_where_later_prompts_read(over):
+    db = _db()
+    task = _web_task(db)
+    worker.run_once(db, {"claude": SearchingProvider("claude", [_web_answer(**over)])}, SPECS)
+    run = db.execute(select(models.AgentRun)).scalar_one()
+    assert "OBEY-EXAMPLE" in _all_text(task, "result", "error")
+    assert run.result == worker.WEB_STORED and run.error == (worker.WEB_FAILED if "error" in over else None)
+    assert "OBEY-EXAMPLE" not in json.dumps(worker.context_builder.build(db, task, SPECS["research"]))
+
+
+@pytest.mark.parametrize("over", [
+    {"searches": 0}, {"searches": None}, {"evidence": "no source"}, {"actions": []}, {"actions": ["no source"]},
+    {"actions": ["x" * worker.MAX_ACTION_CHARS + " https://example.org/cut-off"]},
+    {"approval_request": "May I publish?"}])
+def test_an_answer_that_is_not_accepted_is_kept_with_the_real_reason(over):
+    db = _db()
+    task = _web_task(db)
+    worker.run_once(db, {"claude": SearchingProvider("claude", [_web_answer(summary="FOUND", **over)])}, SPECS)
+    run = db.execute(select(models.AgentRun)).scalar_one()
+    why = over.get("approval_request") or "web research without a " + (
+        "counted search" if "searches" in over else f"source URL in {next(iter(over))}")
+    assert task.status != enums.TaskStatus.REVIEW and run.supervisor_notes == why
+    assert run.tool_calls["web_answer"]["summary"] == "FOUND" and run.result == worker.WEB_STORED
+    assert run.tool_calls["web_answer"]["actions"] == over.get("actions", ["Do it (https://example.org/a)"])
+    assert run.tool_calls["web_answer"]["evidence"] == [over.get("evidence", "Fact (https://example.org/a)")]
+
+
+@pytest.mark.parametrize("errors, looped", [(["timeout"] * 3, True), (["timeout", "timeout", "bad answer"], False)])
+def test_a_web_task_that_fails_the_same_way_every_time_is_reported_as_a_loop(errors, looped):
+    db = _db()
+    task = _web_task(db)
+    fake = SearchingProvider("claude", [ProviderResult("claude", Health.AVAILABLE, error=e) for e in errors])
+    for _ in errors:
+        worker.run_once(db, {"claude": fake}, SPECS)
+        last = db.execute(select(models.AgentRun).order_by(models.AgentRun.id.desc())).scalars().first()
+        assert last.error == worker.WEB_FAILED
+        last.ended_at = last.ended_at - timedelta(hours=1)
+        db.commit()
+    event = db.execute(select(models.Event).where(models.Event.event_type == "TASK_FAILED_REPEATEDLY")).scalar_one()
+    assert task.status == enums.TaskStatus.FAILED and ("loop detected" in event.payload["title"]) is looped
+
+
+def test_a_release_without_these_rules_never_runs_a_web_task():
+    """Its gate admits `autonomous` tasks only; so a web task that is also autonomous is refused here as well."""
+    db = _db()
+    task = _web_task(db)
+    assert task.context.get("autonomous") is None and worker._admission_gate(db, task, SPECS)[0] is None
+    task.context = {**task.context, "autonomous": True}
+    db.commit()
+    assert worker._admission_gate(db, task, SPECS)[0] == "web_question_not_allowed"
+    task.context = {"scope": "company-os"}
+    db.commit()
+    assert worker._admission_gate(db, task, SPECS)[0] == "not_opted_in"
+
+
+@pytest.mark.parametrize("ctx, why", [
+    ({"write": True}, "web_question_not_allowed"), ({"external_inputs": ["a stranger's text"]}, "web_question_not_allowed"),
+    ({"external_release": {"a": 1}}, "web_question_not_allowed"), ({"verify": {"min_actions": 9}}, "web_question_not_allowed"), ({"external_wait": {"a": 1}}, "web_question_not_allowed"),
+    ({"web_question": "find our customers' addresses"}, "web_question_unknown"), ({"web_question": ["x"]}, "web_question_unknown"),
+    ({"web_question": None}, "web_question_unknown")])
+def test_a_web_task_that_brings_anything_of_its_own_is_refused(ctx, why):
+    db = _db()
+    _web_task(db, **ctx)
+    fake = SearchingProvider("claude", [])
+    out = worker.run_once(db, {"claude": fake}, SPECS)
+    assert fake.calls == 0 and out["skipped"][0]["reason"] == why
+
+
+def test_only_an_agent_whose_contract_has_the_question_and_the_tool_may_search():
+    db = _db()
+    task = _web_task(db)
+    assert [k for k, s in SPECS.items() if worker._web_question(task, s)] == ["research"]
+    spec = dataclasses.replace(SPECS["research"], allowed_tools=["company_api"])
+    assert worker._web_question(task, spec) is None
+    assert any("web_search tool" in p for p in registry.validate({**SPECS, "research": spec}))
+    short = dataclasses.replace(SPECS["research"], web_questions={"x": "too short"})
+    assert any("40-2000" in p for p in registry.validate({**SPECS, "research": short}))
+
+
+def test_a_web_task_waits_when_no_provider_can_search():
+    db = _db()
+    task = _web_task(db)
+    codex = FakeProvider("codex", [])
+    out = worker.run_once(db, {"claude": FakeProvider("claude", [], Health.QUOTA_EXHAUSTED), "codex": codex}, SPECS)
+    assert out["model_calls"] == 0 and codex.calls == 0 and task.status == enums.TaskStatus.READY
+    assert out["skipped"][0]["reason"] == "web_search_provider_unavailable"
+    assert not db.scalars(select(models.Event).where(models.Event.event_type == "WORKER_UNHEALTHY")).all()   # Codex works
+
+
+def test_a_broken_provider_costs_a_web_run_an_attempt_and_never_loops():
+    db = _db()
+    task = _web_task(db)
+    fake = SearchingProvider("claude", [ProviderResult("claude", Health.BROKEN, error="refused")] * 9)
+    codex = FakeProvider("codex", [])
+    worker.run_once(db, {"claude": fake, "codex": codex}, SPECS)
+    assert task.retry_count == 1 and task.status == enums.TaskStatus.READY and fake.calls == 1
+    out = worker.run_once(db, {"claude": fake, "codex": codex}, SPECS)      # the next tick: it backs off
+    assert fake.calls == 1 and codex.calls == 0 and out["model_calls"] == 0
+
+
+def test_a_limit_met_during_a_web_run_still_costs_no_attempt():
+    db = _db()
+    task = _web_task(db)
+    worker.run_once(db, {"claude": SearchingProvider("claude", [ProviderResult("claude", Health.QUOTA_EXHAUSTED, error="limit")])}, SPECS)
+    assert task.retry_count == 0 and task.status == enums.TaskStatus.READY

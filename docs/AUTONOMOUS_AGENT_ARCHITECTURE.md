@@ -153,12 +153,40 @@ No LLM decides whether time has passed or work exists.
 |---|---|---|
 | A | observe + report | done (watchdog, brief, Desk) |
 | **B** | **automatic low-risk tasks, no tools, empty scratch dir** | **this change** |
+| **B, web research** | **a task that names a question from the agent's contract: the provider's hosted search and nothing else (§7a)** | **founder decision 2026-12-27** |
 | C | reversible engineering in an isolated worktree, `workspace-write`, per-repo lock | next |
 | D | selected production workflows behind approval gates | later |
 
-Stage B gate, enforced in `_eligible`: `context.autonomous == true`, `risk_level = LOW`,
+Stage B gate, enforced in `_eligible`: `context.autonomous == true` (or a web question, §7a), `risk_level = LOW`,
 `approval_required = false`, agent enabled, business unit active, dependencies done.
 Existing tasks are not opted in, so turning the worker on changes nothing about them.
+
+### 7a. Web research
+
+An agent without tools cannot check a current fact. The research agent's contract (`agents/registry.yaml`, `web_questions`)
+therefore holds a few public questions, and a task may name one: `context.web_question: "<key>"`. The run takes exactly that
+text to the provider's hosted search.
+
+- **Nothing private can reach a search.** The prompt of the run is fixed text, the task key, the agent key and the question from Git. The
+  task's own title, objective, description and criteria are for people and are not in it, nor are notes, decisions, earlier
+  runs or measurements. A new question is a reviewed change of the contract.
+- **One tool.** Claude runs with `--tools WebSearch --allowed-tools WebSearch --strict-mcp-config`: no page fetch, shell, file or
+  MCP server. The reasoner refuses `web_search` from every caller but the worker (by the connection's address on
+  `reasoner-net`), and for every review. The search runs at the provider, so the egress allowlist is unchanged.
+- **Web text never reaches a later prompt.** Prompts read a run's `result` and `error`; on a web run both hold a fixed sentence.
+  An accepted answer is on the task, for the founder. Every answer, accepted or not, is kept with its learning and task
+  proposals in the run's `tool_calls.web_answer`, and the reason of a refusal in its supervisor notes: records that no prompt
+  reads. The proposals are taken out of the answer that is finished, so nothing stores or opens them.
+- **The same after a rollback.** A web task is never `autonomous`, and one that is, or that also carries `write`, outside
+  input or its own `verify` rules, is refused. A release without these rules runs only `autonomous` tasks: it leaves a waiting web task alone, blocks a
+  saved web answer for review, and finds only the fixed sentence on finished web runs.
+- **Limits.** A web run has its own turn limit in the contract, `max_web_turns_per_run` (research: 20; the reasoner refuses more
+  than 20); without it `max_turns_per_run` applies. One turn can hold several searches, and a run that is still searching after
+  600 s is stopped. The attempts and the runs-per-day budget are the usual ones, and a broken provider costs an attempt.
+  Without a search-capable provider the task waits.
+- **Evidence.** A result needs at least one search counted by the CLI, and a source URL in `evidence` as well as in the `actions`
+  that the Desk shows; otherwise it is sent back. A URL is not proof that the page says so: like every result, it goes to the
+  founder's review and is never closed by the worker.
 
 ## 8. Memory lifecycle
 
