@@ -58,8 +58,6 @@ FOUNDER_SCOPE = [("POST", r"/control/agents"), ("POST", r"/tasks/[A-Za-z0-9_-]+/
                  ("POST", r"/stage-c/authorization/revoke"),
                  ("POST", r"/stage-c/standing"), ("POST", r"/stage-c/standing/revoke"), ("POST", r"/stage-c/acceptance"),
                  ("POST", r"/notifications/[0-9]+/retry"),
-                 # Closing an incident is closing work; companyctl on the host stays the operator's way.
-                 ("POST", r"/incidents/INC-[0-9]+/resolve"),
                  # C6: the founder's merge grant for one Stage C head (the handler re-checks the founder).
                  ("POST", r"/tasks/TASK-[0-9]+/merge"), ("POST", r"/tasks/TASK-[0-9]+/merge/revoke"), ("POST", r"/main-watch/acknowledge"),
                  ("POST", r"/main-watch/baseline"), ("POST", r"/main-watch/call"),
@@ -123,7 +121,7 @@ ENFORCE_ALWAYS = [("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/
                   ("POST", r"/events"), ("POST", r"/tasks/[A-Za-z0-9_-]+/assign"),
                   # These also create or steer work: youtube-auto and incidents reach event_router (READY tasks),
                   # observations drive goals and the reconciler, goals and backup records are company state.
-                  ("POST", r"/webhooks/youtube-auto"), ("POST", r"/incidents"), ("POST", r"/incidents/INC-[0-9]+/resolve"), ("POST", r"/metrics/observations"),
+                  ("POST", r"/webhooks/youtube-auto"), ("POST", r"/incidents"), ("POST", r"/metrics/observations"),
                   ("POST", r"/goals"), ("PATCH", r"/goals/[0-9]+"), ("POST", r"/backups"),
                   ("POST", r"/stage-c/authorization"), ("POST", r"/stage-c/authorization/revoke"), ("POST", r"/experiments"),
                   ("POST", r"/stage-c/standing"), ("POST", r"/stage-c/standing/revoke"), ("POST", r"/stage-c/acceptance"),

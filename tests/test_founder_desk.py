@@ -157,7 +157,7 @@ def test_desk_state_uses_real_rows_and_marks_missing_metrics_unknown():
         assert seerxo["freshness"] == "UNAVAILABLE" and seerxo["metrics"] == []
         assert "APPROVAL" in kinds and "STOPPED" in kinds
         assert kinds == sorted(kinds, key=["SEV0", "SECURITY", "SEV1", "STOPPED", "APPROVAL",
-                                           "BLOCKED_P0", "BLOCKED_P1", "BLOCKED_CODE", "MERGE", "RESULTS", "PROVIDER", "OTHER"].index)
+                                           "BLOCKED_P0", "BLOCKED_P1", "PROVIDER", "OTHER"].index)
         # Break caught: the trend chart skips empty days and draws a misleading line.
         series = state["run_series"]
         assert len(series) == 14 and series[0]["day"] < series[-1]["day"]

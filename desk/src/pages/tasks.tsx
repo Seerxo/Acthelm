@@ -1,12 +1,12 @@
 // Work: every task grouped by what it means for the founder (lib/task-story.ts), each row saying what happens next and,
 // for stopped work, the recorded reason. Filters are routes (#/tasks/attention) so Overview links land on the right list.
-import { useEffect, useRef, useState, type ComponentProps } from "react"
+import { useRef, useState, type ComponentProps } from "react"
 import { ChevronRight, Search, Sparkles } from "lucide-react"
 import { deliveryView } from "@/lib/delivery"
-import { linkedItem, pageTitle } from "@/lib/nav"
+import { pageTitle } from "@/lib/nav"
 import { DeliveryTrack } from "@/components/delivery"
 import { ago } from "@/lib/format"
-import { api, type TaskRow } from "@/lib/api"
+import type { TaskRow } from "@/lib/api"
 import { attentionBreakdown, GROUPS, groupOf, nextLine, oldestUpdate, type Group } from "@/lib/task-story"
 import { arrived, closedScope, isOpen, pinned, searchScope, signals } from "@/lib/work-groups"
 import { useReasons } from "@/lib/use-reasons"
@@ -202,20 +202,8 @@ function TaskLine({ t, reason, paused }: { t: TaskRow; reason?: string; paused: 
 
 export function TasksPage() {
   const d = useData()
-  const { route, go, compose, open } = useDesk()
+  const { route, go, compose } = useDesk()
   const filter = asFilter(route.key)
-  // A link to one task opens it, also one the list no longer carries; for a key the API does not know this stays the normal page.
-  useEffect(() => {
-    const key = linkedItem(route)
-    if (key === null) return
-    let live = true
-    api<unknown>(`/tasks/${key}`).then(() => {
-      if (!live) return
-      history.replaceState(null, "", "#/tasks")      // so the same link opens it again after it was closed
-      open({ kind: "task", key })
-    }, () => {})
-    return () => { live = false }
-  }, [route, open])
   const [query, setQuery] = useState("")
   const [unit, setUnit] = useState("all")
   const [manual, setManual] = useState<Partial<Record<Group, boolean>>>({})

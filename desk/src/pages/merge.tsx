@@ -6,7 +6,7 @@ import { useEffect, useState } from "react"
 import { ExternalLink, GitMerge, Loader2, ShieldOff } from "lucide-react"
 import { toast } from "sonner"
 import { api, outcomeUnknown, refusal } from "@/lib/api"
-import { afterFailure, afterPause, canAuthorize, elsewhere, liveNote, mergeBody, mergeIntro, mergeNeedsYou, nextStep, READY_NOW, readyHead, reported, reviewProblem, revokeOutcome, revokeTitle,
+import { afterFailure, afterPause, canAuthorize, elsewhere, liveNote, mergeBody, mergeIntro, mergeNeedsYou, nextStep, readyHead, reported, reviewProblem, revokeOutcome, revokeTitle,
   verdictTone, type MergeEvidence, type MergeGrant, type MergeNote } from "@/lib/merge"
 import { ago, humanize, when } from "@/lib/format"
 import { Facts, Muted, Panel, Status } from "@/components/desk"
@@ -96,7 +96,6 @@ export function MergePanel({ taskKey, status, context }: { taskKey: string; stat
         {said && <p role="status" className="text-[13px] [overflow-wrap:anywhere]">{said}</p>}
         {head !== null && problem && <p role={evidence === undefined ? "status" : undefined}
           className={evidence === undefined ? "text-[13px] text-muted-foreground" : "text-[13px] text-warning"}>{problem}</p>}
-        {head !== null && problem === null && said === null && evidence?.host === "enabled" && <p role="status" className="text-[13px] font-medium">{READY_NOW}</p>}
         {head !== null && <label className="grid gap-1.5 text-[13px] font-medium">Type the exact head to confirm. The authorization is valid for 15 minutes
           <Input id="merge-typed" className="font-mono font-normal" value={typed} onChange={e => setTyped(e.target.value)} autoComplete="off" spellCheck={false} />
         </label>}

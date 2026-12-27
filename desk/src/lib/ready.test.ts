@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { canOfferReady, readyNote, mayCodeAgain } from "./ready.ts"
+import { canOfferReady, readyNote } from "./ready.ts"
 
 const run = (status: string) => ({ id: 1, task: "T", status, provider: "claude", started_at: "x", ended_at: null, error: null, supervisor_verdict: null, supervisor_notes: null })
 
@@ -26,13 +26,4 @@ test("the dialog says when READY will not make the worker run it", () => {
   assert.match(readyNote({ context: null })!, /Not opted in/)
   assert.equal(readyNote({ context: { autonomous: true }, retry_count: 1, max_attempts: 3 }), null)
   assert.equal(readyNote({ context: { autonomous: true } }), null)   // older API: no counts, no claim
-})
-
-test("a Stage C authorization is offered only while another coding attempt can follow", () => {
-  const at = (stage: string | null, status = "REVIEW") => mayCodeAgain({ status, context: { write: true, ...(stage && { improvement: { stage } }) } })
-  assert.ok(at(null, "BACKLOG") && at(null, "BLOCKED"))
-  assert.ok(at("PR_OPEN") && at("CI"))                       // a CI repair needs a new authorization
-  for (const s of ["READY_TO_MERGE", "MERGED", "VERIFYING", "MEASURED", "ABANDONED"]) assert.equal(at(s), false)
-  assert.equal(at(null, "DONE"), false)
-  assert.equal(mayCodeAgain({ status: "BACKLOG", context: {} }), false)
 })
