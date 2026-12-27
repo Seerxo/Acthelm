@@ -91,10 +91,11 @@ def _lease(db: Session, task: models.Task, now: datetime, out: Check) -> None:
 
 def _followed(db: Session, task: models.Task, stage) -> bool:
     """stage_c_worker.reconcile reads this task's pull request on GitHub and records its end."""
-    if stage_c_worker.published_pr_number(task) is None or stage_c_worker._merge_attempt_open(db, task.key):
+    if stage_c_worker.published_pr_number(task) is None:
         return False
     if task.status == enums.TaskStatus.REVIEW:
-        return (stage in ("PR_OPEN", "CI", "READY_TO_MERGE") and bool(stage_c_worker.published_pr(task).get("commit"))
+        merging = stage == "READY_TO_MERGE" and stage_c_worker._merge_attempt_open(db, task.key)     # the merge host's to settle
+        return (stage in ("PR_OPEN", "CI", "READY_TO_MERGE") and not merging and bool(stage_c_worker.published_pr(task).get("commit"))
                 and not stage_c_worker.admission(db, task))
     return (task.status == enums.TaskStatus.READY or stage_c_worker.blocked_repair(db, task)
             or stage_c_worker.blocked_published(db, task))
@@ -128,7 +129,9 @@ def _pull_request(db: Session, task: models.Task, out: Check) -> None:
 def check(db: Session, task: models.Task, now: datetime | None = None) -> Check:
     out, now = Check(), now or datetime.now(timezone.utc)
     _runs(db, task, out)
-    waits_for_worker = out.hold is not None
+    paused = control.agents_paused(db)
+    if out.hold and paused:
+        out.hold += ". Agents are paused: if its worker has stopped, that is recorded only after Resume"
     if _is_code(task):
         _merge(db, task, out)
         _authorization(db, task, now, out)
@@ -138,12 +141,11 @@ def check(db: Session, task: models.Task, now: datetime | None = None) -> Check:
             _pull_request(db, task, out)
         except (TypeError, ValueError, KeyError, AttributeError, IndexError):          # malformed history
             out.confirm.append("Its record of the code change cannot be read completely.")
-        waits_for_worker = waits_for_worker or out.hold != before
+        if out.hold != before and paused:
+            out.hold += ". Agents are paused: the worker reads GitHub again only after Resume"
         # Which errors leave a job, a branch or a merge behind is not guessed: the founder sees whichever is recorded.
         if task.error and not task.error.startswith(stage_c_worker.PR_CLOSED):
             out.confirm.append(f"The last recorded error, possibly from an earlier attempt: {redact(task.error)}")
-    if waits_for_worker and control.agents_paused(db):
-        out.hold += ". Agents are paused: the worker records its end only after Resume"
     return out
 
 

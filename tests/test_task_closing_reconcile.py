@@ -51,7 +51,8 @@ def build(status, stage, error, attempt=None):
             *imp["history"], {"stage": stage, "at": "2026-12-01T00:00:00+00:00", "actor": "test", "evidence": evidence}]}}
     task.status, task.error = status, error
     if attempt:
-        db.add(models.ControlState(key=stage_c_merge_grant.KEY_PREFIX + task.key, updated_by="test", value={"attempt": attempt}))
+        db.add(models.ControlState(key=stage_c_merge_grant.KEY_PREFIX + task.key, updated_by="test", value={
+            "task_key": task.key, "consumed_at": "2026-12-01T00:00:00+00:00", "attempt": attempt}))
     db.commit()
     return db, task
 
@@ -128,7 +129,7 @@ def test_a_publication_the_worker_still_looks_for_holds_until_it_is_found(failed
     assert said.hold.startswith("the worker is still asking GitHub")
     db.add(models.ControlState(key=control._PAUSE_KEY, value={"paused": True}, updated_by="test"))
     db.commit()
-    assert task_closing.check(db, task).hold.endswith("only after Resume")
+    assert task_closing.check(db, task).hold.endswith("reads GitHub again only after Resume")
     db.delete(db.get(models.ControlState, control._PAUSE_KEY))
     db.commit()
     stage_c_worker.reconcile(db)
@@ -143,3 +144,12 @@ def test_a_publication_the_worker_gave_up_on_can_be_closed_with_an_acknowledgeme
     stage_c_worker.reconcile(db)
     said = task_closing.check(db, task)
     assert said.hold is None and any("PR_FAILED: read-only" in c for c in said.confirm)
+
+
+@pytest.mark.parametrize("closed", [S.CANCELLED, S.DONE])
+def test_the_worker_never_blocks_a_task_that_was_closed_meanwhile(github, closed):
+    db, task = build(closed, "IMPLEMENTING", None)              # reconcile listed it as READY, then the founder closed it
+    github.update(task=task, name="closed")
+    assert stage_c_worker.published_guard(db, task) == "task_changed"
+    db.refresh(task)
+    assert task.status == closed and task.error is None
