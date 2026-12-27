@@ -47,8 +47,9 @@ RESTORE_TEST_MAX_AGE_D = 10
 TASK_READY_STALE_H = 48
 TASK_BLOCKED_STALE_H = 72
 APPROVAL_STALE_H = 48
-# youtube-auto publishes daily; 48h is a missed day plus margin.
-PRODUCTION_INACTIVE_H = 48
+# Three videos a week, and one that fails the quality gate is skipped rather than published
+# (founder, 2026-12-27). Five days is one skipped slot, not yet a stopped channel.
+PRODUCTION_INACTIVE_H = 120
 # One ControlState row holding the latest host reading, overwritten every run (no history).
 HOST_METRICS_KEY = "host_metrics"
 WATCHDOG_CONDITION_PREFIX = "watchdog-condition:"
@@ -325,7 +326,7 @@ def check_production_activity(db: Session, facts: dict) -> list[Finding]:
     if isinstance(hours, (int, float)) and hours > PRODUCTION_INACTIVE_H:
         return [Finding("SCHEDULED_PRODUCTION_MISSING", enums.Severity.HIGH,
                         f"@AxiomTalesHQ: no publish for {hours:.0f}h",
-                        f"Expected roughly daily; threshold {PRODUCTION_INACTIVE_H}h",
+                        f"Expected three a week; threshold {PRODUCTION_INACTIVE_H}h",
                         service_key="youtube-auto", dedupe="youtube-inactive")]
     return []
 
@@ -1158,7 +1159,7 @@ def self_test() -> int:
     assert _resolve_container("x", {"x-1": "running", "x-2": "exited"}) is None
 
     assert check_production_activity(None, {"youtube_last_publish_age_h": 10}) == []
-    stale = check_production_activity(None, {"youtube_last_publish_age_h": 72})
+    stale = check_production_activity(None, {"youtube_last_publish_age_h": 130})
     assert stale[0].event_type == "SCHEDULED_PRODUCTION_MISSING", stale
 
     print("watchdog self-test OK")

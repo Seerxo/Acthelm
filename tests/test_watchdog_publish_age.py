@@ -40,6 +40,16 @@ def test_publish_age_comes_from_the_upload_queue_and_ignores_shorts(tmp_path):
     assert 2.9 <= float(_age(tmp_path)) <= 3.1
 
 
+def test_a_video_published_outside_the_queue_counts(tmp_path):
+    (tmp_path / "upload-kuyruk.json").write_text(json.dumps({"isler": [
+        {"is": "old-daily", "durum": "yayinda", "yayinlandi": _iso(1900)}]}))
+    # Break caught: "no publish for 1906h" on the day a video went live by the new method.
+    (tmp_path / "video-performans.json").write_text(json.dumps({"videos": {
+        "new": {"is": None, "publishedAt": _iso(5)},
+        "short": {"is": "x-short", "publishedAt": _iso(1)}}}))
+    assert 4.9 <= float(_age(tmp_path)) <= 5.1
+
+
 def test_falls_back_to_performance_file_then_unknown(tmp_path):
     (tmp_path / "video-performans.json").write_text(json.dumps({"videos": {
         "a": {"publishedAt": _iso(10)}}}))
