@@ -76,6 +76,9 @@ export const reviewProblem = (e: MergeEvidence | null | undefined, head: string 
   }
 }
 
+/** Said when reviewProblem is null and nothing is authorized yet: the next step is the founder's. */
+export const READY_NOW = "Both reviews approved this head. To merge it, type the head below and press Authorize merge."
+
 /** The finding a "main changed" warning is about (app/main_watch.py: the commit, and when it was found), so exactly that one
  *  can be acknowledged; null for any other item. */
 export const mainChange = (evidence: unknown): { commit: string; found: number } | null => {
