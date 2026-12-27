@@ -115,3 +115,25 @@ def test_operator_cannot_overwrite_cancelled_result_with_same_status(engine):
         task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0002"))
         assert task.status == enums.TaskStatus.CANCELLED and task.result is None
         assert s.scalar(select(models.AuditLog).where(models.AuditLog.entity_key == task.key)) is None
+
+
+@pytest.mark.parametrize("body,kept", [
+    ({"status": "DONE", "evidence": "The founder accepted the recorded result in the Desk."}, "evidence"),
+    ({"status": "CANCELLED", "reason": "obsolete"}, "reason"),
+])
+def test_closing_from_the_desk_keeps_the_recorded_result_and_error_marker(engine, body, kept):
+    """What the Desk sends (desk/src/lib/close-task.ts): the audit row holds the founder's words, the task its own."""
+    marker = "PR closed without merge; the founder decides"
+    with Session(engine) as s:
+        s.scalar(select(models.Task).where(models.Task.key == "TASK-0004")).error = marker
+        s.commit()
+    founder = TestClient(main.app, base_url=f"https://{HOST}", client=("172.18.0.5", 50000))
+    r = founder.post("/tasks/TASK-0004/status", json={**body, "actor": "founder"}, headers={"Cf-Access-Jwt-Assertion": "founder"})
+    assert r.status_code == 200, r.text
+    with Session(engine) as s:
+        task = s.scalar(select(models.Task).where(models.Task.key == "TASK-0004"))
+        assert (task.status.value, task.result, task.error) == (body["status"], "original", marker)
+        assert task.completed_at is not None
+        row = s.scalar(select(models.AuditLog).where(models.AuditLog.entity_key == task.key))
+        assert row.reason == body[kept] and row.actor == f"founder:access:{FOUNDER}"
+        assert row.before["status"] == "REVIEW" and row.after["result"] == "original"

@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
                  event_router, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, project_profiles, registry,
                  runreport, schemas, main_watch, merge_authority, stage_c_ci, stage_c_merge_grant,
-                 stage_c_merge_reader, stage_c_merge_view, stage_c_worker, worker)
+                 stage_c_merge_reader, stage_c_merge_view, stage_c_worker, task_closing, worker)
 from app.config import settings
 from app.db import get_db
 from app.notify import NotificationService, fingerprint, notifier
@@ -850,6 +850,14 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     if body.status == enums.TaskStatus.READY and (refusal := worker.ready_refusal(db, task)):
         db.rollback()
         raise HTTPException(409, f"{task.key} cannot be made READY: {refusal}")
+    # Under the same row lock: unfinished work is never closed over, or only by naming what is unfinished (task_closing).
+    if body.status in task_closing.CLOSING and task.status not in task_closing.CLOSED:
+        if why := task_closing.refusal(task_closing.check(db, task), body.acknowledged, body.reason):
+            db.rollback()
+            raise HTTPException(409, f"{key} cannot be closed: {why}")
+    elif body.acknowledged:
+        db.rollback()
+        raise HTTPException(422, "acknowledged is only for closing an open task")
     if body.status == enums.TaskStatus.DONE:
         if not (body.evidence or body.result):
             raise HTTPException(422, "DONE requires evidence or a result (§35, §130)")
@@ -871,6 +879,8 @@ def update_task_status(key: str, body: schemas.TaskStatusUpdate, db: Session = D
     after = redact_data(audit.snapshot(task))
     if body.actor != who.id:
         after["client_claimed_actor"] = body.actor
+    if body.acknowledged:
+        after["acknowledged"] = redact_data(body.acknowledged)
     try:
         audit.record(db, actor=who.id, action="task.status", entity_type="task",
                      entity_key=task.key, reason=body.reason or body.evidence,
@@ -909,7 +919,7 @@ def assign_task(key: str, body: schemas.TaskAssign, db: Session = Depends(get_db
     # block it (owner changed during run), so it is refused; the worker's atomic check still covers a race.
     db.refresh(task, with_for_update=True)
     if task.status == enums.TaskStatus.IN_PROGRESS:
-        raise HTTPException(409, f"{task.key} is IN_PROGRESS: an attempt owns it; block or cancel it first")
+        raise HTTPException(409, f"{task.key} is IN_PROGRESS: an attempt owns it; wait for it to end, or block it first")
     before = redact_data(audit.snapshot(task))
     task.assigned_agent_id = agent.id
     after = redact_data(audit.snapshot(task))

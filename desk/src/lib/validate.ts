@@ -36,7 +36,8 @@ export function checkTaskDetail(raw: unknown, key: string): TaskDetail {
     result: strOrNull(t.result, "task.result"), error: strOrNull(t.error, "task.error"), approval_required: bool(t.approval_required, "task.approval_required"),
     dependencies: list(t.dependencies, "task.dependencies", (d, at) => { const o = obj(d, at); return { key: str(o.key, `${at}.key`), status: str(o.status, `${at}.status`) } }),
     runs: list(t.runs, "task.runs", run), origin, goal, supervisor: sup,
-    created_at: str(t.created_at, "task.created_at"), started_at: strOrNull(t.started_at, "task.started_at"), completed_at: strOrNull(t.completed_at, "task.completed_at") } as TaskDetail
+    created_at: str(t.created_at, "task.created_at"), started_at: strOrNull(t.started_at, "task.started_at"), completed_at: strOrNull(t.completed_at, "task.completed_at"),
+    close_check: t.close_check === undefined ? undefined : (() => { const c = obj(t.close_check, "task.close_check"); return { hold: strOrNull(c.hold, "task.close_check.hold"), confirm: list(c.confirm, "task.close_check.confirm", str) } })() } as TaskDetail
 }
 
 export function checkAgentDetail(raw: unknown, key: string): AgentDetail {

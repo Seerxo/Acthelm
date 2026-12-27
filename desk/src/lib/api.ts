@@ -155,6 +155,8 @@ export interface TaskDetail {
   artifacts: unknown; result: string | null; error: string | null
   supervisor: { verdict: string; notes: string | null } | null
   created_at: string; started_at: string | null; completed_at: string | null
+  /** What forbids closing this task now, and what closing it must acknowledge (absent on older APIs). */
+  close_check?: { hold: string | null; confirm: string[] }
 }
 export interface AgentDetail extends Agent {
   unattended_tasks?: { task: string; status: string; reason: string | null; approval_required: boolean }[]

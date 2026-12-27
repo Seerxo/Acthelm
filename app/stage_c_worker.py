@@ -811,10 +811,11 @@ def published_guard(db, task, expected=None) -> str | None:
     return None
 
 
-def _publication_run(db, task):
-    """Only this worker's exact unresolved publication receipt can recover a system block."""
+def _publication_run(db, task, *, while_paused=False):
+    """Only this worker's exact unresolved publication receipt can recover a system block. `while_paused`: the one it
+    will recover after Resume (app/task_closing.py asks)."""
     if (task.status != enums.TaskStatus.BLOCKED or task.error != "PR_FAILED"
-            or not re.fullmatch(r"[A-Z]+-\d{1,6}", task.key) or control.agents_paused(db)
+            or not re.fullmatch(r"[A-Z]+-\d{1,6}", task.key) or (control.agents_paused(db) and not while_paused)
             or admission(db, task) or not stage_c_runner.approved_review(db, task)):
         return None
     artifacts = task.artifacts if isinstance(task.artifacts, dict) else {}

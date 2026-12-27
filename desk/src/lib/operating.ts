@@ -59,7 +59,8 @@ export function vitals(d: DeskState, now: number): Vital[] {
 }
 
 export function operating(d: DeskState, opts: { stale: boolean; now: number }): Operating {
-  const needs = Array.isArray(d.needs_you) ? d.needs_you : null
+  // Finished results are not urgent: they are listed under Approvals and counted "in review", and never hide a problem here.
+  const needs = Array.isArray(d.needs_you) ? d.needs_you.filter(n => n.kind !== "RESULTS") : null
   const critical = needs?.filter(n => n.level === "critical").length ?? 0
   const running = count(d, ["IN_PROGRESS"])
   const next = count(d, ["READY", "QUEUED"])
