@@ -194,12 +194,14 @@ def test_desk_priority_carries_measured_progress_and_serving_work():
 
 
 @pytest.mark.parametrize("raw, expected", [
-    (None, None), ("12,400", 12400.0), ("1_000", 1000.0), ("  7 ", 7.0), ("1e3", 1000.0)])
+    (None, None), ("12,400", 12400.0), ("1_000", 1000.0), ("  7 ", 7.0), ("1e3", 1000.0),
+    ("1,234,567.5", 1234567.5), ("-3", -3.0)])
 def test_number_parses_plain_and_formatted_values(raw, expected):
     assert goals.number(raw) == expected
 
 
-@pytest.mark.parametrize("raw", ["abc", "nan", "inf"])
+# desk/src/lib/goals.test.ts has the same cases. Break caught: "39,98" (a decimal comma) was read as 3998.
+@pytest.mark.parametrize("raw", ["abc", "nan", "inf", "39,98", "1,2345", "12,40,000", "1.234,5", "", "1e999"])
 def test_number_rejects_non_numeric_and_non_finite_text(raw):
     assert goals.number(raw) is None
 
@@ -263,3 +265,54 @@ def test_an_in_process_call_without_a_verified_founder_is_refused():
     with pytest.raises(HTTPException) as e:
         main.create_goal(schemas.GoalCreate(title="Grow reach", metric="views", target="1"), db)
     assert e.value.status_code == 401 and db.scalar(select(models.Goal.id)) is None
+
+
+def test_an_older_active_goal_without_a_selector_can_still_be_edited_and_closed():
+    """Production goals 2 and 3. Break caught: any edit, even of the priority, was refused with "needs a metric selector"."""
+    db = _db()
+    db.add(models.Goal(title="Restore daily publishing", metric="days since publish", target="<=1 day", status=enums.GoalStatus.ACTIVE))
+    db.commit()
+    assert main.update_goal(1, schemas.GoalUpdate(priority=enums.Priority.P3, title="Publish regularly"), db, FOUNDER)["priority"] == "P3"
+    with pytest.raises(HTTPException) as e:
+        main.update_goal(1, schemas.GoalUpdate(selector=None), db, FOUNDER)       # this request does take part in the measure
+    assert e.value.status_code == 422
+    assert main.update_goal(1, schemas.GoalUpdate(status=enums.GoalStatus.ABANDONED), db, FOUNDER)["status"] == "ABANDONED"
+    with pytest.raises(HTTPException):                                            # and it cannot come back unmeasured
+        main.update_goal(1, schemas.GoalUpdate(status=enums.GoalStatus.ACTIVE), db, FOUNDER)
+    assert db.get(models.Goal, 1).status == enums.GoalStatus.ABANDONED
+
+
+def test_an_active_goal_cannot_lose_its_selector():
+    db = _db()
+    g = _goal(db)
+    with pytest.raises(HTTPException) as e:
+        main.update_goal(g["id"], schemas.GoalUpdate(selector=None), db, FOUNDER)
+    assert e.value.status_code == 422 and db.get(models.Goal, g["id"]).metric_selector
+
+
+@pytest.mark.parametrize("field", ["title", "metric", "target", "priority", "status"])
+def test_a_required_field_cannot_be_emptied(field):
+    with pytest.raises(ValueError, match=field):                                  # was a database error (500)
+        schemas.GoalUpdate(**{field: None})
+    assert schemas.GoalUpdate(description=None, baseline=None, deadline=None, selector=None).model_fields_set
+
+
+def test_the_words_for_the_measure_change_with_it_and_are_audited():
+    db = _db()
+    g = _goal(db)
+    out = main.update_goal(g["id"], schemas.GoalUpdate(metric="Videos on the channel", reason="three a week"), db, FOUNDER)
+    assert out["metric"] == "Videos on the channel"
+    row = db.scalar(select(models.AuditLog).where(models.AuditLog.action == "goal.update"))
+    assert row.reason == "three a week" and row.before["metric"] == "Channel views, 7 days" and row.actor.startswith("founder")
+
+
+def test_the_desk_lists_every_goal_with_its_faults_and_unfinished_work():
+    db = _db()
+    g = _goal(db, baseline="39,98")
+    _goal(db, title="Closed one", status=enums.GoalStatus.ABANDONED)
+    for status in (enums.TaskStatus.REVIEW, enums.TaskStatus.BACKLOG, enums.TaskStatus.DONE):
+        db.add(models.Task(key=f"T-{status.value}", title="x", success_criteria="s", status=status, goal_id=g["id"]))
+    db.commit()
+    first, closed = desk.goal_rows(db)
+    assert first["issues"] == ["BASELINE_INVALID"] and first["open_tasks"] == 2
+    assert closed["status"] == "ABANDONED" and closed["open_tasks"] == 0 and closed["issues"] == []

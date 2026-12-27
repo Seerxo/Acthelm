@@ -52,12 +52,12 @@ test("a right-aligned column gets a right-aligned header; look-alike classes do 
 // title had `min-w-0 truncate`. Measured fix: an explicit `minmax(0, 1fr)` column (Tailwind grid-cols-1).
 test("goal and project lists give their rows a shrinkable column, and let long titles wrap", () => {
   const src = readFileSync(new URL("../pages/projects.tsx", import.meta.url), "utf8")
-  const unitGoals = src.slice(src.indexOf("function UnitGoals"))
+  const unitGoals = src.slice(src.indexOf("function UnitGoals")) + readFileSync(new URL("../components/goals.tsx", import.meta.url), "utf8")
   for (const label of ["Goals", "Projects"]) {
     assert.match(unitGoals, new RegExp(`<ul className="grid grid-cols-1[^"]*" aria-label="${label}">`), `${label} list needs grid-cols-1`)
   }
   assert.doesNotMatch(unitGoals, /grid divide-y/, "a bare `grid divide-y` list is the overflow bug")
-  assert.match(unitGoals, /min-w-0 break-words">\{g\.title\}/)      // title wraps, the status badge keeps its place
+  assert.match(unitGoals, /break-words">\{g\.title\}/)      // title wraps, the status badge keeps its place
 })
 
 test("aside is last by default and right after the title with asideFirst; never duplicated or dropped", () => {

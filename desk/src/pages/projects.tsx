@@ -7,6 +7,7 @@ import { dataState, dataSummary, freshLabel, isUnverified, staleSuffix } from "@
 import { cn } from "@/lib/utils"
 import { useData, useDesk } from "@/state"
 import { Calm, ListRow, Muted, PageHeader, Section, Status, Summary, FigureStrip, TaskKey } from "@/components/desk"
+import { GoalList, NewGoal } from "@/components/goals"
 import { Stat } from "@/pages/finance"
 import { EventList } from "@/pages/system"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -155,6 +156,9 @@ export function ProjectsPage() {
           {c.open_tasks === 0 && <span className="text-warning"> · no open work serves it</span>}</p>}
       </section>
     )}
+    <Section title="Goals" action={<NewGoal />}>
+      {d.goals ? <GoalList goals={d.goals} /> : <Calm status={<Status value="UNKNOWN" />} title="Goals unavailable">This API version does not report them.</Calm>}
+    </Section>
     {!Array.isArray(d.portfolio) ? <Calm status={<Status value="UNKNOWN" />} title="Project data unavailable">This API version does not report it.</Calm>
       : !units.length ? <Calm title="No business units recorded">Units appear once the company records them. Nothing is estimated while none are recorded.</Calm>
       : <>
@@ -204,14 +208,12 @@ function UnitGoals({ u }: { u: Unit }) {
   if (!d.catalog) return null
   const projects = d.catalog.projects.filter(p => p.business_unit === u.key)
   const keys = new Set(projects.map(p => p.key))
-  const goals = d.catalog.goals.filter(g => g.project && keys.has(g.project))
+  const goals = (d.goals ?? []).filter(g => g.project && keys.has(g.project))
   return (
     <div className="grid gap-10 lg:grid-cols-2">
-      <Section title="Goals" action={<span className="num">{goals.length}</span>}>
-        {goals.length ? <ul className="grid grid-cols-1 divide-y divide-border/70" aria-label="Goals">{goals.map(g => (
-          <li key={g.id} className="flex items-start justify-between gap-3 py-2 text-sm first:pt-0">
-            <span className="min-w-0 break-words">{g.title}</span><Status value={g.status} />
-          </li>))}</ul> : <Calm title="No open goal">Set a goal so work for this unit is measured against an outcome.</Calm>}
+      <Section title="Goals" action={<NewGoal unit={projects} />}>
+        {!d.goals ? <Calm status={<Status value="UNKNOWN" />} title="Goals unavailable">This API version does not report them.</Calm>
+          : goals.length ? <GoalList goals={goals} /> : <Calm title="No goal">{projects.length ? "Set a goal so work for this unit is measured against an outcome." : "A goal reaches a unit through its project, and this unit has none."}</Calm>}
       </Section>
       <Section title="Projects" action={<span className="num">{projects.length}</span>}>
         {projects.length ? <ul className="grid grid-cols-1 divide-y divide-border/70" aria-label="Projects">{projects.map(p => (

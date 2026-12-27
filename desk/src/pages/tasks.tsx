@@ -23,7 +23,7 @@ import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { useReturnFocus } from "@/lib/return-focus"
 
-function Pick({ label, value, onChange, options, none }: {
+export function Pick({ label, value, onChange, options, none }: {
   label: string; value: string; onChange: (v: string) => void; options: [string, string][]; none?: string
 }) {
   return (

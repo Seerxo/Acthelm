@@ -41,7 +41,7 @@ interface Ctx {
   detail: Detail
   open: (d: Detail) => void
   /** POST and refresh; the success toast may use the response body. Errors surface as a toast and return false. */
-  act: (path: string, body: unknown, done: string | ((result: unknown) => string), refused?: (why: string) => void) => Promise<boolean>
+  act: (path: string, body: unknown, done: string | ((result: unknown) => string), refused?: (why: string) => void, method?: "POST" | "PATCH") => Promise<boolean>
   /** Why the last pause or resume was refused or not completed; null after one that was. It outlives a change of page. Each
    *  failure is a new object: that pause may have withdrawn what was authorized before it. */
   switchProblem: { why: string } | null
@@ -216,10 +216,10 @@ export function DeskProvider({ children }: { children: ReactNode }) {
     location.hash = `/${page}${key ? `/${encodeURIComponent(key)}` : ""}`
   }, [])
 
-  const act = useCallback(async (path: string, body: unknown, done: string | ((result: unknown) => string), refused?: (why: string) => void) => {
+  const act = useCallback(async (path: string, body: unknown, done: string | ((result: unknown) => string), refused?: (why: string) => void, method?: "POST" | "PATCH") => {
     if (!navigator.onLine) { toast.error("Reconnect before making changes."); return false }
     try {
-      const result = await api<unknown>(path, body)
+      const result = await api<unknown>(path, body, method)
       if (path === "/control/agents") setSwitchProblem(null)
       toast.success(typeof done === "function" ? done(result) : done)
       kick()
