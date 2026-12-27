@@ -3,6 +3,7 @@ import { ago, humanize, when } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { useData } from "@/state"
 import { ClampText, EmptyState, Facts, PageHeader, FigureStrip } from "@/components/desk"
+import { ResolveIncident } from "@/components/resolve-incident"
 
 export function IncidentsPage() {
   const d = useData()
@@ -29,6 +30,7 @@ export function IncidentsPage() {
         {i.description && <div className="grid gap-1"><span className="text-xs text-muted-foreground">Impact</span><p className="text-sm"><ClampText>{i.description}</ClampText></p></div>}
         <Facts items={[["Status", humanize(i.status)], ["Root cause", i.root_cause ? <ClampText key="root-cause">{i.root_cause}</ClampText> : "Not yet identified"], ["Detected by", i.detected_by],
           ["Started", when(i.started_at)], ["Founder notified", i.founder_notified ? "Yes" : "No"]]} />
+        <ResolveIncident i={i} />
       </article>))}</div>
       : d.worker?.status === "NO_DATA" || !d.worker
         ? <EmptyState icon={<ShieldCheck />} title="No incidents recorded, not verified">The watchdog has not reported, so an empty list is not proof that production is healthy.</EmptyState>
