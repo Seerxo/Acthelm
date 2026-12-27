@@ -180,13 +180,13 @@ def test_an_attempt_that_never_reported_its_end_does_not_hold_for_ever(engine):
     for context in (None, code("IMPLEMENTING")):
         assert close(engine, status=S.IN_PROGRESS, context=context) == "free"               # no run: a claim starts none after this
         assert close(engine, status=S.IN_PROGRESS, context=context, run=(STARTED, "herdr")) == "confirm"
-        assert close(engine, status=S.IN_PROGRESS, context=context, run=(STARTED, "claude")) == "hold"
+        assert close(engine, status=S.IN_PROGRESS, context=context, run=(STARTED, "claude")) == ("hold" if context else "confirm")
 
 
-def test_work_without_code_is_held_only_by_its_own_run(engine):
+def test_work_without_code_is_never_held_and_an_open_run_is_named(engine):
     assert close(engine, status=S.IN_PROGRESS) == "free"                       # a claim whose worker died
     assert close(engine, error="old failure") == "free"
-    assert close(engine, status=S.IN_PROGRESS, run=(STARTED, "codex")) == "hold"
+    assert close(engine, status=S.IN_PROGRESS, run=(STARTED, "codex")) == "confirm"
     assert close(engine, run=(enums.AgentRunStatus.FAILED, "codex")) == "free"
 
 

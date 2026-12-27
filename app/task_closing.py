@@ -6,6 +6,9 @@
 - confirm: something stopped, cannot be read, or has no settled record. The verified founder closes over it with a written
   reason and by naming exactly these statements (`acknowledged`): one that is new or changed refuses.
 
+An open worker run holds a code task only. Other work can be closed over it, as before: the worker drops an answer whose
+task was taken from it (tests/test_worker_ownership_postgres.py).
+
 The route asks under the task row lock, which a claim, the start of a run, a merge grant, an authorization and every
 reconcile write of the same task take too. A claim alone holds nothing: a run starts only while that claim still owns the
 task (worker.owns_claim), so closing it first means no run. The task detail reports the same answer, and the Desk has no
@@ -44,8 +47,10 @@ def _state(db: Session, key: str):
 def _runs(db: Session, task: models.Task, out: Check) -> None:
     for run_id, provider in db.execute(select(models.AgentRun.id, models.AgentRun.provider).where(
             models.AgentRun.task_id == task.id, models.AgentRun.status == enums.AgentRunStatus.STARTED).order_by(models.AgentRun.id)):
-        if provider in worker.WORKER_PROVIDERS:          # worker.recover_stale ends one whose process died
+        if provider in worker.WORKER_PROVIDERS and _is_code(task):      # it may push or open a pull request; recover_stale ends a dead one
             out.hold = out.hold or "an agent run for it is still open"
+        elif provider in worker.WORKER_PROVIDERS:        # closing takes the task from it, so its answer is discarded (worker.holds_attempt)
+            out.confirm.append(f"Agent run {run_id} is not recorded as ended. Once the task is closed, the worker does not use its answer.")
         else:
             out.confirm.append(f"Run {run_id}, started outside the worker, has not reported its end.")
 
