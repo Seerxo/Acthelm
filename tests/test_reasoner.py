@@ -162,7 +162,9 @@ def test_release_components_require_bound_ids_and_auxiliary_images_keep_the_rele
     assert all(i.endswith(":${COMPANY_OS_IMAGE_TAG:-latest}") for i in auxiliary.values()), auxiliary
 
 
-def test_web_search_reaches_the_cli_only_when_asked_for_and_only_as_a_boolean():
+def test_web_search_reaches_the_cli_only_when_asked_for_and_only_as_a_boolean(monkeypatch):
+    monkeypatch.setattr(reasoner.socket, "gethostbyname_ex", lambda name: (name, [], ["127.0.0.1"]))
+
     class Searching(Fake):
         can_search = True
 
@@ -181,3 +183,35 @@ def test_web_search_reaches_the_cli_only_when_asked_for_and_only_as_a_boolean():
         srv.shutdown()
     body = {"provider": "claude", "prompt": "p", "schema": SCHEMA, "timeout_s": 5, "max_turns": 6, "web_search": "yes"}
     assert reasoner.run({"claude": fake}, body)[0] == 400
+
+
+def test_only_the_worker_may_ask_for_web_search(monkeypatch):
+    """Break caught: the signer or the merge host, which check no agent contract, gets a run that reads the web."""
+    fake = Fake()
+    fake.can_search, addresses = True, {"company-worker": ["10.0.0.7"]}
+
+    def resolve(name):
+        if name not in addresses:
+            raise OSError("unknown name")
+        return name, [], addresses[name]
+    monkeypatch.setattr(reasoner.socket, "gethostbyname_ex", resolve)
+    body = {"provider": "claude", "prompt": "p", "schema": SCHEMA, "timeout_s": 5, "max_turns": 6}
+    for caller in ("10.0.0.8", ""):
+        assert reasoner.run({"claude": fake}, body | {"web_search": True}, caller)[0] == 403
+        assert reasoner.run({"claude": fake}, body, caller)[0] == 200       # their normal requests are unchanged
+    assert reasoner.may_search("10.0.0.7") and len(fake.calls) == 2
+    srv, url = _serve({"claude": fake})
+    try:      # over HTTP the address is the connection's; a body cannot name another caller
+        res = RemoteProvider("claude", url, environ={}).run("p", SCHEMA, cwd="/", timeout_s=5, max_turns=6, web_search=True)
+        assert res.output is None and len(fake.calls) == 2
+    finally:
+        srv.shutdown()
+    addresses.clear()
+    assert not reasoner.may_search("10.0.0.7")
+
+
+def test_the_worker_is_the_only_caller_on_its_network():
+    services = yaml.safe_load((Path(__file__).resolve().parent.parent / "docker-compose.yml").read_text())["services"]
+    on_net = {k for k, s in services.items() if "reasoner-net" in s.get("networks", [])}
+    assert on_net == {"company-worker", "company-reasoner", "company-reasoner-egress"}
+    assert services[reasoner.WEB_SEARCH_CALLER]["container_name"] == reasoner.WEB_SEARCH_CALLER

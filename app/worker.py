@@ -40,7 +40,6 @@ log = logging.getLogger("company.worker")
 WORKER_KEY = "worker"
 RUN_TIMEOUT_S = int(os.environ.get("WORKER_RUN_TIMEOUT_S", "600"))
 MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "6"))
-WEB_MAX_TURNS = 20   # each search is a turn, so max_turns_per_run does not apply; the reasoner's ceiling (app/reasoner.py)
 # §37: never retry immediately. Index = attempts already made.
 BACKOFF = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=30))
 # A run still STARTED this long after it should have been killed belongs to a dead
@@ -295,6 +294,13 @@ def _web_search(task: models.Task, spec: registry.AgentSpec) -> bool:
     ctx = task.context if isinstance(task.context, dict) else {}
     return (ctx.get("web_search") is True and "web_search" in spec.allowed_tools
             and not any(ctx.get(k) for k in ("write", "external_inputs", "external_release")))
+
+
+def _turns(spec: registry.AgentSpec, web: bool) -> int:
+    """The agent's own limit for one run. Every search is a turn, so a web run has its own limit in the agent's contract
+    (budget.max_web_turns_per_run); an agent without one keeps its normal limit."""
+    normal = min(MAX_TURNS, int(spec.budget.get("max_turns_per_run") or MAX_TURNS))
+    return int(spec.budget.get("max_web_turns_per_run") or normal) if web else normal
 
 
 def _eligible(db: Session, task: models.Task, specs: dict) -> tuple[str | None, registry.AgentSpec | None]:
@@ -974,8 +980,7 @@ def execute(db: Session, task: models.Task, spec: registry.AgentSpec,
     with tempfile.TemporaryDirectory(prefix=f"{task.key}-") as scratch:
         for prov in usable:
             run.provider = prov.name
-            turns = WEB_MAX_TURNS if web else min(MAX_TURNS, int(spec.budget.get("max_turns_per_run") or MAX_TURNS))
-            result = prov.run(prompt, RESULT_SCHEMA, cwd=scratch, timeout_s=RUN_TIMEOUT_S, max_turns=turns,
+            result = prov.run(prompt, RESULT_SCHEMA, cwd=scratch, timeout_s=RUN_TIMEOUT_S, max_turns=_turns(spec, web),
                               **({"web_search": True} if web else {}))
             attempts.append({"provider": prov.name, "health": result.health.value,
                              "error": result.error, "duration_s": result.duration_s})
@@ -1018,7 +1023,8 @@ def execute(db: Session, task: models.Task, spec: registry.AgentSpec,
         output = {**output, **{k: [] for k in proposals}}
     run.tool_calls = {"attempts": attempts, "prompt_chars": len(prompt),
                       **({"web_search": True, "web_searches": result.web_searches if result else None,
-                          "web_learning_candidates": proposals["learning_candidates"]} if web else {}),
+                          "web_learning_candidates": proposals["learning_candidates"],
+                          "web_task_candidates": proposals["new_task_candidates"]} if web else {}),
                       "list_cost_usd": result.list_cost_usd if result else None,
                       "incremental_cost_usd": 0,
                       # §9 provenance: what software, prompt and context produced this.
