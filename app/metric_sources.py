@@ -14,12 +14,12 @@ SOURCES = {
     "polar-api": {"units": {"seerxo"}, "writers": set(), "freshness": timedelta(hours=3)},
     # Seerxo's activation funnel, pulled hourly (:27) from seerxo-backend: app/seerxo_funnel.py.
     "seerxo-backend": {"units": {"seerxo"}, "writers": set(), "freshness": timedelta(hours=3)},
-    # youtube-auto reports once per daily production run; one missed day is tolerated
-    # (the watchdog already pages a missed publish at 48 h).
+    # The YouTube collector runs every 6 h on the host; publishing itself is checked by the
+    # watchdog (PRODUCTION_INACTIVE_H).
     "youtube-data-api": {"units": {"youtube"}, "writers": {"youtube"}, "freshness": timedelta(hours=72)},
     "youtube-auto": {"units": {"youtube"}, "writers": {"youtube"}, "freshness": timedelta(hours=72)},
     # Watch behaviour (CTR, view duration, 30 s retention), 28-day windows, from the YouTube
-    # Analytics API in the same daily run (youtube-auto performans-topla.js).
+    # Analytics API, at most once a day (youtube-auto performans-topla.js).
     "youtube-analytics-api": {"units": {"youtube"}, "writers": {"youtube"}, "freshness": timedelta(hours=72)},
 }
 

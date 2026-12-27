@@ -33,7 +33,7 @@ def test_publish_age_comes_from_the_upload_queue_and_ignores_shorts(tmp_path):
         {"is": "2026-10-04-flight-508-short", "durum": "yayinda", "yayinlandi": _iso(1)},
         {"is": "2026-10-05-next", "durum": "bekliyor"},
     ]}))
-    # The performance file lags a day behind; it must not be what the watchdog trusts.
+    # The performance file lags a day behind; an older date there must not win.
     (tmp_path / "video-performans.json").write_text(json.dumps({"videos": {
         "old": {"publishedAt": _iso(90)}}}))
     # Break caught: "no publish for 134h" while a video had gone live that morning.
@@ -46,8 +46,33 @@ def test_a_video_published_outside_the_queue_counts(tmp_path):
     # Break caught: "no publish for 1906h" on the day a video went live by the new method.
     (tmp_path / "video-performans.json").write_text(json.dumps({"videos": {
         "new": {"is": None, "publishedAt": _iso(5)},
-        "short": {"is": "x-short", "publishedAt": _iso(1)}}}))
+        "short": {"is": "x-short", "publishedAt": _iso(1)},
+        "short-by-hand": {"is": None, "publishedAt": _iso(2), "durationSeconds": 45}}}))
     assert 4.9 <= float(_age(tmp_path)) <= 5.1
+
+
+@pytest.mark.parametrize("queue", ["null", '{"isler": {}}', '{"isler": 5}', '{"isler": [null]}', '{"isler": [', None])
+def test_an_unusable_queue_does_not_hide_the_performance_file(tmp_path, queue):
+    if queue is not None:
+        (tmp_path / "upload-kuyruk.json").write_text(queue)
+    (tmp_path / "video-performans.json").write_text(json.dumps({"videos": {
+        "a": {"publishedAt": _iso(10), "durationSeconds": None}, "b": None}}))
+    assert 9.9 <= float(_age(tmp_path)) <= 10.1
+
+
+@pytest.mark.parametrize("performance", ["null", '{"videos": null}', '{"videos": {"a": null}}', "{"])
+def test_an_unusable_performance_file_does_not_hide_the_queue(tmp_path, performance):
+    (tmp_path / "upload-kuyruk.json").write_text(json.dumps({"isler": [
+        {"is": "a", "durum": "yayinda", "yayinlandi": _iso(10)}]}))
+    (tmp_path / "video-performans.json").write_text(performance)
+    assert 9.9 <= float(_age(tmp_path)) <= 10.1
+
+
+def test_missing_and_future_dates_are_not_a_publish_time(tmp_path):
+    (tmp_path / "upload-kuyruk.json").write_text(json.dumps({"isler": [
+        {"is": "undated", "durum": "yayinda"}, {"is": "bad", "durum": "yayinda", "yayinlandi": "soon"},
+        {"is": "planned", "durum": "yayinda", "yayinlandi": _iso(-200)}]}))
+    assert _age(tmp_path) == ""
 
 
 def test_falls_back_to_performance_file_then_unknown(tmp_path):

@@ -91,9 +91,9 @@ def test_ambiguous_prefix_is_not_guessed():
 
 def test_production_inactivity_threshold():
     assert check_production_activity(None, {"youtube_last_publish_age_h": 10}) == []
-    # Three videos a week: the days between two of them, or one skipped slot, are not an alert.
-    assert check_production_activity(None, {"youtube_last_publish_age_h": 96}) == []
-    out = check_production_activity(None, {"youtube_last_publish_age_h": 130})
+    # Three videos a week: one skipped slot (120 h) plus the up to 30 h before a new video is seen.
+    assert check_production_activity(None, {"youtube_last_publish_age_h": 150}) == []
+    out = check_production_activity(None, {"youtube_last_publish_age_h": 170})
     assert out[0].event_type == "SCHEDULED_PRODUCTION_MISSING"
     assert out[0].service_key == "youtube-auto"
 

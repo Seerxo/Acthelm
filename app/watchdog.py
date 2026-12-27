@@ -48,8 +48,9 @@ TASK_READY_STALE_H = 48
 TASK_BLOCKED_STALE_H = 72
 APPROVAL_STALE_H = 48
 # Three videos a week, and one that fails the quality gate is skipped rather than published
-# (founder, 2026-12-27). Five days is one skipped slot, not yet a stopped channel.
-PRODUCTION_INACTIVE_H = 120
+# (founder, 2026-12-27). One skipped slot is up to 120 h between two videos, and a new video is
+# seen only 24-30 h after it went live (first metrics checkpoint, collected every 6 h).
+PRODUCTION_INACTIVE_H = 168
 # One ControlState row holding the latest host reading, overwritten every run (no history).
 HOST_METRICS_KEY = "host_metrics"
 WATCHDOG_CONDITION_PREFIX = "watchdog-condition:"
@@ -1159,7 +1160,7 @@ def self_test() -> int:
     assert _resolve_container("x", {"x-1": "running", "x-2": "exited"}) is None
 
     assert check_production_activity(None, {"youtube_last_publish_age_h": 10}) == []
-    stale = check_production_activity(None, {"youtube_last_publish_age_h": 130})
+    stale = check_production_activity(None, {"youtube_last_publish_age_h": 170})
     assert stale[0].event_type == "SCHEDULED_PRODUCTION_MISSING", stale
 
     print("watchdog self-test OK")
