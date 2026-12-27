@@ -256,7 +256,7 @@ def task_lead_time(tasks: list[models.Task], now: datetime | None = None) -> dic
 # Founder attention queue: deterministic, ordered by the authority the founder alone holds.
 # Lower rank first. No model decides what needs the founder.
 _RANK = {"SEV0": 0, "SECURITY": 1, "SEV1": 2, "STOPPED": 3, "APPROVAL": 4,
-         "BLOCKED_P0": 5, "BLOCKED_P1": 6, "PROVIDER": 7, "OTHER": 8}
+         "BLOCKED_P0": 5, "BLOCKED_P1": 6, "MERGE": 7, "PROVIDER": 8, "OTHER": 9}
 _BLOCKED = (enums.TaskStatus.BLOCKED, enums.TaskStatus.WAITING_EXTERNAL, enums.TaskStatus.FAILED)
 
 
@@ -366,6 +366,14 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
             add(f"BLOCKED_{t.priority.value}", "warning", t.title, "High-priority work cannot progress.",
                 t.key, t.updated_at, f"{t.key} · {t.status.value}", "Open the task and unblock it",
                 "tasks", t.key)
+    # An earlier merge of these is listed above. (A token warning is about the token only.)
+    unsettled = {m["task"] for m in merge_attention if m["kind"] in ("merge_outcome", "merge_refused")}
+    for t in open_tasks:
+        improvement = t.context.get("improvement") if isinstance(t.context, dict) else None
+        if (t.status == enums.TaskStatus.REVIEW and isinstance(improvement, dict) and improvement.get("stage") == "READY_TO_MERGE"
+                and t.key not in unsettled):
+            add("MERGE", "warning", t.title, "CI passed on its pull request. It is merged only when you authorize it, after the merge host's own reviews.",
+                t.key, t.updated_at, f"{t.key} · READY_TO_MERGE", "Open the task: its Merge panel says whether you can authorize now", "tasks", t.key)
     auth = sorted(n for n, h in health.items() if h in ("AUTH_REQUIRED", "BROKEN"))
     if auth:
         add("PROVIDER", "warning", f"{', '.join(auth).title()} needs attention",

@@ -1,7 +1,7 @@
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from app import enums
 
@@ -65,11 +65,14 @@ class IncidentCreate(BaseModel):
     root_cause: str | None = None
 
 
+IncidentText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=10, max_length=4000)]
+
+
 class IncidentResolve(BaseModel):
     """§94 — closing an incident without a root cause and a lesson wastes the incident."""
-    root_cause: str = Field(min_length=10)
-    resolution: str = Field(min_length=10)
-    learning: str | None = None
+    root_cause: IncidentText
+    resolution: IncidentText
+    learning: Annotated[str, StringConstraints(strip_whitespace=True, max_length=4000)] | None = None      # empty: none is kept
     status: enums.IncidentStatus = enums.IncidentStatus.RESOLVED
     resolved_by: str = "operator"
 

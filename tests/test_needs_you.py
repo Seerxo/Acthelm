@@ -53,6 +53,30 @@ def test_items_follow_founder_authority_order():
     assert all(i["title"] and i["why"] and i["action"] for i in out)
 
 
+def _review(key, stage=None, improvement=None):
+    t = _blocked(enums.Priority.P2, key)
+    t.status = enums.TaskStatus.REVIEW
+    t.context = {"improvement": improvement if improvement is not None else {"stage": stage}} if stage or improvement is not None else {}
+    return t
+
+
+def test_a_pull_request_that_waits_for_the_founders_merge_is_listed_once():
+    # Break caught: a task READY_TO_MERGE waited for the founder and no list said so.
+    [item] = _q(tasks=[_review("TASK-9", "READY_TO_MERGE")])
+    assert item["kind"] == "MERGE" and item["target"] == {"page": "tasks", "key": "TASK-9"}
+    unsettled = {"task": "TASK-9", "title": "x", "why": "y", "kind": "merge_outcome", "action": "z"}
+    out = needs_you([], [], [_review("TASK-9", "READY_TO_MERGE")], HEALTHY, _backup(), False, now=NOW,
+                    backup_verified=True, merge_attention=[unsettled])
+    assert [i["kind"] for i in out] == ["SECURITY"]
+    token = needs_you([], [], [_review("TASK-9", "READY_TO_MERGE")], HEALTHY, _backup(), False, now=NOW,
+                      backup_verified=True, merge_attention=[{**unsettled, "kind": "merge_token"}])
+    assert [i["kind"] for i in token] == ["SECURITY", "MERGE"]                     # a token warning does not hide the merge
+    for stage in ("PR_OPEN", "CI", "MERGED", "VERIFYING"):      # these wait for GitHub or the worker
+        assert _q(tasks=[_review("TASK-9", stage)]) == []
+    for unreadable in ({}, {"stage": 7}, "text", ["x"]):                         # malformed data never breaks the list
+        assert _q(tasks=[_review("TASK-9", improvement=unreadable)]) == []
+
+
 def test_one_provider_at_quota_is_capacity_not_a_founder_problem():
     one = {**HEALTHY, "providers": {"claude": "QUOTA_EXHAUSTED", "codex": "AVAILABLE"}}
     assert _q(worker=one) == []
