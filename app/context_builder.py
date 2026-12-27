@@ -36,6 +36,9 @@ def _trigger_evidence(raw_context: dict) -> dict | None:
     return evidence
 
 
+WEB_TEXT = "(web research: read its result on the task; its text is not repeated here)"
+
+
 def build(db: Session, task: models.Task, spec: AgentSpec) -> dict:
     project = db.get(models.Project, task.project_id) if task.project_id else None
     unit = db.get(models.BusinessUnit, task.business_unit_id) if task.business_unit_id else None
@@ -125,8 +128,12 @@ def build(db: Session, task: models.Task, spec: AgentSpec) -> dict:
             for row in notes
         ],
         "recent_runs": [
-            {"task": task_key, "status": row.status.value, "result": redact(row.result) if row.result is not None else None,
-             "error": redact(row.error) if row.error is not None else None,
+            # Text that came from the web is not internal data: a later run without the web rules never sees it.
+            {"task": task_key, "status": row.status.value,
+             "result": (WEB_TEXT if (row.tool_calls or {}).get("web_search") else
+                        redact(row.result) if row.result is not None else None),
+             "error": (redact(row.error) if row.error is not None and not (row.tool_calls or {}).get("web_search")
+                       else None),
              "supervisor_verdict": (row.supervisor_verdict.value
                                     if row.supervisor_verdict else None),
              "started_at": _iso(row.started_at), "ended_at": _iso(row.ended_at)}
