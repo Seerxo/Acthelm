@@ -160,3 +160,24 @@ def test_release_components_require_bound_ids_and_auxiliary_images_keep_the_rele
     auxiliary = {n: s["image"] for n, s in services.items() if s.get("image", "").startswith("company-os-")}
     assert set(auxiliary) == {"company-egress", "company-review-signer"}
     assert all(i.endswith(":${COMPANY_OS_IMAGE_TAG:-latest}") for i in auxiliary.values()), auxiliary
+
+
+def test_web_search_reaches_the_cli_only_when_asked_for_and_only_as_a_boolean():
+    class Searching(Fake):
+        can_search = True
+
+        def _run(self, prompt, schema, *, web_search=False, **kw):
+            self.calls.append(web_search)
+            return ProviderResult("claude", Health.AVAILABLE, output={"a": 1}, web_searches=1 if web_search else None)
+    fake = Searching()
+    srv, url = _serve({"claude": fake})
+    try:
+        remote = RemoteProvider("claude", url, environ={})
+        assert remote.run("p", SCHEMA, cwd="/", timeout_s=5, max_turns=20, web_search=True).web_searches == 1
+        assert remote.run("p", SCHEMA, cwd="/", timeout_s=5, max_turns=6).web_searches is None
+        assert fake.calls == [True, False]
+        assert not RemoteProvider("codex", url, environ={}).can_search
+    finally:
+        srv.shutdown()
+    body = {"provider": "claude", "prompt": "p", "schema": SCHEMA, "timeout_s": 5, "max_turns": 6, "web_search": "yes"}
+    assert reasoner.run({"claude": fake}, body)[0] == 400

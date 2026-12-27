@@ -71,6 +71,7 @@ class ProviderResult:
     duration_s: float = 0.0
     exit_code: int | None = None
     answer_lost: bool = False         # the model gave an answer, or may have, that is not in `output`
+    web_searches: int | None = None   # searches the provider reports for a web_search run; None when it reports none
 
     @property
     def ok(self) -> bool:
@@ -159,6 +160,7 @@ def child_env(environ: dict) -> dict:
 
 @dataclass
 class Provider:
+    can_search = False   # a class fact, not a setting: whether run(web_search=True) is possible at all
     name: str
     binary: str
     model: str | None = None
@@ -191,12 +193,17 @@ class Provider:
         return getattr(self, "_version", None)
 
     def run(self, prompt: str, schema: dict, *, cwd: str, timeout_s: int,
-            max_turns: int) -> ProviderResult:
+            max_turns: int, web_search: bool = False) -> ProviderResult:
+        """`web_search` (research tasks only, app/worker.py) adds the provider's own hosted search and nothing else: no
+        page fetch, shell or file. The search runs at the provider, so the egress allowlist stays provider hosts only."""
+        if web_search and (not self.can_search or _is_review(schema)):   # a review never reads the web
+            return ProviderResult(self.name, Health.BROKEN, error="web search is not available for this run")
         health, why = self.health_check()
         if health not in RUNNABLE_HEALTH:
             return ProviderResult(self.name, health, error=why)
         started = time.monotonic()
-        result = self._run(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns)
+        result = self._run(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns,
+                           **({"web_search": True} if web_search else {}))
         result.duration_s = round(time.monotonic() - started, 2)
         if result.error:   # every provider, the remote one too: no unredacted error leaves run()
             result.error = redact(result.error)
@@ -264,13 +271,23 @@ def _codex_answered(code: int | None, out: str | None) -> bool:
     return completed and not failed                              # a finished turn whose message is not in the events
 
 
+def _searches(data: dict) -> int:
+    """Searches the CLI counted, per model (the search may run on a smaller model than the answer)."""
+    models = data.get("modelUsage")
+    counts = [m.get("webSearchRequests") for m in models.values() if isinstance(m, dict)] if isinstance(models, dict) else []
+    return sum(n for n in counts if isinstance(n, int) and not isinstance(n, bool))
+
+
 def _verdict_key(text: str, schema: dict) -> bool:
     return _is_review(schema) and re.search(r'"verdict\\*"\s*:', text) is not None
 
 
 class ClaudeCodeProvider(Provider):
     """`claude -p` with structured output. No tools: the first slice only reasons over
-    the context it is given, so there is nothing to grant (Stage A/B rollout)."""
+    the context it is given, so there is nothing to grant (Stage A/B rollout). The one
+    exception is a research run with web_search (founder decision 2026-12-27): WebSearch alone."""
+
+    can_search = True
 
     def __init__(self, model: str | None = "sonnet", **kw):
         super().__init__(name="claude", binary="claude", model=model, **kw)
@@ -285,7 +302,7 @@ class ClaudeCodeProvider(Provider):
             return Health.CREDENTIALS_CONFIGURED, "Claude credentials found; live model access is unverified"
         return Health.AUTH_REQUIRED, "claude is not logged in (set CLAUDE_CODE_OAUTH_TOKEN)"
 
-    def _run(self, prompt, schema, *, cwd, timeout_s, max_turns):
+    def _run(self, prompt, schema, *, cwd, timeout_s, max_turns, web_search=False):
         """One run, on the first subscription account that can answer. The second token
         (CLAUDE_CODE_OAUTH_TOKEN_2, founder decision 2026-10-23: two Claude accounts) is tried only when the first
         produced no answer because of login, quota or rate limit; an account that answered is never re-asked."""
@@ -296,16 +313,17 @@ class ClaudeCodeProvider(Provider):
             if token:
                 env["CLAUDE_CODE_OAUTH_TOKEN"] = token
             res = self._run_once(prompt, schema, cwd=cwd, timeout_s=max(1, round(until - time.monotonic())), max_turns=max_turns,
-                                 environ=env)
+                                 environ=env, web_search=web_search)
             if res.output is not None or res.answer_lost or res.health not in (Health.AUTH_REQUIRED, Health.QUOTA_EXHAUSTED,
                                                             Health.RATE_LIMITED):
                 return res
         return res
 
-    def _run_once(self, prompt, schema, *, cwd, timeout_s, max_turns, environ):
+    def _run_once(self, prompt, schema, *, cwd, timeout_s, max_turns, environ, web_search=False):
         said: list[bool] = []
         try:
-            res = self._ask(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns, environ=environ, said=said)
+            res = self._ask(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns, environ=environ, said=said,
+                            web_search=web_search)
         except Exception as exc:  # noqa: BLE001 — for a review, whether there was an answer is kept; its text may be run output
             if not _is_review(schema):
                 raise
@@ -314,11 +332,12 @@ class ClaudeCodeProvider(Provider):
         res.answer_lost = _is_review(schema) and res.output is None and any(said)
         return res
 
-    def _ask(self, prompt, schema, *, cwd, timeout_s, max_turns, environ, said):
+    def _ask(self, prompt, schema, *, cwd, timeout_s, max_turns, environ, said, web_search=False):
         # The prompt goes on stdin: one argv string is capped at 128 KiB on Linux, and a release review packet
         # is larger ("Argument list too long", gateway REVIEW_UNKNOWN on 7a8a82b, 2026-10-23).
         argv = [self.binary, "-p", "--output-format", "json",
-                "--json-schema", json.dumps(schema), "--tools", "",
+                "--json-schema", json.dumps(schema),
+                *(("--tools", "WebSearch", "--allowed-tools", "WebSearch", "--strict-mcp-config") if web_search else ("--tools", "")),
                 "--permission-mode", "dontAsk", "--max-turns", str(max_turns),
                 "--no-session-persistence"]
         if self.model:
@@ -341,6 +360,7 @@ class ClaudeCodeProvider(Provider):
             model=next(iter(data.get("modelUsage") or {}), self.model),
             input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens"),
             list_cost_usd=data.get("total_cost_usd"),
+            web_searches=_searches(data) if web_search else None,
         )
         if data.get("is_error") or code != 0:
             raw = str(data.get("result") or data.get("subtype") or f"exit {code}")
@@ -566,11 +586,11 @@ class CodexProvider(Provider):
     def __init__(self, model: str | None = None, **kw):
         super().__init__(name="codex", binary="codex", model=model, **kw)
 
-    def run(self, prompt, schema, *, cwd, timeout_s, max_turns) -> ProviderResult:
+    def run(self, prompt, schema, *, cwd, timeout_s, max_turns, web_search=False) -> ProviderResult:
         # The refusal boundary covers the whole call (health check included): any failure leaves as the fixed
         # string, never as an exception whose text could carry login or run content.
         try:
-            return super().run(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns)
+            return super().run(prompt, schema, cwd=cwd, timeout_s=timeout_s, max_turns=max_turns, web_search=web_search)
         except Exception:  # noqa: BLE001
             return ProviderResult(self.name, Health.BROKEN, error=CODEX_UNGUARDED)
 
@@ -781,6 +801,7 @@ class RemoteProvider(Provider):
 
     def __init__(self, name: str, url: str, client=None, **kw):
         super().__init__(name=name, binary=name, **kw)
+        self.can_search = name == "claude"   # what the CLI behind the reasoner can do (ClaudeCodeProvider.can_search)
         self.url = url.rstrip("/")
         self.client = client
 
@@ -806,9 +827,9 @@ class RemoteProvider(Provider):
     def version(self) -> str | None:
         return self._remote_health().get("version")
 
-    def _run(self, prompt, schema, *, cwd, timeout_s, max_turns) -> ProviderResult:
+    def _run(self, prompt, schema, *, cwd, timeout_s, max_turns, web_search=False) -> ProviderResult:
         body = {"provider": self.name, "prompt": prompt, "schema": schema,
-                "timeout_s": timeout_s, "max_turns": max_turns}
+                "timeout_s": timeout_s, "max_turns": max_turns, **({"web_search": True} if web_search else {})}
         try:
             r = self._http().post(f"{self.url}/run", json=body, timeout=timeout_s + 60)
             r.raise_for_status()
