@@ -45,14 +45,24 @@ test("single videos are not offered, and the goal's own series stays listed when
 
 // The same cases as tests/test_goals.py test_number_*: the form promises what the API reads.
 test("a number is read as the API reads it: a decimal comma is no number", () => {
-  for (const [text, want] of [["12,400", 12400], ["1,234,567.5", 1234567.5], [" 7 ", 7], ["39.98", 39.98], ["-3", -3]] as const) assert.equal(readNumber(text), want, text)
-  for (const text of ["39,98", "1,2345", "12,40,000", "1.234,5", "abc", "", "<=1 day", "nan"]) assert.equal(readNumber(text), null, text)
+  for (const [text, want] of [["12,400", 12400], ["1,234,567.5", 1234567.5], [" 7 ", 7], ["39.98", 39.98], ["-3", -3], ["1_000", 1000], ["1e3", 1000]] as const) assert.equal(readNumber(text), want, text)
+  for (const text of ["39,98", "1,2345", "12,40,000", "1.234,5", "abc", "", "<=1 day", "nan", "inf", "1e999"]) assert.equal(readNumber(text), null, text)
   assert.match(warnings({ ...goalForm(goal()), target: "39,98" })[0], /“39,98” cannot be read/)
   assert.match(warnings({ ...goalForm(goal()), target: "39.98" })[0], /the same/)
   assert.deepEqual(warnings(goalForm(unmeasured)), [])                   // words are fine for a goal nothing measures
 })
 
-test("only what the API refuses is blocked", () => {
+test("a goal opened from a unit's page belongs to that unit", () => {
+  const one = [{ key: "youtube-auto", name: "x" }], two = [...one, { key: "axiom", name: "y" }]
+  assert.equal(goalForm(null, one).project, "youtube-auto")
+  const f = { ...goalForm(null, two), title: "abc", metric: "ab", target: "1" }
+  assert.match(blocked(f, null, two)!, /Choose the project/)
+  assert.equal(goalBody(f, null, "", two), null)
+  assert.equal(goalBody({ ...f, project: "axiom" }, null, "", two)?.project, "axiom")
+  assert.equal(blocked(f, null), null)                                   // the Portfolio page: a goal may have no project
+})
+
+test("apart from the unit's project, only what the API refuses is blocked", () => {
   assert.equal(blocked({ ...goalForm(unmeasured), title: "New title" }, unmeasured), null)     // already active: other edits stay possible
   assert.match(blocked({ ...goalForm(goal()), series: NO_SERIES }, goal())!, /needs something that measures it/)
   assert.match(blocked({ ...goalForm(null), title: "abc", metric: "ab", target: "1", status: "ACTIVE" }, null)!, /needs something/)
@@ -61,6 +71,7 @@ test("only what the API refuses is blocked", () => {
 
 test("the form says what a status does, and the list why a goal has no number", () => {
   assert.match(effect({ ...goalForm(goal()), status: "ABANDONED" }, 2), /2 unfinished tasks stay open/)
+  assert.match(effect({ ...goalForm(goal()), status: "PROPOSED" }, 1), /unfinished task stays open/)
   assert.doesNotMatch(effect({ ...goalForm(goal()), status: "ABANDONED" }, 0), /unfinished/)
   assert.match(effect(goalForm(unmeasured), 0), /cannot check it/)
   assert.equal(standing(unmeasured), "Not measured")

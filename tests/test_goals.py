@@ -201,7 +201,7 @@ def test_number_parses_plain_and_formatted_values(raw, expected):
 
 
 # desk/src/lib/goals.test.ts has the same cases. Break caught: "39,98" (a decimal comma) was read as 3998.
-@pytest.mark.parametrize("raw", ["abc", "nan", "inf", "39,98", "1,2345", "12,40,000", "1.234,5", ""])
+@pytest.mark.parametrize("raw", ["abc", "nan", "inf", "39,98", "1,2345", "12,40,000", "1.234,5", "", "1e999"])
 def test_number_rejects_non_numeric_and_non_finite_text(raw):
     assert goals.number(raw) is None
 

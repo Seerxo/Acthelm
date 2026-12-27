@@ -211,8 +211,9 @@ function UnitGoals({ u }: { u: Unit }) {
   const goals = (d.goals ?? []).filter(g => g.project && keys.has(g.project))
   return (
     <div className="grid gap-10 lg:grid-cols-2">
-      <Section title="Goals" action={<NewGoal />}>
-        {goals.length ? <GoalList goals={goals} /> : <Calm title="No goal">Set a goal so work for this unit is measured against an outcome.</Calm>}
+      <Section title="Goals" action={<NewGoal unit={projects} />}>
+        {!d.goals ? <Calm status={<Status value="UNKNOWN" />} title="Goals unavailable">This API version does not report them.</Calm>
+          : goals.length ? <GoalList goals={goals} /> : <Calm title="No goal">{projects.length ? "Set a goal so work for this unit is measured against an outcome." : "A goal belongs to a project, and this unit has none."}</Calm>}
       </Section>
       <Section title="Projects" action={<span className="num">{projects.length}</span>}>
         {projects.length ? <ul className="grid grid-cols-1 divide-y divide-border/70" aria-label="Projects">{projects.map(p => (

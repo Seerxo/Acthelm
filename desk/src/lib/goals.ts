@@ -13,6 +13,9 @@ export interface GoalForm {
 }
 type Selector = { subject: string; metric: string; window?: string; source?: string }
 
+/** The projects of the business unit whose page the form was opened from: the new goal must belong to one of them. */
+export type UnitProjects = { key: string; name: string }[]
+
 /** One measured series as a stable option value. */
 const seriesKey = (s: Selector) => JSON.stringify([s.subject, s.metric, s.window ?? "", s.source ?? ""])
 const selectorOf = (key: string): Selector => {
@@ -22,12 +25,12 @@ const selectorOf = (key: string): Selector => {
 /** The stored end of day is UTC; the viewer's zone must not move the date. */
 const day = (iso: string | null) => (iso ? new Date(iso).toISOString().slice(0, 10) : "")
 
-export const goalForm = (g: Goal | null): GoalForm => g === null
-  ? { title: "", description: "", metric: "", baseline: "", target: "", deadline: "", priority: "P2", status: "PROPOSED", project: NO_SERIES, series: NO_SERIES }
+export const goalForm = (g: Goal | null, unit?: UnitProjects): GoalForm => g === null
+  ? { title: "", description: "", metric: "", baseline: "", target: "", deadline: "", priority: "P2", status: "PROPOSED", project: unit?.length === 1 ? unit[0].key : NO_SERIES, series: NO_SERIES }
   : { title: g.title, description: g.description ?? "", metric: g.metric, baseline: g.baseline ?? "", target: g.target, deadline: day(g.deadline),
       priority: g.priority, status: g.status, project: g.project ?? NO_SERIES, series: g.selector ? seriesKey(g.selector) : NO_SERIES }
 
-/** What can measure a goal: every series a source reports now, but not single videos. The goal's own stays listed even
+/** What can measure a goal: the series the Desk state carries (the newest 60 of each unit), but not single videos. The goal's own stays listed even
  *  when nothing reports it any more. [value, label] */
 export function seriesOptions(units: Unit[], current: GoalForm["series"] = NO_SERIES): [string, string][] {
   const out = new Map<string, string>()
@@ -42,11 +45,12 @@ export function seriesOptions(units: Unit[], current: GoalForm["series"] = NO_SE
   return [...out].sort((a, b) => a[1].localeCompare(b[1]))
 }
 
-/** The number the API will read, or null: a comma only groups thousands ("12,400"), so "39,98" is no number. */
+/** The number app/goals.py `number` reads, or null: a comma only groups thousands ("12,400"), so "39,98" is no number. */
 export function readNumber(text: string): number | null {
   const t = text.trim()
-  if (!/^[+-]?(\d{1,3}(,\d{3})+(\.\d+)?|\d+(\.\d*)?|\.\d+)$/.test(t)) return null
-  return Number(t.replaceAll(",", ""))
+  if (t.includes(",") && !/^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(t)) return null
+  const plain = t.replace(/[,_]/g, "")
+  return /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(plain) && Number.isFinite(Number(plain)) ? Number(plain) : null
 }
 
 /** Why the goal could not be evaluated as typed; it can still be saved. Only a measured goal needs numbers. */
@@ -59,11 +63,12 @@ export function warnings(f: GoalForm): string[] {
 }
 
 /** What the API would refuse, in the founder's words; null = it can be sent. */
-export function blocked(f: GoalForm, g: Goal | null): string | null {
+export function blocked(f: GoalForm, g: Goal | null, unit?: UnitProjects): string | null {
   const n = (t: string) => [...t.trim()].length
   if (n(f.title) < 3 || n(f.title) > 300) return "The title needs 3 to 300 characters."
   if (n(f.metric) < 2 || n(f.metric) > 200) return "Say in 2 to 200 characters what is measured."
   if (n(f.target) < 1 || n(f.target) > 100 || n(f.baseline) > 100) return "The target is required; it and the start value take up to 100 characters."
+  if (g === null && unit && f.project === NO_SERIES) return "Choose the project of this business unit that the goal belongs to; it cannot be changed later."
   const activates = f.status === "ACTIVE" && (g?.status !== "ACTIVE" || f.series !== goalForm(g).series)
   if (activates && f.series === NO_SERIES) return "An active goal needs something that measures it. Choose it under “Measured by”, or keep the goal PROPOSED."
   return null
@@ -77,8 +82,8 @@ const value: { [K in keyof GoalForm]: (f: GoalForm) => [string, unknown] } = {
 }
 
 /** The request body, or null when nothing may be sent (refused by the API, or an edit that changes nothing). */
-export function goalBody(f: GoalForm, g: Goal | null, reason = ""): Record<string, unknown> | null {
-  if (blocked(f, g)) return null
+export function goalBody(f: GoalForm, g: Goal | null, reason = "", unit?: UnitProjects): Record<string, unknown> | null {
+  if (blocked(f, g, unit)) return null
   const was = goalForm(g)
   const keys = (Object.keys(value) as (keyof GoalForm)[]).filter(k => g === null || (k !== "project" && f[k].trim() !== was[k].trim()))
   if (!keys.length) return null
@@ -87,11 +92,11 @@ export function goalBody(f: GoalForm, g: Goal | null, reason = ""): Record<strin
 
 /** What the chosen status does, as app/business_reconciler.py and POST /tasks do it. */
 export function effect(f: GoalForm, openTasks: number): string {
-  if (f.status === "PROPOSED") return "Recorded only. Company OS does not check it and opens no work for it."
-  if (f.status === "ACTIVE") return f.series === NO_SERIES ? "Nothing measures it, so Company OS cannot check it and opens no work for it on its own."
-    : "Company OS checks it regularly while agents are running. It opens a task when the goal has no work, falls behind its deadline, loses its reading or reaches its target."
   const left = openTasks === 0 ? "" : openTasks === 1 ? " Its unfinished task stays open; cancel it if it is no longer needed."
     : ` Its ${openTasks} unfinished tasks stay open; cancel those no longer needed.`
+  if (f.status === "PROPOSED") return `Company OS does not check it and opens no work for it on its own.${left}`
+  if (f.status === "ACTIVE") return f.series === NO_SERIES ? "Nothing measures it, so Company OS cannot check it and opens no work for it on its own."
+    : "Company OS checks it regularly while agents are running. It can open a task when the goal has no work, falls well behind the pace its deadline needs, loses its reading or reaches its target."
   return `Company OS stops checking it, and no new task can be attached to it by hand.${left}`
 }
 

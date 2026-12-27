@@ -3,7 +3,7 @@
 import { useState, type ComponentProps } from "react"
 import { ChevronRight, Plus } from "lucide-react"
 import type { Goal } from "@/lib/api"
-import { blocked, effect, goalBody, goalForm, GOAL_STATUS, isClosedGoal, readNumber, seriesOptions, standing, warnings, type GoalForm } from "@/lib/goals"
+import { blocked, effect, goalBody, goalForm, GOAL_STATUS, isClosedGoal, readNumber, seriesOptions, standing, warnings, type GoalForm, type UnitProjects } from "@/lib/goals"
 import { humanize } from "@/lib/format"
 import { useReturnFocus } from "@/lib/return-focus"
 import { useData, useDesk } from "@/state"
@@ -18,18 +18,19 @@ import { Textarea } from "@/components/ui/textarea"
 const FIELD = "grid content-start gap-1.5 text-[13px] font-medium"
 const read = (text: string) => { const n = readNumber(text); return text.trim() && n !== null ? `Read as ${n}` : "" }
 
-function GoalDialog({ g, onClose }: { g: Goal | null; onClose: () => void }) {
+function GoalDialog({ g, unit, onClose }: { g: Goal | null; unit?: UnitProjects; onClose: () => void }) {
   const d = useData()
   const { act } = useDesk()
   const returnFocus = useReturnFocus()
   const [start] = useState(g)                    // compared with what the form opened with, not with a later read
-  const [f, setF] = useState(() => goalForm(g))
+  const [f, setF] = useState(() => goalForm(g, unit))
   const [reason, setReason] = useState("")
   const [busy, setBusy] = useState(false)
   const [refused, setRefused] = useState<string | null>(null)
   const set = (k: keyof GoalForm) => (v: string) => setF(x => ({ ...x, [k]: v }))
-  const body = goalBody(f, start, reason), why = blocked(f, start), warn = warnings(f)
-  const projects = d.catalog?.projects ?? []
+  const body = goalBody(f, start, reason, unit), why = blocked(f, start, unit), warn = warnings(f)
+  const projects = unit ?? d.catalog?.projects ?? []
+  const remeasured = start?.selector != null && f.series !== goalForm(start).series
   const submit: ComponentProps<"form">["onSubmit"] = async e => {
     e.preventDefault()
     if (!body || busy) return
@@ -60,9 +61,10 @@ function GoalDialog({ g, onClose }: { g: Goal | null; onClose: () => void }) {
             <div className="grid gap-3 sm:grid-cols-3">
               <Pick label="Status" value={f.status} onChange={set("status")} options={GOAL_STATUS.map(s => [s, humanize(s)])} />
               <Pick label="Priority" value={f.priority} onChange={set("priority")} options={["P0", "P1", "P2", "P3", "P4"].map(p => [p, p])} />
-              {!start && <Pick label="Project" value={f.project} onChange={set("project")} none="None" options={projects.map(p => [p.key, p.name])} />}
+              {!start && <Pick label="Project" value={f.project} onChange={set("project")} none={unit ? "Choose a project" : "None"} options={projects.map(p => [p.key, p.name])} />}
             </div>
             <p className="text-[13px] text-muted-foreground">{effect(f, g?.open_tasks ?? 0)}</p>
+            {remeasured && <p className="text-[13px] text-warning">Progress is then counted on the new measurement. An experiment linked to this goal cannot be approved or started on another one.</p>}
             {warn.length > 0 && <ul className="grid gap-1 text-[13px] text-warning [overflow-wrap:anywhere]">{warn.map(w => <li key={w}>{w}</li>)}
               {f.status === "ACTIVE" && <li>Until that is corrected, Company OS cannot evaluate this goal and will ask you to repair it.</li>}</ul>}
             {start && <label className={FIELD}>Reason (optional, kept in the record)<Input value={reason} onChange={e => setReason(e.target.value)} className="font-normal" /></label>}
@@ -76,12 +78,13 @@ function GoalDialog({ g, onClose }: { g: Goal | null; onClose: () => void }) {
   )
 }
 
-export function NewGoal() {
+/** On a unit's page the new goal belongs to that unit; a unit without a project cannot have one. */
+export function NewGoal({ unit }: { unit?: UnitProjects }) {
   const [open, setOpen] = useState(false)
   const d = useData()
-  if (!d.goals) return null                      // an older API: no list to show the new goal in
+  if (!d.goals || unit?.length === 0) return null     // an older API has no list to show the new goal in
   return <><Button size="sm" variant="outline" className="h-9" onClick={() => setOpen(true)}><Plus />New goal</Button>
-    {open && <GoalDialog g={null} onClose={() => setOpen(false)} />}</>
+    {open && <GoalDialog g={null} unit={unit} onClose={() => setOpen(false)} />}</>
 }
 
 function Rows({ goals, onOpen }: { goals: Goal[]; onOpen: (g: Goal) => void }) {
