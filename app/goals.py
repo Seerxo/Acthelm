@@ -19,14 +19,19 @@ CLOSED = (enums.GoalStatus.ACHIEVED, enums.GoalStatus.MISSED, enums.GoalStatus.A
 GROUPED = re.compile(r"[+-]?[0-9]{1,3}(,[0-9]{3})+(\.[0-9]+)?")
 
 
+def unclear(text: str | None) -> bool:
+    """'39,98' or '1,2345': `number` drops the comma and reads 3998. Refused when it is entered (POST and PATCH /goals);
+    a value that is already stored keeps its reading."""
+    return text is not None and "," in text and not GROUPED.fullmatch(text.strip()) and number(text) is not None
+
+
 class GoalNotMeasurable(ValueError):
     """Activating a goal that has no metric selector."""
 
 
 def number(text: str | None) -> float | None:
-    """'12,400' -> 12400.0; anything that is not a plain number -> None. A comma only groups thousands: '39,98' (a
-    decimal comma) is not read as 3998."""
-    if text is None or "," in str(text) and not GROUPED.fullmatch(str(text).strip()):
+    """'12,400' -> 12400.0; anything that is not a plain number -> None."""
+    if text is None:
         return None
     try:
         value = float(str(text).replace(",", "").replace("_", "").strip())

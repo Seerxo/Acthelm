@@ -195,13 +195,13 @@ def test_desk_priority_carries_measured_progress_and_serving_work():
 
 @pytest.mark.parametrize("raw, expected", [
     (None, None), ("12,400", 12400.0), ("1_000", 1000.0), ("  7 ", 7.0), ("1e3", 1000.0),
-    ("1,234,567.5", 1234567.5), ("-3", -3.0)])
+    ("1,234,567.5", 1234567.5), ("-3", -3.0),
+    ("39,98", 3998.0), ("12,40,000", 1240000.0)])       # stored values keep the reading they always had
 def test_number_parses_plain_and_formatted_values(raw, expected):
     assert goals.number(raw) == expected
 
 
-# desk/src/lib/goals.test.ts has the same cases. Break caught: "39,98" (a decimal comma) was read as 3998.
-@pytest.mark.parametrize("raw", ["abc", "nan", "inf", "39,98", "1,2345", "12,40,000", "1.234,5", "", "1e999"])
+@pytest.mark.parametrize("raw", ["abc", "nan", "inf", "", "1e999"])
 def test_number_rejects_non_numeric_and_non_finite_text(raw):
     assert goals.number(raw) is None
 
@@ -306,9 +306,33 @@ def test_the_words_for_the_measure_change_with_it_and_are_audited():
     assert row.reason == "three a week" and row.before["metric"] == "Channel views, 7 days" and row.actor.startswith("founder")
 
 
+# desk/src/lib/goals.test.ts has the same cases.
+@pytest.mark.parametrize("text, unclear", [("39,98", True), ("1,2345", True), ("12,40,000", True), ("1.234,5", True),
+                                           ("12,400", False), ("1,234,567.5", False), ("39.98", False), ("a, b", False), (None, False)])
+def test_a_comma_that_groups_no_thousands_is_unclear(text, unclear):
+    assert goals.unclear(text) is unclear
+
+
+def test_an_unclear_number_is_refused_when_entered_and_kept_when_stored():
+    db = _db()
+    for field in ("baseline", "target"):
+        with pytest.raises(HTTPException) as e:
+            _goal(db, **{field: "39,98"})
+        assert e.value.status_code == 422 and "39.98" in e.value.detail
+    g = db.get(models.Goal, _goal(db)["id"])
+    g.target = "39,98"                                  # stored before the rule
+    db.commit()
+    with pytest.raises(HTTPException) as e:
+        main.update_goal(g.id, schemas.GoalUpdate(baseline="1,5"), db, FOUNDER)
+    assert e.value.status_code == 422
+    db.rollback()
+    kept = main.update_goal(g.id, schemas.GoalUpdate(title="Another title", target="39,98"), db, FOUNDER)
+    assert kept["title"] == "Another title" and kept["target"] == "39,98" and goals.number(kept["target"]) == 3998
+
+
 def test_the_desk_lists_every_goal_with_its_faults_and_unfinished_work():
     db = _db()
-    g = _goal(db, baseline="39,98")
+    g = _goal(db, baseline="soon")
     _goal(db, title="Closed one", status=enums.GoalStatus.ABANDONED)
     for status in (enums.TaskStatus.REVIEW, enums.TaskStatus.BACKLOG, enums.TaskStatus.DONE):
         db.add(models.Task(key=f"T-{status.value}", title="x", success_criteria="s", status=status, goal_id=g["id"]))

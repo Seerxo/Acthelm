@@ -3,7 +3,7 @@
 import { useState, type ComponentProps } from "react"
 import { ChevronRight, Plus } from "lucide-react"
 import type { Goal } from "@/lib/api"
-import { blocked, effect, goalBody, goalForm, GOAL_STATUS, isClosedGoal, NO_SERIES, readNumber, seriesOptions, standing, warnings, type GoalForm, type UnitProjects } from "@/lib/goals"
+import { blocked, effect, goalBody, goalForm, GOAL_STATUS, isClosedGoal, NO_SERIES, readNumber, seriesOptions, standing, unclear, warnings, type GoalForm, type UnitProjects } from "@/lib/goals"
 import { humanize } from "@/lib/format"
 import { useReturnFocus } from "@/lib/return-focus"
 import { useData, useDesk } from "@/state"
@@ -16,7 +16,7 @@ import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 
 const FIELD = "grid content-start gap-1.5 text-[13px] font-medium"
-const read = (text: string) => { const n = readNumber(text); return text.trim() && n !== null ? `Read as ${n}` : "" }
+const read = (text: string) => { const n = readNumber(text); return text.trim() && n !== null && !unclear(text) ? `Read as ${n}` : "" }
 
 function GoalDialog({ g, unit, onClose }: { g: Goal | null; unit?: UnitProjects; onClose: () => void }) {
   const d = useData()
