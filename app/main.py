@@ -27,7 +27,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
-                 event_router, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, project_profiles, registry,
+                 event_router, film, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, project_profiles, registry,
                  runreport, schemas, main_watch, merge_authority, stage_c_ci, stage_c_merge_grant,
                  stage_c_merge_reader, stage_c_merge_view, stage_c_worker, task_closing, worker)
 from app.config import settings
@@ -1810,6 +1810,24 @@ def youtube_packaging_submit(body: schemas.PackagingIn, db: Session = Depends(ge
                  "detail": "; ".join(out["reasons"])[:400]},
         dedupe_key=f"packaging:{body.job}:{out['hash']}"))
     return out
+
+
+@app.post("/webhooks/youtube-film")
+def youtube_film_report(body: schemas.FilmReportIn, db: Session = Depends(get_db)) -> dict:
+    """Progress of a film produced outside the worker: one task per film, never closed from here (app/film.py)."""
+    try:
+        out = film.report(db, **body.model_dump())
+    except film.BadTime as e:
+        raise HTTPException(422, str(e))
+    # Only what the founder should see: the start, the stop and the finished film, not every stage.
+    if out.get("notice"):
+        event_type, severity = {"started": ("TASK_STARTED", enums.Severity.INFO), "ready": ("TASK_COMPLETED", enums.Severity.INFO),
+                                "stopped": ("TASK_BLOCKED", enums.Severity.MEDIUM)}[out["notice"]]
+        _record_event(db, schemas.EventIn(
+            event_type=event_type, source="youtube-auto", severity=severity, task=out["task"],
+            payload={"title": f"Film {body.film}: {out['notice']}", "detail": out["line"]},
+            dedupe_key=f"film:{body.film}:{out['notice']}:{body.at.isoformat()}"))
+    return {k: v for k, v in out.items() if k in ("task", "status", "ignored")}
 
 
 @app.get("/youtube/packaging/{job}")

@@ -48,6 +48,8 @@ def test_an_unset_or_short_token_variable_never_matches():
     ("youtube", "POST", "/webhooks/youtube-auto", True),
     # Break caught: enforce blocks the publish gate, so no video can be uploaded.
     ("youtube", "POST", "/webhooks/youtube-packaging", True),
+    ("youtube", "POST", "/webhooks/youtube-film", True),
+    ("desk", "POST", "/webhooks/youtube-film", False),
     ("youtube", "GET", "/youtube/packaging/2026-10-05-titanic", True),
     ("youtube", "GET", "/youtube/packaging/a/b", False),
     ("host", "POST", "/control/agents", True),
@@ -129,7 +131,7 @@ def test_unset_mode_fails_closed(monkeypatch):
 def test_youtube_auto_calls_are_all_in_its_scope():
     # Every Company OS call youtube-auto makes (server-master, 2026-10-05).
     for method, path in [("POST", "/metrics/observations"), ("POST", "/webhooks/youtube-auto"),
-                         ("POST", "/webhooks/youtube-packaging"),
+                         ("POST", "/webhooks/youtube-packaging"), ("POST", "/webhooks/youtube-film"),
                          ("GET", "/youtube/packaging/2026-10-05-titanic-s-last-night")]:
         assert api_auth.allowed("youtube", method, path), (method, path)
 

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app import enums
 
@@ -149,6 +149,16 @@ class PackagingIn(BaseModel):
     title: str = Field(min_length=3, max_length=120)
     thumbnailText: str = Field(min_length=1, max_length=60)
     history: list[dict] = Field(default_factory=list, max_length=50)
+
+
+class FilmReportIn(BaseModel):
+    """One line of a film runner's journal (app/film.py). The stage is a free name, so a new stage needs no release."""
+    film: str = Field(min_length=1, max_length=100, pattern=r"^[a-z0-9][a-z0-9._-]*$")
+    title: str | None = Field(default=None, max_length=200)
+    stage: str = Field(min_length=1, max_length=40, pattern=r"^[a-z][a-z0-9_-]*$")
+    state: Literal["started", "finished", "waiting", "error", "stopped", "ready"]
+    detail: str = Field(default="", max_length=4000)
+    at: AwareDatetime
 
 
 class PhaseUpdate(BaseModel):
