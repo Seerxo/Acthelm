@@ -3,7 +3,7 @@
 import { useState, type ComponentProps } from "react"
 import { ChevronRight, Plus } from "lucide-react"
 import type { Goal } from "@/lib/api"
-import { blocked, effect, goalBody, goalForm, GOAL_STATUS, isClosedGoal, readNumber, seriesOptions, standing, warnings, type GoalForm, type UnitProjects } from "@/lib/goals"
+import { blocked, effect, goalBody, goalForm, GOAL_STATUS, isClosedGoal, NO_SERIES, readNumber, seriesOptions, standing, warnings, type GoalForm, type UnitProjects } from "@/lib/goals"
 import { humanize } from "@/lib/format"
 import { useReturnFocus } from "@/lib/return-focus"
 import { useData, useDesk } from "@/state"
@@ -46,7 +46,7 @@ function GoalDialog({ g, unit, onClose }: { g: Goal | null; unit?: UnitProjects;
           <DialogHeader>
             <DialogTitle>{start ? "Edit goal" : "New goal"}</DialogTitle>
             <DialogDescription>{start ? `Goal ${start.id}${start.project ? ` · project ${start.project}` : " · no project"}. The project of a goal cannot be changed.`
-              : "An outcome Company OS measures, and plans work for while it is active."}</DialogDescription>
+              : "An outcome to work towards. Its project cannot be changed later."}</DialogDescription>
           </DialogHeader>
           <fieldset disabled={busy} className="grid min-w-0 gap-4">
             <label className={FIELD}>Title<Input value={f.title} onChange={e => set("title")(e.target.value)} className="font-normal" autoFocus={!start} /></label>
@@ -64,7 +64,7 @@ function GoalDialog({ g, unit, onClose }: { g: Goal | null; unit?: UnitProjects;
               {!start && <Pick label="Project" value={f.project} onChange={set("project")} none={unit ? "Choose a project" : "None"} options={projects.map(p => [p.key, p.name])} />}
             </div>
             <p className="text-[13px] text-muted-foreground">{effect(f, g?.open_tasks ?? 0)}</p>
-            {remeasured && <p className="text-[13px] text-warning">Progress is then counted on the new measurement. An experiment linked to this goal cannot be approved or started on another one.</p>}
+            {remeasured && <p className="text-[13px] text-warning">{f.series === NO_SERIES ? "Without a measurement no progress is shown." : "Progress is then counted on the new measurement."} An experiment linked to this goal cannot be approved, started or accepted once its measurement changed.</p>}
             {warn.length > 0 && <ul className="grid gap-1 text-[13px] text-warning [overflow-wrap:anywhere]">{warn.map(w => <li key={w}>{w}</li>)}
               {f.status === "ACTIVE" && <li>Until that is corrected, Company OS cannot evaluate this goal and will ask you to repair it.</li>}</ul>}
             {start && <label className={FIELD}>Reason (optional, kept in the record)<Input value={reason} onChange={e => setReason(e.target.value)} className="font-normal" /></label>}
