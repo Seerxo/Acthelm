@@ -88,9 +88,14 @@ def _task(engine, key=KEY):
 
 
 def _founder(status, key=KEY, **extra):
-    """A Desk click: the founder's verified Access identity, its own connection and transaction."""
-    r = TestClient(main.app, base_url=f"https://{DESK_HOST}", client=("172.18.0.5", 50000)).post(
-        f"/tasks/{key}/status", headers=FOUNDER_H, json={"status": status, "reason": "founder from the Desk", **extra})
+    """A Desk click: the founder's verified Access identity, its own connection and transaction. A closing one names what
+    the task detail lists as unfinished; if that changed in between (the run ended), the founder reads it again."""
+    desk = TestClient(main.app, base_url=f"https://{DESK_HOST}", client=("172.18.0.5", 50000), headers=FOUNDER_H)
+    for _ in range(3):
+        named = {"acknowledged": desk.get(f"/tasks/{key}").json()["close_check"]["confirm"]} if status == "CANCELLED" else {}
+        r = desk.post(f"/tasks/{key}/status", json={"status": status, "reason": "founder from the Desk", **named, **extra})
+        if r.status_code != 409:
+            break
     assert r.status_code == 200, r.text
 
 

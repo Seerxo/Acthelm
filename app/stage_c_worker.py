@@ -776,8 +776,8 @@ def published_guard(db, task, expected=None) -> str | None:
     if facts.get("state") not in ("open", "closed"):
         return "pr_state_unverified"
     locked, after = owner_state(db, task.id, lock=True)
-    if locked is None or after != before:
-        db.commit()  # release the lock; the row is not ours to change any more
+    if locked is None or after != before or locked.status in (enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED):
+        db.commit()  # release the lock; the row is not ours to change any more (a closed task is never blocked again)
         return "task_changed"
     if facts.get("merged") and blocked_published(db, locked):
         # Merged on GitHub while the task was stopped: never recorded as its merge, and not read again.
@@ -811,10 +811,11 @@ def published_guard(db, task, expected=None) -> str | None:
     return None
 
 
-def _publication_run(db, task):
-    """Only this worker's exact unresolved publication receipt can recover a system block."""
+def _publication_run(db, task, *, while_paused=False):
+    """Only this worker's exact unresolved publication receipt can recover a system block. `while_paused`: the one it
+    will recover after Resume (app/task_closing.py asks)."""
     if (task.status != enums.TaskStatus.BLOCKED or task.error != "PR_FAILED"
-            or not re.fullmatch(r"[A-Z]+-\d{1,6}", task.key) or control.agents_paused(db)
+            or not re.fullmatch(r"[A-Z]+-\d{1,6}", task.key) or (control.agents_paused(db) and not while_paused)
             or admission(db, task) or not stage_c_runner.approved_review(db, task)):
         return None
     artifacts = task.artifacts if isinstance(task.artifacts, dict) else {}

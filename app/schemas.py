@@ -52,6 +52,8 @@ class TaskStatusUpdate(BaseModel):
     error: str | None = None
     actor: str = "operator"
     reason: str | None = None
+    # Closing over unfinished work: exactly the statements the task detail lists under close_check.confirm.
+    acknowledged: list[str] | None = None
 
 
 class IncidentCreate(BaseModel):

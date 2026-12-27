@@ -53,6 +53,23 @@ def test_items_follow_founder_authority_order():
     assert all(i["title"] and i["why"] and i["action"] for i in out)
 
 
+def test_a_stopped_code_task_needs_the_founder_at_any_priority():
+    # Break caught: the Desk creates code tasks as P2, and a stopped one was in no list of what needs the founder.
+    def code(status, priority=enums.Priority.P2, context=None, error="CI_FAILED"):
+        t = _blocked(priority, "TASK-9")
+        t.status, t.error, t.context = status, error, {"stage_c": {"paths": ["a.py"]}} if context is None else context
+        return t
+    [item] = _q(tasks=[code(enums.TaskStatus.BLOCKED)])
+    assert item["kind"] == "BLOCKED_CODE" and "CI_FAILED" in item["why"] and item["target"] == {"page": "tasks", "key": "TASK-9"}
+    assert _q(tasks=[code(enums.TaskStatus.BLOCKED, error=None)])[0]["why"] == "A code task stopped."
+    [pushed] = _q(tasks=[code(enums.TaskStatus.BLOCKED, error="PR_FAILED")])       # the worker may still settle this one
+    assert "not confirmed" in pushed["why"] and "only if it stays stopped" in pushed["action"]
+    assert [i["kind"] for i in _q(tasks=[code(enums.TaskStatus.BLOCKED, enums.Priority.P1)])] == ["BLOCKED_P1"]     # once
+    for calm in (code(enums.TaskStatus.IN_PROGRESS), code(enums.TaskStatus.WAITING_EXTERNAL),
+                 code(enums.TaskStatus.BLOCKED, context={}), code(enums.TaskStatus.BLOCKED, context={"stage_c": None})):
+        assert _q(tasks=[calm]) == []
+
+
 def _review(key, stage=None, improvement=None):
     t = _blocked(enums.Priority.P2, key)
     t.status = enums.TaskStatus.REVIEW
@@ -73,8 +90,23 @@ def test_a_pull_request_that_waits_for_the_founders_merge_is_listed_once():
     assert [i["kind"] for i in token] == ["SECURITY", "MERGE"]                     # a token warning does not hide the merge
     for stage in ("PR_OPEN", "CI", "MERGED", "VERIFYING"):      # these wait for GitHub or the worker
         assert _q(tasks=[_review("TASK-9", stage)]) == []
-    for unreadable in ({}, {"stage": 7}, "text", ["x"]):                         # malformed data never breaks the list
-        assert _q(tasks=[_review("TASK-9", improvement=unreadable)]) == []
+    for ended in ({"stage": "ABANDONED"}, {}, {"stage": 7}, "text", ["x"]):     # nothing but the founder moves these on
+        [item] = _q(tasks=[_review("TASK-9", improvement=ended)])
+        assert item["kind"] == "BLOCKED_CODE" and item["target"] == {"page": "tasks", "key": "TASK-9"}
+        assert "without a merge" not in item["why"]                               # nothing here proves that
+    lost = needs_you([], [], [_review("TASK-9", "ABANDONED")], HEALTHY, _backup(), False, now=NOW,
+                     backup_verified=True, merge_attention=[unsettled])
+    assert [i["kind"] for i in lost] == ["SECURITY"]                              # one line for one problem
+
+
+def test_finished_tasks_that_wait_for_acceptance_are_one_line():
+    # Break caught: tasks stayed in REVIEW for weeks and nothing said that only the founder can close them.
+    [one] = _q(tasks=[_review("TASK-3")])
+    assert one["kind"] == "RESULTS" and one["title"].startswith("1 finished task waits")
+    assert one["target"] == {"page": "tasks", "key": "TASK-3"}
+    [many] = _q(tasks=[_review("TASK-3"), _review("TASK-1", "MEASURED")])
+    assert many["title"].startswith("2 finished tasks wait") and many["affected"] == "TASK-1, TASK-3"
+    assert many["target"] == {"page": "tasks", "key": None}
 
 
 def test_one_provider_at_quota_is_capacity_not_a_founder_problem():

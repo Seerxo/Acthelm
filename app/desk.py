@@ -2,6 +2,7 @@
 import functools
 import json
 import os
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from statistics import median
 
@@ -15,7 +16,7 @@ from alembic.script import ScriptDirectory
 from pathlib import Path
 
 from app import (business_reconciler, control, enums, goals, main_guard, metrics_store, models, project_profiles,
-                 reconciler_heartbeat, watchdog, worker)
+                 reconciler_heartbeat, task_closing, watchdog, worker)
 from app.notify import NotificationService
 from app.redact import MAX_SCAN_CHARS, redact
 
@@ -256,7 +257,8 @@ def task_lead_time(tasks: list[models.Task], now: datetime | None = None) -> dic
 # Founder attention queue: deterministic, ordered by the authority the founder alone holds.
 # Lower rank first. No model decides what needs the founder.
 _RANK = {"SEV0": 0, "SECURITY": 1, "SEV1": 2, "STOPPED": 3, "APPROVAL": 4,
-         "BLOCKED_P0": 5, "BLOCKED_P1": 6, "MERGE": 7, "PROVIDER": 8, "OTHER": 9}
+         "BLOCKED_P0": 5, "BLOCKED_P1": 6, "BLOCKED_CODE": 7, "MERGE": 8, "RESULTS": 9,
+         "PROVIDER": 10, "OTHER": 11}
 _BLOCKED = (enums.TaskStatus.BLOCKED, enums.TaskStatus.WAITING_EXTERNAL, enums.TaskStatus.FAILED)
 
 
@@ -368,12 +370,36 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
                 "tasks", t.key)
     # An earlier merge of these is listed above. (A token warning is about the token only.)
     unsettled = {m["task"] for m in merge_attention if m["kind"] in ("merge_outcome", "merge_refused")}
+    results = []
     for t in open_tasks:
-        improvement = t.context.get("improvement") if isinstance(t.context, dict) else None
-        if (t.status == enums.TaskStatus.REVIEW and isinstance(improvement, dict) and improvement.get("stage") == "READY_TO_MERGE"
-                and t.key not in unsettled):
+        ctx = t.context if isinstance(t.context, dict) else {}
+        improvement = ctx.get("improvement")
+        stage = improvement.get("stage") if isinstance(improvement, dict) else None
+        if t.key in unsettled:
+            continue
+        if t.status == enums.TaskStatus.BLOCKED and t.priority not in (enums.Priority.P0, enums.Priority.P1) and isinstance(ctx.get("stage_c"), dict):
+            # The founder asked for this code change; whatever its priority (the Desk's default is P2), only they move it on.
+            # Exact PR_FAILED: the worker asks GitHub a few more times and moves the task on when it finds the pull request.
+            pushed = t.error == "PR_FAILED"
+            add("BLOCKED_CODE", "warning", t.title, "The pull request of its code is not confirmed. The worker may still be asking GitHub."
+                if pushed else f"A code task stopped: {t.error}" if t.error else "A code task stopped.",
+                t.key, t.updated_at, f"{t.key} · {t.status.value}", "Open the task; decide only if it stays stopped"
+                if pushed else "Open the task: close it, or decide how it goes on", "tasks", t.key)
+        elif t.status != enums.TaskStatus.REVIEW:
+            continue
+        elif stage == "READY_TO_MERGE":
             add("MERGE", "warning", t.title, "CI passed on its pull request. It is merged only when you authorize it, after the merge host's own reviews.",
                 t.key, t.updated_at, f"{t.key} · READY_TO_MERGE", "Open the task: its Merge panel says whether you can authorize now", "tasks", t.key)
+        elif improvement is None or stage == "MEASURED":                   # what the Desk offers "Accept result" for
+            results.append(t)
+        elif stage == "ABANDONED" or not isinstance(stage, str):           # nothing but the founder moves it on
+            add("BLOCKED_CODE", "warning", t.title, "Its code work ended and no merge is recorded." if stage else "Its record of the code change cannot be read.",
+                t.key, t.updated_at, f"{t.key} · {stage or 'unreadable'}", "Open the task: close it, or decide how it goes on", "tasks", t.key)
+    if results:     # one line for all of them: each alone is not urgent
+        add("RESULTS", "info", f"{len(results)} finished task{'s wait' if len(results) > 1 else ' waits'} for you to accept the result",
+            "An open task keeps its goal from getting new work.", ", ".join(sorted(t.key for t in results)),
+            min((t.updated_at for t in results if t.updated_at), key=_aware, default=None), f"{len(results)} in REVIEW",
+            "Open each one, read its result, then accept it or cancel the task", "tasks", results[0].key if len(results) == 1 else None)
     auth = sorted(n for n, h in health.items() if h in ("AUTH_REQUIRED", "BROKEN"))
     if auth:
         add("PROVIDER", "warning", f"{', '.join(auth).title()} needs attention",
@@ -903,4 +929,6 @@ def task_detail(db: Session, task: models.Task) -> dict:
                         "notes": _clean(verdict.supervisor_notes)} if verdict else None),
         "created_at": _iso(task.created_at), "started_at": _iso(task.started_at),
         "completed_at": _iso(task.completed_at),
+        # The status route's own answer (app/task_closing.py): what forbids closing it, and what closing it must acknowledge.
+        "close_check": asdict(task_closing.check(db, task)),
     }

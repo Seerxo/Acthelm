@@ -38,6 +38,9 @@ test("headline precedence: stale, critical, decision, paused, automation, stuck,
   assert.equal(crit.level, "critical")
   assert.equal(crit.primary.label, "Review 2 items")
   assert.equal(operating(state({ needs_you: [need("warning")] }), base).headline, "1 item needs your decision")
+  const results = { ...need("info"), kind: "RESULTS" }                 // finished results never hide what is wrong
+  assert.equal(operating(state({ needs_you: [results, need("warning")] }), base).headline, "1 item needs your decision")
+  assert.equal(operating(state({ needs_you: [results] }), base).level, operating(state({ needs_you: [] }), base).level)
   assert.equal(operating(state({ control: { agents_paused: true } }), base).level, "paused")
   assert.equal(operating(state({ worker: { status: "STALE", heartbeat_at: "2026-10-15T11:00:00Z" } }), base).headline, "Automation has stopped")
   assert.equal(operating(state({ worker: { status: "NO_DATA" } }), base).headline, "Automation is not verified")

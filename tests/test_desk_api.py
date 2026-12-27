@@ -116,7 +116,11 @@ def test_dup(env, monkeypatch, pg):  # noqa: F811
             return _call("/desk/command", {"text": SENT["create"]["text"]} if ordinary else SENT["create"])
 
         def move(key, status="READY"):
-            return _call(f"/tasks/{key}/status", {"status": status, "actor": "founder", "evidence": "seen"})
+            if status == "READY":
+                return _call(f"/tasks/{key}/status", {"status": status, "actor": "founder", "evidence": "seen"})
+            _call("/stage-c/authorization/revoke", {"reason": "closing"})        # a live authorization holds the task it names
+            more = {"reason": "seen", "acknowledged": _call(f"/tasks/{key}")[1]["close_check"]["confirm"]}
+            return _call(f"/tasks/{key}/status", {"status": status, "actor": "founder", "evidence": "seen", **more})
 
         def authorize(key):
             assert _call("/stage-c/authorization", {**SENT["authorize"], "task_key": key})[0] == 201

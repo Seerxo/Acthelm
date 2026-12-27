@@ -67,7 +67,7 @@ const CODE_REVIEW: Record<string, [string, string]> = {
   READY_TO_MERGE: ["CI passed. Not merged yet", "The Merge panel below says what it waits for: the merge host, your authorization, or an earlier merge call."],
   MERGED: ["Merged. Not in production yet", "It is verified after a release that contains the merge is live and CI on main passed."],
   VERIFYING: ["Live in production; the verification is being recorded", "Nothing to do."],
-  MEASURED: ["Finished: merged, live and verified", "Nothing further."],
+  MEASURED: ["Finished: merged, live and verified", "Accept the result here to close the task. Only you can close it."],
   ABANDONED: ["Ended; no merge is recorded here", "Do not reopen its pull request: a merge call made before may still complete, and Needs you then shows it. The same request can be made again as a new task."],
 }
 
@@ -97,14 +97,14 @@ export function story(t: TaskDetail, opts: { paused?: boolean } = {}): Story {
     : stoppedMerged(t) === "ci" ? "Its change is merged, and CI then failed on main: repair or revert it on GitHub. This task runs no more code; the same request can be made again as a new task."
     : stoppedMerged(t) === "other" ? "Its change is merged. This task runs no more code; repair or revert the change on GitHub if it is needed."
     : stoppedWithPr(t) ? "It cannot continue. Close its pull request on GitHub; a few minutes later, while agents are running, the same request can be made again as a new task."
-    : reviewLost(t) ? "The reviewer may have rejected this change. Press Mark READY to have the same change reviewed again (it needs a valid Stage C authorization). Otherwise leave it: nothing more happens to it."
+    : reviewLost(t) ? "The reviewer may have rejected this change. Press Mark READY to have the same change reviewed again (it needs a valid Stage C authorization). Otherwise cancel the task."
     : again && !opts.paused ? `The last attempt ended${lastRun.error?.trim() ? `: ${lastRun.error.trim()}` : ""}. The next one needs a new Stage C authorization, unless a standing one covers it.`
     : ({
     WAITING_APPROVAL: "It continues after the approval is granted in Approvals.",
     BLOCKED: "It stays blocked until the cause is fixed, then it can be re-queued.",
     FAILED: "It will not retry on its own. Reassign it or create a follow-up task.",
     IN_PROGRESS: "The agent records a result; the supervisor then reviews it.",
-    REVIEW: "A reviewer accepts or rejects the result. Only then can it be closed as done.",
+    REVIEW: "Read the result below, then accept it or cancel the task here. Only you can close it.",
     READY: opts.paused ? "It starts once agent execution is resumed." : "The worker picks it up on a coming tick.",
     QUEUED: opts.paused ? "It starts once agent execution is resumed." : "The worker picks it up on a coming tick.",
     WAITING_EXTERNAL: "It returns to the queue when the outside evidence arrives.",
