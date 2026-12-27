@@ -166,4 +166,18 @@ agents:
     herdr:
       workflow: research
     budget: {daily_usd: 0.00, existing_access_only: true, max_concurrent_tasks: 1,
-             max_runs_per_day: 10}
+             max_runs_per_day: 10, max_web_turns_per_run: 20}   # a web run needs turns to search
+    # The only questions a run may take to the web, word for word. They are public text, changed by a reviewed release only;
+    # a task names one by its key and adds nothing to it.
+    web_questions:
+      youtube-next-story: >-
+        Find five true survival stories that would each carry a 24 to 30 minute documentary for a general audience, and rank
+        them. For each story give: who, where and when; the one decision or turning point the film would be built on; which
+        facts are well documented and by whom; which parts are disputed; whether a large YouTube channel has already told it
+        and roughly how many views that video has; and whether period photographs or maps in the public domain exist. Leave out
+        Jan Baalsrud, Mallory and Irvine, and stories whose main interest is a crime or graphic injury.
+      etsy-digital-invitations: >-
+        Find out what Etsy currently requires of a seller of digital, editable invitation templates: listing rules, rules on
+        artificial intelligence, digital delivery and fees. Then find five current listings for editable birthday invitations
+        by different shops and give for each: the title, the price, what the buyer receives, the editing tool and the number of
+        reviews. End with what these listings have in common and what buyers complain about.

@@ -560,3 +560,9 @@ def test_ordinary_text_passes_through_unchanged(text):
     from app import desk
     assert desk._clean(text) == text
     assert providers.provider_error(text) == text and providers.provider_error(text, tail=True) == text
+
+
+def test_the_desk_is_told_that_a_task_takes_a_question_to_the_web():
+    from types import SimpleNamespace
+    from app import desk
+    assert desk._context_view(SimpleNamespace(context={"web_question": "youtube-next-story", "x": 1})) == {"web_question": "youtube-next-story"}

@@ -64,6 +64,7 @@ class AgentSpec:
     # ranking: capability routing changes as the CLIs do.
     providers: list[str] = field(default_factory=list)
     herdr: dict = field(default_factory=dict)
+    web_questions: dict[str, str] = field(default_factory=dict)   # key -> the exact public text a web run is asked
     enable_when: str | None = None
     blocked_by: str | None = None
     notes: str | None = None
@@ -133,6 +134,7 @@ def load(path: Path | str | None = None) -> dict[str, AgentSpec]:
             success_policy=merged.get("success_policy") or {},
             prompt_version=merged.get("prompt_version") or "v1",
             execution=merged.get("execution"), herdr=merged.get("herdr") or {},
+            web_questions=dict(merged.get("web_questions") or {}),
             providers=list(merged.get("providers") or defaults.get("providers") or []),
             enable_when=merged.get("enable_when"), blocked_by=merged.get("blocked_by"),
             notes=(merged.get("notes") or "").strip() or None,
@@ -177,6 +179,13 @@ def validate(specs: dict[str, AgentSpec], known_business_units: set[str] | None 
             problems.append(f"{key}: no deterministic work_check")
         if any(t.get("type") == "schedule" for t in s.triggers) and not s.work_check:
             problems.append(f"{key}: scheduled without a deterministic work_check")
+        web_turns = s.budget.get("max_web_turns_per_run")
+        if web_turns is not None and not (type(web_turns) is int and 0 < web_turns <= 20 and "web_search" in s.allowed_tools):
+            problems.append(f"{key}: max_web_turns_per_run must be 1-20 and needs the web_search tool")
+        if s.web_questions and "web_search" not in s.allowed_tools:
+            problems.append(f"{key}: web_questions needs the web_search tool")
+        if not all(isinstance(k, str) and isinstance(q, str) and 40 <= len(q) <= 2000 for k, q in s.web_questions.items()):
+            problems.append(f"{key}: every web question needs a name and 40-2000 characters of text")
         if s.daily_budget > 0 or not s.budget.get("existing_access_only"):
             problems.append(
                 f"{key}: zero-cost mode requires daily_usd=0 and existing_access_only=true"
