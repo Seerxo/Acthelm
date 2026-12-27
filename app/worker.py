@@ -988,7 +988,10 @@ def execute(db: Session, task: models.Task, spec: registry.AgentSpec,
             if result.health not in FALLBACK_HEALTH:
                 break
 
-    if result is not None and not result.ok and result.health in FALLBACK_HEALTH:
+    # A web run has one provider, so nothing absorbs a broken one: it spends an attempt (backoff, max_attempts) like any
+    # failed run, instead of going back to READY and being taken again on every tick.
+    broken_web = web and result is not None and result.health == Health.BROKEN
+    if result is not None and not result.ok and result.health in FALLBACK_HEALTH and not broken_web:
         _cool(db, attempts)
         # Every provider was out of capacity. Not the task's fault: no retry is spent,
         # the task goes back to READY, and the founder hears it once (deduplicated).

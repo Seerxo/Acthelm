@@ -841,7 +841,7 @@ class RemoteProvider(Provider):
             # Never sent, or refused by the reasoner before a run (its only error statuses): no model answered. After anything
             # else it may have had an answer.
             unasked = (isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol))
-                       or isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (400, 404, 413))
+                       or isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (400, 403, 404, 413))
             return ProviderResult(self.name, Health.BROKEN, error=provider_error(f"reasoner: {type(e).__name__}: {e}"),
                                   answer_lost=not unasked)
 

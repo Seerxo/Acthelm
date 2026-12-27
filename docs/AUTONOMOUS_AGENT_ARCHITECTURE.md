@@ -174,11 +174,15 @@ none of these checks, cannot ask for it.
   used for these runs. The search runs at the provider, so the egress allowlist is unchanged.
 - **Less to leak.** A page can carry instructions and a query can carry data out. The run therefore gets only its own task
   and agent, not decisions, notes, earlier runs or measurements. Whoever writes the task must keep private data out of it.
-- **No side effects.** Its learning candidates and task proposals are recorded on the run (`tool_calls.web_learning_candidates`
-  and `tool_calls.web_task_candidates`, written in the same commit as the answer) and nowhere else: they are removed from the saved answer, so no later step stores or opens them. The Desk does not show them yet.
-- **Not passed on.** Later runs see that a web run happened, not its result or error text.
+- **No side effects.** Its learning candidates and task proposals are recorded on the run only (in `tool_calls`:
+  `web_learning_candidates`, `web_task_candidates` and the usual `new_task_candidates` record), in the same commit as the
+  answer. They are removed from the saved answer, so no later step stores or opens them. The Desk does not show them yet.
+- **Not passed on.** Later runs see that a web run happened, not its result or error text. A release from before this change
+  shows both, and runs a waiting web task without tools: after a rollback, cancel or hold open web tasks.
 - **Limits.** Every search is a turn, so the agent's contract has a separate `max_web_turns_per_run` (research: 20, at most 20);
-  without it the normal `max_turns_per_run` applies. The 600 s limit and the runs-per-day budget are unchanged. While no search-capable provider is available the task waits, without an outage alert.
+  without it the normal `max_turns_per_run` applies. The 600 s limit and the runs-per-day budget are unchanged. While no search-capable provider is
+  available the task waits, without an outage alert; a limit first met during a run raises the usual capacity alert. A broken
+  provider costs the run one of its attempts.
 - **Evidence.** A result without at least one search counted by the CLI and one source URL is sent back.
 
 Remaining risks: a page can still mislead the text of the answer, a URL is not proof that the page says so, and a

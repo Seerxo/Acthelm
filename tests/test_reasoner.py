@@ -203,7 +203,7 @@ def test_only_the_worker_may_ask_for_web_search(monkeypatch):
     srv, url = _serve({"claude": fake})
     try:      # over HTTP the address is the connection's; a body cannot name another caller
         res = RemoteProvider("claude", url, environ={}).run("p", SCHEMA, cwd="/", timeout_s=5, max_turns=6, web_search=True)
-        assert res.output is None and len(fake.calls) == 2
+        assert res.output is None and len(fake.calls) == 2 and not res.answer_lost      # refused before any model was asked
     finally:
         srv.shutdown()
     addresses.clear()

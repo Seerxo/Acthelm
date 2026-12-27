@@ -786,6 +786,7 @@ def test_web_search_grants_claude_that_tool_alone():
     seen, res = _claude_argv(True)
     argv = seen[0]
     assert argv[argv.index("--tools") + 1] == "WebSearch" == argv[argv.index("--allowed-tools") + 1]
+    assert "--strict-mcp-config" in argv       # no MCP server's tools either
     assert argv[argv.index("--tools") + 2] == "--allowed-tools" and argv[argv.index("--allowed-tools") + 2].startswith("--")
     assert res.web_searches == 3
     seen, res = _claude_argv(False)
@@ -912,3 +913,21 @@ def test_a_web_task_waits_when_no_provider_can_search():
     assert out["model_calls"] == 0 and codex.calls == 0 and task.status == enums.TaskStatus.READY
     assert out["skipped"][0]["reason"] == "web_search_provider_unavailable"
     assert not db.scalars(select(models.Event).where(models.Event.event_type == "WORKER_UNHEALTHY")).all()   # Codex works
+
+
+def test_a_broken_provider_costs_a_web_run_an_attempt_and_never_loops():
+    db = _db()
+    task = _web_task(db)
+    fake = SearchingProvider("claude", [ProviderResult("claude", Health.BROKEN, error="refused")] * 9)
+    codex = FakeProvider("codex", [])
+    worker.run_once(db, {"claude": fake, "codex": codex}, SPECS)
+    assert task.retry_count == 1 and task.status == enums.TaskStatus.READY and fake.calls == 1
+    out = worker.run_once(db, {"claude": fake, "codex": codex}, SPECS)      # the next tick: it backs off
+    assert fake.calls == 1 and codex.calls == 0 and out["model_calls"] == 0
+
+
+def test_a_limit_met_during_a_web_run_still_costs_no_attempt():
+    db = _db()
+    task = _web_task(db)
+    worker.run_once(db, {"claude": SearchingProvider("claude", [ProviderResult("claude", Health.QUOTA_EXHAUSTED, error="limit")])}, SPECS)
+    assert task.retry_count == 0 and task.status == enums.TaskStatus.READY
