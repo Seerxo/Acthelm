@@ -40,7 +40,7 @@ log = logging.getLogger("company.worker")
 WORKER_KEY = "worker"
 RUN_TIMEOUT_S = int(os.environ.get("WORKER_RUN_TIMEOUT_S", "600"))
 MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "6"))
-WEB_MAX_TURNS = 20   # each search is a turn; the reasoner's own ceiling (app/reasoner.py MAX_TURNS)
+WEB_MAX_TURNS = 20   # each search is a turn, so max_turns_per_run does not apply; the reasoner's ceiling (app/reasoner.py)
 # §37: never retry immediately. Index = attempts already made.
 BACKOFF = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=30))
 # A run still STARTED this long after it should have been killed belongs to a dead
@@ -374,7 +374,7 @@ def release_external_waits(db: Session, specs: dict) -> list[str]:
         for task in tasks:
             ctx = task.context if isinstance(task.context, dict) else {}
             parsed = _external_wait(ctx)
-            if parsed is None:
+            if parsed is None or ctx.get("web_search"):   # a web task never carries outside input (_web_search)
                 continue
             condition, since = parsed
             reason, _ = _admission_gate(db, task, specs, require_ready=False)
@@ -1011,8 +1011,14 @@ def execute(db: Session, task: models.Task, spec: registry.AgentSpec,
     run.output_tokens = result.output_tokens if result else None
     run.estimated_cost_usd = 0  # subscription access; list price kept in tool_calls
     used = next((p for p in usable if p.name == run.provider), None)
+    # Text that came from the web never becomes memory or work: its proposals are kept here to be read, and are taken out
+    # of the saved answer, so that no release, older ones included, can store or open them when it finishes this run.
+    proposals = {k: (output or {}).get(k) or [] for k in ("learning_candidates", "new_task_candidates")} if web else {}
+    if web and output:
+        output = {**output, **{k: [] for k in proposals}}
     run.tool_calls = {"attempts": attempts, "prompt_chars": len(prompt),
-                      **({"web_search": True, "web_searches": result.web_searches if result else None} if web else {}),
+                      **({"web_search": True, "web_searches": result.web_searches if result else None,
+                          "web_learning_candidates": proposals["learning_candidates"]} if web else {}),
                       "list_cost_usd": result.list_cost_usd if result else None,
                       "incremental_cost_usd": 0,
                       # §9 provenance: what software, prompt and context produced this.
@@ -1174,15 +1180,11 @@ def _finish_result(db: Session, task: models.Task, run: models.AgentRun, agent: 
                                       "actions": parsed.actions[:MAX_ACTIONS], "run_id": run.id})
         task.artifacts["actions"] = [a[:MAX_ACTION_CHARS] for a in task.artifacts["actions"]]
         agent.last_success_at = run.ended_at
-        # Text that came from the web never becomes memory or work by itself: its proposals stay on the run for the founder.
-        web = bool((run.tool_calls or {}).get("web_search"))
-        for lesson in [] if web else parsed.learning_candidates:
+        for lesson in parsed.learning_candidates:      # a web run's answer was saved without proposals (execute)
             notebook.record(db, note=lesson, agent_key=agent.key, task_key=task.key, commit=False)
         candidates = [c.model_copy(update={"title": redact(c.title), "reason": redact(c.reason)})
                       for c in parsed.new_task_candidates]
-        materialized = task_materializer.materialize(db, task, run, [] if web else candidates)
-        if web and candidates:
-            materialized = {**materialized, "dropped": len(candidates), "reason": "web research never creates tasks"}
+        materialized = task_materializer.materialize(db, task, run, candidates)
         run.tool_calls = {**run.tool_calls, "materialized": materialized}
         # Only a linked, owned read-only child proves this internal planning task is finished.
         auto_closed = (os.environ.get("AUTO_CLOSE_GOAL_NO_WORK", "false").lower() == "true"
@@ -1312,10 +1314,11 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
         except RuntimeError:
             _heartbeat(db, last="zero_cost_guard")
             return {"paused": False, "model_calls": 0, "blocked": "zero_cost_guard"}
-        if _web_search(task, spec):
-            usable = [p for p in usable if p.can_search]
         reason = None
-        if not usable and not ((task.context or {}).get("write") is True
+        if usable and _web_search(task, spec):
+            usable = [p for p in usable if p.can_search]
+            reason = None if usable else "web_search_provider_unavailable"   # the others still work: not an outage
+        if reason is None and not usable and not ((task.context or {}).get("write") is True
                                and stage_c_runner.approved_review(db, task)):
             reason = "provider_unavailable"
             # One local capacity check per provider policy and one outage alert per agent per tick.
@@ -1325,7 +1328,7 @@ def run_once(db: Session, providers: dict[str, Provider] | None = None,
                        dedupe=fingerprint("PROVIDER_UNAVAILABLE", spec.key,
                                           json.dumps([c["health"] for c in checks])))
                 alerted.add(spec.key)
-        elif (task.context or {}).get("write") is True:
+        elif reason is None and (task.context or {}).get("write") is True:
             reason = stage_c_worker.ready(db) or stage_c_worker.provider_gate(task, usable, db)
             if reason is None:
                 # A merge that landed after reconcile() is seen immediately before the claim.

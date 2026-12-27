@@ -337,7 +337,7 @@ class ClaudeCodeProvider(Provider):
         # is larger ("Argument list too long", gateway REVIEW_UNKNOWN on 7a8a82b, 2026-10-23).
         argv = [self.binary, "-p", "--output-format", "json",
                 "--json-schema", json.dumps(schema),
-                *(("--tools", "WebSearch", "--allowed-tools", "WebSearch") if web_search else ("--tools", "")),
+                *(("--tools", "WebSearch", "--allowed-tools", "WebSearch", "--strict-mcp-config") if web_search else ("--tools", "")),
                 "--permission-mode", "dontAsk", "--max-turns", str(max_turns),
                 "--no-session-persistence"]
         if self.model:

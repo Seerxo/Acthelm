@@ -167,15 +167,20 @@ An agent without tools cannot check a current fact, so a task may set `context.w
 only for an agent whose registry contract lists `web_search` (today: `research`), and never for a code task or one that
 carries external input; such a task is skipped as `web_search_not_allowed`.
 
-- **One tool.** Claude runs with `--tools WebSearch --allowed-tools WebSearch`: no page fetch, shell or file. Codex is not
+- **One tool.** Claude runs with `--tools WebSearch --allowed-tools WebSearch --strict-mcp-config`: no page fetch, shell, file
+  or MCP server. Codex is not
   used for these runs. The search runs at the provider, so the egress allowlist is unchanged.
 - **Less to leak.** A page can carry instructions and a query can carry data out. The run therefore gets only its own task
   and agent, not decisions, notes, earlier runs or measurements. Whoever writes the task must keep private data out of it.
-- **No side effects.** Its learning candidates are not stored and its task proposals are not opened; they stay on the run.
+- **No side effects.** Its learning candidates and task proposals are recorded on the run (`tool_calls`) and nowhere else:
+  they are removed from the saved answer, so no later step stores or opens them. The Desk does not show them yet.
+- **Not passed on.** Later runs see that a web run happened, not its result or error text.
+- **Limits.** Up to 20 turns, because every search is one (`max_turns_per_run` does not apply). The 600 s limit and the
+  runs-per-day budget do. While no search-capable provider is available the task waits, without an outage alert.
 - **Evidence.** A result without at least one search counted by the CLI and one source URL is sent back.
 
-Remaining risks: a page can still mislead the text of the answer, a URL is not proof that the page says so, and the
-one-line result can appear, as data, in the context of later tasks in the same project. The founder reviews the result.
+Remaining risks: a page can still mislead the text of the answer, a URL is not proof that the page says so, and a
+search query itself leaves the company. The founder reviews the result and decides what becomes a task.
 
 ## 8. Memory lifecycle
 
