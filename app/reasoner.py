@@ -8,7 +8,7 @@ So the CLIs run here instead, with only the provider logins: no database network
 control-plane secrets, no Docker socket. A caller sends one bounded JSON request and
 gets a ProviderResult back (providers.RemoteProvider).
 
-    POST /run     {provider, prompt, schema, timeout_s, max_turns, web_search?} -> ProviderResult
+    POST /run     {provider, prompt, schema, timeout_s, max_turns} -> ProviderResult
     GET  /health  {provider: {health, why, version}}
 
 Reachable only on three internal networks, each joined by one caller: reasoner-net (company-worker), review-net
@@ -39,16 +39,14 @@ def run(local: dict[str, providers.Provider], body: dict) -> tuple[int, dict]:
     if prov is None:
         return 400, {"error": f"unknown provider {body.get('provider')!r}"}
     prompt, schema = body.get("prompt"), body.get("schema")
-    timeout_s, max_turns, web_search = body.get("timeout_s"), body.get("max_turns"), body.get("web_search", False)
+    timeout_s, max_turns = body.get("timeout_s"), body.get("max_turns")
     if not (isinstance(prompt, str) and isinstance(schema, dict)
             and isinstance(timeout_s, int) and 0 < timeout_s <= MAX_TIMEOUT_S
-            and isinstance(max_turns, int) and 0 < max_turns <= MAX_TURNS
-            and isinstance(web_search, bool)):
+            and isinstance(max_turns, int) and 0 < max_turns <= MAX_TURNS):
         return 400, {"error": "prompt, schema, timeout_s and max_turns are required and bounded"}
     # Same as the worker did before: an empty scratch directory, nothing to read in it.
     with tempfile.TemporaryDirectory(prefix="reasoner-") as scratch:
-        result = prov.run(prompt, schema, cwd=scratch, timeout_s=timeout_s, max_turns=max_turns,
-                          **({"web_search": True} if web_search else {}))
+        result = prov.run(prompt, schema, cwd=scratch, timeout_s=timeout_s, max_turns=max_turns)
     # Cache-only diagnostic metadata: no CLI probe on the run path.
     # Unknown until populated by an existing version lookup.
     return 200, {**asdict(result), "health": result.health.value,

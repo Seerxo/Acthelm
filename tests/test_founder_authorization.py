@@ -143,6 +143,24 @@ def test_incident_resolution_creates_a_candidate_and_records_the_real_caller(env
         assert a.actor == "operator:local" and a.after["client_claimed_resolved_by"] == "founder"
 
 
+def test_only_the_verified_founder_resolves_an_incident_on_the_desk_host(env, monkeypatch):
+    # Break caught: the Desk offered "Resolve incident" and its own host answered 403 to the founder.
+    engine, _ = env
+    body = {"root_cause": "disk was full of logs", "resolution": "rotated the logs"}
+    def status():
+        with Session(engine) as s:
+            return s.scalar(select(models.Incident.status).where(models.Incident.key == "INC-0001"))
+    for mode in ("log", "enforce"):
+        monkeypatch.setenv("API_AUTH_MODE", mode)
+        for headers in ({}, _bearer(DESK), {"Cf-Access-Jwt-Assertion": "garbage"}):
+            assert _founder().post("/incidents/INC-0001/resolve", json=body, headers=headers).status_code in (401, 403), (mode, headers)
+    assert status() != enums.IncidentStatus.RESOLVED
+    assert _founder().post("/incidents/INC-0001/resolve", json=body, headers=ASSERT).status_code == 200
+    assert status() == enums.IncidentStatus.RESOLVED
+    with Session(engine) as s:
+        assert s.scalar(select(models.AuditLog.actor).where(models.AuditLog.action == "incident.resolve")) == FID
+
+
 def test_no_code_path_writes_approved_learning_except_the_founder_route():
     """Static guard: a new Learning() must say its status, and APPROVED is assigned in exactly one place."""
     approved, unsafe = [], []
