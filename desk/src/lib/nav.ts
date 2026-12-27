@@ -45,3 +45,7 @@ export function sectionOf(page: Page): NavSection {
 
 /** Every page a person can navigate to from the sidebar / section tabs (the project page is reached per unit). */
 export const reachable = (): Page[] => [...new Set(SECTIONS.flatMap(s => [s.home, ...s.tabs]))]
+
+/** The one task or incident a route names (#/tasks/TASK-0023, #/incidents/INC-0001), or null: every other key is a filter. */
+export const linkedItem = (route: { page: Page; key?: string }): string | null =>
+  (route.page === "tasks" && /^TASK-\d+$/.test(route.key ?? "")) || (route.page === "incidents" && /^INC-\d+$/.test(route.key ?? "")) ? route.key! : null
