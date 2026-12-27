@@ -4,6 +4,7 @@ Progress = (latest verified value - baseline) / (target - baseline), from the ne
 metric_observations row matching the goal's selector. No selector, no observation or a
 non-numeric baseline/target means progress is unknown (None), never 0.
 """
+import re
 from datetime import datetime, timezone
 from math import isfinite
 
@@ -15,13 +16,17 @@ from app import enums, metrics_store, models
 CLOSED = (enums.GoalStatus.ACHIEVED, enums.GoalStatus.MISSED, enums.GoalStatus.ABANDONED)
 
 
+GROUPED = re.compile(r"[+-]?[0-9]{1,3}(,[0-9]{3})+(\.[0-9]+)?")
+
+
 class GoalNotMeasurable(ValueError):
     """Activating a goal that has no metric selector."""
 
 
 def number(text: str | None) -> float | None:
-    """'12,400' -> 12400.0; anything that is not a plain number -> None."""
-    if text is None:
+    """'12,400' -> 12400.0; anything that is not a plain number -> None. A comma only groups thousands: '39,98' (a
+    decimal comma) is not read as 3998."""
+    if text is None or "," in str(text) and not GROUPED.fullmatch(str(text).strip()):
         return None
     try:
         value = float(str(text).replace(",", "").replace("_", "").strip())

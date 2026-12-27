@@ -422,6 +422,15 @@ def _aware(value: datetime) -> datetime:
 
 
 
+def goal_rows(db: Session) -> list[dict]:
+    """Every goal, closed ones too, for the Desk's goal list and form: its measure, what keeps it from being evaluated
+    (goals.config_issues) and how many unfinished tasks serve it."""
+    work = dict(db.execute(select(models.Task.goal_id, func.count()).where(
+        models.Task.goal_id.is_not(None), models.Task.status.in_(business_reconciler.HAS_WORK)).group_by(models.Task.goal_id)).all())
+    return [{**goals.view(db, g), "issues": goals.config_issues(g), "open_tasks": work.get(g.id, 0)}
+            for g in db.scalars(select(models.Goal).order_by(models.Goal.priority, models.Goal.id))]
+
+
 def current_priority(goals, open_tasks, agents_by_id, progress_of=None) -> dict | None:
     """What the company is focused on, from persisted state only (no generated text).
     An ACTIVE goal wins; otherwise the highest-priority open P0/P1 task, labelled as such.
@@ -727,6 +736,7 @@ def build_state(db: Session, specs: dict[str, AgentSpec], paused: bool) -> dict:
         "current_priority": current_priority(
             list(db.execute(select(models.Goal)).scalars()), open_tasks, agent_by_id,
             progress_of=lambda g: goals.progress(db, g)),
+        "goals": goal_rows(db),
         "costs": cost_view(db),
         "run_series": run_series(runs),
         "task_lead_time": task_lead_time([t for t in tasks if t.status != enums.TaskStatus.DONE] + list(

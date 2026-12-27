@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app import enums
 
@@ -276,6 +276,7 @@ class GoalCreate(BaseModel):
 class GoalUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=3, max_length=300)
     description: str | None = None
+    metric: str | None = Field(default=None, min_length=2, max_length=200, description="Human description of the metric")
     baseline: str | None = Field(default=None, max_length=100)
     target: str | None = Field(default=None, min_length=1, max_length=100)
     deadline: datetime | None = None
@@ -284,6 +285,14 @@ class GoalUpdate(BaseModel):
     status: enums.GoalStatus | None = None
     actor: str = "founder"
     reason: str | None = None
+
+    @model_validator(mode="after")
+    def _required_stay_set(self):
+        """Leaving a field out keeps it; a goal cannot lose what it must have."""
+        empty = [f for f in ("title", "metric", "target", "priority", "status") if f in self.model_fields_set and getattr(self, f) is None]
+        if empty:
+            raise ValueError(f"cannot be empty: {', '.join(empty)}")
+        return self
 
 
 class ExperimentCreate(BaseModel):

@@ -1,0 +1,105 @@
+// What the goal form shows and sends (POST /goals, PATCH /goals/{id}; both are the founder's only). An edit sends only the
+// fields that changed. The API decides; app/goals.py says when a goal can be evaluated, and `readNumber` reads the same way.
+import type { Goal, Unit } from "./api"
+
+export const NO_SERIES = "none"
+export const CLOSED_GOAL = ["ACHIEVED", "MISSED", "ABANDONED"]
+export const GOAL_STATUS = ["PROPOSED", "ACTIVE", ...CLOSED_GOAL]
+export const isClosedGoal = (g: { status: string }) => CLOSED_GOAL.includes(g.status)
+
+export interface GoalForm {
+  title: string; description: string; metric: string; baseline: string; target: string
+  deadline: string; priority: string; status: string; project: string; series: string
+}
+type Selector = { subject: string; metric: string; window?: string; source?: string }
+
+/** One measured series as a stable option value. */
+const seriesKey = (s: Selector) => JSON.stringify([s.subject, s.metric, s.window ?? "", s.source ?? ""])
+const selectorOf = (key: string): Selector => {
+  const [subject, metric, window, source] = JSON.parse(key) as string[]
+  return { subject, metric, window, ...(source ? { source } : {}) }
+}
+/** The stored end of day is UTC; the viewer's zone must not move the date. */
+const day = (iso: string | null) => (iso ? new Date(iso).toISOString().slice(0, 10) : "")
+
+export const goalForm = (g: Goal | null): GoalForm => g === null
+  ? { title: "", description: "", metric: "", baseline: "", target: "", deadline: "", priority: "P2", status: "PROPOSED", project: NO_SERIES, series: NO_SERIES }
+  : { title: g.title, description: g.description ?? "", metric: g.metric, baseline: g.baseline ?? "", target: g.target, deadline: day(g.deadline),
+      priority: g.priority, status: g.status, project: g.project ?? NO_SERIES, series: g.selector ? seriesKey(g.selector) : NO_SERIES }
+
+/** What can measure a goal: every series a source reports now, but not single videos. The goal's own stays listed even
+ *  when nothing reports it any more. [value, label] */
+export function seriesOptions(units: Unit[], current: GoalForm["series"] = NO_SERIES): [string, string][] {
+  const out = new Map<string, string>()
+  for (const u of units) for (const m of u.metrics) {
+    if (m.subject.startsWith("youtube:") && m.subject !== "youtube:channel") continue
+    out.set(seriesKey(m), `${u.name}: ${m.metric.replaceAll("_", " ")}${m.window ? ` · ${m.window}` : ""} (${m.source}, now ${m.value})`)
+  }
+  if (current !== NO_SERIES && !out.has(current)) {
+    const s = selectorOf(current)
+    out.set(current, `${s.subject}: ${s.metric}${s.window ? ` · ${s.window}` : ""} (${s.source ?? "source not fixed"}; the current choice)`)
+  }
+  return [...out].sort((a, b) => a[1].localeCompare(b[1]))
+}
+
+/** The number the API will read, or null: a comma only groups thousands ("12,400"), so "39,98" is no number. */
+export function readNumber(text: string): number | null {
+  const t = text.trim()
+  if (!/^[+-]?(\d{1,3}(,\d{3})+(\.\d+)?|\d+(\.\d*)?|\.\d+)$/.test(t)) return null
+  return Number(t.replaceAll(",", ""))
+}
+
+/** Why the goal could not be evaluated as typed; it can still be saved. Only a measured goal needs numbers. */
+export function warnings(f: GoalForm): string[] {
+  if (f.series === NO_SERIES) return []
+  const from = readNumber(f.baseline), to = readNumber(f.target)
+  const unread = (what: string, text: string) => `${what} ${text.trim() ? `“${text.trim()}” cannot be read as a number` : "is empty"}. Write it like 39.98 or 12,400.`
+  return [...(from === null ? [unread("The start value", f.baseline)] : []), ...(to === null ? [unread("The target", f.target)] : []),
+    ...(from !== null && from === to ? ["The start value and the target are the same."] : [])]
+}
+
+/** What the API would refuse, in the founder's words; null = it can be sent. */
+export function blocked(f: GoalForm, g: Goal | null): string | null {
+  const n = (t: string) => [...t.trim()].length
+  if (n(f.title) < 3 || n(f.title) > 300) return "The title needs 3 to 300 characters."
+  if (n(f.metric) < 2 || n(f.metric) > 200) return "Say in 2 to 200 characters what is measured."
+  if (n(f.target) < 1 || n(f.target) > 100 || n(f.baseline) > 100) return "The target is required; it and the start value take up to 100 characters."
+  const activates = f.status === "ACTIVE" && (g?.status !== "ACTIVE" || f.series !== goalForm(g).series)
+  if (activates && f.series === NO_SERIES) return "An active goal needs something that measures it. Choose it under “Measured by”, or keep the goal PROPOSED."
+  return null
+}
+
+const value: { [K in keyof GoalForm]: (f: GoalForm) => [string, unknown] } = {
+  title: f => ["title", f.title.trim()], description: f => ["description", f.description.trim() || null], metric: f => ["metric", f.metric.trim()],
+  baseline: f => ["baseline", f.baseline.trim() || null], target: f => ["target", f.target.trim()],
+  deadline: f => ["deadline", f.deadline ? `${f.deadline}T23:59:59+00:00` : null], priority: f => ["priority", f.priority], status: f => ["status", f.status],
+  project: f => ["project", f.project === NO_SERIES ? null : f.project], series: f => ["selector", f.series === NO_SERIES ? null : selectorOf(f.series)],
+}
+
+/** The request body, or null when nothing may be sent (refused by the API, or an edit that changes nothing). */
+export function goalBody(f: GoalForm, g: Goal | null, reason = ""): Record<string, unknown> | null {
+  if (blocked(f, g)) return null
+  const was = goalForm(g)
+  const keys = (Object.keys(value) as (keyof GoalForm)[]).filter(k => g === null || (k !== "project" && f[k].trim() !== was[k].trim()))
+  if (!keys.length) return null
+  return { ...Object.fromEntries(keys.map(k => value[k](f))), ...(reason.trim() ? { reason: reason.trim() } : {}) }
+}
+
+/** What the chosen status does, as app/business_reconciler.py and POST /tasks do it. */
+export function effect(f: GoalForm, openTasks: number): string {
+  if (f.status === "PROPOSED") return "Recorded only. Company OS does not check it and opens no work for it."
+  if (f.status === "ACTIVE") return f.series === NO_SERIES ? "Nothing measures it, so Company OS cannot check it and opens no work for it on its own."
+    : "Company OS checks it regularly while agents are running. It opens a task when the goal has no work, falls behind its deadline, loses its reading or reaches its target."
+  const left = openTasks === 0 ? "" : openTasks === 1 ? " Its unfinished task stays open; cancel it if it is no longer needed."
+    : ` Its ${openTasks} unfinished tasks stay open; cancel those no longer needed.`
+  return `Company OS stops checking it, and no new task can be attached to it by hand.${left}`
+}
+
+/** One line for the list: where the goal stands, or why that is not known. */
+export function standing(g: Goal): string {
+  if (!g.selector) return "Not measured"
+  if (g.issues.length) return "Cannot be evaluated: check its start value, target and measurement"
+  if (!g.latest) return "No verified reading"
+  const pct = g.progress === null ? "" : ` · ${Math.round(g.progress * 100)}% of the way`
+  return `Now ${g.latest.value}${g.latest.unit ? ` ${g.latest.unit}` : ""}${pct}${g.freshness === "STALE" ? " · old reading" : ""}`
+}

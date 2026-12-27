@@ -76,6 +76,11 @@ export interface GoalMeasure {
   latest: { value: number; unit: string | null; source: string; observed_at: string } | null
   freshness: "VERIFIED" | "STALE" | "UNAVAILABLE"; progress: number | null
 }
+/** A goal with its measure (app/desk.py goal_rows). `issues`: why it cannot be evaluated (goals.config_issues). */
+export interface Goal extends GoalMeasure {
+  id: number; title: string; description: string | null; metric: string; baseline: string | null; target: string
+  deadline: string | null; priority: string; status: string; project: string | null; issues: string[]; open_tasks: number
+}
 export interface Priority {
   kind: "goal" | "task"; key?: string; title: string; why: string | null; success?: string
   owner?: string; status?: string; priority: string; metric?: string; baseline?: string
@@ -109,6 +114,8 @@ export interface DeskState {
   portfolio?: Unit[]
   improvements?: Improvement[]
   current_priority?: Priority | null
+  /** Every goal, closed ones too. Absent = older API. */
+  goals?: Goal[]
   costs?: { new_autonomous_spend_usd: number; items: { key: string; class: string; purpose?: string; note?: string; scope?: string }[] }
   run_series?: { day: string; STARTED: number; SUCCEEDED: number; FAILED: number; ESCALATED: number }[]
   /** Created to DONE, for tasks closed in the last 30 days. Null means no valid sample. */
@@ -224,9 +231,9 @@ export function accessLogin(r: Pick<Response, "redirected" | "url">): boolean {
   } catch { return false }
 }
 
-export async function api<T>(path: string, body?: unknown): Promise<T> {
+export async function api<T>(path: string, body?: unknown, method: "POST" | "PATCH" = "POST"): Promise<T> {
   const response = await fetch(path, body === undefined ? undefined : {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    method, headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   })
   if (!response.ok) {
     let detail: unknown = null

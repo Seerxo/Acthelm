@@ -698,15 +698,20 @@ def create_goal(body: schemas.GoalCreate, db: Session = Depends(get_db), request
 @app.patch("/goals/{goal_id}")
 def update_goal(goal_id: int, body: schemas.GoalUpdate, db: Session = Depends(get_db), request: Request = None) -> dict:
     who = approval_identity.require_founder(request)  # founder only; `body.actor` is untrusted metadata
-    goal = _goal(db, goal_id)
-    before = audit.snapshot(goal)
+    # Locked and read again: activating a goal and clearing its selector cannot pass each other.
+    goal = db.scalar(select(models.Goal).where(models.Goal.id == goal_id).with_for_update().execution_options(populate_existing=True))
+    if goal is None:
+        raise HTTPException(404, f"goal {goal_id} not found")
+    before, was = audit.snapshot(goal), goal.status
     changes = body.model_dump(exclude_unset=True, exclude={"actor", "reason", "selector"})
     for field, value in changes.items():
         setattr(goal, field, value)
     if "selector" in body.model_fields_set:
         goal.metric_selector = body.selector.model_dump(exclude_none=True) if body.selector else None
     try:
-        goals.check_activation(goal)
+        # Only what this request does: an older ACTIVE goal without a selector can still get a new title or deadline.
+        if was != enums.GoalStatus.ACTIVE or "selector" in body.model_fields_set:
+            goals.check_activation(goal)
     except goals.GoalNotMeasurable as e:
         db.rollback()
         raise HTTPException(422, str(e))
