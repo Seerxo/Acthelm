@@ -256,8 +256,7 @@ def task_lead_time(tasks: list[models.Task], now: datetime | None = None) -> dic
 # Founder attention queue: deterministic, ordered by the authority the founder alone holds.
 # Lower rank first. No model decides what needs the founder.
 _RANK = {"SEV0": 0, "SECURITY": 1, "SEV1": 2, "STOPPED": 3, "APPROVAL": 4,
-         "BLOCKED_P0": 5, "BLOCKED_P1": 6, "BLOCKED_CODE": 7, "MERGE": 8, "RESULTS": 9,
-         "PROVIDER": 10, "OTHER": 11}
+         "BLOCKED_P0": 5, "BLOCKED_P1": 6, "PROVIDER": 7, "OTHER": 8}
 _BLOCKED = (enums.TaskStatus.BLOCKED, enums.TaskStatus.WAITING_EXTERNAL, enums.TaskStatus.FAILED)
 
 
@@ -268,15 +267,6 @@ def provider_health(w: dict, now: datetime) -> dict[str, str]:
         if c.get("until") and datetime.fromisoformat(c["until"]) > now:
             out[name] = c.get("health") or out.get(name)
     return out
-
-
-def _improvement_stage(t) -> str | None:
-    """The recorded Stage C stage of a task; None for a task that has none."""
-    improvement = t.context.get("improvement") if isinstance(t.context, dict) else None
-    if improvement is None:
-        return None
-    stage = improvement.get("stage") if isinstance(improvement, dict) else None
-    return stage if isinstance(stage, str) else "UNREADABLE"
 
 
 def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
@@ -376,24 +366,6 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
             add(f"BLOCKED_{t.priority.value}", "warning", t.title, "High-priority work cannot progress.",
                 t.key, t.updated_at, f"{t.key} · {t.status.value}", "Open the task and unblock it",
                 "tasks", t.key)
-        elif t.status == enums.TaskStatus.BLOCKED and isinstance(t.context, dict) and isinstance(t.context.get("stage_c"), dict):
-            # The founder authorized this code change; whatever its priority (the Desk's default is P2), only they move it on.
-            # One exception, for one worker pass: a published PR whose record is being completed (PR_FAILED).
-            add("BLOCKED_CODE", "warning", t.title, f"A code task stopped: {t.error}" if t.error else "A code task stopped.",
-                t.key, t.updated_at, f"{t.key} · {t.status.value}", "Open the task and decide how it goes on",
-                "tasks", t.key)
-    in_review = [(t, _improvement_stage(t)) for t in open_tasks if t.status == enums.TaskStatus.REVIEW]
-    unsettled = {m["task"] for m in merge_attention}
-    for t, stage in in_review:
-        if stage == "READY_TO_MERGE" and t.key not in unsettled:      # an earlier merge of it is listed above
-            add("MERGE", "warning", t.title, "CI passed on its pull request. It is merged only when you authorize it, after the merge host's own reviews.",
-                t.key, t.updated_at, f"{t.key} · {stage}", "Open the task: its Merge panel says whether you can authorize now", "tasks", t.key)
-    results = [t for t, stage in in_review if stage in (None, "MEASURED")]     # what the Desk offers "Accept result" for
-    if results:     # one line for all of them: each alone is not urgent
-        add("RESULTS", "info", f"{len(results)} finished task{'s wait' if len(results) > 1 else ' waits'} for you to accept the result",
-            "An open task keeps its goal from getting new work.", ", ".join(sorted(t.key for t in results)),
-            min((t.updated_at for t in results if t.updated_at), key=_aware, default=None), f"{len(results)} in REVIEW",
-            "Open each one, read its result, then accept it or cancel the task", "tasks", results[0].key if len(results) == 1 else None)
     auth = sorted(n for n, h in health.items() if h in ("AUTH_REQUIRED", "BROKEN"))
     if auth:
         add("PROVIDER", "warning", f"{', '.join(auth).title()} needs attention",

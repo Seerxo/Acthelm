@@ -12,7 +12,6 @@ export function useOpenNeed() {
   const { go, open } = useDesk()
   return (n: Need) => {
     if (n.target.page === "tasks" && n.target.key) { open({ kind: "task", key: n.target.key }); return }
-    if (n.target.page === "incidents" && n.target.key) { go("incidents", n.target.key); return }
     go((n.target.page === "overview" ? "health" : n.target.page) as Page)
   }
 }

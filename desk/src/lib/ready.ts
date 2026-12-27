@@ -45,9 +45,3 @@ export function readyNote(t: Pick<TaskDetail, "context"> & { retry_count?: numbe
 }
 
 export const isCodeWrite = (t: Pick<TaskDetail, "context">) => (t.context as { write?: unknown } | null)?.write === true
-
-/** Whether a coding attempt can still follow, so that a Stage C authorization has a use. Not from READY_TO_MERGE on. While CI
- *  judges the PR it can: a CI repair runs under a new authorization. */
-export const mayCodeAgain = (t: Pick<TaskDetail, "status" | "context">): boolean =>
-  isCodeWrite(t) && !["DONE", "CANCELLED"].includes(t.status)
-  && !["READY_TO_MERGE", "MERGED", "VERIFYING", "MEASURED", "ABANDONED"].includes(improvementStage(t.context) ?? "")

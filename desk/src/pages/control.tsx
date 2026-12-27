@@ -1,17 +1,11 @@
-import { useEffect } from "react"
 import { ShieldCheck } from "lucide-react"
 import { ago, humanize, when } from "@/lib/format"
 import { cn } from "@/lib/utils"
-import { linkedItem } from "@/lib/nav"
-import { useData, useDesk } from "@/state"
+import { useData } from "@/state"
 import { ClampText, EmptyState, Facts, PageHeader, FigureStrip } from "@/components/desk"
-import { ResolveIncident } from "@/components/resolve-incident"
 
 export function IncidentsPage() {
   const d = useData()
-  const { route } = useDesk()
-  const linked = linkedItem(route)
-  useEffect(() => { if (linked) document.getElementById(`incident-${linked}`)?.scrollIntoView({ block: "center" }) }, [route, linked])
   const unit = (k: string | null) => d.portfolio?.find(u => u.key === k)?.name ?? k
   const sev = (s: string) => d.incidents.filter(i => i.severity === s).length
   return <>
@@ -23,8 +17,7 @@ export function IncidentsPage() {
       { label: "Lower severity", value: String(d.incidents.length - sev("SEV0") - sev("SEV1")), sub: "SEV2 and below" },
     ]} />}
     {d.incidents.length ? <div className={cn("grid grid-cols-1 gap-4", d.incidents.length > 1 ? "xl:grid-cols-2" : "max-w-3xl")}>{d.incidents.map(i => (
-      <article key={i.key} id={`incident-${i.key}`} aria-current={i.key === linked || undefined}
-        className={cn("grid min-w-0 content-start gap-4 rounded-xl border bg-card p-5 shadow-xs [overflow-wrap:anywhere]", i.key === linked && "ring-2 ring-ring")}>
+      <article key={i.key} className="grid min-w-0 content-start gap-4 rounded-xl border bg-card p-5 shadow-xs [overflow-wrap:anywhere]">
         <header className="grid gap-1">
           <div className="flex items-center justify-between gap-3">
             <span className={cn("text-[11px] font-semibold tracking-[0.06em] uppercase", ["SEV0", "SEV1"].includes(i.severity) ? "text-destructive" : "text-warning")}>{i.severity}</span>
@@ -36,7 +29,6 @@ export function IncidentsPage() {
         {i.description && <div className="grid gap-1"><span className="text-xs text-muted-foreground">Impact</span><p className="text-sm"><ClampText>{i.description}</ClampText></p></div>}
         <Facts items={[["Status", humanize(i.status)], ["Root cause", i.root_cause ? <ClampText key="root-cause">{i.root_cause}</ClampText> : "Not yet identified"], ["Detected by", i.detected_by],
           ["Started", when(i.started_at)], ["Founder notified", i.founder_notified ? "Yes" : "No"]]} />
-        <ResolveIncident i={i} />
       </article>))}</div>
       : d.worker?.status === "NO_DATA" || !d.worker
         ? <EmptyState icon={<ShieldCheck />} title="No incidents recorded, not verified">The watchdog has not reported, so an empty list is not proof that production is healthy.</EmptyState>

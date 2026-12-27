@@ -8,7 +8,7 @@ So the CLIs run here instead, with only the provider logins: no database network
 control-plane secrets, no Docker socket. A caller sends one bounded JSON request and
 gets a ProviderResult back (providers.RemoteProvider).
 
-    POST /run     {provider, prompt, schema, timeout_s, max_turns} -> ProviderResult
+    POST /run     {provider, prompt, schema, timeout_s, max_turns, web_search?} -> ProviderResult
     GET  /health  {provider: {health, why, version}}
 
 Reachable only on three internal networks, each joined by one caller: reasoner-net (company-worker), review-net
@@ -18,6 +18,7 @@ Usage: python -m app.reasoner   (port REASONER_PORT, default 8100)
 """
 import json
 import os
+import socket
 import tempfile
 import time
 import urllib.request
@@ -29,24 +30,41 @@ from app import liveness, providers
 MAX_BODY = 2_000_000          # a larger request is refused: no answer, so no approval
 MAX_TIMEOUT_S = 1800
 MAX_TURNS = 20
+# The only caller that may ask for web_search: the worker checks the agent's contract, the task type and outside input
+# (app/worker._web_search). The review signer and the merge host send reviews and never search.
+WEB_SEARCH_CALLER = "company-worker"
 # No served liveness probe for this long: exit so docker restarts the reasoner (app/liveness.py).
 HANG_EXIT_S = float(os.environ.get("REASONER_HANG_EXIT_S", "300"))
 
 
-def run(local: dict[str, providers.Provider], body: dict) -> tuple[int, dict]:
-    """Validate one request and run it. Returns (http status, payload)."""
+def may_search(address: str) -> bool:
+    """Whether a connection comes from the worker. Docker's DNS gives its address on reasoner-net, the only network it
+    shares with this container; the caller cannot choose either. An unknown name means no."""
+    try:
+        return address in socket.gethostbyname_ex(WEB_SEARCH_CALLER)[2]
+    except OSError:
+        return False
+
+
+def run(local: dict[str, providers.Provider], body: dict, caller: str = "") -> tuple[int, dict]:
+    """Validate one request and run it. `caller` is the connection's address, never part of the body.
+    Returns (http status, payload)."""
     prov = local.get(body.get("provider"))
     if prov is None:
         return 400, {"error": f"unknown provider {body.get('provider')!r}"}
     prompt, schema = body.get("prompt"), body.get("schema")
-    timeout_s, max_turns = body.get("timeout_s"), body.get("max_turns")
+    timeout_s, max_turns, web_search = body.get("timeout_s"), body.get("max_turns"), body.get("web_search", False)
     if not (isinstance(prompt, str) and isinstance(schema, dict)
             and isinstance(timeout_s, int) and 0 < timeout_s <= MAX_TIMEOUT_S
-            and isinstance(max_turns, int) and 0 < max_turns <= MAX_TURNS):
+            and isinstance(max_turns, int) and 0 < max_turns <= MAX_TURNS
+            and isinstance(web_search, bool)):
         return 400, {"error": "prompt, schema, timeout_s and max_turns are required and bounded"}
+    if web_search and not may_search(caller):
+        return 403, {"error": "web search is for the worker only"}
     # Same as the worker did before: an empty scratch directory, nothing to read in it.
     with tempfile.TemporaryDirectory(prefix="reasoner-") as scratch:
-        result = prov.run(prompt, schema, cwd=scratch, timeout_s=timeout_s, max_turns=max_turns)
+        result = prov.run(prompt, schema, cwd=scratch, timeout_s=timeout_s, max_turns=max_turns,
+                          **({"web_search": True} if web_search else {}))
     # Cache-only diagnostic metadata: no CLI probe on the run path.
     # Unknown until populated by an existing version lookup.
     return 200, {**asdict(result), "health": result.health.value,
@@ -89,7 +107,7 @@ def handler(local: dict[str, providers.Provider]):
                 body = json.loads(self.rfile.read(length))
             except json.JSONDecodeError:
                 return self._send(400, {"error": "body is not JSON"})
-            self._send(*run(local, body if isinstance(body, dict) else {}))
+            self._send(*run(local, body if isinstance(body, dict) else {}, self.client_address[0]))
 
         def log_message(self, fmt, *args):  # prompts never reach the log; method/path/status do
             print(f"reasoner {self.command} {self.path} {args[1] if len(args) > 1 else ''}", flush=True)

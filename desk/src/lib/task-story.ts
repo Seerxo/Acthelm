@@ -104,7 +104,7 @@ export function story(t: TaskDetail, opts: { paused?: boolean } = {}): Story {
     BLOCKED: "It stays blocked until the cause is fixed, then it can be re-queued.",
     FAILED: "It will not retry on its own. Reassign it or create a follow-up task.",
     IN_PROGRESS: "The agent records a result; the supervisor then reviews it.",
-    REVIEW: "Read the result below, then accept it or cancel the task here. Only you can close it.",
+    REVIEW: "A reviewer accepts or rejects the result. Only then can it be closed as done.",
     READY: opts.paused ? "It starts once agent execution is resumed." : "The worker picks it up on a coming tick.",
     QUEUED: opts.paused ? "It starts once agent execution is resumed." : "The worker picks it up on a coming tick.",
     WAITING_EXTERNAL: "It returns to the queue when the outside evidence arrives.",

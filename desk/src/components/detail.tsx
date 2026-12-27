@@ -21,17 +21,16 @@ import {
 import { ErrorBoundary } from "@/components/error-boundary"
 import { MergePanel } from "@/pages/merge"
 import { checkAgentDetail, checkTaskDetail } from "@/lib/validate"
-import { canOfferReady, isCodeWrite, mayCodeAgain, readyNote } from "@/lib/ready"
+import { canOfferReady, isCodeWrite, readyNote } from "@/lib/ready"
 import { AuthorizeStageC, MarkReady } from "@/components/controls"
-import { CloseTask } from "@/components/close-task"
 import { taskPipeline, type StepState } from "@/lib/pipeline"
 import { deliverableItems } from "@/lib/deliverable"
 import { useReturnFocus } from "@/lib/return-focus"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 
-export function Confirm({ title, description, action, destructive, onConfirm, children, disabled, onOpenChange, dismiss = "Cancel" }: {
+export function Confirm({ title, description, action, destructive, onConfirm, children, disabled, onOpenChange }: {
   title: string; description: ReactNode; action: string; destructive?: boolean; onConfirm: () => void; children: ReactNode
-  disabled?: boolean; onOpenChange?: (open: boolean) => void; dismiss?: string
+  disabled?: boolean; onOpenChange?: (open: boolean) => void
 }) {
   return (
     <AlertDialog onOpenChange={onOpenChange}>
@@ -42,7 +41,7 @@ export function Confirm({ title, description, action, destructive, onConfirm, ch
           <AlertDialogDescription asChild><div className="grid gap-2 text-sm">{description}</div></AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel className="h-11">{dismiss}</AlertDialogCancel>
+          <AlertDialogCancel className="h-11">Cancel</AlertDialogCancel>
           <AlertDialogAction className="h-11" variant={destructive ? "destructive" : "default"} disabled={disabled} onClick={onConfirm}>{action}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -161,9 +160,9 @@ function StandsNow({ t }: { t: TaskDetail }) {
             </>}
             {canOfferReady(t) && <MarkReady taskKey={t.key} status={t.status} codeWrite={isCodeWrite(t)} note={readyNote(t)} />}
             {s.founder.includes("follow-up") && <Button size="sm" variant="outline" className="h-9" onClick={() => { open(null); compose(true) }}>New follow-up task</Button>}
-            {mayCodeAgain(t) && <AuthorizeStageC task={t} />}
+            {(t.context as { write?: unknown } | null)?.write === true && !["DONE", "CANCELLED"].includes(t.status) && <AuthorizeStageC task={t} />}
           </div>
-          <CloseTask t={t} />
+          <p className="text-[11px] text-muted-foreground">Closing or cancelling a task is not available in the Desk yet.</p>
         </div>
       )}
     </section>

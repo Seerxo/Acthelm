@@ -53,52 +53,6 @@ def test_items_follow_founder_authority_order():
     assert all(i["title"] and i["why"] and i["action"] for i in out)
 
 
-def test_a_stopped_code_task_needs_the_founder_at_any_priority():
-    # Break caught: the Desk creates code tasks as P2, and a stopped one was in no list of what needs the founder.
-    def code(status, priority=enums.Priority.P2, context=None, error="CI_FAILED"):
-        t = _blocked(priority, "TASK-9")
-        t.status, t.error, t.context = status, error, {"stage_c": {"paths": ["a.py"]}} if context is None else context
-        return t
-    [item] = _q(tasks=[code(enums.TaskStatus.BLOCKED)])
-    assert item["kind"] == "BLOCKED_CODE" and "CI_FAILED" in item["why"] and item["target"] == {"page": "tasks", "key": "TASK-9"}
-    assert _q(tasks=[code(enums.TaskStatus.BLOCKED, error=None)])[0]["why"] == "A code task stopped."
-    assert [i["kind"] for i in _q(tasks=[code(enums.TaskStatus.BLOCKED, enums.Priority.P1)])] == ["BLOCKED_P1"]     # once
-    for calm in (code(enums.TaskStatus.IN_PROGRESS), code(enums.TaskStatus.WAITING_EXTERNAL),
-                 code(enums.TaskStatus.BLOCKED, context={}), code(enums.TaskStatus.BLOCKED, context={"stage_c": None})):
-        assert _q(tasks=[calm]) == []
-
-
-def _review(key, stage=None, improvement=None):
-    t = _blocked(enums.Priority.P2, key)
-    t.status = enums.TaskStatus.REVIEW
-    t.context = {"improvement": improvement if improvement is not None else {"stage": stage}} if stage or improvement is not None else {}
-    return t
-
-
-def test_a_pull_request_that_waits_for_the_founders_merge_is_listed_once():
-    # Break caught: a task READY_TO_MERGE waited for the founder and no list said so.
-    [item] = _q(tasks=[_review("TASK-9", "READY_TO_MERGE")])
-    assert item["kind"] == "MERGE" and item["target"] == {"page": "tasks", "key": "TASK-9"}
-    unsettled = {"task": "TASK-9", "title": "x", "why": "y", "kind": "merge", "action": "z"}
-    out = needs_you([], [], [_review("TASK-9", "READY_TO_MERGE")], HEALTHY, _backup(), False, now=NOW,
-                    backup_verified=True, merge_attention=[unsettled])
-    assert [i["kind"] for i in out] == ["SECURITY"]
-    for stage in ("PR_OPEN", "CI", "MERGED", "VERIFYING", "ABANDONED"):      # these wait for something else
-        assert _q(tasks=[_review("TASK-9", stage)]) == []
-    for unreadable in ({}, {"stage": 7}, "text"):
-        assert _q(tasks=[_review("TASK-9", improvement=unreadable)]) == []
-
-
-def test_finished_tasks_that_wait_for_acceptance_are_one_line():
-    # Break caught: tasks stayed in REVIEW for weeks and nothing said that only the founder can close them.
-    [one] = _q(tasks=[_review("TASK-3")])
-    assert one["kind"] == "RESULTS" and one["title"].startswith("1 finished task waits")
-    assert one["target"] == {"page": "tasks", "key": "TASK-3"}
-    [many] = _q(tasks=[_review("TASK-3"), _review("TASK-1", "MEASURED")])
-    assert many["title"].startswith("2 finished tasks wait") and many["affected"] == "TASK-1, TASK-3"
-    assert many["target"] == {"page": "tasks", "key": None}
-
-
 def test_one_provider_at_quota_is_capacity_not_a_founder_problem():
     one = {**HEALTHY, "providers": {"claude": "QUOTA_EXHAUSTED", "codex": "AVAILABLE"}}
     assert _q(worker=one) == []
