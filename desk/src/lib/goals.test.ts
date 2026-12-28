@@ -68,6 +68,16 @@ test("a comma that groups no thousands is refused when it is entered; a stored o
   assert.deepEqual(warnings(goalForm(unmeasured)), [])                   // words are fine for a goal nothing measures
 })
 
+test("the number that is sent is the text the form judged", () => {
+  const send = (target: string) => goalBody({ ...goalForm(goal()), target }, goal())
+  assert.deepEqual(send(" 250 "), { target: "250" })
+  assert.deepEqual(send("\u0085250\x1c"), { target: "250" })
+  assert.deepEqual(send("\ufeff250"), { target: "\ufeff250" })              // unreadable for both: the form warns, the API keeps it as typed
+  assert.match(warnings({ ...goalForm(goal()), target: "\ufeff250" })[0], /cannot be read/)
+  assert.equal(send("\x1c"), null)                                          // empty for the API
+  assert.equal(send(" 200 "), null)
+})
+
 test("a goal opened from a unit's page belongs to that unit", () => {
   const one = [{ key: "youtube-auto", name: "x" }], two = [...one, { key: "axiom", name: "y" }]
   assert.equal(goalForm(null, one).project, "youtube-auto")
