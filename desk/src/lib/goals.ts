@@ -45,15 +45,24 @@ export function seriesOptions(units: Unit[], current: GoalForm["series"] = NO_SE
   return [...out].sort((a, b) => a[1].localeCompare(b[1]))
 }
 
+/** Python's str.strip: unlike trim() it also takes U+001C to U+001F and U+0085, and leaves U+FEFF. */
+const strip = (text: string) => text.replace(/^(?:[^\S\ufeff]|[\x1c-\x1f\x85])+|(?:[^\S\ufeff]|[\x1c-\x1f\x85])+$/g, "")
+/** Python's float() takes the decimal digits of every script. Unicode keeps each set 0 to 9 in one run, so the place in the run is the digit. */
+const latinDigits = (text: string) => text.replace(/\p{Nd}/gu, d => {
+  let before = 0
+  while (/\p{Nd}/u.test(String.fromCodePoint(d.codePointAt(0)! - before - 1))) before++
+  return String(before % 10)
+})
+
 /** The number app/goals.py `number` reads, or null. Both drop every comma and underscore first: "1__0" is 10, "39,98" is 3998
  *  (see `unclear`). goal-numbers.json is the test table of both. */
 export function readNumber(text: string): number | null {
-  const plain = text.replace(/[,_]/g, "").trim()
+  const plain = latinDigits(strip(text.replace(/[,_]/g, "")))
   return /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(plain) && Number.isFinite(Number(plain)) ? Number(plain) : null
 }
 
 /** A number whose comma does not group thousands (goals.py `unclear`): the API refuses it when it is entered, a stored one stays. */
-export const unclear = (text: string) => text.includes(",") && !/^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(text.trim()) && readNumber(text) !== null
+export const unclear = (text: string) => text.includes(",") && !/^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(strip(text)) && readNumber(text) !== null
 
 /** Why the goal could not be evaluated as typed; it can still be saved. Only a measured goal needs numbers. */
 export function warnings(f: GoalForm): string[] {
@@ -116,6 +125,7 @@ export function standing(g: Goal): string {
   if (!g.selector) return "Not measured"
   if (g.issues.length) return "Cannot be evaluated: check its start value, target and measurement"
   if (!g.latest) return "No verified reading"
-  const pct = g.progress === null ? "" : ` · ${Math.round(g.progress * 100)}% of the way`
+  // 99.6% is not there yet: 100% only when the target is reached.
+  const pct = g.progress === null ? "" : ` · ${g.progress < 1 ? Math.min(99, Math.round(g.progress * 100)) : Math.round(g.progress * 100)}% of the way`
   return `Now ${g.latest.value}${g.latest.unit ? ` ${g.latest.unit}` : ""}${pct}${g.freshness === "STALE" ? " · old reading" : ""}`
 }

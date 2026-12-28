@@ -92,6 +92,8 @@ test("the form says what a status does, and the list why a goal has no number", 
   assert.match(effect(goalForm(unmeasured), 0), /cannot check it/)
   assert.equal(standing(unmeasured), "Not measured")
   assert.match(standing(goal()), /Now 19.99 USD · -12% of the way/)
+  assert.match(standing(goal({ progress: 0.996 })), / 99% of the way/)
+  assert.match(standing(goal({ progress: 1 })), / 100% of the way/)
   assert.match(standing(goal({ issues: ["TARGET_INVALID"] })), /Cannot be evaluated/)
   assert.equal(standing(goal({ latest: null, progress: null, freshness: "UNAVAILABLE" })), "No verified reading")
 })

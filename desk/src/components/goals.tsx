@@ -55,7 +55,7 @@ function GoalDialog({ g, unit, onClose }: { g: Goal | null; unit?: UnitProjects;
             <div className="grid gap-3 sm:grid-cols-3">
               <label className={FIELD}>Start value<Input value={f.baseline} onChange={e => set("baseline")(e.target.value)} className="font-normal" /><span className="text-xs font-normal text-muted-foreground">{readAs(f.baseline, start?.baseline ?? null)}</span></label>
               <label className={FIELD}>Target<Input value={f.target} onChange={e => set("target")(e.target.value)} className="font-normal" /><span className="text-xs font-normal text-muted-foreground">{readAs(f.target, start?.target ?? null)}</span></label>
-              <label className={FIELD}>Deadline (optional)<Input type="date" value={f.deadline} onChange={e => set("deadline")(e.target.value)} className="font-normal" /><span className="text-xs font-normal text-muted-foreground">{f.deadline && "End of that day, UTC"}</span></label>
+              <label className={FIELD}>Deadline (optional)<Input type="date" max="9999-12-31" value={f.deadline} onChange={e => set("deadline")(e.target.value)} className="font-normal" /><span className="text-xs font-normal text-muted-foreground">{f.deadline && "End of that day, UTC"}</span></label>
             </div>
             <div className="grid gap-3 sm:grid-cols-3">
               <Pick label="Status" value={f.status} onChange={set("status")} options={GOAL_STATUS.map(s => [s, humanize(s)])} />
