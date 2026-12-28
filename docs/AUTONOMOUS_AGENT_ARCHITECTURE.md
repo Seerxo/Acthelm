@@ -188,6 +188,22 @@ text to the provider's hosted search.
   that the Desk shows; otherwise it is sent back. A URL is not proof that the page says so: like every result, it goes to the
   founder's review and is never closed by the worker.
 
+### 7b. Agent steps of a film
+
+`app/film_steps.py`. A film is one task from its first agent step to the founder's acceptance. youtube-auto sends one step at a
+time (`POST /webhooks/youtube-film-step`: script, source-check, revision, shot-plan, edit-plan, translation), the worker runs it without
+tools, and youtube-auto reads the answer (`GET /youtube/film-step/{film}?hash=`), measures it and sends the next one.
+
+- An accepted step puts the task in `WAITING_EXTERNAL`, never in REVIEW or DONE. Nothing is closed without the founder: the
+  finished film is accepted once.
+- What the agent is told to do is the text in `film_steps.STEPS`. The request supplies data only, and all of it is
+  `<external_untrusted>`. The prompt holds no company data. The answer opens no task and no note, and later prompts do not repeat it.
+- The source check belongs to the Supervisor agent, all other steps to the Research agent.
+- An answer that would be cut or redacted is refused. A step whose attempts are used up BLOCKS the film's task.
+- Limits: 9 requests per step and language, 60 per film, and the agent's own `max_runs_per_day`.
+- The project `youtube-auto` must be ACTIVE; the worker skips the steps otherwise.
+- The film runner's first progress report ends the agent steps (`film.hand_over`).
+
 ## 8. Memory lifecycle
 
 Unchanged: run → notes (`notebook.record`) → weekly compaction → candidate learning →

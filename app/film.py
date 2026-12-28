@@ -34,25 +34,42 @@ def _aware(at: datetime) -> datetime:
     return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
 
 
-def _task(db: Session, key: str) -> models.Task | None:
+def newest_task(db: Session, key: str) -> models.Task | None:
     """The newest task of this film, open or closed, locked. dedupe_key is unique among open tasks only."""
     return db.scalar(select(models.Task).where(models.Task.dedupe_key == key).order_by(models.Task.id.desc()).limit(1)
                      .with_for_update().execution_options(populate_existing=True))
 
 
-def _open(db: Session, key: str, film: str, title: str | None) -> models.Task:
-    unit = db.scalar(select(models.BusinessUnit).where(models.BusinessUnit.key == "youtube"))
+def open_task(db: Session, film: str, title: str | None, *, status: enums.TaskStatus, reason: str,
+              business_unit_id: int | None, project_id: int | None = None) -> models.Task:
     task = models.Task(
         title=f"YouTube film: {redact(title or film)}"[:300],
-        objective="Produce this film from its narration to the quality gate, then watch it in full and publish it.",
+        objective="Produce this film to its quality gate, then watch it in full and publish it.",
         success_criteria="The film passed its quality gate, was watched in full, and is public with its subtitles.",
-        status=enums.TaskStatus.IN_PROGRESS, priority=enums.Priority.P1, risk_level=enums.RiskLevel.LOW,
-        business_unit_id=unit.id if unit else None, created_by=ACTOR, dedupe_key=key,
-        started_at=datetime.now(timezone.utc), context={"scope": "youtube-film", "film": film})
+        status=status, priority=enums.Priority.P1, risk_level=enums.RiskLevel.LOW,
+        business_unit_id=business_unit_id, project_id=project_id, created_by=ACTOR, dedupe_key=f"film:{film}",
+        started_at=datetime.now(timezone.utc) if status == enums.TaskStatus.IN_PROGRESS else None, context={"scope": "youtube-film", "film": film})
     keys.add_with_key(db, task, "TASK")
     audit.record(db, actor=ACTOR, action="task.create", entity_type="task", entity_key=task.key,
-                 reason="first progress report of this film", after=audit.snapshot(task), task_id=task.id)
+                 reason=reason, after=audit.snapshot(task), task_id=task.id)
     return task
+
+
+def hand_over(db: Session, task: models.Task) -> bool:
+    """The film runner's first report on a prepared film: the agent steps are over and the task is the runner's. False while a
+    step runs or is blocked. A film that never had steps is always the runner's."""
+    if "film_step" not in (task.context or {}):
+        return True
+    if task.status != enums.TaskStatus.WAITING_EXTERNAL:
+        return False
+    before = audit.snapshot(task)
+    task.context = {k: v for k, v in task.context.items() if k != "film_step"}
+    task.status, task.assigned_agent_id = enums.TaskStatus.IN_PROGRESS, None
+    task.started_at = task.started_at or datetime.now(timezone.utc)
+    audit.record(db, actor=ACTOR, action="task.film-hand-over", entity_type="task", entity_key=task.key,
+                 reason="agent steps finished; the film runner reports from here", before=before,
+                 after=audit.snapshot(task), task_id=task.id)
+    return True
 
 
 def report(db: Session, *, film: str, stage: str, state: str, at: datetime, detail: str = "",
@@ -64,15 +81,21 @@ def report(db: Session, *, film: str, stage: str, state: str, at: datetime, deta
         raise BadTime("`at` is in the future; check the clock of the reporting host")
     at, key = at.astimezone(timezone.utc), f"film:{film}"
     created = False
-    task = _task(db, key)
+    task = newest_task(db, key)
     if task is None:
+        unit = db.scalar(select(models.BusinessUnit).where(models.BusinessUnit.key == "youtube"))
         try:
-            task, created = _open(db, key, film, title), True
+            task, created = open_task(db, film, title, status=enums.TaskStatus.IN_PROGRESS, business_unit_id=unit.id if unit else None,
+                                      reason="first progress report of this film"), True
         except keys.DuplicateOpenWork:      # a concurrent first report won
             db.rollback()
-            task = _task(db, key)
+            task = newest_task(db, key)
     if task.status in CLOSED:
         out = {"task": task.key, "ignored": "closed"}
+        db.rollback()
+        return out
+    if not hand_over(db, task):      # an agent step still runs or is blocked: not the runner's turn
+        out = {"task": task.key, "ignored": "preparing"}
         db.rollback()
         return out
 
