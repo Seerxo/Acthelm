@@ -45,10 +45,10 @@ export function seriesOptions(units: Unit[], current: GoalForm["series"] = NO_SE
   return [...out].sort((a, b) => a[1].localeCompare(b[1]))
 }
 
-/** The number app/goals.py `number` reads, or null. It drops every comma: "39,98" is read as 3998, see `unclear`. */
+/** The number app/goals.py `number` reads, or null. Both drop every comma and underscore first: "1__0" is 10, "39,98" is 3998
+ *  (see `unclear`). goal-numbers.json is the test table of both. */
 export function readNumber(text: string): number | null {
-  const t = text.trim()
-  const plain = t.replace(/[,_]/g, "")
+  const plain = text.replace(/[,_]/g, "").trim()
   return /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(plain) && Number.isFinite(Number(plain)) ? Number(plain) : null
 }
 

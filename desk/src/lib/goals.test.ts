@@ -1,5 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import type { Goal, Unit } from "./api.ts"
 import { blocked, effect, goalBody, goalForm, NO_SERIES, readAs, readNumber, seriesOptions, standing, unclear, warnings } from "./goals.ts"
 
@@ -43,11 +44,11 @@ test("single videos are not offered, and the goal's own series stays listed when
   assert.ok(seriesOptions([], goalForm(goal({ selector: { subject: "a", metric: "b" } })).series)[0][1].includes("source not fixed"))
 })
 
-// The same cases as tests/test_goals.py test_number_*: the form promises what the API reads.
+// The same table as tests/test_goals.py test_the_api_and_the_form_read_a_number_alike: the form promises what the API reads.
 test("a number is read as the API reads it", () => {
-  for (const [text, want] of [["12,400", 12400], ["1,234,567.5", 1234567.5], [" 7 ", 7], ["39.98", 39.98], ["-3", -3], ["1_000", 1000], ["1e3", 1000]] as const) assert.equal(readNumber(text), want, text)
-  for (const text of ["abc", "", "<=1 day", "nan", "inf", "1e999"]) assert.equal(readNumber(text), null, text)
-  assert.equal(readNumber("39,98"), 3998)
+  const rows = JSON.parse(readFileSync(new URL("./goal-numbers.json", import.meta.url), "utf8")) as { text: string; number: number | null; unclear: boolean }[]
+  assert.ok(rows.length > 30)
+  for (const r of rows) assert.deepEqual([readNumber(r.text), unclear(r.text)], [r.number, r.unclear], JSON.stringify(r.text))
 })
 
 test("a comma that groups no thousands is refused when it is entered; a stored one keeps its reading and is named", () => {
