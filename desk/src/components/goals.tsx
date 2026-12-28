@@ -2,8 +2,8 @@
 // shown in its own words and keeps what was typed.
 import { useState, type ComponentProps } from "react"
 import { ChevronRight, Plus } from "lucide-react"
-import type { Goal } from "@/lib/api"
-import { blocked, effect, goalBody, goalForm, GOAL_STATUS, isClosedGoal, NO_SERIES, readNumber, seriesOptions, standing, warnings, type GoalForm, type UnitProjects } from "@/lib/goals"
+import { UNKNOWN, type Goal } from "@/lib/api"
+import { blocked, effect, goalBody, goalForm, GOAL_STATUS, isClosedGoal, NO_SERIES, readAs, seriesOptions, standing, warnings, type GoalForm, type UnitProjects } from "@/lib/goals"
 import { humanize } from "@/lib/format"
 import { useReturnFocus } from "@/lib/return-focus"
 import { useData, useDesk } from "@/state"
@@ -16,7 +16,6 @@ import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 
 const FIELD = "grid content-start gap-1.5 text-[13px] font-medium"
-const read = (text: string) => { const n = readNumber(text); return text.trim() && n !== null ? `Read as ${n}` : "" }
 
 function GoalDialog({ g, unit, onClose }: { g: Goal | null; unit?: UnitProjects; onClose: () => void }) {
   const d = useData()
@@ -28,7 +27,7 @@ function GoalDialog({ g, unit, onClose }: { g: Goal | null; unit?: UnitProjects;
   const [busy, setBusy] = useState(false)
   const [refused, setRefused] = useState<string | null>(null)
   const set = (k: keyof GoalForm) => (v: string) => setF(x => ({ ...x, [k]: v }))
-  const body = goalBody(f, start, reason, unit), why = blocked(f, start, unit), warn = warnings(f)
+  const body = goalBody(f, start, reason, unit), why = blocked(f, start, unit), warn = why ? [] : warnings(f)   // what cannot be saved has one reason, not two
   const projects = unit ?? d.catalog?.projects ?? []
   const remeasured = start?.selector != null && f.series !== goalForm(start).series
   const submit: ComponentProps<"form">["onSubmit"] = async e => {
@@ -54,8 +53,8 @@ function GoalDialog({ g, unit, onClose }: { g: Goal | null; unit?: UnitProjects;
             <Pick label="Measured by" value={f.series} onChange={set("series")} none="Nothing yet" options={seriesOptions(d.portfolio ?? [], goalForm(start).series)} />
             <label className={FIELD}>What is measured, in words<Input value={f.metric} onChange={e => set("metric")(e.target.value)} placeholder="e.g. Videos on the channel" className="font-normal" /></label>
             <div className="grid gap-3 sm:grid-cols-3">
-              <label className={FIELD}>Start value<Input value={f.baseline} onChange={e => set("baseline")(e.target.value)} className="font-normal" /><span className="text-xs font-normal text-muted-foreground">{read(f.baseline)}</span></label>
-              <label className={FIELD}>Target<Input value={f.target} onChange={e => set("target")(e.target.value)} className="font-normal" /><span className="text-xs font-normal text-muted-foreground">{read(f.target)}</span></label>
+              <label className={FIELD}>Start value<Input value={f.baseline} onChange={e => set("baseline")(e.target.value)} className="font-normal" /><span className="text-xs font-normal text-muted-foreground">{readAs(f.baseline, start?.baseline ?? null)}</span></label>
+              <label className={FIELD}>Target<Input value={f.target} onChange={e => set("target")(e.target.value)} className="font-normal" /><span className="text-xs font-normal text-muted-foreground">{readAs(f.target, start?.target ?? null)}</span></label>
               <label className={FIELD}>Deadline (optional)<Input type="date" value={f.deadline} onChange={e => set("deadline")(e.target.value)} className="font-normal" /><span className="text-xs font-normal text-muted-foreground">{f.deadline && "End of that day, UTC"}</span></label>
             </div>
             <div className="grid gap-3 sm:grid-cols-3">
@@ -70,7 +69,7 @@ function GoalDialog({ g, unit, onClose }: { g: Goal | null; unit?: UnitProjects;
             {start && <label className={FIELD}>Reason (optional, kept in the record)<Input value={reason} onChange={e => setReason(e.target.value)} className="font-normal" /></label>}
           </fieldset>
           {why && f.title.trim() !== "" && <p className="text-[13px] text-muted-foreground">{why}</p>}
-          {refused && <p role="alert" className="text-[13px] text-destructive [overflow-wrap:anywhere]">The API did not confirm this: {refused}</p>}
+          {refused && <p role="alert" className="text-[13px] text-destructive [overflow-wrap:anywhere]">The API did not confirm this: {refused}{!start && refused.includes(UNKNOWN) && " Look for it in the goal list first: a second try can create it twice."}</p>}
           <DialogFooter><Button type="submit" disabled={busy || !body} className="h-10 px-4">{busy ? "Saving…" : start ? "Save goal" : "Create goal"}</Button></DialogFooter>
         </form>
       </DialogContent>

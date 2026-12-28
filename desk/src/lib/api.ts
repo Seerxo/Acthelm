@@ -192,7 +192,7 @@ export class ApiError extends Error {
   }
 }
 
-const UNKNOWN = "It is not known whether this was done: try again."
+export const UNKNOWN = "It is not known whether this was done: try again."
 
 /** An error whose body is not the API's (a proxy's page, a plain-text 500): there is no reason to show, and HTTP/2 has no status text. */
 export class NoAnswer extends ApiError {

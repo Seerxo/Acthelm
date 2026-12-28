@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import type { Goal, Unit } from "./api.ts"
-import { blocked, effect, goalBody, goalForm, NO_SERIES, readNumber, seriesOptions, standing, warnings } from "./goals.ts"
+import { blocked, effect, goalBody, goalForm, NO_SERIES, readAs, readNumber, seriesOptions, standing, unclear, warnings } from "./goals.ts"
 
 const goal = (over: Partial<Goal> = {}): Goal => ({ id: 5, title: "Grow MRR", description: null, metric: "Polar MRR (USD)", baseline: "39.98", target: "200",
   deadline: "2026-12-31T23:59:59+00:00", priority: "P1", status: "ACTIVE", project: "seerxo-api", issues: [], open_tasks: 1,
@@ -44,10 +44,25 @@ test("single videos are not offered, and the goal's own series stays listed when
 })
 
 // The same cases as tests/test_goals.py test_number_*: the form promises what the API reads.
-test("a number is read as the API reads it: a decimal comma is no number", () => {
+test("a number is read as the API reads it", () => {
   for (const [text, want] of [["12,400", 12400], ["1,234,567.5", 1234567.5], [" 7 ", 7], ["39.98", 39.98], ["-3", -3], ["1_000", 1000], ["1e3", 1000]] as const) assert.equal(readNumber(text), want, text)
-  for (const text of ["39,98", "1,2345", "12,40,000", "1.234,5", "abc", "", "<=1 day", "nan", "inf", "1e999"]) assert.equal(readNumber(text), null, text)
-  assert.match(warnings({ ...goalForm(goal()), target: "39,98" })[0], /“39,98” cannot be read/)
+  for (const text of ["abc", "", "<=1 day", "nan", "inf", "1e999"]) assert.equal(readNumber(text), null, text)
+  assert.equal(readNumber("39,98"), 3998)
+})
+
+test("a comma that groups no thousands is refused when it is entered; a stored one keeps its reading and is named", () => {
+  for (const text of ["39,98", "1,2345", "12,40,000", "1.234,5"]) assert.equal(unclear(text), true, text)
+  for (const text of ["12,400", "1,234,567.5", "39.98", "a, b", ""]) assert.equal(unclear(text), false, text)
+  const typed = { ...goalForm(goal()), target: "39,98" }
+  assert.match(blocked(typed, goal()) ?? "", /The target “39,98” is unclear/)
+  assert.equal(goalBody(typed, goal()), null)
+  const old = goal({ target: "39,98" }), edited = { ...goalForm(old), title: "Another title" }
+  assert.equal(blocked(edited, old), null)
+  assert.deepEqual(goalBody(edited, old), { title: "Another title" })
+  assert.deepEqual(warnings(goalForm(old)), [])                         // it is evaluated: the form must not call it broken
+  assert.equal(readAs("39,98", old.target), "Read as 3998")
+  assert.equal(readAs("39,98", "200"), "")                              // the API refuses it, so it is read as nothing
+  assert.equal(readAs("12,400", null), "Read as 12400")
   assert.match(warnings({ ...goalForm(goal()), target: "39.98" })[0], /the same/)
   assert.deepEqual(warnings(goalForm(unmeasured)), [])                   // words are fine for a goal nothing measures
 })

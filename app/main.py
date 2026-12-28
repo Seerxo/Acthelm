@@ -675,6 +675,7 @@ def create_goal(body: schemas.GoalCreate, db: Session = Depends(get_db), request
     project = _by_key(db, models.Project, body.project)
     if body.project and project is None:
         raise HTTPException(404, f"project {body.project} not found")
+    _clear_goal_numbers({"baseline": body.baseline, "target": body.target})
     goal = models.Goal(title=body.title, description=body.description, metric=body.metric,
                        baseline=body.baseline, target=body.target, deadline=body.deadline,
                        priority=body.priority, status=body.status, created_by=who.id,
@@ -695,6 +696,14 @@ def create_goal(body: schemas.GoalCreate, db: Session = Depends(get_db), request
     return goals.view(db, goal)
 
 
+def _clear_goal_numbers(changes: dict, goal: models.Goal | None = None) -> None:
+    """422 for a newly entered start value or target whose comma does not group thousands; an unchanged one passes."""
+    for field, name in (("baseline", "start value"), ("target", "target")):
+        text = changes.get(field)
+        if goals.unclear(text) and (goal is None or text != getattr(goal, field)):
+            raise HTTPException(422, f"the {name} {text!r} is unclear: a comma only groups thousands. Write it like 39.98 or 12,400")
+
+
 @app.patch("/goals/{goal_id}")
 def update_goal(goal_id: int, body: schemas.GoalUpdate, db: Session = Depends(get_db), request: Request = None) -> dict:
     who = approval_identity.require_founder(request)  # founder only; `body.actor` is untrusted metadata
@@ -704,6 +713,7 @@ def update_goal(goal_id: int, body: schemas.GoalUpdate, db: Session = Depends(ge
         raise HTTPException(404, f"goal {goal_id} not found")
     before, was = audit.snapshot(goal), goal.status
     changes = body.model_dump(exclude_unset=True, exclude={"actor", "reason", "selector"})
+    _clear_goal_numbers(changes, goal)
     for field, value in changes.items():
         setattr(goal, field, value)
     if "selector" in body.model_fields_set:

@@ -45,13 +45,15 @@ export function seriesOptions(units: Unit[], current: GoalForm["series"] = NO_SE
   return [...out].sort((a, b) => a[1].localeCompare(b[1]))
 }
 
-/** The number app/goals.py `number` reads, or null: a comma only groups thousands ("12,400"), so "39,98" is no number. */
+/** The number app/goals.py `number` reads, or null. It drops every comma: "39,98" is read as 3998, see `unclear`. */
 export function readNumber(text: string): number | null {
   const t = text.trim()
-  if (t.includes(",") && !/^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(t)) return null
   const plain = t.replace(/[,_]/g, "")
   return /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(plain) && Number.isFinite(Number(plain)) ? Number(plain) : null
 }
+
+/** A number whose comma does not group thousands (goals.py `unclear`): the API refuses it when it is entered, a stored one stays. */
+export const unclear = (text: string) => text.includes(",") && !/^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(text.trim()) && readNumber(text) !== null
 
 /** Why the goal could not be evaluated as typed; it can still be saved. Only a measured goal needs numbers. */
 export function warnings(f: GoalForm): string[] {
@@ -62,12 +64,21 @@ export function warnings(f: GoalForm): string[] {
     ...(from !== null && from === to ? ["The start value and the target are the same."] : [])]
 }
 
+/** The hint under a number: how the API reads it. Nothing for a newly typed unclear one, which the API refuses. */
+export function readAs(text: string, stored: string | null): string {
+  const n = readNumber(text)
+  return text.trim() === "" || n === null || (unclear(text) && text.trim() !== stored?.trim()) ? "" : `Read as ${n}`
+}
+
 /** What the API would refuse, in the founder's words; null = it can be sent. */
 export function blocked(f: GoalForm, g: Goal | null, unit?: UnitProjects): string | null {
   const n = (t: string) => [...t.trim()].length
   if (n(f.title) < 3 || n(f.title) > 300) return "The title needs 3 to 300 characters."
   if (n(f.metric) < 2 || n(f.metric) > 200) return "Say in 2 to 200 characters what is measured."
   if (n(f.target) < 1 || n(f.target) > 100 || n(f.baseline) > 100) return "The target is required; it and the start value take up to 100 characters."
+  const was = goalForm(g)
+  const odd = [["start value", f.baseline, was.baseline], ["target", f.target, was.target]].find(([, now, old]) => unclear(now) && (g === null || now.trim() !== old.trim()))
+  if (odd) return `The ${odd[0]} “${odd[1].trim()}” is unclear: a comma only groups thousands. Write it like 39.98 or 12,400.`
   if (g === null && unit && f.project === NO_SERIES) return "Choose the project of this business unit that the goal belongs to; it cannot be changed later."
   const activates = f.status === "ACTIVE" && (g?.status !== "ACTIVE" || f.series !== goalForm(g).series)
   if (activates && f.series === NO_SERIES) return "An active goal needs something that measures it. Choose it under “Measured by”, or keep the goal PROPOSED."
