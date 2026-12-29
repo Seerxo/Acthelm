@@ -67,9 +67,8 @@ collect() {
   mem_avail=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
 
   # Endpoints worth checking from outside the Docker network.
-  local seerxo labubu
+  local seerxo
   seerxo=$(curl -s -o /dev/null -w '%{http_code}' --max-time 12 https://api.seerxo.com/health)
-  labubu=$(curl -s -o /dev/null -w '%{http_code}' --max-time 12 https://labubucheck.co.uk/)
 
   # Last long-form publish age. The upload queue records the publish instant; the
   # performance file only gains a video after its 24h checkpoint, which made the
@@ -92,7 +91,7 @@ collect() {
   STATES="$states" HEALTH="$health" CONTAINERS_COMPLETE="$containers_complete" \
   HEALTH_COMPLETE="$container_health_complete" COLLECTED_AT="$collected_at" \
   CPU="$cpu" DISK="$disk" MT="$mem_total" MA="$mem_avail" \
-  SEERXO="$seerxo" LABUBU="$labubu" YT="$yt_age" API_SHA="$api_sha" WORKER_SHA="$worker_sha" \
+  SEERXO="$seerxo" YT="$yt_age" API_SHA="$api_sha" WORKER_SHA="$worker_sha" \
   STAGE_C_ENABLED="$stage_c_enabled" STAGE_C_REPORT="$stage_c_report" python3 -c '
 import json, os, re
 def sha(name):
@@ -126,8 +125,6 @@ print(json.dumps({
     "http": {
         "seerxo": {"code": int(os.environ["SEERXO"] or 0),
                    "url": "https://api.seerxo.com/health", "service": "seerxo-api"},
-        "labubu": {"code": int(os.environ["LABUBU"] or 0),
-                   "url": "https://labubucheck.co.uk/", "service": None},
     },
     "youtube_last_publish_age_h": float(yt) if yt else None,
     "runtime": {"api_sha": sha("API_SHA"), "worker_sha": sha("WORKER_SHA")},
