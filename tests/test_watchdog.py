@@ -84,9 +84,48 @@ def test_unknown_container_does_not_resolve():
     assert _resolve_container("nope", {"x": "running"}) is None
 
 
-def test_ambiguous_prefix_is_not_guessed():
-    # Two candidates means a stale container was left behind; guessing would hide it.
-    assert _resolve_container("x", {"x-1": "running", "x-2": "exited"}) is None
+def test_a_running_copy_is_found_beside_another_one():
+    # A Coolify deploy keeps the old copy until the new one is healthy, so for a short time
+    # there are two. The service is up; calling its container missing opened INC-0010/0011.
+    assert _resolve_container("x", {"x-1": "running", "x-2": "exited"}) == "x-1"
+    assert _resolve_container("x", {"x-1": "created", "x-2": "running"}) == "x-2"
+    both = {"x-1": "running", "x-2": "running"}
+    assert _resolve_container("x", both) in both
+    assert _resolve_container("x", both, {"x-1": "unhealthy", "x-2": "healthy"}) == "x-2"
+    assert _resolve_container("x", both, {"x-1": "healthy", "x-2": "starting"}) == "x-1"
+    assert _resolve_container("x", both, {"x-1": "unhealthy", "x-2": "starting"}) == "x-2"
+
+
+def test_several_copies_with_none_running_stay_unresolved():
+    assert _resolve_container("x", {"x-1": "exited", "x-2": "exited"}) is None
+
+
+def _service_findings(states, health):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app import enums, models
+    from app.watchdog import check_containers
+
+    engine = create_engine("sqlite://")
+    models.Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        db.add(models.Service(key="seerxo-api", name="Seerxo API", container="x",
+                              status=enums.ServiceStatus.ACTIVE))
+        db.commit()
+        return [(f.event_type, f.dedupe) for f in
+                check_containers(db, {"containers": states, "container_health": health})]
+
+
+def test_a_deploy_is_silent_and_a_real_stop_still_alerts():
+    both = {"x-1": "running", "x-2": "running"}
+    assert _service_findings(both, {"x-1": "healthy", "x-2": "starting"}) == []
+    assert _service_findings(both, {"x-1": "unhealthy", "x-2": "healthy"}) == []
+    assert _service_findings(both, {"x-1": "unhealthy", "x-2": "unhealthy"}) == [
+        ("WORKER_UNHEALTHY", "unhealthy:seerxo-api")]
+    down = [("SERVICE_DOWN", "missing:seerxo-api")]
+    assert _service_findings({}, {}) == down
+    assert _service_findings({"x-1": "exited", "x-2": "exited"}, {}) == down
+    assert _service_findings({"x-1": "exited"}, {}) == [("SERVICE_DOWN", "down:seerxo-api")]
 
 
 def test_production_inactivity_threshold():
