@@ -90,6 +90,30 @@ test("a failing verified service is red; a never-verified one is not green", asy
   assert.equal(pick([svc("api", "ACTIVE", "2026-10-15T00:00:00Z")]).tone, "success")
 })
 
+test("a service switched off on purpose is named, but it is neither down nor green", async () => {
+  const { systemChecks } = await import("./operating.ts")
+  const svc = (key: string, status: string) => ({ key, name: key, status, risk: "LOW", last_verified: "2026-10-15T00:00:00Z" })
+  const pick = (services: ReturnType<typeof svc>[]) => systemChecks(state({ health: { ...state().health, services } }), NOW).find(c => c.key === "services")!
+  const mixed = pick([svc("pb", "FAILING"), svc("cdp", "STOPPED"), svc("flow", "STOPPED")])
+  assert.deepEqual([mixed.value, mixed.tone, mixed.detail], ["1 down", "danger", "pb: failing · switched off: cdp, flow"])
+  assert.equal(pick([svc("yt", "DEGRADED"), svc("cdp", "STOPPED")]).detail, "yt · switched off: cdp")
+  const off = pick([svc("api", "ACTIVE"), svc("cdp", "STOPPED")])
+  assert.deepEqual([off.value, off.tone, off.detail], ["1 active, 1 switched off", "neutral", "cdp"])
+})
+
+test("signed-in providers are not tested, not unavailable; a broken one still is", async () => {
+  const { systemChecks } = await import("./operating.ts")
+  const pick = (providers: Record<string, string>) => systemChecks(state({ worker: { status: "HEALTHY", providers } }), NOW).find(c => c.key === "providers")!
+  const idle = pick({ claude: "CREDENTIALS_CONFIGURED", codex: "AVAILABLE" })
+  assert.deepEqual([idle.value, idle.tone], ["Signed in, not tested", "neutral"])
+  assert.match(idle.detail, /: claude$/)
+  for (const h of ["AUTH_REQUIRED", "QUOTA_EXHAUSTED", "METERED_BLOCKED", "SOMETHING_NEW"]) {
+    const bad = pick({ claude: "CREDENTIALS_CONFIGURED", codex: h })
+    assert.deepEqual([bad.value, bad.tone], ["1 of 2 unavailable", "warning"], h)
+  }
+  assert.equal(pick({ claude: "AVAILABLE", codex: "AVAILABLE" }).tone, "success")
+})
+
 test("a task awaiting approval is never summarised as 'no approvals waiting' (live API: 0 records, 1 waiting task)", () => {
   const base = { stale: false, now: NOW }
   const o = operating(state({ tasks: [task("WAITING_APPROVAL")] }), base)

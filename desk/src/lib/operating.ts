@@ -146,7 +146,9 @@ export function systemChecks(d: DeskState, now: number): Check[] {
   const [automation, incidents, backups] = vitals(d, now)
   const w = d.worker
   const providers = Object.entries(w?.providers ?? {})
-  const bad = providers.filter(([, h]) => h !== "AVAILABLE")
+  // The worker runs on configured credentials too (RUNNABLE_HEALTH in app/providers.py); that is untested, not unavailable.
+  const untested = providers.filter(([, h]) => h === "CREDENTIALS_CONFIGURED")
+  const bad = providers.filter(([, h]) => h !== "AVAILABLE" && h !== "CREDENTIALS_CONFIGURED")
   const rec = d.reconciler_execution
   const restore = d.health.last_restore
   const drift = d.runtime?.drift ?? null
@@ -159,6 +161,8 @@ export function systemChecks(d: DeskState, now: number): Check[] {
     !providers.length ? { key: "providers", label: "Agent providers", value: "Not reported", tone: "warning", detail: "The worker has not reported provider health", page: "automation" }
       : bad.length ? { key: "providers", label: "Agent providers", value: `${bad.length} of ${providers.length} unavailable`, tone: "warning",
           detail: bad.map(([n, h]) => `${n}: ${h.toLowerCase().replaceAll("_", " ")}`).join(" · "), page: "automation" }
+      : untested.length ? { key: "providers", label: "Agent providers", value: "Signed in, not tested", tone: "neutral",
+          detail: `No live answer checked since the last run: ${untested.map(([n]) => n).join(" · ")}`, page: "automation" }
       : { key: "providers", label: "Agent providers", value: "All available", tone: "success", detail: providers.map(([n]) => n).join(" · "), page: "automation" },
     d.control.agents_paused
       ? { key: "reconciler", label: "Business reconciler", value: "PAUSED", tone: "warning", detail: "Business reconciler / scheduler is paused", page: "automation" }
@@ -184,17 +188,22 @@ export function systemChecks(d: DeskState, now: number): Check[] {
   ]
 }
 
-/** Registered services: a verified FAILING/STOPPED one is red, DEGRADED amber; one never verified is unknown, not green. */
+/** Registered services: a verified FAILING one is red, DEGRADED amber; one never verified is unknown, not green. STOPPED is
+ *  set on purpose (the watchdog skips it, app/watchdog.py): it is named as switched off, neither down nor verified. */
 function servicesCheck(d: DeskState): Check {
   const s = d.health.services
   const verified = s.filter(x => x.last_verified)
-  const down = verified.filter(x => ["FAILING", "STOPPED"].includes(x.status))
+  const down = verified.filter(x => x.status === "FAILING")
+  const off = verified.filter(x => x.status === "STOPPED")
+  const offText = off.length ? [`switched off: ${off.map(x => x.name).join(", ")}`] : []
   const degraded = verified.filter(x => ["DEGRADED", "UNKNOWN"].includes(x.status))
   const unverified = s.length - verified.length
   if (!s.length) return { key: "services", label: "Services", value: "None registered", tone: "warning", detail: "The service registry is empty", page: "health" }
   if (down.length) return { key: "services", label: "Services", value: `${down.length} down`, tone: "danger",
-    detail: down.map(x => `${x.name}: ${x.status.toLowerCase()}`).join(" · "), page: "health" }
+    detail: [...down.map(x => `${x.name}: ${x.status.toLowerCase()}`), ...offText].join(" · "), page: "health" }
   if (degraded.length || unverified) return { key: "services", label: "Services", value: degraded.length ? `${degraded.length} degraded` : `${unverified} not verified`,
-    tone: "warning", detail: [...degraded.map(x => x.name), ...(unverified ? [`${unverified} never verified`] : [])].join(" · "), page: "health" }
+    tone: "warning", detail: [...degraded.map(x => x.name), ...(unverified ? [`${unverified} never verified`] : []), ...offText].join(" · "), page: "health" }
+  if (off.length) return { key: "services", label: "Services", value: `${s.length - off.length} active, ${off.length} switched off`,
+    tone: "neutral", detail: off.map(x => x.name).join(" · "), page: "health" }
   return { key: "services", label: "Services", value: `All ${s.length} active`, tone: "success", detail: "Each verified by the watchdog", page: "health" }
 }
