@@ -19,16 +19,15 @@ API_CONTAINER=${API_CONTAINER:-company-api}
 # tests/test_watchdog_publish_age.py can run the exact same code against fixtures.
 YT_AGE_JS='
 const fs=require("fs"),S=process.env.YT_STATE||"/app/state";
-const age=t=>t.length?((Date.now()-Math.max(...t))/3600000).toFixed(1):"";
-try{
-  const q=JSON.parse(fs.readFileSync(S+"/upload-kuyruk.json","utf8"));
-  console.log(age((q.isler||[]).filter(x=>x.durum==="yayinda"&&x.yayinlandi&&!String(x.is||"").endsWith("-short"))
-    .map(x=>Date.parse(x.yayinlandi)).filter(Boolean)));
-}catch(e){
-  try{const d=JSON.parse(fs.readFileSync(S+"/video-performans.json","utf8"));
-    console.log(age(Object.values(d.videos||{}).map(v=>Date.parse(v.yayinTarihi||v.publishedAt||0)).filter(Boolean)));
-  }catch(e2){console.log("");}
-}'
+const read=(f,k)=>{try{return Object.values(JSON.parse(fs.readFileSync(S+"/"+f,"utf8"))[k]||{}).filter(Boolean)}catch(e){return []}};
+// A Short from the queue is named "-short"; one uploaded by hand is known by its length (three minutes at most).
+const long=x=>!String(x.is||"").endsWith("-short")&&!(x.durationSeconds>0&&x.durationSeconds<=180);
+// Videos published outside the upload queue appear only in the performance file: use both.
+const t=[...read("upload-kuyruk.json","isler").filter(x=>x.durum==="yayinda"&&long(x)).map(x=>x.yayinlandi),
+  ...read("video-performans.json","videos").filter(long).map(v=>v.yayinTarihi||v.publishedAt)]
+  .map(x=>Date.parse(x)).filter(x=>x<=Date.now());
+console.log(t.length?((Date.now()-Math.max(...t))/3600000).toFixed(1):"");
+'
 
 collect() {
   # Stamp before probing so a slow, older tick cannot appear newer than a later one.
