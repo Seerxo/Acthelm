@@ -45,15 +45,24 @@ export function seriesOptions(units: Unit[], current: GoalForm["series"] = NO_SE
   return [...out].sort((a, b) => a[1].localeCompare(b[1]))
 }
 
-/** The number app/goals.py `number` reads, or null. It drops every comma: "39,98" is read as 3998, see `unclear`. */
+/** Python's str.strip: unlike trim() it also takes U+001C to U+001F and U+0085, and leaves U+FEFF. */
+const strip = (text: string) => text.replace(/^(?:[^\S\ufeff]|[\x1c-\x1f\x85])+|(?:[^\S\ufeff]|[\x1c-\x1f\x85])+$/g, "")
+/** Python's float() takes the decimal digits of every script. Unicode keeps each set 0 to 9 in one run, so the place in the run is the digit. */
+const latinDigits = (text: string) => text.replace(/\p{Nd}/gu, d => {
+  let before = 0
+  while (/\p{Nd}/u.test(String.fromCodePoint(d.codePointAt(0)! - before - 1))) before++
+  return String(before % 10)
+})
+
+/** The number app/goals.py `number` reads, or null. Both drop every comma and underscore first: "1__0" is 10, "39,98" is 3998
+ *  (see `unclear`). goal-numbers.json is the test table of both. */
 export function readNumber(text: string): number | null {
-  const t = text.trim()
-  const plain = t.replace(/[,_]/g, "")
+  const plain = latinDigits(strip(text.replace(/[,_]/g, "")))
   return /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(plain) && Number.isFinite(Number(plain)) ? Number(plain) : null
 }
 
 /** A number whose comma does not group thousands (goals.py `unclear`): the API refuses it when it is entered, a stored one stays. */
-export const unclear = (text: string) => text.includes(",") && !/^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(text.trim()) && readNumber(text) !== null
+export const unclear = (text: string) => text.includes(",") && !/^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(strip(text)) && readNumber(text) !== null
 
 /** Why the goal could not be evaluated as typed; it can still be saved. Only a measured goal needs numbers. */
 export function warnings(f: GoalForm): string[] {
@@ -67,7 +76,7 @@ export function warnings(f: GoalForm): string[] {
 /** The hint under a number: how the API reads it. Nothing for a newly typed unclear one, which the API refuses. */
 export function readAs(text: string, stored: string | null): string {
   const n = readNumber(text)
-  return text.trim() === "" || n === null || (unclear(text) && text.trim() !== stored?.trim()) ? "" : `Read as ${n}`
+  return text.trim() === "" || n === null || (unclear(text) && strip(text) !== strip(stored ?? "")) ? "" : `Read as ${n}`
 }
 
 /** What the API would refuse, in the founder's words; null = it can be sent. */
@@ -75,9 +84,9 @@ export function blocked(f: GoalForm, g: Goal | null, unit?: UnitProjects): strin
   const n = (t: string) => [...t.trim()].length
   if (n(f.title) < 3 || n(f.title) > 300) return "The title needs 3 to 300 characters."
   if (n(f.metric) < 2 || n(f.metric) > 200) return "Say in 2 to 200 characters what is measured."
-  if (n(f.target) < 1 || n(f.target) > 100 || n(f.baseline) > 100) return "The target is required; it and the start value take up to 100 characters."
+  if (n(strip(f.target)) < 1 || n(f.target) > 100 || n(f.baseline) > 100) return "The target is required; it and the start value take up to 100 characters."
   const was = goalForm(g)
-  const odd = [["start value", f.baseline, was.baseline], ["target", f.target, was.target]].find(([, now, old]) => unclear(now) && (g === null || now.trim() !== old.trim()))
+  const odd = [["start value", f.baseline, was.baseline], ["target", f.target, was.target]].find(([, now, old]) => unclear(now) && (g === null || strip(now) !== strip(old)))
   if (odd) return `The ${odd[0]} “${odd[1].trim()}” is unclear: a comma only groups thousands. Write it like 39.98 or 12,400.`
   if (g === null && unit && f.project === NO_SERIES) return "Choose the project of this business unit that the goal belongs to; it cannot be changed later."
   const activates = f.status === "ACTIVE" && (g?.status !== "ACTIVE" || f.series !== goalForm(g).series)
@@ -87,7 +96,7 @@ export function blocked(f: GoalForm, g: Goal | null, unit?: UnitProjects): strin
 
 const value: { [K in keyof GoalForm]: (f: GoalForm) => [string, unknown] } = {
   title: f => ["title", f.title.trim()], description: f => ["description", f.description.trim() || null], metric: f => ["metric", f.metric.trim()],
-  baseline: f => ["baseline", f.baseline.trim() || null], target: f => ["target", f.target.trim()],
+  baseline: f => ["baseline", strip(f.baseline) || null], target: f => ["target", strip(f.target)],     // the text that was judged
   deadline: f => ["deadline", f.deadline ? `${f.deadline}T23:59:59+00:00` : null], priority: f => ["priority", f.priority], status: f => ["status", f.status],
   project: f => ["project", f.project === NO_SERIES ? null : f.project], series: f => ["selector", f.series === NO_SERIES ? null : selectorOf(f.series)],
 }
@@ -96,7 +105,8 @@ const value: { [K in keyof GoalForm]: (f: GoalForm) => [string, unknown] } = {
 export function goalBody(f: GoalForm, g: Goal | null, reason = "", unit?: UnitProjects): Record<string, unknown> | null {
   if (blocked(f, g, unit)) return null
   const was = goalForm(g)
-  const keys = (Object.keys(value) as (keyof GoalForm)[]).filter(k => g === null || (k !== "project" && f[k].trim() !== was[k].trim()))
+  const same = (k: keyof GoalForm, x: GoalForm) => (k === "baseline" || k === "target" ? strip(x[k]) : x[k].trim())
+  const keys = (Object.keys(value) as (keyof GoalForm)[]).filter(k => g === null || (k !== "project" && same(k, f) !== same(k, was)))
   if (!keys.length) return null
   return { ...Object.fromEntries(keys.map(k => value[k](f))), ...(reason.trim() ? { reason: reason.trim() } : {}) }
 }
@@ -116,6 +126,7 @@ export function standing(g: Goal): string {
   if (!g.selector) return "Not measured"
   if (g.issues.length) return "Cannot be evaluated: check its start value, target and measurement"
   if (!g.latest) return "No verified reading"
-  const pct = g.progress === null ? "" : ` · ${Math.round(g.progress * 100)}% of the way`
+  // 99.6% is not there yet: 100% only when the target is reached.
+  const pct = g.progress === null ? "" : ` · ${g.progress < 1 ? Math.min(99, Math.round(g.progress * 100)) : Math.round(g.progress * 100)}% of the way`
   return `Now ${g.latest.value}${g.latest.unit ? ` ${g.latest.unit}` : ""}${pct}${g.freshness === "STALE" ? " · old reading" : ""}`
 }

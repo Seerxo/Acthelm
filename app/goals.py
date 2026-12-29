@@ -30,7 +30,10 @@ class GoalNotMeasurable(ValueError):
 
 
 def number(text: str | None) -> float | None:
-    """'12,400' -> 12400.0; anything that is not a plain number -> None."""
+    """'12,400' -> 12400.0; anything that is not a plain number -> None.
+
+    Every comma and underscore is dropped before the text is parsed, wherever it stands: '1__0' -> 10.0. The Desk form
+    (desk/src/lib/goals.ts readNumber) does the same; desk/src/lib/goal-numbers.json is the test table of both."""
     if text is None:
         return None
     try:

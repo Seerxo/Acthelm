@@ -130,7 +130,9 @@ def test_a_deploy_is_silent_and_a_real_stop_still_alerts():
 
 def test_production_inactivity_threshold():
     assert check_production_activity(None, {"youtube_last_publish_age_h": 10}) == []
-    out = check_production_activity(None, {"youtube_last_publish_age_h": 72})
+    # Three videos a week: one skipped slot (120 h) plus the up to 30 h before a new video is seen.
+    assert check_production_activity(None, {"youtube_last_publish_age_h": 150}) == []
+    out = check_production_activity(None, {"youtube_last_publish_age_h": 170})
     assert out[0].event_type == "SCHEDULED_PRODUCTION_MISSING"
     assert out[0].service_key == "youtube-auto"
 
