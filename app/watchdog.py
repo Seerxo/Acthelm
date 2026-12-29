@@ -106,7 +106,8 @@ def check_host(facts: dict) -> list[Finding]:
     return out
 
 
-def _resolve_container(registered: str, states: dict[str, str]) -> str | None:
+def _resolve_container(registered: str, states: dict[str, str],
+                       health: dict[str, str] | None = None) -> str | None:
     """Find the live container for a registered name.
 
     Coolify appends a per-deployment id, so `wr2sdv20joia2t3r0f6j60ow-132720799925`
@@ -117,9 +118,14 @@ def _resolve_container(registered: str, states: dict[str, str]) -> str | None:
     if registered in states:
         return registered
     matches = [name for name in states if name.startswith(registered + "-")]
-    # Ambiguity means an old container was left behind; treat it as unresolved rather
-    # than guessing which one is authoritative.
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) == 1:
+        return matches[0]
+    # A deploy keeps the old copy until the new one is healthy, so two copies are normal for
+    # a short time and a copy that runs means the service is up. Take the healthiest running
+    # one. With none running there is nothing to choose: unresolved, which still alerts.
+    rank = {"healthy": 0, "unhealthy": 2}
+    running = sorted(name for name in matches if states[name] == "running")
+    return min(running, key=lambda name: rank.get((health or {}).get(name), 1), default=None)
 
 
 def check_containers(db: Session, facts: dict) -> list[Finding]:
@@ -146,7 +152,7 @@ def check_containers(db: Session, facts: dict) -> list[Finding]:
     ).scalars().all()
 
     for svc in services:
-        actual = _resolve_container(svc.container, states)
+        actual = _resolve_container(svc.container, states, health)
         state = states.get(actual) if actual else None
         if state is None:
             out.append(Finding("SERVICE_DOWN", enums.Severity.HIGH,
@@ -497,7 +503,8 @@ def _condition_is_recovered(db: Session, event: models.Event, facts: dict, scope
                 return False
             service_key = condition.removeprefix("unhealthy:")
             service = db.scalar(select(models.Service).where(models.Service.key == service_key))
-            actual = _resolve_container(service.container, states) if service and service.container else None
+            actual = (_resolve_container(service.container, states, health)
+                      if service and service.container else None)
             return bool(actual and states.get(actual) == "running" and health.get(actual) == "healthy")
         return False
 
@@ -514,8 +521,8 @@ def _condition_is_recovered(db: Session, event: models.Event, facts: dict, scope
                 return False
             service_key = condition.split(":", 1)[1]
             service = db.scalar(select(models.Service).where(models.Service.key == service_key))
-            actual = _resolve_container(service.container, states) if service and service.container else None
-            health = facts.get("container_health")
+            actual = (_resolve_container(service.container, states, health)
+                      if service and service.container else None)
             return bool(actual and states.get(actual) == "running" and
                         (health is None or health.get(actual) != "unhealthy"))
         return False
@@ -1154,8 +1161,9 @@ def self_test() -> int:
     assert _resolve_container("wr2sdv20joia2t3r0f6j60ow", states) == \
         "wr2sdv20joia2t3r0f6j60ow-023625132569", "Coolify suffix must prefix-match"
     assert _resolve_container("nope", states) is None
-    # Two candidates is ambiguous, not a match: a stale container was left behind.
-    assert _resolve_container("x", {"x-1": "running", "x-2": "exited"}) is None
+    # Two copies during a deploy: the running one counts; none running stays unresolved.
+    assert _resolve_container("x", {"x-1": "running", "x-2": "exited"}) == "x-1"
+    assert _resolve_container("x", {"x-1": "exited", "x-2": "exited"}) is None
 
     assert check_production_activity(None, {"youtube_last_publish_age_h": 10}) == []
     stale = check_production_activity(None, {"youtube_last_publish_age_h": 72})
