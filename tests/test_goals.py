@@ -1,5 +1,7 @@
 """Operational goals: measured by one verified observation; never invented progress."""
+import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -204,6 +206,14 @@ def test_number_parses_plain_and_formatted_values(raw, expected):
 @pytest.mark.parametrize("raw", ["abc", "nan", "inf", "", "1e999"])
 def test_number_rejects_non_numeric_and_non_finite_text(raw):
     assert goals.number(raw) is None
+
+
+def test_the_api_and_the_form_read_a_number_alike():
+    """desk/src/lib/goals.test.ts runs the same table against the form."""
+    rows = json.loads((Path(__file__).parents[1] / "desk/src/lib/goal-numbers.json").read_text())
+    assert len(rows) > 30
+    for row in rows:
+        assert (goals.number(row["text"]), goals.unclear(row["text"])) == (row["number"], row["unclear"]), row
 
 
 @pytest.mark.parametrize("selector, expected", [

@@ -1,5 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import type { Goal, Unit } from "./api.ts"
 import { blocked, effect, goalBody, goalForm, NO_SERIES, readAs, readNumber, seriesOptions, standing, unclear, warnings } from "./goals.ts"
 
@@ -43,11 +44,11 @@ test("single videos are not offered, and the goal's own series stays listed when
   assert.ok(seriesOptions([], goalForm(goal({ selector: { subject: "a", metric: "b" } })).series)[0][1].includes("source not fixed"))
 })
 
-// The same cases as tests/test_goals.py test_number_*: the form promises what the API reads.
+// The same table as tests/test_goals.py test_the_api_and_the_form_read_a_number_alike: the form promises what the API reads.
 test("a number is read as the API reads it", () => {
-  for (const [text, want] of [["12,400", 12400], ["1,234,567.5", 1234567.5], [" 7 ", 7], ["39.98", 39.98], ["-3", -3], ["1_000", 1000], ["1e3", 1000]] as const) assert.equal(readNumber(text), want, text)
-  for (const text of ["abc", "", "<=1 day", "nan", "inf", "1e999"]) assert.equal(readNumber(text), null, text)
-  assert.equal(readNumber("39,98"), 3998)
+  const rows = JSON.parse(readFileSync(new URL("./goal-numbers.json", import.meta.url), "utf8")) as { text: string; number: number | null; unclear: boolean }[]
+  assert.ok(rows.length > 30)
+  for (const r of rows) assert.deepEqual([readNumber(r.text), unclear(r.text)], [r.number, r.unclear], JSON.stringify(r.text))
 })
 
 test("a comma that groups no thousands is refused when it is entered; a stored one keeps its reading and is named", () => {
@@ -65,6 +66,16 @@ test("a comma that groups no thousands is refused when it is entered; a stored o
   assert.equal(readAs("12,400", null), "Read as 12400")
   assert.match(warnings({ ...goalForm(goal()), target: "39.98" })[0], /the same/)
   assert.deepEqual(warnings(goalForm(unmeasured)), [])                   // words are fine for a goal nothing measures
+})
+
+test("the number that is sent is the text the form judged", () => {
+  const send = (target: string) => goalBody({ ...goalForm(goal()), target }, goal())
+  assert.deepEqual(send(" 250 "), { target: "250" })
+  assert.deepEqual(send("\u0085250\x1c"), { target: "250" })
+  assert.deepEqual(send("\ufeff250"), { target: "\ufeff250" })              // unreadable for both: the form warns, the API keeps it as typed
+  assert.match(warnings({ ...goalForm(goal()), target: "\ufeff250" })[0], /cannot be read/)
+  assert.equal(send("\x1c"), null)                                          // empty for the API
+  assert.equal(send(" 200 "), null)
 })
 
 test("a goal opened from a unit's page belongs to that unit", () => {
@@ -91,6 +102,8 @@ test("the form says what a status does, and the list why a goal has no number", 
   assert.match(effect(goalForm(unmeasured), 0), /cannot check it/)
   assert.equal(standing(unmeasured), "Not measured")
   assert.match(standing(goal()), /Now 19.99 USD · -12% of the way/)
+  assert.match(standing(goal({ progress: 0.996 })), / 99% of the way/)
+  assert.match(standing(goal({ progress: 1 })), / 100% of the way/)
   assert.match(standing(goal({ issues: ["TARGET_INVALID"] })), /Cannot be evaluated/)
   assert.equal(standing(goal({ latest: null, progress: null, freshness: "UNAVAILABLE" })), "No verified reading")
 })
