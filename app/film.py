@@ -1,4 +1,4 @@
-"""Progress of a film that is produced outside the worker (docs/AGENT_EXECUTION.md: outside runs report, they never decide).
+"""Progress of a film that is produced outside the worker: its runner reports and never decides.
 
     the film runner's journal  ->  relay on the youtube-auto host  ->  POST /webhooks/youtube-film
 
@@ -8,7 +8,8 @@ so the worker neither claims nor assigns it. The run has its own provider: worke
 providers' runs, and a film draws for hours.
 
 This token can never move a task to REVIEW, DONE, CANCELLED or FAILED, and never touches a closed task. It takes back only its
-own stop: once anybody else has changed the task since, their decision stands (own_block).
+own stop: a block or any other status somebody else set stands (own_block). READY is the exception: a person gave the film back to
+its runner with it, so the next report goes on from there, also when that report is a stop.
 """
 import hashlib
 import json
@@ -22,17 +23,18 @@ from app.redact import redact
 
 PROVIDER = "film-runner"
 ACTOR = "youtube-auto"
+MAX_AGE = timedelta(days=366)
 MAX_AHEAD = timedelta(minutes=5)      # a report from a wrong clock would make every later one look old
 CLOSED = (enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED, enums.TaskStatus.FAILED)
 REPORTED = "task.film-report"
-# notice -> the event the founder sees: the start, the stop and the finished film, not every stage.
+# notice -> the event in the Desk's activity: the start, the stop and the finished film, not every stage.
 EVENTS = {"started": ("TASK_STARTED", enums.Severity.INFO), "ready": ("TASK_COMPLETED", enums.Severity.INFO),
           "stopped": ("TASK_BLOCKED", enums.Severity.MEDIUM)}
 STARTED, SUCCEEDED, FAILED = (enums.AgentRunStatus.STARTED, enums.AgentRunStatus.SUCCEEDED, enums.AgentRunStatus.FAILED)
 
 
-class BadTime(ValueError):
-    pass
+class BadReport(ValueError):
+    """Nothing was changed."""
 
 
 def newest_task(db: Session, key: str) -> models.Task | None:
@@ -68,13 +70,24 @@ def _open(db: Session, film: str, title: str | None) -> models.Task:
     return task
 
 
+def _text(value: str) -> str:
+    """Text that the database can store: no NUL, and no lone surrogate."""
+    return value.replace("\x00", "").encode("utf-8", "replace").decode()
+
+
 def report(db: Session, *, film: str, stage: str, state: str, at: datetime, detail: str = "",
            title: str | None = None) -> dict:
-    """Apply one report. Returns the task key, what happened, and whether the founder should hear of it."""
+    """Apply one report. Returns the task key, what happened, and the notice it left."""
     if at.tzinfo is None:
-        raise BadTime("`at` needs a time zone")
-    if at > datetime.now(timezone.utc) + MAX_AHEAD:
-        raise BadTime("`at` is in the future; check the clock of the reporting host")
+        raise BadReport("`at` needs a time zone")
+    now = datetime.now(timezone.utc)
+    if not now - MAX_AGE < at:
+        raise BadReport("`at` is too old; check the clock of the reporting host")
+    if at > now + MAX_AHEAD:
+        raise BadReport("`at` is in the future; check the clock of the reporting host")
+    if redact(film) != film or redact(stage) != stage:
+        raise BadReport("the film or stage name looks like a secret")
+    detail, title = redact(_text(detail))[:600], _text(title or "") or None
     at, key = at.astimezone(timezone.utc), f"film:{film}"
     created = False
     task = newest_task(db, key)
@@ -91,22 +104,22 @@ def report(db: Session, *, film: str, stage: str, state: str, at: datetime, deta
 
     run = db.scalar(select(models.AgentRun).where(models.AgentRun.task_id == task.id, models.AgentRun.provider == PROVIDER)
                     .order_by(models.AgentRun.id.desc()).limit(1).with_for_update())
-    detail = redact(detail)[:600]
     digest = hashlib.sha256(json.dumps([stage, state, detail]).encode()).hexdigest()[:16]
     seen = []       # reports already applied at exactly the newest time: two stages may end within one millisecond
     if run is not None:
         last = datetime.fromisoformat(run.tool_calls["at"])
         seen = run.tool_calls["seen"] if at == last else []
-        if at < last or digest in seen:
-            out = {"task": task.key, "ignored": "stale" if at < last else "duplicate"}
+        # At the same time the end counts, whichever line arrives last: nothing may follow it that would correct the film's state.
+        ended = at == last and run.tool_calls["state"] in ("ready", "stopped")
+        if at < last or digest in seen or ended:
+            out = {"task": task.key, "ignored": "duplicate" if digest in seen else "stale"}
             db.rollback()
             return out
 
     before = audit.snapshot(task)
-    if task.status == enums.TaskStatus.READY:      # a person marked the runner's film READY: this report is it going on
-        task.status, task.error = enums.TaskStatus.IN_PROGRESS, None
-    was_stopped = run is not None and run.status == FAILED
-    if run is None or was_stopped or (run.status == SUCCEEDED and state != "ready"):
+    # The film is its runner's while it is IN_PROGRESS, after the runner's own stop, and once a person gave it back with READY.
+    ours = task.status in (enums.TaskStatus.IN_PROGRESS, enums.TaskStatus.READY) or own_block(db, task)
+    if run is None or run.status == FAILED or (run.status == SUCCEEDED and state != "ready"):
         run = models.AgentRun(task_id=task.id, provider=PROVIDER, status=STARTED, started_at=at)
         db.add(run)
     # The Desk offers "Accept result" only while this says "ready" (desk/src/lib/close-task.ts).
@@ -116,17 +129,14 @@ def report(db: Session, *, film: str, stage: str, state: str, at: datetime, deta
     run.tool_calls = {"film": film, "stage": stage, "state": state, "at": at.isoformat(), "seen": [*seen, digest]}
     if state == "stopped":
         run.status, run.ended_at, run.error = FAILED, at, line
-        if task.status == enums.TaskStatus.IN_PROGRESS:
-            task.status, task.error = enums.TaskStatus.BLOCKED, line
     elif state == "ready":
         run.status, run.ended_at = SUCCEEDED, at      # the film still has to be watched and published: the task stays open
-    # Only our own stop is taken back. A task somebody else blocked or moved stays where they put it.
-    if state != "stopped" and was_stopped and own_block(db, task):
-        task.status, task.error = enums.TaskStatus.IN_PROGRESS, None
+    if ours:
+        task.status, task.error = (enums.TaskStatus.BLOCKED, line) if state == "stopped" else (enums.TaskStatus.IN_PROGRESS, None)
     if task.status.value != before["status"]:
         audit.record(db, actor=ACTOR, action=REPORTED, entity_type="task", entity_key=task.key, reason=line,
                      before=before, after=audit.snapshot(task), task_id=task.id)
-    # A film's first report can be its stop: the founder hears of both.
+    # A film's first report can be its stop: the Desk's activity shows both.
     notices = [n for n, said in (("started", created), (state, state in ("stopped", "ready"))) if said]
     for notice in notices:
         # In the report's own transaction: a repeated report is a duplicate and could not make up for a lost event.

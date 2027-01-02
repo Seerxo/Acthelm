@@ -1817,7 +1817,7 @@ def youtube_film_report(body: schemas.FilmReportIn, db: Session = Depends(get_db
     """Progress of a film produced outside the worker: one task per film, never closed from here (app/film.py)."""
     try:
         out = film.report(db, **body.model_dump())
-    except film.BadTime as e:
+    except film.BadReport as e:
         raise HTTPException(422, str(e))
     return {k: v for k, v in out.items() if k in ("task", "status", "ignored")}
 

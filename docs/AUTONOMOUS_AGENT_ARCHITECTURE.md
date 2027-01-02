@@ -195,7 +195,9 @@ to the founder's acceptance. No agent runs it: the reports show where the film i
 
 - A report never sets REVIEW, DONE, CANCELLED or FAILED and never touches a closed task. A stale or repeated one changes nothing.
 - A stop BLOCKS the task and the next report takes that block back, but only while the audit log shows that nobody changed the task
-  since. Anybody else's block stays until a person presses "Mark READY" in the Desk.
+  since. Anybody else's block stays, whatever the runner reports. It does not stop the runner; while it stands the Desk does not offer to accept the film.
+- "Mark READY" in the Desk lifts such a block once the film has stopped or is finished. While the runner's run is open the API refuses
+  READY, as for every task; an operator can set `IN_PROGRESS` through the status route then.
 - The Desk offers "Accept result" once the film is ready and the task is not on hold.
 
 ## 8. Memory lifecycle
