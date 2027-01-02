@@ -59,7 +59,7 @@ def _film(task: models.Task, out: Check) -> None:
     """A film made outside the worker (app/film.py). Its runner's stop can arrive after the founder read "ready"."""
     state = task.context.get("film_state") if isinstance(task.context, dict) else None
     if state is not None and state != "ready":
-        out.confirm.append("Its film's runner stopped before the film was ready." if state == "stopped" else "Its film is not finished.")
+        out.confirm.append("Its film's runner stopped, and the film is not ready." if state == "stopped" else "Its film is not finished.")
 
 
 def _merge(db: Session, task: models.Task, out: Check) -> None:

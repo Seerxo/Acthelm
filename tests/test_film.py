@@ -189,12 +189,22 @@ def test_a_film_that_is_not_ready_is_closed_only_by_naming_that(db, status):
     _person_sets(db, status)
     read = task_closing.check(db, _task(db))
     assert read == task_closing.Check() and task_closing.refusal(read, [], "watched") is None
-    for minute, state, said in ((1, "stopped", "stopped before the film was ready"), (2, "finished", "is not finished")):
+    for minute, state, said in ((1, "stopped", "stopped, and the film is not ready"), (2, "finished", "is not finished")):
         _say(db, minute, "edit", state)
         found = task_closing.check(db, _task(db))
         assert found.hold is None and any(said in c for c in found.confirm)
         assert task_closing.refusal(found, [], "watched") and task_closing.refusal(found, found.confirm, " ")
         assert task_closing.refusal(found, found.confirm, "given up") is None
+
+
+@pytest.mark.parametrize("state, kinds", [("ready", ["RESULTS"]), ("finished", ["OTHER"]), ("stopped", ["OTHER"])])
+def test_needs_you_asks_to_accept_only_a_film_that_is_ready(db, state, kinds):
+    # Break caught: a stopped film in REVIEW was listed as a finished task that waits for its acceptance.
+    _say(db, 0, "film", "ready")
+    _person_sets(db, S.REVIEW)
+    _say(db, 1, "film", state)
+    listed = desk.needs_you([], [], [_task(db)], {}, None, False)
+    assert [n["kind"] for n in listed if n["affected"] == _task(db).key] == kinds
 
 
 def test_a_finished_film_stays_on_hold_until_the_person_lifts_it(db):
