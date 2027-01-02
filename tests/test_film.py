@@ -1,4 +1,5 @@
 """A film made outside the worker reports its progress into one task; it never closes, reviews or revives one."""
+import itertools
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -142,6 +143,25 @@ def test_the_end_counts_when_two_lines_carry_the_same_time(db, end, status):
     _say(db, 1, "film", end)
     assert _say(db, 1, "edit", "finished")["ignored"] == "stale"
     assert (_task(db).status, _task(db).context["film_state"]) == (status, end) and len(_runs(db)) == 1
+
+
+@pytest.mark.parametrize("states", sorted(set(itertools.permutations(["started", "finished", "ready", "stopped", "stopped"], 3))))
+def test_reports_of_one_moment_end_the_same_in_every_order(db, states):
+    # Break caught: of "ready" and "stopped" with the same millisecond the first one stood, so a stopped film could be accepted.
+    _say(db, 0, "edit", "started")
+    for i, state in enumerate(states):
+        _say(db, 1, f"stage{i}", state)
+    task, run = _task(db), _runs(db)[-1]
+    end = next((e for e in ("stopped", "ready") if e in states), None)
+    assert task.status == (S.BLOCKED if end == "stopped" else S.IN_PROGRESS)
+    assert task.context["film_state"] == (end or states[-1])
+    assert run.status == {"stopped": enums.AgentRunStatus.FAILED, "ready": enums.AgentRunStatus.SUCCEEDED,
+                          None: enums.AgentRunStatus.STARTED}[end]
+    # Nothing of that moment changes it any more, and the next report goes on.
+    if end:
+        assert all(_say(db, 1, f"stage{i}", s)["ignored"] for i, s in enumerate(states))
+    assert _say(db, 2, "film", "ready")["ignored"] is None
+    assert (_task(db).status, _task(db).context["film_state"]) == (S.IN_PROGRESS, "ready")
 
 
 def test_the_shown_error_is_the_newest_stop_and_goes_with_it(db):
