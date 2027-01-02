@@ -7,13 +7,14 @@ would stop at each link. The first report opens the task, already IN_PROGRESS, w
 so the worker neither claims nor assigns it. The run has its own provider: worker.recover_stale ends only worker
 providers' runs, and a film draws for hours.
 
-This token can never move a task to REVIEW, DONE, CANCELLED or FAILED, and never touches a closed task.
+This token can never move a task to REVIEW, DONE, CANCELLED or FAILED, and never touches a closed task. It takes back only its
+own stop: once anybody else has changed the task since, their decision stands (own_block).
 """
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app import audit, enums, keys, models
@@ -23,6 +24,12 @@ PROVIDER = "film-runner"
 ACTOR = "youtube-auto"
 MAX_AHEAD = timedelta(minutes=5)      # a report from a wrong clock would make every later one look old
 CLOSED = (enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED, enums.TaskStatus.FAILED)
+REPORTED = "task.film-report"
+# The worker's bookkeeping of a run: no decision about the task, so it does not end our own block.
+BOOKKEEPING = ("task.autonomous-run", "task.autonomous-run.superseded")
+# notice -> the event the founder sees: the start, the stop and the finished film, not every stage.
+EVENTS = {"started": ("TASK_STARTED", enums.Severity.INFO), "ready": ("TASK_COMPLETED", enums.Severity.INFO),
+          "stopped": ("TASK_BLOCKED", enums.Severity.MEDIUM)}
 STARTED, SUCCEEDED, FAILED = (enums.AgentRunStatus.STARTED, enums.AgentRunStatus.SUCCEEDED, enums.AgentRunStatus.FAILED)
 
 
@@ -38,6 +45,29 @@ def newest_task(db: Session, key: str) -> models.Task | None:
     """The newest task of this film, open or closed, locked. dedupe_key is unique among open tasks only."""
     return db.scalar(select(models.Task).where(models.Task.dedupe_key == key).order_by(models.Task.id.desc()).limit(1)
                      .with_for_update().execution_options(populate_existing=True))
+
+
+def own_block(db: Session, task: models.Task, action: str) -> bool:
+    """Is the task BLOCKED by our own `action`, and has nobody else changed it since? The audit log is the proof: every route
+    writes a row, also for a second BLOCKED that changes no column. The caller holds the task's row lock."""
+    if task.status != enums.TaskStatus.BLOCKED:
+        return False
+    log = models.AuditLog
+    about = or_(log.task_id == task.id, and_(log.entity_type == "task", log.entity_key == task.key))
+    newest = db.scalar(select(log).where(about, ~and_(log.actor == "company-worker", log.action.in_(BOOKKEEPING)))
+                       .order_by(log.id.desc()).limit(1))
+    return (newest is not None and newest.actor in (ACTOR, "company-worker") and newest.action == action
+            and (newest.after or {}).get("status") == enums.TaskStatus.BLOCKED.value)
+
+
+def between_steps(task: models.Task) -> bool:
+    """No agent step of this film is queued or running: it waits for the next request or for the film runner. A person who gives a
+    film back sets WAITING_EXTERNAL, or READY in the Desk; READY only counts here when the worker has nothing left to run. A READY
+    film without any step is its runner's (report)."""
+    step = (task.context or {}).get("film_step")
+    if task.status == enums.TaskStatus.READY:
+        return isinstance(step, dict) and (step.get("finished") is True or task.retry_count >= task.max_attempts)
+    return task.status == enums.TaskStatus.WAITING_EXTERNAL
 
 
 def open_task(db: Session, film: str, title: str | None, *, status: enums.TaskStatus, reason: str,
@@ -60,7 +90,7 @@ def hand_over(db: Session, task: models.Task) -> bool:
     step runs or is blocked. A film that never had steps is always the runner's."""
     if "film_step" not in (task.context or {}):
         return True
-    if task.status != enums.TaskStatus.WAITING_EXTERNAL:
+    if not between_steps(task):
         return False
     before = audit.snapshot(task)
     task.context = {k: v for k, v in task.context.items() if k != "film_step"}
@@ -113,6 +143,8 @@ def report(db: Session, *, film: str, stage: str, state: str, at: datetime, deta
             return out
 
     before = audit.snapshot(task)
+    if task.status == enums.TaskStatus.READY:      # a person marked the runner's film READY: this report is it going on
+        task.status, task.error = enums.TaskStatus.IN_PROGRESS, None
     was_stopped = run is not None and run.status == FAILED
     if run is None or was_stopped or (run.status == SUCCEEDED and state != "ready"):
         run = models.AgentRun(task_id=task.id, provider=PROVIDER, status=STARTED, started_at=at)
@@ -129,11 +161,18 @@ def report(db: Session, *, film: str, stage: str, state: str, at: datetime, deta
     elif state == "ready":
         run.status, run.ended_at = SUCCEEDED, at      # the film still has to be watched and published: the task stays open
     # Only our own stop is taken back. A task somebody else blocked or moved stays where they put it.
-    if state != "stopped" and was_stopped and task.status == enums.TaskStatus.BLOCKED:
+    if state != "stopped" and was_stopped and own_block(db, task, REPORTED):
         task.status, task.error = enums.TaskStatus.IN_PROGRESS, None
-    if task.status.value != before["status"] and not created:
-        audit.record(db, actor=ACTOR, action="task.film-report", entity_type="task", entity_key=task.key, reason=line,
+    if task.status.value != before["status"]:
+        audit.record(db, actor=ACTOR, action=REPORTED, entity_type="task", entity_key=task.key, reason=line,
                      before=before, after=audit.snapshot(task), task_id=task.id)
+    # A film's first report can be its stop: the founder hears of both.
+    notices = [n for n, said in (("started", created), (state, state in ("stopped", "ready"))) if said]
+    for notice in notices:
+        # In the report's own transaction: a repeated report is a duplicate and could not make up for a lost event.
+        event_type, severity = EVENTS[notice]
+        db.add(models.Event(event_type=event_type, source=ACTOR, severity=severity, task_id=task.id,
+                            payload={"title": f"Film {film}: {notice}", "detail": line},
+                            dedupe_key=f"film:{film}:{notice}:{at.isoformat()}"))
     db.commit()
-    return {"task": task.key, "ignored": None, "status": task.status.value,
-            "notice": "started" if created else state if state in ("stopped", "ready") else None, "line": line}
+    return {"task": task.key, "ignored": None, "status": task.status.value, "notice": notices[0] if notices else None, "line": line}

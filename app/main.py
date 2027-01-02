@@ -1819,14 +1819,6 @@ def youtube_film_report(body: schemas.FilmReportIn, db: Session = Depends(get_db
         out = film.report(db, **body.model_dump())
     except film.BadTime as e:
         raise HTTPException(422, str(e))
-    # Only what the founder should see: the start, the stop and the finished film, not every stage.
-    if out.get("notice"):
-        event_type, severity = {"started": ("TASK_STARTED", enums.Severity.INFO), "ready": ("TASK_COMPLETED", enums.Severity.INFO),
-                                "stopped": ("TASK_BLOCKED", enums.Severity.MEDIUM)}[out["notice"]]
-        _record_event(db, schemas.EventIn(
-            event_type=event_type, source="youtube-auto", severity=severity, task=out["task"],
-            payload={"title": f"Film {body.film}: {out['notice']}", "detail": out["line"]},
-            dedupe_key=f"film:{body.film}:{out['notice']}:{body.at.isoformat()}"))
     return {k: v for k, v in out.items() if k in ("task", "status", "ignored")}
 
 

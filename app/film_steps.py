@@ -24,6 +24,7 @@ from app.redact import redact
 
 PROJECT = "youtube-auto"        # its status is the founder's switch: the worker skips the steps while it is not ACTIVE
 REQUESTED = "FILM_STEP_REQUESTED"
+STOPPED = "task.film-step-stopped"
 PIECE = 8000                    # one external item of the prompt; the redactor scans no more than this at once
 MAX_INPUT_CHARS = 200_000
 MAX_PER_STEP, MAX_PER_FILM = 9, 60      # requests per step (and language), and per film: three parts, three tries
@@ -147,6 +148,17 @@ def pieces(inputs: list[dict]) -> list[str]:
     return out
 
 
+def _windows(text: str) -> list[str]:
+    """The whole text in overlapping parts, each as long as the redactor scans at once: a secret that one border cuts is whole in
+    the next part."""
+    half, back, out = PIECE // 2, 200, []
+    for n in range(0, max(len(text) - half + back, 1), half):
+        # From the start of a word: half a word can look like a key ("ri|sk-assessment-framework").
+        start = max(text.rfind(" ", max(n - back, 0), n), text.rfind("\n", max(n - back, 0), n)) + 1 or n
+        out.append(text[start:start + PIECE])
+    return out
+
+
 def problem(actions: list[str]) -> str | None:
     """Why this answer cannot be delivered whole, or None. Its content is measured by youtube-auto."""
     if not actions or not all(a.strip() for a in actions):
@@ -158,11 +170,8 @@ def problem(actions: list[str]) -> str | None:
     return None
 
 
-def _open(db: Session, film_key: str, title: str | None) -> models.Task:
+def _open(db: Session, film_key: str, title: str | None, project: models.Project) -> models.Task:
     unit = db.scalar(select(models.BusinessUnit).where(models.BusinessUnit.key == "youtube"))
-    project = db.scalar(select(models.Project).where(models.Project.key == PROJECT))
-    if project is None:
-        raise Refused(f"project '{PROJECT}' does not exist")
     return film.open_task(db, film_key, title, status=enums.TaskStatus.WAITING_EXTERNAL,
                           business_unit_id=project.business_unit_id or (unit.id if unit else None), project_id=project.id,
                           reason="first agent step of this film")
@@ -175,13 +184,16 @@ def submit(db: Session, *, film_key: str, step: str, inputs: list[dict], languag
         raise Refused("a translation needs one of the known languages, and no other step has one")
     if sum(len(i["text"]) for i in inputs) > MAX_INPUT_CHARS:
         raise Refused(f"the inputs are over {MAX_INPUT_CHARS} characters")
-    if any(redact(p) != p for p in pieces(inputs)):
+    if any(redact(p) != p for p in pieces(inputs)) or any(redact(w) != w for i in inputs for w in _windows(i["text"])):
         raise Refused("an input contains text that looks like a secret")
     digest, key = request_hash(film_key, step, language, inputs), f"film:{film_key}"
+    project = db.scalar(select(models.Project).where(models.Project.key == PROJECT))
+    if project is None:
+        raise Refused(f"project '{PROJECT}' does not exist")
     task = film.newest_task(db, key)
     if task is None:
         try:
-            task = _open(db, film_key, title)
+            task = _open(db, film_key, title, project)
         except keys.DuplicateOpenWork:      # a concurrent first request won
             db.rollback()
             task = film.newest_task(db, key)
@@ -190,10 +202,10 @@ def submit(db: Session, *, film_key: str, step: str, inputs: list[dict], languag
         db.rollback()
         return known
     # A block of our own (attempts used up, or the agent asked for help) may be answered with a different request. Every other
-    # status is somebody's decision or work in progress.
+    # status is somebody's decision or work in progress; so is our block once somebody else has changed the task.
     value = current(task)
-    ours = task.status == enums.TaskStatus.BLOCKED and value is not None and value.get("stopped") is True
-    if task.status != enums.TaskStatus.WAITING_EXTERNAL and not ours:
+    ours = value is not None and value.get("stopped") is True and film.own_block(db, task, STOPPED)
+    if not film.between_steps(task) and not ours:
         status = task.status.value
         db.rollback()
         raise Refused(f"the film's task is {status}; it takes a step only between two steps")
@@ -208,13 +220,17 @@ def submit(db: Session, *, film_key: str, step: str, inputs: list[dict], languag
         db.rollback()
         raise Refused(f"agent '{STEPS[step].agent}' does not exist")
     before = audit.snapshot(task)
+    # A film that its runner opened has no project: without one the founder's project switch would not hold this step.
+    task.project_id, task.business_unit_id = project.id, project.business_unit_id or task.business_unit_id
     event = models.Event(event_type=REQUESTED, source=film.ACTOR, severity=enums.Severity.INFO, task_id=task.id,
                          project_id=task.project_id, business_unit_id=task.business_unit_id,
                          payload={"title": f"Film {film_key}: {step}" + (f" ({language})" if language else ""),
                                   "film": film_key, "step": step, "language": language, "inputs": inputs})
     db.add(event)
     db.flush()
-    task.context = {**(task.context or {}), "film_step": {"step": step, "language": language, "hash": digest,
+    # Another step makes an earlier "ready" untrue: the Desk offers to accept a film only while its runner says so.
+    kept = {k: v for k, v in (task.context or {}).items() if k != "film_state"}
+    task.context = {**kept, "film_step": {"step": step, "language": language, "hash": digest,
                                                           "event_id": event.id}}
     task.assigned_agent_id, task.status = agent.id, enums.TaskStatus.READY
     task.retry_count, task.error = 0, None
@@ -239,10 +255,16 @@ def _status(db: Session, task: models.Task, digest: str) -> dict:
     if not asked:
         return {**out, "status": "UNKNOWN"}
     value = current(task) or {}
-    if task.status in film.CLOSED or value.get("hash") != digest:
+    if task.status in film.CLOSED:
         return {**out, "status": "FAILED", "reason": "the film's task moved on without this step"}
+    if value.get("hash") != digest:      # another step came after it; submit takes it again once the film is free
+        return {**out, "status": "UNKNOWN", "reason": "the step is not queued; send the request again"}
     if task.status == enums.TaskStatus.BLOCKED:
         return {**out, "status": "FAILED", "reason": task.error or "the film's task is blocked"}
+    if film.between_steps(task):      # a person gave the film back without an answer to this request: nothing is queued
+        return {**out, "status": "UNKNOWN", "reason": "the step is not queued; send the request again"}
+    if task.status not in (enums.TaskStatus.READY, enums.TaskStatus.QUEUED, enums.TaskStatus.IN_PROGRESS):
+        return {**out, "status": "FAILED", "reason": f"the film's task is {task.status.value}"}
     return {**out, "status": "PENDING"}
 
 
@@ -257,10 +279,15 @@ def status(db: Session, film_key: str, digest: str) -> dict:
 def finish(task: models.Task) -> None:
     """An accepted answer: the task waits for the next request, with no agent on it."""
     task.status, task.assigned_agent_id = enums.TaskStatus.WAITING_EXTERNAL, None
-    task.result, task.error = f"Film step finished: {(current(task) or {}).get('step')}", None
+    step = current(task) or {}
+    task.result, task.error = f"Film step finished: {step.get('step')}", None
+    task.context = {**(task.context or {}), "film_step": {**step, "finished": True}}
 
 
-def stop(task: models.Task, why: str) -> None:
-    """The step's attempts are used up, or its agent asked for help. Never FAILED: that would close the film."""
+def stop(db: Session, task: models.Task, why: str) -> None:
+    """The step's attempts are used up, or its agent asked for help. Never FAILED: that would close the film. The audit row is
+    what proves later that this block is ours."""
     task.status, task.error = enums.TaskStatus.BLOCKED, why
     task.context = {**(task.context or {}), "film_step": {**(current(task) or {}), "stopped": True}}
+    audit.record(db, actor="company-worker", action=STOPPED, entity_type="task", entity_key=task.key, reason=why[:500],
+                 after={"status": task.status.value}, task_id=task.id)

@@ -24,6 +24,9 @@ test("a task whose PR ended is never offered READY", () => {
 test("the dialog says when READY will not make the worker run it", () => {
   assert.match(readyNote({ context: { autonomous: true }, retry_count: 3, max_attempts: 3 })!, /All 3 attempts are used/)
   assert.match(readyNote({ context: null })!, /Not opted in/)
+  assert.match(readyNote({ context: { film_step: true } })!, /^Film step: the worker tries/)      // it does run there
+  assert.match(readyNote({ context: { film_state: "stopped" } })!, /film runner's next report/)
+  assert.match(readyNote({ context: { film_state: "ready" } })!, /^This film is finished/)
   assert.match(readyNote({ context: { web_question: "x" } })!, /the worker takes one approved public question/)   // never `autonomous`, yet the worker runs it
   assert.equal(readyNote({ context: { autonomous: true }, retry_count: 1, max_attempts: 3 }), null)
   assert.equal(readyNote({ context: { autonomous: true } }), null)   // older API: no counts, no claim

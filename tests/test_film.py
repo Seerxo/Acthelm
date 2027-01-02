@@ -10,7 +10,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
-from app import desk, enums, film, main, models, task_closing, worker
+from app import audit, desk, enums, film, main, models, task_closing, worker
 
 T0 = datetime.now(timezone.utc) - timedelta(hours=40)
 TOKENS = {"ADMIN": "a" * 40, "DESK": "d" * 40, "YOUTUBE": "y" * 40}
@@ -80,6 +80,72 @@ def test_a_task_somebody_else_moved_stays_where_they_put_it(db):
         assert task.status == status
         db.execute(models.AgentRun.__table__.update().values(status=enums.AgentRunStatus.STARTED))
         db.commit()
+
+
+def _person_sets(db, status):
+    """What POST /tasks/{key}/status leaves behind: the status and an audit row, also when the status was the same."""
+    task = _task(db)
+    before, task.status = audit.snapshot(task), status
+    audit.record(db, actor="founder:someone", action="task.status", entity_type="task", entity_key=task.key,
+                 before=before, after=audit.snapshot(task), task_id=task.id)
+    db.commit()
+
+
+@pytest.mark.parametrize("person_first", [True, False])
+def test_a_block_somebody_else_imposed_outlives_our_own_stop(db, person_first):
+    # Break caught: a failed last run alone made the next report lift any block, also a person's.
+    _say(db, 0, "drawing", "started")
+    steps = [lambda: _person_sets(db, S.BLOCKED), lambda: _say(db, 1, "drawing", "stopped", "three attempts")]
+    for step in steps if person_first else reversed(steps):
+        step()
+    _say(db, 2, "drawing", "started")
+    _say(db, 3, "drawing", "finished")
+    assert _task(db).status == S.BLOCKED
+    _person_sets(db, S.IN_PROGRESS)       # the person gives it back; our next stop is ours again
+    _say(db, 4, "edit", "stopped")
+    assert _task(db).status == S.BLOCKED
+    _say(db, 5, "edit", "started")
+    assert _task(db).status == S.IN_PROGRESS
+
+
+def test_a_stopped_film_marked_ready_goes_on_and_can_be_accepted(db):
+    # Break caught: it stayed READY to the end, and the Desk offers to accept a film only while it is IN_PROGRESS.
+    _say(db, 0, "drawing", "started")
+    _say(db, 1, "drawing", "stopped")
+    _person_sets(db, S.READY)
+    _say(db, 2, "drawing", "stopped", "again")
+    assert _task(db).status == S.BLOCKED
+    _say(db, 3, "drawing", "started")           # our own stop again
+    assert _task(db).status == S.IN_PROGRESS
+    _person_sets(db, S.BLOCKED)
+    _person_sets(db, S.READY)
+    _say(db, 4, "film", "ready")
+    assert (_task(db).status, _task(db).context["film_state"]) == (S.IN_PROGRESS, "ready")
+    assert db.scalars(select(models.AuditLog).order_by(models.AuditLog.id.desc())).first().action == film.REPORTED
+
+
+def test_a_film_whose_first_report_is_a_stop_can_resume(db):
+    _say(db, 0, "narration", "stopped")
+    assert _task(db).status == S.BLOCKED
+    assert db.scalars(select(models.Event.event_type).order_by(models.Event.id)).all() == ["TASK_STARTED", "TASK_BLOCKED"]
+    _say(db, 1, "narration", "started")
+    assert _task(db).status == S.IN_PROGRESS
+
+
+def test_a_report_and_its_notice_are_saved_together_or_not_at_all(db, monkeypatch):
+    # Break caught: the report was committed first, so a repeat was a duplicate and the lost notice never came back.
+    _say(db, 0, "drawing", "started")
+    real = models.Event
+    monkeypatch.setattr(models, "Event", lambda **kw: (_ for _ in ()).throw(RuntimeError("no event")))
+    with pytest.raises(RuntimeError):
+        _say(db, 1, "drawing", "stopped")
+    db.rollback()
+    monkeypatch.setattr(models, "Event", real)
+    assert _task(db).status == S.IN_PROGRESS
+    assert _say(db, 1, "drawing", "stopped")["ignored"] is None
+    assert _say(db, 1, "drawing", "stopped")["ignored"] == "duplicate"
+    assert db.scalars(select(models.Event.event_type).order_by(models.Event.id)).all() == ["TASK_STARTED", "TASK_BLOCKED"]
+    assert all(e.task_id == _task(db).id for e in db.scalars(select(models.Event)))
 
 
 @pytest.mark.parametrize("status", film.CLOSED)
