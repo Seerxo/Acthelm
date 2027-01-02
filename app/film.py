@@ -62,10 +62,11 @@ def own_block(db: Session, task: models.Task, action: str) -> bool:
 
 def between_steps(task: models.Task) -> bool:
     """No agent step of this film is queued or running: it waits for the next request or for the film runner. A person who gives a
-    film back sets WAITING_EXTERNAL, or READY in the Desk; READY only counts here when the worker has nothing left to run."""
+    film back sets WAITING_EXTERNAL, or READY in the Desk; READY only counts here when the worker has nothing left to run. A READY
+    film without any step is its runner's (report)."""
     step = (task.context or {}).get("film_step")
     if task.status == enums.TaskStatus.READY:
-        return not isinstance(step, dict) or step.get("finished") is True or task.retry_count >= task.max_attempts
+        return isinstance(step, dict) and (step.get("finished") is True or task.retry_count >= task.max_attempts)
     return task.status == enums.TaskStatus.WAITING_EXTERNAL
 
 
@@ -142,6 +143,8 @@ def report(db: Session, *, film: str, stage: str, state: str, at: datetime, deta
             return out
 
     before = audit.snapshot(task)
+    if task.status == enums.TaskStatus.READY:      # a person marked the runner's film READY: this report is it going on
+        task.status, task.error = enums.TaskStatus.IN_PROGRESS, None
     was_stopped = run is not None and run.status == FAILED
     if run is None or was_stopped or (run.status == SUCCEEDED and state != "ready"):
         run = models.AgentRun(task_id=task.id, provider=PROVIDER, status=STARTED, started_at=at)

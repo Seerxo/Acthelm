@@ -108,6 +108,22 @@ def test_a_block_somebody_else_imposed_outlives_our_own_stop(db, person_first):
     assert _task(db).status == S.IN_PROGRESS
 
 
+def test_a_stopped_film_marked_ready_goes_on_and_can_be_accepted(db):
+    # Break caught: it stayed READY to the end, and the Desk offers to accept a film only while it is IN_PROGRESS.
+    _say(db, 0, "drawing", "started")
+    _say(db, 1, "drawing", "stopped")
+    _person_sets(db, S.READY)
+    _say(db, 2, "drawing", "stopped", "again")
+    assert _task(db).status == S.BLOCKED
+    _say(db, 3, "drawing", "started")           # our own stop again
+    assert _task(db).status == S.IN_PROGRESS
+    _person_sets(db, S.BLOCKED)
+    _person_sets(db, S.READY)
+    _say(db, 4, "film", "ready")
+    assert (_task(db).status, _task(db).context["film_state"]) == (S.IN_PROGRESS, "ready")
+    assert db.scalars(select(models.AuditLog).order_by(models.AuditLog.id.desc())).first().action == film.REPORTED
+
+
 def test_a_film_whose_first_report_is_a_stop_can_resume(db):
     _say(db, 0, "narration", "stopped")
     assert _task(db).status == S.BLOCKED

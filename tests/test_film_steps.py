@@ -242,6 +242,45 @@ def test_a_secret_is_refused_wherever_it_stands(db, offset):
         _ask(db, inputs=[{"name": "x", "text": text}])
 
 
+@pytest.mark.parametrize("offset", [3998, 3990, 7998, 11_998])
+def test_half_a_word_is_not_taken_for_a_secret(db, offset):
+    text = ("word " * 4000)[:offset - 1] + " risk-assessment-framework-of-the-voyage" + " tail" * 3000
+    assert all(film_steps.redact(w) == w for w in film_steps._windows(text))
+
+
+def test_windows_cover_every_text():
+    for size in [*range(0, 30), *(n + d for n in (4000, 8000, 12_000, 16_000) for d in range(-210, 211, 7))]:
+        for text in ("x" * size, "".join(f"w{n} " for n in range(size))[:size]):
+            windows, at = film_steps._windows(text), 0
+            for w in windows:
+                start = text.find(w, max(at - 4200, 0)) if " " in text else min(at - 4000 if at else 0, size - len(w))
+                assert start <= at and len(w) <= film_steps.PIECE
+                at = max(at, start + len(w))
+            assert text == "" or " " not in text or at == size
+            assert " " in text or len(windows[-1]) + 4000 * (len(windows) - 1) >= size
+
+
+def test_an_older_request_without_an_answer_runs_once_the_film_is_free(db):
+    # Break caught: after another step the same request was FAILED for ever.
+    asked = _ask(db, "translation", language="de")
+    _fail_three_times(db)
+    _ask(db, "translation", language="es")
+    with pytest.raises(film_steps.Refused, match="READY"):
+        _ask(db, "translation", language="de")
+    _run(db, _answer())
+    assert _ask(db, "translation", language="de")["status"] == "PENDING"
+    _run(db, _answer())
+    assert film_steps.status(db, "bering", asked["hash"])["status"] == "READY"
+
+
+def test_a_film_its_runner_works_on_takes_no_step_when_marked_ready(db):
+    film.report(db, film="bering", stage="drawing", state="started", at=datetime.now(timezone.utc))
+    _task(db).status = S.READY
+    db.commit()
+    with pytest.raises(film_steps.Refused, match="READY"):
+        _ask(db)
+
+
 def test_another_step_takes_back_that_the_film_is_ready(db):
     film.report(db, film="bering", stage="film", state="ready", at=datetime.now(timezone.utc))
     _task(db).status = S.WAITING_EXTERNAL

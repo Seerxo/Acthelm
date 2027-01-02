@@ -151,7 +151,12 @@ def pieces(inputs: list[dict]) -> list[str]:
 def _windows(text: str) -> list[str]:
     """The whole text in overlapping parts, each as long as the redactor scans at once: a secret that one border cuts is whole in
     the next part."""
-    return [text[n:n + PIECE] for n in range(0, max(len(text) - PIECE // 2, 1), PIECE // 2)]
+    half, back, out = PIECE // 2, 200, []
+    for n in range(0, max(len(text) - half + back, 1), half):
+        # From the start of a word: half a word can look like a key ("ri|sk-assessment-framework").
+        start = max(text.rfind(" ", max(n - back, 0), n), text.rfind("\n", max(n - back, 0), n)) + 1 or n
+        out.append(text[start:start + PIECE])
+    return out
 
 
 def problem(actions: list[str]) -> str | None:
@@ -250,8 +255,10 @@ def _status(db: Session, task: models.Task, digest: str) -> dict:
     if not asked:
         return {**out, "status": "UNKNOWN"}
     value = current(task) or {}
-    if task.status in film.CLOSED or value.get("hash") != digest:
+    if task.status in film.CLOSED:
         return {**out, "status": "FAILED", "reason": "the film's task moved on without this step"}
+    if value.get("hash") != digest:      # another step came after it; submit takes it again once the film is free
+        return {**out, "status": "UNKNOWN", "reason": "the step is not queued; send the request again"}
     if task.status == enums.TaskStatus.BLOCKED:
         return {**out, "status": "FAILED", "reason": task.error or "the film's task is blocked"}
     if film.between_steps(task):      # a person gave the film back without an answer to this request: nothing is queued
