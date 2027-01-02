@@ -17,6 +17,8 @@ test("a film made outside the worker is accepted once it is ready, never before 
   const film = (status: string, film_state?: string) => ({ ...task(status), context: { film_state } })
   assert.deepEqual(offers(film("IN_PROGRESS", "ready")), [true, true])
   for (const s of ["started", "finished", "waiting", "error", undefined]) assert.deepEqual(offers(film("IN_PROGRESS", s)), [false, true], s)
+  assert.deepEqual(offers(film("REVIEW", "ready")), [true, true])
+  for (const s of ["started", "finished", "waiting", "error", "stopped"]) assert.deepEqual(offers(film("REVIEW", s)), [false, true], s)
   assert.deepEqual(offers(film("READY", "ready")), [true, true])       // a person lifted a block: no further report comes
   assert.deepEqual(offers(film("READY", "stopped")), [false, true])
   for (const s of ["BLOCKED", "WAITING_EXTERNAL", "WAITING_APPROVAL"]) assert.deepEqual(offers(film(s, "ready")), [false, true], s)   // a hold stays a hold

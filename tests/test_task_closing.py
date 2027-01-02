@@ -114,6 +114,8 @@ HOLD = {
 }
 CONFIRM = {
     "outside run": dict(run=(STARTED, "herdr")),
+    "film stopped": dict(context={"film_state": "stopped"}),
+    "film drawing": dict(status=S.IN_PROGRESS, context={"film_state": "finished"}, run=(STARTED, "film-runner")),
     "merge not recorded": dict(error="Merge not recorded: merged while the task was stopped"),
     "pr failed": dict(error="PR_FAILED: read-only verification exhausted"),
     "job": dict(error="STAGE_C_JOB_UNFINISHED: the job directory holds an unfinished launcher request"),

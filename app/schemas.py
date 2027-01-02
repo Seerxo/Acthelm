@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from app import enums
 
@@ -159,6 +159,12 @@ class FilmReportIn(BaseModel):
     state: Literal["started", "finished", "waiting", "error", "stopped", "ready"]
     detail: str = Field(default="", max_length=4000)
     at: AwareDatetime
+
+    @field_validator("title", "detail", mode="before")
+    @classmethod
+    def storable(cls, value: object) -> object:
+        """No NUL and no half of a cut emoji: the database stores neither, and the 422 that quotes such a half fails itself."""
+        return value.replace("\x00", "").encode("utf-8", "replace").decode() if isinstance(value, str) else value
 
 
 class PhaseUpdate(BaseModel):

@@ -27,6 +27,7 @@ MAX_AGE = timedelta(days=366)
 MAX_AHEAD = timedelta(minutes=5)      # a report from a wrong clock would make every later one look old
 CLOSED = (enums.TaskStatus.DONE, enums.TaskStatus.CANCELLED, enums.TaskStatus.FAILED)
 REPORTED = "task.film-report"
+ENDS = {"ready": 1, "stopped": 2}       # of reports with the same time the highest counts, in any order: a stop is never lost
 # notice -> the event in the Desk's activity: the start, the stop and the finished film, not every stage.
 EVENTS = {"started": ("TASK_STARTED", enums.Severity.INFO), "ready": ("TASK_COMPLETED", enums.Severity.INFO),
           "stopped": ("TASK_BLOCKED", enums.Severity.MEDIUM)}
@@ -70,11 +71,6 @@ def _open(db: Session, film: str, title: str | None) -> models.Task:
     return task
 
 
-def _text(value: str) -> str:
-    """Text that the database can store: no NUL, and no lone surrogate."""
-    return value.replace("\x00", "").encode("utf-8", "replace").decode()
-
-
 def report(db: Session, *, film: str, stage: str, state: str, at: datetime, detail: str = "",
            title: str | None = None) -> dict:
     """Apply one report. Returns the task key, what happened, and the notice it left."""
@@ -87,7 +83,7 @@ def report(db: Session, *, film: str, stage: str, state: str, at: datetime, deta
         raise BadReport("`at` is in the future; check the clock of the reporting host")
     if redact(film) != film or redact(stage) != stage:
         raise BadReport("the film or stage name looks like a secret")
-    detail, title = redact(_text(detail))[:600], _text(title or "") or None
+    detail = redact(detail)[:600]
     at, key = at.astimezone(timezone.utc), f"film:{film}"
     created = False
     task = newest_task(db, key)
@@ -109,8 +105,9 @@ def report(db: Session, *, film: str, stage: str, state: str, at: datetime, deta
     if run is not None:
         last = datetime.fromisoformat(run.tool_calls["at"])
         seen = run.tool_calls["seen"] if at == last else []
-        # At the same time the end counts, whichever line arrives last: nothing may follow it that would correct the film's state.
-        ended = at == last and run.tool_calls["state"] in ("ready", "stopped")
+        # At the same time only a higher end follows an end: nothing may come later that would correct the film's state.
+        end = ENDS.get(run.tool_calls["state"], 0)
+        ended = at == last and end > 0 and ENDS.get(state, 0) <= end
         if at < last or digest in seen or ended:
             out = {"task": task.key, "ignored": "duplicate" if digest in seen else "stale"}
             db.rollback()

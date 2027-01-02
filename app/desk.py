@@ -390,6 +390,9 @@ def needs_you(approvals, incidents, open_tasks, w: dict, backup, paused: bool,
         elif stage == "READY_TO_MERGE":
             add("MERGE", "warning", t.title, "CI passed on its pull request. It is merged only when you authorize it, after the merge host's own reviews.",
                 t.key, t.updated_at, f"{t.key} · READY_TO_MERGE", "Open the task: its Merge panel says whether you can authorize now", "tasks", t.key)
+        elif ctx.get("film_state") not in (None, "ready"):                 # closing it needs the founder's reason (task_closing)
+            add("OTHER", "warning", t.title, "This film is in REVIEW, but it is not ready.", t.key, t.updated_at,
+                f"{t.key} · film {ctx['film_state']}", "Open the task: wait for the film, or cancel it", "tasks", t.key)
         elif improvement is None or stage == "MEASURED":                   # what the Desk offers "Accept result" for
             results.append(t)
         elif stage == "ABANDONED" or not isinstance(stage, str):           # nothing but the founder moves it on

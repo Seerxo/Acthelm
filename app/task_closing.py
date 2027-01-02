@@ -55,6 +55,13 @@ def _runs(db: Session, task: models.Task, out: Check) -> None:
             out.confirm.append(f"Run {run_id}, started outside the worker, has not reported its end.")
 
 
+def _film(task: models.Task, out: Check) -> None:
+    """A film made outside the worker (app/film.py). Its runner's stop can arrive after the founder read "ready"."""
+    state = task.context.get("film_state") if isinstance(task.context, dict) else None
+    if state is not None and state != "ready":
+        out.confirm.append("Its film's runner stopped, and the film is not ready." if state == "stopped" else "Its film is not finished.")
+
+
 def _merge(db: Session, task: models.Task, out: Check) -> None:
     value = _state(db, stage_c_merge_grant.KEY_PREFIX + task.key)
     attempt = value.get("attempt") if isinstance(value, dict) else value
@@ -134,6 +141,7 @@ def _pull_request(db: Session, task: models.Task, out: Check) -> None:
 def check(db: Session, task: models.Task, now: datetime | None = None) -> Check:
     out, now = Check(), now or datetime.now(timezone.utc)
     _runs(db, task, out)
+    _film(task, out)
     paused = control.agents_paused(db)
     if out.hold and paused:
         out.hold += ". Agents are paused: if its worker has stopped, that is recorded only after Resume"
