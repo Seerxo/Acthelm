@@ -124,6 +124,26 @@ def test_a_stopped_film_marked_ready_goes_on_and_can_be_accepted(db):
     assert db.scalars(select(models.AuditLog).order_by(models.AuditLog.id.desc())).first().action == film.REPORTED
 
 
+def test_a_finished_film_stays_on_hold_until_the_person_lifts_it(db):
+    _say(db, 0, "drawing", "started")
+    _person_sets(db, S.BLOCKED)
+    _say(db, 1, "film", "ready")
+    assert _task(db).status == S.BLOCKED      # the Desk offers to accept it only after "Mark READY" (close-task.test.ts)
+    _person_sets(db, S.READY)
+    assert _say(db, 1, "film", "ready")["ignored"] == "duplicate"
+    assert (_task(db).status, _task(db).context["film_state"]) == (S.READY, "ready")
+
+
+def test_an_ignored_report_changes_nothing_at_all(db):
+    _say(db, 5, "drawing", "stopped")
+    _person_sets(db, S.READY)
+    rows = lambda: [db.scalar(select(func.count()).select_from(m)) for m in (models.AuditLog, models.Event, models.AgentRun)]  # noqa: E731
+    before = rows()
+    for minute, state in ((4, "started"), (5, "stopped")):
+        assert _say(db, minute, "drawing", state)["ignored"] in ("stale", "duplicate")
+    assert _task(db).status == S.READY and rows() == before
+
+
 def test_a_film_whose_first_report_is_a_stop_can_resume(db):
     _say(db, 0, "narration", "stopped")
     assert _task(db).status == S.BLOCKED
