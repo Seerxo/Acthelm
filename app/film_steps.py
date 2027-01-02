@@ -148,6 +148,12 @@ def pieces(inputs: list[dict]) -> list[str]:
     return out
 
 
+def _windows(text: str) -> list[str]:
+    """The whole text in overlapping parts, each as long as the redactor scans at once: a secret that one border cuts is whole in
+    the next part."""
+    return [text[n:n + PIECE] for n in range(0, max(len(text) - PIECE // 2, 1), PIECE // 2)]
+
+
 def problem(actions: list[str]) -> str | None:
     """Why this answer cannot be delivered whole, or None. Its content is measured by youtube-auto."""
     if not actions or not all(a.strip() for a in actions):
@@ -173,7 +179,7 @@ def submit(db: Session, *, film_key: str, step: str, inputs: list[dict], languag
         raise Refused("a translation needs one of the known languages, and no other step has one")
     if sum(len(i["text"]) for i in inputs) > MAX_INPUT_CHARS:
         raise Refused(f"the inputs are over {MAX_INPUT_CHARS} characters")
-    if any(redact(p) != p for p in pieces(inputs)):
+    if any(redact(p) != p for p in pieces(inputs)) or any(redact(w) != w for i in inputs for w in _windows(i["text"])):
         raise Refused("an input contains text that looks like a secret")
     digest, key = request_hash(film_key, step, language, inputs), f"film:{film_key}"
     project = db.scalar(select(models.Project).where(models.Project.key == PROJECT))
@@ -194,7 +200,7 @@ def submit(db: Session, *, film_key: str, step: str, inputs: list[dict], languag
     # status is somebody's decision or work in progress; so is our block once somebody else has changed the task.
     value = current(task)
     ours = value is not None and value.get("stopped") is True and film.own_block(db, task, STOPPED)
-    if task.status != enums.TaskStatus.WAITING_EXTERNAL and not ours:
+    if not film.between_steps(task) and not ours:
         status = task.status.value
         db.rollback()
         raise Refused(f"the film's task is {status}; it takes a step only between two steps")
@@ -217,7 +223,9 @@ def submit(db: Session, *, film_key: str, step: str, inputs: list[dict], languag
                                   "film": film_key, "step": step, "language": language, "inputs": inputs})
     db.add(event)
     db.flush()
-    task.context = {**(task.context or {}), "film_step": {"step": step, "language": language, "hash": digest,
+    # Another step makes an earlier "ready" untrue: the Desk offers to accept a film only while its runner says so.
+    kept = {k: v for k, v in (task.context or {}).items() if k != "film_state"}
+    task.context = {**kept, "film_step": {"step": step, "language": language, "hash": digest,
                                                           "event_id": event.id}}
     task.assigned_agent_id, task.status = agent.id, enums.TaskStatus.READY
     task.retry_count, task.error = 0, None
@@ -246,6 +254,10 @@ def _status(db: Session, task: models.Task, digest: str) -> dict:
         return {**out, "status": "FAILED", "reason": "the film's task moved on without this step"}
     if task.status == enums.TaskStatus.BLOCKED:
         return {**out, "status": "FAILED", "reason": task.error or "the film's task is blocked"}
+    if film.between_steps(task):      # a person gave the film back without an answer to this request: nothing is queued
+        return {**out, "status": "UNKNOWN", "reason": "the step is not queued; send the request again"}
+    if task.status not in (enums.TaskStatus.READY, enums.TaskStatus.QUEUED, enums.TaskStatus.IN_PROGRESS):
+        return {**out, "status": "FAILED", "reason": f"the film's task is {task.status.value}"}
     return {**out, "status": "PENDING"}
 
 
@@ -260,7 +272,9 @@ def status(db: Session, film_key: str, digest: str) -> dict:
 def finish(task: models.Task) -> None:
     """An accepted answer: the task waits for the next request, with no agent on it."""
     task.status, task.assigned_agent_id = enums.TaskStatus.WAITING_EXTERNAL, None
-    task.result, task.error = f"Film step finished: {(current(task) or {}).get('step')}", None
+    step = current(task) or {}
+    task.result, task.error = f"Film step finished: {step.get('step')}", None
+    task.context = {**(task.context or {}), "film_step": {**step, "finished": True}}
 
 
 def stop(db: Session, task: models.Task, why: str) -> None:

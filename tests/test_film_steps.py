@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
-from app import audit, enums, film, film_steps, main, models, registry, worker
+from app import audit, desk, enums, film, film_steps, main, models, registry, worker
 from app.providers import Health, Provider, ProviderResult
 
 S, SPECS = enums.TaskStatus, registry.load()
@@ -189,6 +189,65 @@ def test_a_film_its_runner_opened_obeys_the_project_switch_too(db, project):
     assert bool(claude.prompts) == (project == enums.ProjectStatus.ACTIVE)
     if project == enums.ProjectStatus.PAUSED:
         assert out["skipped"][0]["reason"] == "project_not_active"
+
+
+def _fail_three_times(db):
+    for _ in range(3):
+        for run in db.scalars(select(models.AgentRun)):
+            run.ended_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        db.commit()
+        _run(db, _answer([]))
+    for run in db.scalars(select(models.AgentRun)):
+        run.ended_at = datetime.now(timezone.utc) - timedelta(hours=2)
+    db.commit()
+
+
+@pytest.mark.parametrize("given_back", [S.WAITING_EXTERNAL, S.READY])
+def test_the_same_request_runs_again_after_a_person_gave_the_film_back(db, given_back):
+    # Break caught: the answer was PENDING for ever although nothing was queued.
+    asked = _ask(db)
+    _fail_three_times(db)
+    _task(db).status = given_back
+    db.commit()
+    assert film_steps.status(db, "bering", asked["hash"])["status"] == "UNKNOWN"
+    assert _ask(db)["status"] == "PENDING"
+    _run(db, _answer())
+    assert film_steps.status(db, "bering", asked["hash"])["output"] == ["Part one.", "Part two."]
+
+
+def test_a_finished_step_marked_ready_is_not_run_again_and_blocks_nothing(db):
+    _ask(db)
+    _run(db, _answer())
+    task = _task(db)
+    task.status, task.assigned_agent_id = S.READY, db.scalar(select(models.Agent.id).where(models.Agent.key == "research"))
+    db.commit()
+    out, claude = _run(db)
+    assert claude.prompts == [] and out["skipped"][0]["reason"] == "film_step_finished"
+    assert _ask(db, "shot-plan")["status"] == "PENDING"
+
+
+@pytest.mark.parametrize("status", [S.REVIEW, S.WAITING_APPROVAL, S.BACKLOG])
+def test_a_request_somebody_took_out_of_the_queue_is_not_pending(db, status):
+    asked = _ask(db)
+    _task(db).status = status
+    db.commit()
+    assert film_steps.status(db, "bering", asked["hash"])["status"] == "FAILED"
+
+
+@pytest.mark.parametrize("offset", [0, 3990, 7790, 7796, 11_995, 15_590])
+def test_a_secret_is_refused_wherever_it_stands(db, offset):
+    # Break caught: each piece was scanned alone, so a key across a border passed in two halves.
+    text = ("word " * 4000)[:offset] + " sk-ant-api03-" + "aB3" * 30 + " tail" * 50
+    with pytest.raises(film_steps.Refused, match="secret"):
+        _ask(db, inputs=[{"name": "x", "text": text}])
+
+
+def test_another_step_takes_back_that_the_film_is_ready(db):
+    film.report(db, film="bering", stage="film", state="ready", at=datetime.now(timezone.utc))
+    _task(db).status = S.WAITING_EXTERNAL
+    db.commit()
+    _ask(db)
+    assert desk._context_view(_task(db)) == {"film_step": True}
 
 
 def test_a_step_outside_its_project_does_not_run(db):

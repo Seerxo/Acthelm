@@ -37,10 +37,12 @@ export function canOfferReady(t: Pick<TaskDetail, "status" | "runs"> & { context
 /** What READY will not change, said before the founder confirms: the worker skips a task whose attempts are used up
  *  or that is not opted in to unattended execution, even once it is READY. */
 export function readyNote(t: Pick<TaskDetail, "context"> & { retry_count?: number; max_attempts?: number }): string | null {
-  const ctx = (t.context as { autonomous?: unknown; web_question?: unknown } | null) ?? {}
+  const ctx = (t.context as { autonomous?: unknown; web_question?: unknown; film_step?: unknown } | null) ?? {}
+  const film = ctx.film_step === true
   if (typeof t.retry_count === "number" && typeof t.max_attempts === "number" && t.retry_count >= t.max_attempts)
     return `All ${t.max_attempts} attempts are used; the worker will not retry it on its own.`
   if (ctx.web_question) return "Web research: the worker takes one approved public question to the web."
+  if (film) return "Film step: the worker tries the stopped step again; after that, or if it was finished, the next request is taken."
   if (ctx.autonomous !== true) return "Not opted in to unattended work: READY makes it available to an attended run, not the worker."
   return null
 }

@@ -111,6 +111,7 @@ def test_a_block_somebody_else_imposed_outlives_our_own_stop(db, person_first):
 def test_a_film_whose_first_report_is_a_stop_can_resume(db):
     _say(db, 0, "narration", "stopped")
     assert _task(db).status == S.BLOCKED
+    assert db.scalars(select(models.Event.event_type).order_by(models.Event.id)).all() == ["TASK_STARTED", "TASK_BLOCKED"]
     _say(db, 1, "narration", "started")
     assert _task(db).status == S.IN_PROGRESS
 

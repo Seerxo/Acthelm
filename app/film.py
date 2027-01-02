@@ -60,6 +60,15 @@ def own_block(db: Session, task: models.Task, action: str) -> bool:
             and (newest.after or {}).get("status") == enums.TaskStatus.BLOCKED.value)
 
 
+def between_steps(task: models.Task) -> bool:
+    """No agent step of this film is queued or running: it waits for the next request or for the film runner. A person who gives a
+    film back sets WAITING_EXTERNAL, or READY in the Desk; READY only counts here when the worker has nothing left to run."""
+    step = (task.context or {}).get("film_step")
+    if task.status == enums.TaskStatus.READY:
+        return not isinstance(step, dict) or step.get("finished") is True or task.retry_count >= task.max_attempts
+    return task.status == enums.TaskStatus.WAITING_EXTERNAL
+
+
 def open_task(db: Session, film: str, title: str | None, *, status: enums.TaskStatus, reason: str,
               business_unit_id: int | None, project_id: int | None = None) -> models.Task:
     task = models.Task(
@@ -80,7 +89,7 @@ def hand_over(db: Session, task: models.Task) -> bool:
     step runs or is blocked. A film that never had steps is always the runner's."""
     if "film_step" not in (task.context or {}):
         return True
-    if task.status != enums.TaskStatus.WAITING_EXTERNAL:
+    if not between_steps(task):
         return False
     before = audit.snapshot(task)
     task.context = {k: v for k, v in task.context.items() if k != "film_step"}
@@ -154,12 +163,13 @@ def report(db: Session, *, film: str, stage: str, state: str, at: datetime, deta
     if task.status.value != before["status"]:
         audit.record(db, actor=ACTOR, action=REPORTED, entity_type="task", entity_key=task.key, reason=line,
                      before=before, after=audit.snapshot(task), task_id=task.id)
-    notice = "started" if created else state if state in ("stopped", "ready") else None
-    if notice:
+    # A film's first report can be its stop: the founder hears of both.
+    notices = [n for n, said in (("started", created), (state, state in ("stopped", "ready"))) if said]
+    for notice in notices:
         # In the report's own transaction: a repeated report is a duplicate and could not make up for a lost event.
         event_type, severity = EVENTS[notice]
         db.add(models.Event(event_type=event_type, source=ACTOR, severity=severity, task_id=task.id,
                             payload={"title": f"Film {film}: {notice}", "detail": line},
                             dedupe_key=f"film:{film}:{notice}:{at.isoformat()}"))
     db.commit()
-    return {"task": task.key, "ignored": None, "status": task.status.value, "notice": notice, "line": line}
+    return {"task": task.key, "ignored": None, "status": task.status.value, "notice": notices[0] if notices else None, "line": line}

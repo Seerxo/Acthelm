@@ -296,6 +296,8 @@ def _admission_gate(db: Session, task: models.Task, specs: dict, *,
         return "web_question_unknown", None
     if step and (project is None or project.key != film_steps.PROJECT):
         return "film_step_without_its_project", None      # the founder's project switch would not hold it
+    if step and (film_steps.current(task) or {}).get("finished") is True:
+        return "film_step_finished", None                 # its answer is stored; the next request brings the next step
     if step and ((film_steps.contract(film_steps.current(task)) or ("",))[0] != spec.key
                  or film_steps.inputs_of(db, task) is None):
         return "film_step_unknown", None
