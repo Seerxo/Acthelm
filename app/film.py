@@ -71,11 +71,6 @@ def _open(db: Session, film: str, title: str | None) -> models.Task:
     return task
 
 
-def _text(value: str) -> str:
-    """Text that the database can store: no NUL, and no lone surrogate."""
-    return value.replace("\x00", "").encode("utf-8", "replace").decode()
-
-
 def report(db: Session, *, film: str, stage: str, state: str, at: datetime, detail: str = "",
            title: str | None = None) -> dict:
     """Apply one report. Returns the task key, what happened, and the notice it left."""
@@ -88,7 +83,7 @@ def report(db: Session, *, film: str, stage: str, state: str, at: datetime, deta
         raise BadReport("`at` is in the future; check the clock of the reporting host")
     if redact(film) != film or redact(stage) != stage:
         raise BadReport("the film or stage name looks like a secret")
-    detail, title = redact(_text(detail))[:600], _text(title or "") or None
+    detail = redact(detail)[:600]
     at, key = at.astimezone(timezone.utc), f"film:{film}"
     created = False
     task = newest_task(db, key)

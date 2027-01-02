@@ -1,5 +1,6 @@
 """A film made outside the worker reports its progress into one task; it never closes, reviews or revives one."""
 import itertools
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -173,14 +174,27 @@ def test_the_shown_error_is_the_newest_stop_and_goes_with_it(db):
     assert _task(db).error is None
 
 
-def test_odd_text_is_stored_clean_or_refused(db):
-    _say(db, 0, "drawing", "stopped", "a\x00b\ud800c")
-    assert "ab?c" in _task(db).error
+def test_a_name_that_looks_like_a_key_and_an_impossible_time_are_refused(db):
     key = "sk-ant-api03-" + "ab1" * 20
     for bad in ({"film": key}, {"stage": key}, {"at": datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=5)))}):
         with pytest.raises(film.BadReport):
             film.report(db, **{"film": "x", "stage": "edit", "state": "started", "at": T0, **bad})
-    assert db.scalar(select(func.count()).select_from(models.Task)) == 1
+    assert db.scalar(select(func.count()).select_from(models.Task)) == 0
+
+
+@pytest.mark.parametrize("status", [S.IN_PROGRESS, S.READY, S.REVIEW, S.BLOCKED])
+def test_a_film_that_is_not_ready_is_closed_only_by_naming_that(db, status):
+    # Break caught: the founder read "ready", then the stop arrived, and the prepared acceptance still closed the film.
+    _say(db, 0, "film", "ready")
+    _person_sets(db, status)
+    read = task_closing.check(db, _task(db))
+    assert read == task_closing.Check() and task_closing.refusal(read, [], "watched") is None
+    for minute, state, said in ((1, "stopped", "stopped before the film was ready"), (2, "finished", "is not finished")):
+        _say(db, minute, "edit", state)
+        found = task_closing.check(db, _task(db))
+        assert found.hold is None and any(said in c for c in found.confirm)
+        assert task_closing.refusal(found, [], "watched") and task_closing.refusal(found, found.confirm, " ")
+        assert task_closing.refusal(found, found.confirm, "given up") is None
 
 
 def test_a_finished_film_stays_on_hold_until_the_person_lifts_it(db):
@@ -291,7 +305,9 @@ def client(monkeypatch, tmp_path):
 
 def _post(client, token=None, **over):
     body = {"film": "pn9", "stage": "drawing", "state": "started", "at": T0.isoformat(), **over}
-    return client.post("/webhooks/youtube-film", json=body, headers={"Authorization": f"Bearer {token}"} if token else {})
+    # Escaped, as the relay's JSON.stringify sends half an emoji.
+    return client.post("/webhooks/youtube-film", content=json.dumps(body),
+                       headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})})
 
 
 @pytest.mark.parametrize("mode", ["log", "enforce"])
@@ -313,6 +329,16 @@ def test_the_route_refuses_what_it_does_not_know_and_reports_only_what_matters(c
         assert db.scalars(select(models.Event.event_type).order_by(models.Event.id)).all() == [
             "TASK_STARTED", "TASK_BLOCKED", "TASK_COMPLETED"]
         assert db.scalar(select(func.count()).select_from(models.Incident)) == 0
+
+
+def test_half_an_emoji_or_a_nul_in_a_text_is_replaced_and_the_report_counts(client, monkeypatch):
+    # Break caught: the 422 quoted the text, could not be encoded and became a 500, which a relay repeats for ever.
+    monkeypatch.setenv("API_AUTH_MODE", "enforce")
+    answer = _post(client, TOKENS["YOUTUBE"], state="stopped", detail="a\x00b\ud83cc", title="T\ud83c")
+    assert answer.status_code == 200, answer.text
+    with Session(client.engine) as db:
+        assert _task(db).title == "YouTube film: T?" and "ab?c" in _task(db).error
+    assert _post(client, TOKENS["YOUTUBE"], detail=5).status_code == 422
 
 
 def test_concurrent_first_reports_open_one_task():

@@ -199,7 +199,8 @@ to the founder's acceptance. No agent runs it: the reports show where the film i
   since. Anybody else's block stays, whatever the runner reports. It does not stop the runner; while it stands the Desk does not offer to accept the film.
 - "Mark READY" in the Desk lifts such a block once the film has stopped or is finished. While the runner's run is open the API refuses
   READY, as for every task; an operator can set `IN_PROGRESS` through the status route then.
-- The Desk offers "Accept result" once the film is ready and the task is not on hold.
+- The Desk offers "Accept result" once the film is ready and the task is not on hold. Closing a film that is not ready, also when its
+  stop arrived after the page was read, needs the founder's written reason and the acknowledgement of exactly that (`app/task_closing.py`).
 
 ## 8. Memory lifecycle
 
