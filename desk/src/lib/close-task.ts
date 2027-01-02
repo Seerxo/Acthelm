@@ -22,7 +22,8 @@ export function closeOffer(t: Pick<TaskDetail, "status" | "context" | "error" | 
   // Merged code is on main whatever becomes of the task, so its result can be accepted also when it stopped.
   const merged = ["MERGED", "VERIFYING", "MEASURED"].includes(stage ?? "") || !!t.error?.startsWith("Merge not recorded")
   // A film is produced outside the worker, whose reports may not set REVIEW (app/film.py): it is accepted once it is ready.
-  const film = t.status === "IN_PROGRESS" && (t.context as { film_state?: unknown } | null)?.film_state === "ready"
+  // Also when it was blocked or marked READY meanwhile: no further report comes. A stop or a new agent step takes "ready" back.
+  const film = ["IN_PROGRESS", "BLOCKED", "READY", "WAITING_EXTERNAL"].includes(t.status) && (t.context as { film_state?: unknown } | null)?.film_state === "ready"
   const accept = film || stopped && merged || t.status === "REVIEW" && stage === null
   return { accept, cancel: !(accept && stage === "MEASURED"), why: null, confirm }       // finished work is not cancelled
 }

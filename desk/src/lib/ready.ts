@@ -42,6 +42,7 @@ export function readyNote(t: Pick<TaskDetail, "context"> & { retry_count?: numbe
   if (typeof t.retry_count === "number" && typeof t.max_attempts === "number" && t.retry_count >= t.max_attempts)
     return `All ${t.max_attempts} attempts are used; the worker will not retry it on its own.`
   if (ctx.web_question) return "Web research: the worker takes one approved public question to the web."
+  if (ctx.film_state === "ready") return "This film is finished: accept it once you have watched it; it needs no READY."
   if (ctx.film_state !== undefined) return "Film in production: it goes on with the film runner's next report, not with the worker."
   if (film) return "Film step: the worker tries the stopped step again; after that, or if it was finished, the next request is taken."
   if (ctx.autonomous !== true) return "Not opted in to unattended work: READY makes it available to an attended run, not the worker."
