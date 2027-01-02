@@ -201,7 +201,9 @@ tools, and youtube-auto reads the answer (`GET /youtube/film-step/{film}?hash=`)
 - The source check belongs to the Supervisor agent, all other steps to the Research agent.
 - An answer that would be cut or redacted is refused. A step whose attempts are used up BLOCKS the film's task.
 - Limits: 9 requests per step and language, 60 per film, and the agent's own `max_runs_per_day`.
-- The project `youtube-auto` must be ACTIVE; the worker skips the steps otherwise.
+- The project `youtube-auto` must be ACTIVE; the worker skips the steps otherwise. Every step puts its task in that project.
+- Reports and requests take back only their own block. When somebody else changed the task since (the audit log tells), it stays:
+  a person gives it back by setting `IN_PROGRESS` while the film runner works, or `WAITING_EXTERNAL` for the next agent step.
 - The film runner's first progress report ends the agent steps (`film.hand_over`).
 
 ## 8. Memory lifecycle

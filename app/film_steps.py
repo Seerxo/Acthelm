@@ -24,6 +24,7 @@ from app.redact import redact
 
 PROJECT = "youtube-auto"        # its status is the founder's switch: the worker skips the steps while it is not ACTIVE
 REQUESTED = "FILM_STEP_REQUESTED"
+STOPPED = "task.film-step-stopped"
 PIECE = 8000                    # one external item of the prompt; the redactor scans no more than this at once
 MAX_INPUT_CHARS = 200_000
 MAX_PER_STEP, MAX_PER_FILM = 9, 60      # requests per step (and language), and per film: three parts, three tries
@@ -158,11 +159,8 @@ def problem(actions: list[str]) -> str | None:
     return None
 
 
-def _open(db: Session, film_key: str, title: str | None) -> models.Task:
+def _open(db: Session, film_key: str, title: str | None, project: models.Project) -> models.Task:
     unit = db.scalar(select(models.BusinessUnit).where(models.BusinessUnit.key == "youtube"))
-    project = db.scalar(select(models.Project).where(models.Project.key == PROJECT))
-    if project is None:
-        raise Refused(f"project '{PROJECT}' does not exist")
     return film.open_task(db, film_key, title, status=enums.TaskStatus.WAITING_EXTERNAL,
                           business_unit_id=project.business_unit_id or (unit.id if unit else None), project_id=project.id,
                           reason="first agent step of this film")
@@ -178,10 +176,13 @@ def submit(db: Session, *, film_key: str, step: str, inputs: list[dict], languag
     if any(redact(p) != p for p in pieces(inputs)):
         raise Refused("an input contains text that looks like a secret")
     digest, key = request_hash(film_key, step, language, inputs), f"film:{film_key}"
+    project = db.scalar(select(models.Project).where(models.Project.key == PROJECT))
+    if project is None:
+        raise Refused(f"project '{PROJECT}' does not exist")
     task = film.newest_task(db, key)
     if task is None:
         try:
-            task = _open(db, film_key, title)
+            task = _open(db, film_key, title, project)
         except keys.DuplicateOpenWork:      # a concurrent first request won
             db.rollback()
             task = film.newest_task(db, key)
@@ -190,9 +191,9 @@ def submit(db: Session, *, film_key: str, step: str, inputs: list[dict], languag
         db.rollback()
         return known
     # A block of our own (attempts used up, or the agent asked for help) may be answered with a different request. Every other
-    # status is somebody's decision or work in progress.
+    # status is somebody's decision or work in progress; so is our block once somebody else has changed the task.
     value = current(task)
-    ours = task.status == enums.TaskStatus.BLOCKED and value is not None and value.get("stopped") is True
+    ours = value is not None and value.get("stopped") is True and film.own_block(db, task, STOPPED)
     if task.status != enums.TaskStatus.WAITING_EXTERNAL and not ours:
         status = task.status.value
         db.rollback()
@@ -208,6 +209,8 @@ def submit(db: Session, *, film_key: str, step: str, inputs: list[dict], languag
         db.rollback()
         raise Refused(f"agent '{STEPS[step].agent}' does not exist")
     before = audit.snapshot(task)
+    # A film that its runner opened has no project: without one the founder's project switch would not hold this step.
+    task.project_id, task.business_unit_id = project.id, project.business_unit_id or task.business_unit_id
     event = models.Event(event_type=REQUESTED, source=film.ACTOR, severity=enums.Severity.INFO, task_id=task.id,
                          project_id=task.project_id, business_unit_id=task.business_unit_id,
                          payload={"title": f"Film {film_key}: {step}" + (f" ({language})" if language else ""),
@@ -260,7 +263,10 @@ def finish(task: models.Task) -> None:
     task.result, task.error = f"Film step finished: {(current(task) or {}).get('step')}", None
 
 
-def stop(task: models.Task, why: str) -> None:
-    """The step's attempts are used up, or its agent asked for help. Never FAILED: that would close the film."""
+def stop(db: Session, task: models.Task, why: str) -> None:
+    """The step's attempts are used up, or its agent asked for help. Never FAILED: that would close the film. The audit row is
+    what proves later that this block is ours."""
     task.status, task.error = enums.TaskStatus.BLOCKED, why
     task.context = {**(task.context or {}), "film_step": {**(current(task) or {}), "stopped": True}}
+    audit.record(db, actor="company-worker", action=STOPPED, entity_type="task", entity_key=task.key, reason=why[:500],
+                 after={"status": task.status.value}, task_id=task.id)

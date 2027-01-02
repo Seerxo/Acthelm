@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
-from app import enums, film, film_steps, main, models, registry, worker
+from app import audit, enums, film, film_steps, main, models, registry, worker
 from app.providers import Health, Provider, ProviderResult
 
 S, SPECS = enums.TaskStatus, registry.load()
@@ -141,6 +141,61 @@ def test_a_status_somebody_else_set_is_not_overwritten(db, status):
     with pytest.raises(film_steps.Refused, match=status.value):
         _ask(db, "shot-plan")
     assert _task(db).status == status
+
+
+def test_a_block_somebody_else_imposed_is_not_answered_with_a_new_request(db):
+    _ask(db)
+    _run(db, _answer(approval_request="may I publish?"))
+    task = _task(db)
+    audit.record(db, actor="founder:someone", action="task.status", entity_type="task", entity_key=task.key,
+                 before=audit.snapshot(task), after=audit.snapshot(task), task_id=task.id)
+    db.commit()
+    with pytest.raises(film_steps.Refused, match="BLOCKED"):
+        _ask(db, "shot-plan")
+    task.status = S.WAITING_EXTERNAL      # the person gives it back
+    db.commit()
+    assert _ask(db, "shot-plan")["status"] == "PENDING"
+
+
+def test_a_step_that_three_crashes_stopped_can_be_asked_again(db, monkeypatch):
+    _ask(db)
+    monkeypatch.setattr(Fake, "_run", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt))     # the worker dies in the run
+    for _ in range(3):
+        with pytest.raises(KeyboardInterrupt):
+            _run(db)
+        db.rollback()
+        for run in db.scalars(select(models.AgentRun)):
+            run.started_at = datetime.now(timezone.utc) - timedelta(hours=3)
+            run.ended_at = run.ended_at and datetime.now(timezone.utc) - timedelta(hours=2)
+        db.commit()
+        worker.recover_stale(db, SPECS)
+        for run in db.scalars(select(models.AgentRun)):
+            run.ended_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        db.commit()
+    assert _task(db).status == S.BLOCKED
+    assert _ask(db, "shot-plan")["status"] == "PENDING"
+
+
+@pytest.mark.parametrize("project", [enums.ProjectStatus.PAUSED, enums.ProjectStatus.ACTIVE])
+def test_a_film_its_runner_opened_obeys_the_project_switch_too(db, project):
+    # Break caught: a film opened by a report has no project, so its first agent step ran while the project was paused.
+    film.report(db, film="bering", stage="narration", state="started", at=datetime.now(timezone.utc))
+    row = db.scalars(select(models.Project)).one()
+    row.status, _task(db).status = project, S.WAITING_EXTERNAL
+    db.commit()
+    _ask(db)
+    assert _task(db).project_id == row.id
+    out, claude = _run(db, _answer())
+    assert bool(claude.prompts) == (project == enums.ProjectStatus.ACTIVE)
+    if project == enums.ProjectStatus.PAUSED:
+        assert out["skipped"][0]["reason"] == "project_not_active"
+
+
+def test_a_step_outside_its_project_does_not_run(db):
+    _ask(db)
+    _task(db).project_id = None
+    db.commit()
+    assert _run(db)[0]["skipped"][0]["reason"] == "film_step_without_its_project"
 
 
 def test_an_agent_that_asks_for_approval_blocks_the_film(db):

@@ -294,6 +294,8 @@ def _admission_gate(db: Session, task: models.Task, specs: dict, *,
         return "agent_not_in_registry", None
     if web and _web_question(task, spec) is None:
         return "web_question_unknown", None
+    if step and (project is None or project.key != film_steps.PROJECT):
+        return "film_step_without_its_project", None      # the founder's project switch would not hold it
     if step and ((film_steps.contract(film_steps.current(task)) or ("",))[0] != spec.key
                  or film_steps.inputs_of(db, task) is None):
         return "film_step_unknown", None
@@ -957,7 +959,7 @@ def _set_failure(db: Session, task: models.Task, error: str) -> tuple:
         return "TASK_FAILED", enums.Severity.MEDIUM, f"{task.key} attempt {task.retry_count} failed"
     task.status = enums.TaskStatus.FAILED
     if film_steps.current(task):
-        film_steps.stop(task, task.error)
+        film_steps.stop(db, task, task.error)
     # A web run's error is a fixed sentence (_finish_result); what really went wrong is in its supervisor notes.
     said = (func.coalesce(models.AgentRun.supervisor_notes, models.AgentRun.error)
             if {"web_question", "film_step"} & set(task.context or {}) else models.AgentRun.error)
@@ -1282,7 +1284,7 @@ def _finish_result(db: Session, task: models.Task, run: models.AgentRun, agent: 
         task.status = enums.TaskStatus.BLOCKED
         task.result = notes
         if step:
-            film_steps.stop(task, notes[:2000])
+            film_steps.stop(db, task, notes[:2000])
         event = ("TASK_BLOCKED", enums.Severity.MEDIUM, f"{task.key} escalated: {notes[:120]}")
     else:
         run.status = enums.AgentRunStatus.FAILED
