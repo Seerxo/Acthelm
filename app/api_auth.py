@@ -47,7 +47,8 @@ DESK = [  # the only Desk policy; tests/test_api_auth.py pins it
     ("POST", r"/tasks/[A-Za-z0-9_-]+/assign"), ("POST", r"/dispatch/run"),
     ("POST", r"/control/agents"), ("POST", r"/approvals/[A-Za-z0-9_-]+"),
 ]
-YOUTUBE = [("POST", r"/webhooks/youtube-auto"), ("POST", r"/metrics/observations"),
+YOUTUBE = [("POST", r"/webhooks/youtube-auto"), ("POST", r"/webhooks/youtube-film"),
+           ("POST", r"/webhooks/youtube-film-step"), ("GET", r"/youtube/film-step/[^/]+"), ("POST", r"/metrics/observations"),
            # The publish gate (youtube-auto paket-kontrol.js): submit a package, read its verdict.
            ("POST", r"/webhooks/youtube-packaging"), ("GET", r"/youtube/packaging/[^/]+")]
 # Reachable only by a verified founder principal (Access assertion), on top of its scope: closing work is the
@@ -123,7 +124,8 @@ ENFORCE_ALWAYS = [("POST", r"/approvals/[A-Za-z0-9_-]+"), ("POST", r"/learnings/
                   ("POST", r"/events"), ("POST", r"/tasks/[A-Za-z0-9_-]+/assign"),
                   # These also create or steer work: youtube-auto and incidents reach event_router (READY tasks),
                   # observations drive goals and the reconciler, goals and backup records are company state.
-                  ("POST", r"/webhooks/youtube-auto"), ("POST", r"/incidents"), ("POST", r"/incidents/INC-[0-9]+/resolve"), ("POST", r"/metrics/observations"),
+                  ("POST", r"/webhooks/youtube-auto"), ("POST", r"/webhooks/youtube-film"), ("POST", r"/webhooks/youtube-film-step"),
+                  ("GET", r"/youtube/film-step/[^/]+"), ("POST", r"/incidents"), ("POST", r"/incidents/INC-[0-9]+/resolve"), ("POST", r"/metrics/observations"),
                   ("POST", r"/goals"), ("PATCH", r"/goals/[0-9]+"), ("POST", r"/backups"),
                   ("POST", r"/stage-c/authorization"), ("POST", r"/stage-c/authorization/revoke"), ("POST", r"/experiments"),
                   ("POST", r"/stage-c/standing"), ("POST", r"/stage-c/standing/revoke"), ("POST", r"/stage-c/acceptance"),

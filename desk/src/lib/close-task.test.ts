@@ -13,6 +13,14 @@ test("a result is accepted in REVIEW only; any open task can be cancelled", () =
   for (const s of ["FAILED", "DONE", "CANCELLED", "SOMETHING_NEW"]) assert.deepEqual(offers(task(s)), [false, false], s)
 })
 
+test("a film made outside the worker is accepted once it is ready, never before or while it is stopped", () => {
+  const film = (status: string, film_state?: string) => ({ ...task(status), context: { film_state } })
+  assert.deepEqual(offers(film("IN_PROGRESS", "ready")), [true, true])
+  for (const s of ["started", "finished", "waiting", "error", undefined]) assert.deepEqual(offers(film("IN_PROGRESS", s)), [false, true], s)
+  assert.deepEqual(offers(film("BLOCKED", "stopped")), [false, true])
+  assert.deepEqual(offers(film("DONE", "ready")), [false, false])
+})
+
 test("the API's hold is final and shown in its words; an API that says nothing offers nothing", () => {
   for (const status of ["REVIEW", "BLOCKED", "READY"]) for (const stage of [undefined, "MEASURED", "ABANDONED"]) {
     assert.deepEqual(closeOffer(task(status, { stage, hold: "an agent run for it is still open", confirm: ["x"] })),
