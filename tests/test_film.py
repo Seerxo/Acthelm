@@ -83,8 +83,10 @@ def test_a_task_somebody_else_moved_stays_where_they_put_it(db):
 
 
 def _person_sets(db, status):
-    """What POST /tasks/{key}/status leaves behind: the status and an audit row, also when the status was the same."""
+    """What POST /tasks/{key}/status does: its READY guard, the status and an audit row, also when the status was the same."""
     task = _task(db)
+    if status == S.READY:
+        assert worker.ready_refusal(db, task) is None
     before, task.status = audit.snapshot(task), status
     audit.record(db, actor="founder:someone", action="task.status", entity_type="task", entity_key=task.key,
                  before=before, after=audit.snapshot(task), task_id=task.id)
@@ -117,11 +119,68 @@ def test_a_stopped_film_marked_ready_goes_on_and_can_be_accepted(db):
     assert _task(db).status == S.BLOCKED
     _say(db, 3, "drawing", "started")           # our own stop again
     assert _task(db).status == S.IN_PROGRESS
-    _person_sets(db, S.BLOCKED)
-    _person_sets(db, S.READY)
     _say(db, 4, "film", "ready")
     assert (_task(db).status, _task(db).context["film_state"]) == (S.IN_PROGRESS, "ready")
-    assert db.scalars(select(models.AuditLog).order_by(models.AuditLog.id.desc())).first().action == film.REPORTED
+
+
+def test_a_held_film_is_given_back_only_once_its_run_has_ended(db):
+    _say(db, 0, "drawing", "started")
+    _person_sets(db, S.BLOCKED)
+    assert "still open" in worker.ready_refusal(db, _task(db))      # as the documentation says
+    _say(db, 1, "drawing", "stopped")
+    _person_sets(db, S.READY)
+    _say(db, 2, "drawing", "started")
+    assert _task(db).status == S.IN_PROGRESS
+    last = db.scalars(select(models.AuditLog).order_by(models.AuditLog.id.desc())).first()
+    assert (last.action, last.before["status"], last.after["status"]) == (film.REPORTED, "READY", "IN_PROGRESS")
+
+
+@pytest.mark.parametrize("end, status", [("ready", S.IN_PROGRESS), ("stopped", S.BLOCKED)])
+def test_the_end_counts_when_two_lines_carry_the_same_time(db, end, status):
+    # Break caught: "finished" of another stage, sent after it with the same millisecond, took the end back for good.
+    _say(db, 0, "edit", "started")
+    _say(db, 1, "film", end)
+    assert _say(db, 1, "edit", "finished")["ignored"] == "stale"
+    assert (_task(db).status, _task(db).context["film_state"]) == (status, end) and len(_runs(db)) == 1
+
+
+def test_the_shown_error_is_the_newest_stop_and_goes_with_it(db):
+    _say(db, 0, "drawing", "stopped", "first")
+    _say(db, 1, "drawing", "stopped", "second")
+    assert "second" in _task(db).error
+    _person_sets(db, S.IN_PROGRESS)
+    _say(db, 2, "film", "ready")
+    assert _task(db).error is None
+
+
+def test_odd_text_is_stored_clean_or_refused(db):
+    _say(db, 0, "drawing", "stopped", "a\x00b\ud800c")
+    assert "ab?c" in _task(db).error
+    key = "sk-ant-api03-" + "ab1" * 20
+    for bad in ({"film": key}, {"stage": key}, {"at": datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=5)))}):
+        with pytest.raises(film.BadReport):
+            film.report(db, **{"film": "x", "stage": "edit", "state": "started", "at": T0, **bad})
+    assert db.scalar(select(func.count()).select_from(models.Task)) == 1
+
+
+def test_a_finished_film_stays_on_hold_until_the_person_lifts_it(db):
+    _say(db, 0, "drawing", "started")
+    _person_sets(db, S.BLOCKED)
+    _say(db, 1, "film", "ready")
+    assert _task(db).status == S.BLOCKED      # the Desk offers to accept it only after "Mark READY" (close-task.test.ts)
+    _person_sets(db, S.READY)
+    assert _say(db, 1, "film", "ready")["ignored"] == "duplicate"
+    assert (_task(db).status, _task(db).context["film_state"]) == (S.READY, "ready")
+
+
+def test_an_ignored_report_changes_nothing_at_all(db):
+    _say(db, 5, "drawing", "stopped")
+    _person_sets(db, S.READY)
+    rows = lambda: [db.scalar(select(func.count()).select_from(m)) for m in (models.AuditLog, models.Event, models.AgentRun)]  # noqa: E731
+    before = rows()
+    for minute, state in ((4, "started"), (5, "stopped")):
+        assert _say(db, minute, "drawing", state)["ignored"] in ("stale", "duplicate")
+    assert _task(db).status == S.READY and rows() == before
 
 
 def test_a_film_whose_first_report_is_a_stop_can_resume(db):
@@ -169,7 +228,7 @@ def test_replayed_and_late_reports_change_nothing(db):
 
 def test_a_wrong_clock_is_refused_before_it_can_block_later_reports(db):
     for at in (datetime.now(timezone.utc) + timedelta(hours=1), datetime.now()):
-        with pytest.raises(film.BadTime):
+        with pytest.raises(film.BadReport):
             film.report(db, film="pn9", stage="edit", state="started", at=at)
     assert db.scalar(select(func.count()).select_from(models.Task)) == 0
 

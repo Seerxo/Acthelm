@@ -27,7 +27,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import (api_auth, approval_identity, audit, keys, context_builder, control, desk as desk_read, desk_stream, dispatch, enums, goals,
-                 event_router, film, film_steps, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, project_profiles, registry,
+                 event_router, film, metric_sources, metrics_store, models, notebook, packaging, polar_metrics, project_profiles, registry,
                  runreport, schemas, main_watch, merge_authority, stage_c_ci, stage_c_merge_grant,
                  stage_c_merge_reader, stage_c_merge_view, stage_c_worker, task_closing, worker)
 from app.config import settings
@@ -1817,25 +1817,9 @@ def youtube_film_report(body: schemas.FilmReportIn, db: Session = Depends(get_db
     """Progress of a film produced outside the worker: one task per film, never closed from here (app/film.py)."""
     try:
         out = film.report(db, **body.model_dump())
-    except film.BadTime as e:
+    except film.BadReport as e:
         raise HTTPException(422, str(e))
     return {k: v for k, v in out.items() if k in ("task", "status", "ignored")}
-
-
-@app.post("/webhooks/youtube-film-step")
-def youtube_film_step_submit(body: schemas.FilmStepIn, db: Session = Depends(get_db)) -> dict:
-    """One agent step of a film before its narration, on the film's one task (app/film_steps.py)."""
-    try:
-        return film_steps.submit(db, film_key=body.film, step=body.step, language=body.language, title=body.title,
-                                 inputs=[i.model_dump() for i in body.inputs])
-    except film_steps.Refused as e:
-        raise HTTPException(409, str(e))
-
-
-@app.get("/youtube/film-step/{film_key}")
-def youtube_film_step_status(film_key: str, hash: str, db: Session = Depends(get_db)) -> dict:
-    """The answer of one accepted request, or where it stands."""
-    return film_steps.status(db, film_key, hash)
 
 
 @app.get("/youtube/packaging/{job}")

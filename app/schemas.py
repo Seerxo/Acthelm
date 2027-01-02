@@ -151,21 +151,6 @@ class PackagingIn(BaseModel):
     history: list[dict] = Field(default_factory=list, max_length=50)
 
 
-class FilmStepInput(BaseModel):
-    """One text an agent step works from. The name is shown to the agent, so it is a file name and nothing else."""
-    name: str = Field(min_length=1, max_length=60, pattern=r"^[a-z0-9][a-z0-9._-]*$")
-    text: str = Field(min_length=1, max_length=200_000)
-
-
-class FilmStepIn(BaseModel):
-    """One agent step of a film (app/film_steps.py). What the agent is told to do is in Git, never in the request."""
-    film: str = Field(min_length=1, max_length=100, pattern=r"^[a-z0-9][a-z0-9._-]*$")
-    title: str | None = Field(default=None, max_length=200)
-    step: Literal["script", "source-check", "revision", "shot-plan", "edit-plan", "translation"]
-    language: str | None = Field(default=None, pattern=r"^[a-z]{2}$")
-    inputs: list[FilmStepInput] = Field(min_length=1, max_length=20)
-
-
 class FilmReportIn(BaseModel):
     """One line of a film runner's journal (app/film.py). The stage is a free name, so a new stage needs no release."""
     film: str = Field(min_length=1, max_length=100, pattern=r"^[a-z0-9][a-z0-9._-]*$")
